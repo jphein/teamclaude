@@ -3148,7 +3148,13 @@ export class AccountManager {
       account.status = 'active';
       account.rateLimitedUntil = null;
       account.throttledAt = null;
-      console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" rate limit expired, marking active`);
+      // A hold is capped at an hour, so it can end while the window that was
+      // spent still bars the account. Say so: "marking active" alone read as an
+      // account back in rotation that the quota gate kept out for hours (#641).
+      const still = this._nearQuotaBucket(account, model);
+      const resetAt = still ? account.quota[`${still}Reset`] : null;
+      const until = Number.isFinite(resetAt) && resetAt > Date.now() ? ` until ${new Date(resetAt).toISOString()}` : '';
+      console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" rate limit expired, marking active${still ? ` (still barred by its ${still} quota${until})` : ''}`);
     }
 
     if (account.status === 'exhausted') return 'exhausted';
@@ -4691,6 +4697,12 @@ export class AccountManager {
     return this._nearQuotaTrip(account, model) != null;
   }
 
+  /** The bucket key `_nearQuotaTrip` tripped on, or null (upstream's name, 143b514).
+   * @param {any} account @param {string|null} [model] @returns {string|null} */
+  _nearQuotaBucket(account, model = null) {
+    return this._nearQuotaTrip(account, model)?.key ?? null;
+  }
+
   /**
    * Which bucket put `account` over its threshold for `model`, and how full it
    * is: `{ bucket, used }` (used is 0–1), or null when none has. The log lines
@@ -4698,14 +4710,16 @@ export class AccountManager {
    * print the 7-day figure for a 5h trip ("at 56% usage" on a spent 5h window).
    * @param {any} account
    * @param {string|null} [model]
-   * @returns {{ bucket: string, used: number } | null}
+   * `key` is the bucket's own name ('unified5h', the governing weekly bucket, 'tokens' or
+   * 'requests'), for code that reads that bucket's fields (W2c 143b514).
+   * @returns {{ bucket: string, key: string, used: number } | null}
    */
   _nearQuotaTrip(account, model = null) {
     const q = account.quota;
     this._clearExpiredQuotas(account);
 
     // Shared 5-hour bucket gates every request regardless of model.
-    if (q.unified5h != null && q.unified5h >= this.thresholdFor('unified5h', account)) return { bucket: '5h', used: q.unified5h };
+    if (q.unified5h != null && q.unified5h >= this.thresholdFor('unified5h', account)) return { bucket: '5h', key: 'unified5h', used: q.unified5h };
 
     // The HIGHER of the weekly bucket that GOVERNS this model and the shared
     // weekly one. Fable and Sonnet meter their own quota, so a spent Fable
@@ -4717,18 +4731,18 @@ export class AccountManager {
     const weeklyVal = this._governingWeekly(account, model);
     const weeklyBucket = this._weeklyBucketFor(model);
     if (weeklyVal != null && weeklyVal >= this.thresholdFor(weeklyBucket, account)) {
-      return { bucket: weeklyBucket === 'unified7d' ? '7-day' : `7-day (${weeklyBucket})`, used: weeklyVal };
+      return { bucket: weeklyBucket === 'unified7d' ? '7-day' : `7-day (${weeklyBucket})`, key: weeklyBucket, used: weeklyVal };
     }
 
     // Standard quotas (API key accounts)
     if (q.tokensLimit != null && q.tokensRemaining != null) {
       const used = 1 - (q.tokensRemaining / q.tokensLimit);
-      if (used >= this.thresholdFor('tokens', account)) return { bucket: 'tokens', used };
+      if (used >= this.thresholdFor('tokens', account)) return { bucket: 'tokens', key: 'tokens', used };
     }
 
     if (q.requestsLimit != null && q.requestsRemaining != null) {
       const used = 1 - (q.requestsRemaining / q.requestsLimit);
-      if (used >= this.thresholdFor('requests', account)) return { bucket: 'requests', used };
+      if (used >= this.thresholdFor('requests', account)) return { bucket: 'requests', key: 'requests', used };
     }
 
     return null;

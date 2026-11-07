@@ -23,17 +23,19 @@ async function listen(handler) {
 
 function echoAuthUpstream() {
   const seen = [];
-  return listen((req, res) => {
-    seen.push({ url: req.url, authorization: req.headers.authorization || null });
+  return listen(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seen.push({ method: req.method, url: req.url, authorization: req.headers.authorization || null, apiKey: req.headers['x-api-key'] || null, body: Buffer.concat(chunks).toString() });
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ ok: true }));
   }).then(r => ({ ...r, seen }));
 }
 
-async function through(listener, path, headers = {}) {
+async function through(listener, path, headers = {}, init = {}) {
   const { server: proxy, port } = await listen(listener);
   try {
-    const res = await fetch(`http://127.0.0.1:${port}${path}`, { headers });
+    const res = await fetch(`http://127.0.0.1:${port}${path}`, { ...init, headers });
     return { status: res.status, text: await res.text() };
   } finally {
     proxy.close();
@@ -42,7 +44,7 @@ async function through(listener, path, headers = {}) {
 
 const refusingManager = {
   accounts: [],
-  getActiveAccount() { throw new Error('must not rotate an /api/oauth/* request'); },
+  getActiveAccount() { throw new Error('must not rotate a client control-plane request'); },
 };
 
 for (const path of [
@@ -51,6 +53,11 @@ for (const path of [
   '/api/oauth/claude_cli/roles',
   '/api/oauth/files/abc',
   '/api/oauth/file_upload',
+  '/api/claude_cli/bootstrap?entrypoint=cli',
+  '/api/claude_code/policy_limits',
+  '/api/claude_code_grove',
+  '/api/claude_code_penguin_mode',
+  '/mcp-registry/v0/servers?limit=100',
 ]) {
   test(`${path} keeps the client's own credential`, async () => {
     const { server: upstream, port, seen } = await echoAuthUpstream();
@@ -63,6 +70,91 @@ for (const path of [
       assert.equal(seen.length, 1);
       assert.equal(seen[0].authorization, 'Bearer client-own-token',
         'the client credential must reach upstream unchanged');
+    } finally {
+      upstream.close();
+    }
+  });
+}
+
+for (const path of ['/api/eval/sdk-test', '/api/eval-authed/sdk-test']) {
+  test(`a POST to ${path} preserves the client's credential and body`, async () => {
+    const { server: upstream, port, seen } = await echoAuthUpstream();
+    const body = JSON.stringify({ attributes: { id: 'test-client' } });
+    try {
+      const listener = createProxyRequestListener({
+        accountManager: refusingManager, upstream: `http://127.0.0.1:${port}`,
+      });
+      const { status } = await through(listener, path,
+        { authorization: 'Bearer client-own-token', 'content-type': 'application/json' },
+        { method: 'POST', body });
+      assert.equal(status, 200);
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].method, 'POST');
+      assert.equal(seen[0].authorization, 'Bearer client-own-token');
+      assert.equal(seen[0].url, path);
+      assert.equal(seen[0].body, body);
+    } finally {
+      upstream.close();
+    }
+  });
+}
+
+test('a preferred inference gateway does not receive client policy requests', async () => {
+  const upstream = await echoAuthUpstream();
+  const gateway = await echoAuthUpstream();
+  try {
+    const manager = new AccountManager([
+      { name: 'gateway', type: 'apikey', apiKey: 'gateway-key', upstream: `http://127.0.0.1:${gateway.port}` },
+    ]);
+    const listener = createProxyRequestListener({ accountManager: manager, upstream: `http://127.0.0.1:${upstream.port}` });
+    const headers = { authorization: 'Bearer client-own-token' };
+    assert.equal((await through(listener, '/api/claude_code/policy_limits', headers)).status, 200);
+    assert.equal(upstream.seen.length, 1);
+    assert.equal(upstream.seen[0].authorization, 'Bearer client-own-token');
+    assert.equal(gateway.seen.length, 0);
+    assert.equal((await through(listener, '/v1/messages', headers, {
+      method: 'POST', body: JSON.stringify({ model: 'test-model', messages: [] }),
+    })).status, 200);
+    assert.equal(gateway.seen.length, 1);
+    assert.equal(gateway.seen[0].apiKey, 'gateway-key');
+    assert.equal(gateway.seen[0].authorization, null);
+    assert.equal(upstream.seen.length, 1);
+  } finally {
+    gateway.server.close();
+    upstream.server.close();
+  }
+});
+
+// Fork (W2f, 5040639): upstream sends a control-plane call that carries no Bearer out with no
+// credential at all. The fork's lane hosts (serialhub, gpu0, gpu1) have no login of their own, and a
+// pooled seat answers their bootstrap, policy and flag calls today (VM request ledger 12-14/15:
+// ~350 bootstrap GETs from serialhub alone); so without a Bearer those calls keep rotating, to
+// Anthropic as before. The identity plane (/api/oauth/* and the rest) still never rotates.
+test('fork: a client control-plane call without a bearer keeps a pooled seat', async () => {
+  const { server: upstream, port, seen } = await echoAuthUpstream();
+  try {
+    const listener = createProxyRequestListener({ accountManager: fleetManager(), upstream: `http://127.0.0.1:${port}` });
+    for (const path of ['/api/claude_code/policy_limits', '/api/claude_cli/bootstrap?entrypoint=cli', '/mcp-registry/v0/servers?limit=100']) {
+      assert.equal((await through(listener, path)).status, 200);
+      assert.equal(seen.at(-1).authorization, 'Bearer fleet-token', path);
+    }
+    // A Bearer of the client's own still takes the relay, and an identity-plane path relays either way.
+    assert.equal((await through(listener, '/api/claude_code/policy_limits', { authorization: 'Bearer client-own-token' })).status, 200);
+    assert.equal(seen.at(-1).authorization, 'Bearer client-own-token');
+    assert.equal((await through(listener, '/api/oauth/profile')).status, 200);
+    assert.equal(seen.at(-1).authorization, null);
+  } finally {
+    upstream.close();
+  }
+});
+
+for (const path of ['/api/eval-other/sdk-test', '/api/claude_code/policy_limits_extra', '/api/claude_code_inference']) {
+  test(`${path} is outside the client control plane`, async () => {
+    const { server: upstream, port, seen } = await echoAuthUpstream();
+    try {
+      const listener = createProxyRequestListener({ accountManager: fleetManager(), upstream: `http://127.0.0.1:${port}` });
+      assert.equal((await through(listener, path, { authorization: 'Bearer client-own-token' })).status, 200);
+      assert.equal(seen[0].authorization, 'Bearer fleet-token');
     } finally {
       upstream.close();
     }
@@ -126,6 +218,9 @@ for (const path of [
   '/api/oauth%2Fprofile',
   '/%76%31/code/sessions/abc/worker/events/stream',
   '/%61pi/frame/deploy/prepare',
+  '/%61pi/eval/sdk-test',
+  '/api/eval-authed%2fsdk-test',
+  '/api/claude_code%2fpolicy_limits',
 ]) {
   test(`${path} keeps the client's own credential`, async () => {
     const { server: upstream, port, seen } = await echoAuthUpstream();
@@ -218,6 +313,9 @@ for (const [path, onWire] of [
   ['/tc-acct/a/v1/mcp_servers?limit=1000', '/v1/mcp_servers?limit=1000'],
   ['/tc-acct/a/v1/privacy-consents/checkup', '/v1/privacy-consents/checkup'],
   ['/tc-acct/a/v1/pages/abc', '/v1/pages/abc'],
+  ['/tc-acct/a/api/eval/sdk-test', '/api/eval/sdk-test'],
+  ['/tc-acct/a/api/eval-authed/sdk-test', '/api/eval-authed/sdk-test'],
+  ['/tc-acct/a/api/claude_code/policy_limits', '/api/claude_code/policy_limits'],
 ]) {
   test(`${path} keeps the client's own credential`, async () => {
     const { server: upstream, port, seen } = await echoAuthUpstream();

@@ -2551,6 +2551,18 @@ export function forwardHeaders(incoming, proxyConfig) {
 // POST /v1/sessions (classificationPath has already dropped any `?beta=true`).
 const CLIENT_CREDENTIAL_PATHS = ['/api/auth/trusted_devices/', '/v1/code/', '/api/oauth/','/api/frame/', '/api/artifacts/', '/v1/pages/', '/v1/privacy-consents/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/'];
 
+// Claude Code's bootstrap, policy limits, privacy (grove) and fast-mode (penguin) settings,
+// feature-flag evaluation and the MCP registry belong to the client login as well (upstream
+// 5040639 #635): inference-only upstreams do not serve them, and a rotated answer is another
+// seat's. Fork: relayed on the client's credential only when the client sent its own Bearer.
+// A no-login lane host (a placeholder API key, no login of its own) has nothing to relay them
+// on, so those calls keep the pooled seat that answers them today instead of leaving with no
+// credential at all.
+const CLIENT_CONTROL_PATHS = [
+  '/api/claude_cli/', '/api/claude_code/policy_limits/', '/api/claude_code_grove/', '/api/claude_code_penguin_mode/',
+  '/api/eval/', '/api/eval-authed/', '/mcp-registry/v0/servers/',
+];
+
 /**
  * Whether a classified path is on the client's own identity plane: below an
  * entry of CLIENT_CREDENTIAL_PATHS, or the collection that entry names.
@@ -2558,6 +2570,20 @@ const CLIENT_CREDENTIAL_PATHS = ['/api/auth/trusted_devices/', '/v1/code/', '/ap
  */
 function isClientCredentialPath(path) {
   return CLIENT_CREDENTIAL_PATHS.some((p) => path.startsWith(p) || path === p.slice(0, -1));
+}
+
+/**
+ * Whether a classified path is one of Claude Code's own control-plane calls (CLIENT_CONTROL_PATHS),
+ * matched the same way as the identity plane.
+ * @param {string} path
+ */
+function isClientControlPath(path) {
+  return CLIENT_CONTROL_PATHS.some((p) => path.startsWith(p) || path === p.slice(0, -1));
+}
+
+/** Whether the client sent a login of its own to relay on. @param {any} req */
+function hasOwnBearer(req) {
+  return /^Bearer \S/i.test(String(req.headers?.authorization || ''));
 }
 
 /**
@@ -2862,7 +2888,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       if (passthrough) { await relayStream(req, res, passthrough, sx, shouldStripOverageHeaders(config)); return; }
 
       const classifiedPath = classificationPath(req.url);
-      if (isClientCredentialPath(classifiedPath)) { await relayStream(req, res, upstream, sx, shouldStripOverageHeaders(config)); return; }
+      if (isClientCredentialPath(classifiedPath) || (isClientControlPath(classifiedPath) && hasOwnBearer(req))) { await relayStream(req, res, upstream, sx, shouldStripOverageHeaders(config)); return; }
 
       // MITM-mode pin. A CONNECT carrying `Proxy-Authorization: Basic <acct>:…`
       // has no URL to hang a `/tc-acct/` prefix on — the path inside the tunnel

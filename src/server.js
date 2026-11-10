@@ -2549,7 +2549,9 @@ export function forwardHeaders(incoming, proxyConfig) {
 // does not take `/v1/sessionsX`. The entry without that slash, the collection
 // itself, matches as well, since a session is created with a bare
 // POST /v1/sessions (classificationPath has already dropped any `?beta=true`).
-const CLIENT_CREDENTIAL_PATHS = ['/api/auth/trusted_devices/', '/v1/code/', '/api/oauth/','/api/frame/', '/api/artifacts/', '/v1/pages/', '/v1/privacy-consents/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/'];
+const CLIENT_CREDENTIAL_PATHS = ['/api/auth/trusted_devices/', '/v1/code/', '/api/oauth/','/api/frame/', '/api/artifacts/', '/v1/pages/', '/v1/privacy-consents/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/',
+  // WebFetch's domain check (upstream f17ea4f #661): anonymous, so relayed as sent, never on a pooled seat.
+  '/api/web/domain_info/'];
 
 // Claude Code's bootstrap, policy limits, privacy (grove) and fast-mode (penguin) settings,
 // feature-flag evaluation and the MCP registry belong to the client login as well (upstream

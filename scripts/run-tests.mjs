@@ -15,7 +15,10 @@ import { spawnSync } from 'node:child_process';
 
 const root = mkdtempSync(join(tmpdir(), 'teamclaude-tests-'));
 const env = { ...process.env, TMPDIR: root, TMP: root, TEMP: root };
-const run = spawnSync(process.execPath, ['--test', '--test-timeout=120000', ...process.argv.slice(2)], { stdio: 'inherit', env });
+// --import test-helpers/isolate-env.js before every test file: a developer's
+// exported TEAMROUTER_* variable must not steer the tests into a real config
+// (upstream 6b21b3c; `node --test` passes the flag to each file's child).
+const run = spawnSync(process.execPath, ['--test', '--import', './test-helpers/isolate-env.js', '--test-timeout=120000', ...process.argv.slice(2)], { stdio: 'inherit', env });
 rmSync(root, { recursive: true, force: true });
 if (run.error) throw run.error;
 process.exit(run.status ?? 1);

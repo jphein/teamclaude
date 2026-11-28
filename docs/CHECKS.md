@@ -228,4 +228,7 @@ systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-
 2. Add its `.service` and `.timer` under `scripts/checks/systemd/`.
 3. Give it a case in `summary.sh` with its maximum age.
 4. Add a row here, including the miss behind it.
-5. Add tests in `test/checks.test.js`, and show one red perturbation per guard.
+5. Add tests in `test/checks.test.js`, and show one red perturbation per guard. A CHECK whose tests run for more
+   than about 15 s gets its own `test/checks-<name>.test.js` (like install, forge-models and security-scan), with
+   the shared harness from `test-helpers/checks-harness.js`. Each test file must stay well inside the runner's
+   120 s per-file timeout under load.

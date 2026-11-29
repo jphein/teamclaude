@@ -1,7 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { X509Certificate } from 'node:crypto';
-import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
@@ -26,7 +26,11 @@ const has = (pem, oid) => new X509Certificate(pem).raw.includes(oid);
 const read = (n) => (existsSync(join(home, n)) ? readFileSync(join(home, n), 'utf8') : null);
 const fp = (pem) => new X509Certificate(pem).fingerprint256;
 const certsIn = (pem) => (pem || '').match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g)?.map(fp) || [];
-const reset = () => { for (const n of ['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key', 'teamclaude-ca.next.pem', 'teamclaude-leaf.next.pem', 'teamclaude-leaf.next.key', 'teamclaude-ca.prev.pem', 'teamclaude-leaf.prev.pem', 'teamclaude-leaf.prev.key', MITM_TRUST, CA_BUNDLE, LISTENER_CA, 'teamclaude-rotation.json', 'teamclaude-certs.lock']) rmSync(join(home, n), { force: true }); };
+const reset = () => { for (const n of ['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key', 'teamclaude-ca.next.pem', 'teamclaude-leaf.next.pem', 'teamclaude-leaf.next.key', 'teamclaude-ca.prev.pem', 'teamclaude-leaf.prev.pem', 'teamclaude-leaf.prev.key', MITM_TRUST, CA_BUNDLE, LISTENER_CA, 'teamclaude-rotation.json', 'teamclaude-certs.lock']) rmSync(join(home, n), { force: true }); for (const n of readdirSync(home)) if (n.startsWith('teamclaude-mitm.')) rmSync(join(home, n), { recursive: true, force: true }); };
+// The live chain is the generation the pointer names (row be9d3488, design A); with no pointer, the three names.
+const liveFile = (n) => { const g = read('teamclaude-mitm.current')?.trim(); return join(home, g || '.', n); };
+const writeLive = (n, body) => writeFileSync(liveFile(n), body);
+const readLive = (n) => (existsSync(liveFile(n)) ? readFileSync(liveFile(n), 'utf8') : null);
 
 test('a new MITM chain has a per-generation CA name and key identifiers', async () => {
   reset();
@@ -192,7 +196,7 @@ test('a crash part-way through commit or rollback is safe to retry: the recovery
   writeFileSync(join(home, 'teamclaude-ca.prev.pem'), old.caCertPem);
   writeFileSync(join(home, 'teamclaude-leaf.prev.pem'), old.leafCertPem);
   writeFileSync(join(home, 'teamclaude-leaf.prev.key'), old.leafKeyPem);
-  writeFileSync(join(home, 'teamclaude-leaf.key'), staged.key);
+  writeLive('teamclaude-leaf.key', staged.key);
   let v = await rotateMitm('commit', HOSTS, { proxyRunning: false });
   assert.equal(v.prev.fingerprint256, fp(old.caCertPem), 'the retry kept the real previous chain');
   assert.equal(v.live.fingerprint256, fp(staged.ca));
@@ -207,7 +211,7 @@ test('a crash part-way through commit or rollback is safe to retry: the recovery
   writeFileSync(join(home, 'teamclaude-ca.next.pem'), staged.ca);
   writeFileSync(join(home, 'teamclaude-leaf.next.pem'), staged.leaf);
   writeFileSync(join(home, 'teamclaude-leaf.next.key'), staged.key);
-  writeFileSync(join(home, 'teamclaude-leaf.key'), old.leafKeyPem);
+  writeLive('teamclaude-leaf.key', old.leafKeyPem);
   v = await rotateMitm('rollback', HOSTS, { proxyRunning: false });
   assert.equal(v.live.fingerprint256, fp(old.caCertPem));
   assert.equal(v.next.fingerprint256, fp(staged.ca), 'the new chain stays staged, not overwritten by the broken live set');
@@ -226,10 +230,10 @@ test('commit, rollback and finish run only with the proxy stopped; finish needs 
   assert.ok((await rotateMitm('stage', HOSTS, { proxyRunning: true })).next, 'staging runs with the proxy up');
   await rotateMitm('commit', HOSTS, { proxyRunning: false });
   // A broken live chain: finish would delete the only good one.
-  const key = read('teamclaude-leaf.key');
-  writeFileSync(join(home, 'teamclaude-leaf.key'), generateCertChain(['z.test']).leafKeyPem);
+  const key = readLive('teamclaude-leaf.key');
+  writeLive('teamclaude-leaf.key', generateCertChain(['z.test']).leafKeyPem);
   await assert.rejects(rotateMitm('finish', HOSTS, { proxyRunning: false }), /--rollback, not --finish/);
-  writeFileSync(join(home, 'teamclaude-leaf.key'), key);
+  writeLive('teamclaude-leaf.key', key);
   await rotateMitm('stage', HOSTS);
   await assert.rejects(rotateMitm('finish', HOSTS, { proxyRunning: false }), /still staged/);
   await assert.rejects(rotateMitm('commit', HOSTS, { proxyRunning: false }), /previous rotation is not finished/);
@@ -265,15 +269,15 @@ test('one step at a time; a leftover lock is reported, never taken over, and nev
   assert.ok((await rotateMitm('stage', HOSTS)).next);
   assert.equal(existsSync(lock), false, 'released after the step');
   // Mid-rotation with a broken live chain, start-up refuses rather than mint a CA no client trusts.
-  writeFileSync(join(home, 'teamclaude-leaf.key'), generateCertChain(['q.test']).leafKeyPem);
-  const liveCa = read('teamclaude-ca.pem');
+  writeLive('teamclaude-leaf.key', generateCertChain(['q.test']).leafKeyPem);
+  const liveCa = readLive('teamclaude-ca.pem');
   await assert.rejects(ensureCerts(HOSTS), /rotation is in progress/);
-  assert.equal(read('teamclaude-ca.pem'), liveCa, 'nothing was overwritten');
+  assert.equal(readLive('teamclaude-ca.pem'), liveCa, 'nothing was overwritten');
   // Only the journal left (no .next/.prev files): still mid-rotation, still no mint.
   for (const n of ['teamclaude-ca.next.pem', 'teamclaude-leaf.next.pem', 'teamclaude-leaf.next.key']) rmSync(join(home, n), { force: true });
   writeFileSync(join(home, 'teamclaude-rotation.json'), JSON.stringify({ op: 'commit', from: null, to: 'x' }));
   await assert.rejects(ensureCerts(HOSTS), /rotation is in progress/);
-  assert.equal(read('teamclaude-ca.pem'), liveCa);
+  assert.equal(readLive('teamclaude-ca.pem'), liveCa);
 });
 
 test('the journal: a commit that died at any point resumes to the same end state; incomplete staging is not mistaken for it', async () => {
@@ -287,8 +291,8 @@ test('the journal: a commit that died at any point resumes to the same end state
     // Replay a commit by hand up to the crash point, then let --commit resume.
     writeFileSync(journal, JSON.stringify({ op: 'commit', from: fp(a.caCertPem), to: fp(b.ca) }));
     if (crash >= 1) { writeFileSync(join(home, 'teamclaude-leaf.prev.key'), a.leafKeyPem); writeFileSync(join(home, 'teamclaude-leaf.prev.pem'), a.leafCertPem); writeFileSync(join(home, 'teamclaude-ca.prev.pem'), a.caCertPem); }
-    if (crash >= 2) writeFileSync(join(home, 'teamclaude-leaf.key'), b.key); // live half-written
-    if (crash >= 3) { writeFileSync(join(home, 'teamclaude-leaf.pem'), b.leaf); writeFileSync(join(home, 'teamclaude-ca.pem'), b.ca); }
+    if (crash >= 2) writeLive('teamclaude-leaf.key', b.key); // live half-written
+    if (crash >= 3) { writeLive('teamclaude-leaf.pem', b.leaf); writeLive('teamclaude-ca.pem', b.ca); }
     if (crash >= 4) rmSync(join(home, 'teamclaude-ca.next.pem')); // clean-up half done
     // Nothing else may run while it is unfinished.
     await assert.rejects(rotateMitm('stage', HOSTS), /interrupted --commit/);
@@ -317,13 +321,13 @@ test('a rollback that died part-way resumes too', async () => {
   const a = await ensureCerts(HOSTS);
   await rotateMitm('stage', HOSTS);
   await rotateMitm('commit', HOSTS, STOP);
-  const b = read('teamclaude-ca.pem');
+  const b = readLive('teamclaude-ca.pem');
   // Rollback saved the new chain to .next and died after the live key.
   writeFileSync(join(home, 'teamclaude-rotation.json'), JSON.stringify({ op: 'rollback', from: fp(b), to: fp(a.caCertPem) }));
-  writeFileSync(join(home, 'teamclaude-leaf.next.key'), read('teamclaude-leaf.key'));
-  writeFileSync(join(home, 'teamclaude-leaf.next.pem'), read('teamclaude-leaf.pem'));
+  writeFileSync(join(home, 'teamclaude-leaf.next.key'), readLive('teamclaude-leaf.key'));
+  writeFileSync(join(home, 'teamclaude-leaf.next.pem'), readLive('teamclaude-leaf.pem'));
   writeFileSync(join(home, 'teamclaude-ca.next.pem'), b);
-  writeFileSync(join(home, 'teamclaude-leaf.key'), a.leafKeyPem);
+  writeLive('teamclaude-leaf.key', a.leafKeyPem);
   const v = await rotateMitm('rollback', HOSTS, STOP);
   assert.equal(v.live.fingerprint256, fp(a.caCertPem));
   assert.equal(v.next.fingerprint256, fp(b), 'the new chain is staged again');
@@ -371,10 +375,10 @@ test('start-up refuses to mint while ANY rotation file is present, even a key-on
   reset();
   await ensureCerts(HOSTS);
   writeFileSync(join(home, 'teamclaude-leaf.next.key'), generateCertChain(['k.test']).leafKeyPem);
-  writeFileSync(join(home, 'teamclaude-leaf.key'), generateCertChain(['k2.test']).leafKeyPem); // live broken
-  const liveCa = read('teamclaude-ca.pem');
+  writeLive('teamclaude-leaf.key', generateCertChain(['k2.test']).leafKeyPem); // live broken
+  const liveCa = readLive('teamclaude-ca.pem');
   await assert.rejects(ensureCerts(HOSTS), /rotation is in progress/);
-  assert.equal(read('teamclaude-ca.pem'), liveCa);
+  assert.equal(readLive('teamclaude-ca.pem'), liveCa);
 });
 
 test('finish refuses an incomplete staged set, and with nothing to finish too', async () => {

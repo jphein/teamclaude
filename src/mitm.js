@@ -12,7 +12,7 @@
 //   api.anthropic.com → terminate + forward,  www.example.org → local test server,
 //   anything else      → blind tunnel (never to this machine — see forward-target.js).
 
-import { readFile, writeFile, mkdir, rename, unlink, stat, symlink, readlink, readdir, rm } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rename, unlink, stat, readdir, rm } from 'node:fs/promises';
 import { X509Certificate, createPublicKey, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import net from 'node:net';
@@ -76,45 +76,68 @@ async function present(p) {
   try { await stat(p); return true; } catch (/** @type {any} */ e) { return e?.code !== 'ENOENT'; }
 }
 
-// THE LIVE CHAIN IS PUBLISHED AS ONE SET (row be9d3488, the lead's round 2 ruling). The three live names are links
-// through CHAIN_LINK (`teamclaude-ca.pem` -> `teamclaude-mitm.d/teamclaude-ca.pem`, and so on), and CHAIN_LINK is a
-// link to one generation directory holding all three files. A new chain is staged in a new generation directory and
-// switched in by ONE rename of CHAIN_LINK, so a publish cut at any point leaves every name reading the old set (or,
-// on a first publish, nothing), never a mix. Readers open the names as before.
-const CHAIN_LINK = 'teamclaude-mitm.d';
+// THE SET THE PROXY SERVES IS PUBLISHED AS ONE (row be9d3488; the lead's ruling A, 2026-11-28 20:22). The proxy's
+// chain lives in a generation directory (`teamclaude-mitm.g-<id>/`, all three files), named by the pointer file
+// `teamclaude-mitm.current`. A new chain is staged in a new generation and switched in by ONE rename of the pointer,
+// so a publish cut at any point leaves the proxy serving the old set (or, on a first publish, nothing), never a mix.
+// The proxy reads its chain only from there. The three names beside them (teamclaude-ca.pem, -leaf.pem, -leaf.key)
+// are regular-file COPIES for clients and backups: rewritten after the switch, each by temp+rename, and re-checked
+// against the generation (and rewritten where they differ) every time the proxy loads its chain. All of it is plain
+// files and directories under the config dir, as ubox0's VM backup reads it (vm-guest-ro.py refuses links).
+// A config dir with no pointer is an older layout or a client host: there the three names are the stored chain.
+const POINTER = 'teamclaude-mitm.current';
 const GEN_PREFIX = 'teamclaude-mitm.g-';
 const LIVE_NAMES = /** @type {const} */ ([LEAF_KEY, LEAF_CERT, CA_CERT]);
 let chainRename = rename;
 /** Test seam: the rename the chain publish goes through (null restores fs.rename). @param {typeof rename|null} fn */
 export function _setChainRename(fn) { chainRename = fn ?? rename; }
 
-/** Point the link `name` in `dir` at `target` with one rename. @param {string} dir @param {string} name @param {string} target */
-async function swapLink(dir, name, target) {
-  const tmp = join(dir, `.${name}.tmp${process.pid}.${randomBytes(4).toString('hex')}`);
-  await symlink(target, tmp);
-  try { await chainRename(tmp, join(dir, name)); } catch (err) { await unlink(tmp).catch(() => {}); throw err; }
+/** `atomicWrite` through the publish's rename. @param {string} path @param {string} data @param {number} mode */
+async function publishWrite(path, data, mode) {
+  const tmp = `${path}.tmp${process.pid}.${randomBytes(4).toString('hex')}`;
+  await writeFile(tmp, data, { mode });
+  try { await chainRename(tmp, path); } catch (err) { await unlink(tmp).catch(() => {}); throw err; }
 }
 
 /**
- * Make the three live names links through CHAIN_LINK without changing what any of them reads. A name that is a
- * plain file (an older layout, or a rotation step's write) has its content copied into a generation CHAIN_LINK is
- * pointed at first, so turning it into a link changes no bytes; an absent name becomes a link to nothing.
- * @param {string} dir
+ * The stored chain: the generation the pointer names, or, with no pointer, the three names (an older layout, or a
+ * client host's copy). `from` says which; `gen` is the generation's directory name.
+ * @returns {Promise<{ from: 'generation'|'names', gen: string|null, caCertPem: string|null, leafCertPem: string|null, leafKeyPem: string|null }>}
  */
-async function linkLiveNames(dir) {
-  const ours = await Promise.all(LIVE_NAMES.map((n) => readlink(join(dir, n)).then((t) => t === `${CHAIN_LINK}/${n}`, () => false)));
-  if (ours.every(Boolean)) return;
-  const cur = `${GEN_PREFIX}cur-${randomBytes(6).toString('hex')}`;
-  await mkdir(join(dir, cur), { mode: 0o755 });
-  for (const n of LIVE_NAMES) {
-    const body = await readFile(join(dir, n)).catch((/** @type {any} */ e) => { if (e?.code === 'ENOENT') return null; throw e; });
-    if (body != null) await writeFile(join(dir, cur, n), body, { mode: n === LEAF_KEY ? 0o600 : 0o644 });
+async function readStored() {
+  const ptr = (await readIf(fpath(POINTER)))?.trim() ?? null;
+  if (ptr != null || await present(fpath(POINTER))) {
+    // only a plain generation name is followed: never a path out of the config dir
+    const gen = ptr && ptr.startsWith(GEN_PREFIX) && /^[A-Za-z0-9._-]+$/.test(ptr) ? ptr : null;
+    const [caCertPem, leafCertPem, leafKeyPem] = gen
+      ? await Promise.all([CA_CERT, LEAF_CERT, LEAF_KEY].map((n) => readIf(join(certDir(), gen, n))))
+      : [null, null, null];
+    return { from: 'generation', gen, caCertPem, leafCertPem, leafKeyPem };
   }
-  await swapLink(dir, CHAIN_LINK, cur);
-  for (const [i, n] of LIVE_NAMES.entries()) if (!ours[i]) await swapLink(dir, n, `${CHAIN_LINK}/${n}`);
+  const [caCertPem, leafCertPem, leafKeyPem] = await Promise.all([readIf(fpath(CA_CERT)), readIf(fpath(LEAF_CERT)), readIf(fpath(LEAF_KEY))]);
+  return { from: 'names', gen: null, caCertPem, leafCertPem, leafKeyPem };
 }
 
-/** Publish `chain` as the live set: stage a generation, link the names, then one switch. @param {{ caCertPem: string, leafCertPem: string, leafKeyPem: string }} chain */
+/**
+ * Make the three exported names equal the served chain: each one that differs is rewritten by temp+rename.
+ * @param {{ caCertPem: string, leafCertPem: string, leafKeyPem: string }} chain
+ * @returns {Promise<number>} how many names were rewritten
+ */
+async function syncCopies(chain) {
+  const want = { [LEAF_KEY]: [chain.leafKeyPem, 0o600], [LEAF_CERT]: [chain.leafCertPem, 0o644], [CA_CERT]: [chain.caCertPem, 0o644] };
+  let n = 0;
+  for (const name of LIVE_NAMES) {
+    const [body, mode] = /** @type {[string, number]} */ (want[name]);
+    if ((await readIf(fpath(name))) !== body) { await publishWrite(fpath(name), body, mode); n++; }
+  }
+  return n;
+}
+
+/**
+ * Publish `chain` as the set the proxy serves: stage a generation, switch the pointer (the one rename), then
+ * rewrite the copies and drop older generations.
+ * @param {{ caCertPem: string, leafCertPem: string, leafKeyPem: string }} chain
+ */
 async function publishChain(chain) {
   const dir = certDir();
   await mkdir(dir, { recursive: true });
@@ -124,12 +147,12 @@ async function publishChain(chain) {
     await writeFile(join(dir, gen, LEAF_KEY), chain.leafKeyPem, { mode: 0o600 });
     await writeFile(join(dir, gen, LEAF_CERT), chain.leafCertPem, { mode: 0o644 });
     await writeFile(join(dir, gen, CA_CERT), chain.caCertPem, { mode: 0o644 });
-    await linkLiveNames(dir);
-    await swapLink(dir, CHAIN_LINK, gen);   // THE switch: all three names now read the new generation
+    await publishWrite(fpath(POINTER), `${gen}\n`, 0o644);   // THE switch: the proxy now serves this generation
   } catch (err) {
     await rm(join(dir, gen), { recursive: true, force: true }).catch(() => {});
     throw err;
   }
+  await syncCopies(chain);
   for (const e of await readdir(dir).catch(() => [])) {
     if (e.startsWith(GEN_PREFIX) && e !== gen) await rm(join(dir, e), { recursive: true, force: true }).catch(() => {});
   }
@@ -302,29 +325,38 @@ export async function clientCa(host) {
  * a copy, and every claude started there failed TLS for 8 h. So this throws,
  * naming the file; only a config dir with no CA at all gets a first chain.
  *
- * A config dir with a leaf file but no CA is refused the same way. A new chain
- * is published as one set (publishChain): staged in its own generation
- * directory and switched in by one rename, so a cut publish leaves the old set
- * or nothing.
+ * A config dir with a leaf file but no CA is refused the same way, and so is a
+ * pointer whose generation is not a usable chain.
+ *
+ * The stored chain is the generation the pointer names (see publishChain); with
+ * no pointer (an older layout, or a client host) it is the three names, and a
+ * usable chain found there is adopted as the first generation as it is (same
+ * CA). A chain served from a generation re-syncs the three exported copies
+ * first, so a publish cut after its switch is completed by the next load.
  *
  * Returns { caPath, caCertPem, leafCertPem, leafKeyPem, renewal } (renewal: always null here).
  * @param {string|string[]} host
  */
 export async function ensureCerts(host) {
   const hosts = mitmHostSet(host);
-  const [caCertPem, leafCertPem, leafKeyPem] = await Promise.all([
-    readIf(fpath(CA_CERT)), readIf(fpath(LEAF_CERT)), readIf(fpath(LEAF_KEY)),
-  ]);
+  const stored = await readStored();
+  const { caCertPem, leafCertPem, leafKeyPem } = stored;
   const usable = !!(caCertPem && leafCertPem && leafKeyPem && keyMatchesCert(leafCertPem, leafKeyPem));
   const { signed, shortfall } = usable ? chainShortfall(caCertPem, leafCertPem, hosts) : { signed: false, shortfall: null };
   if (signed && !shortfall) {
-    return { caPath: fpath(CA_CERT), caCertPem, leafCertPem, leafKeyPem, renewal: null };
+    const chain = { caCertPem: /** @type {string} */ (caCertPem), leafCertPem: /** @type {string} */ (leafCertPem), leafKeyPem: /** @type {string} */ (leafKeyPem) };
+    if (stored.from === 'names') await publishChain(chain);
+    else if (await syncCopies(chain)) await refreshCaBundle().catch(() => {});
+    return { caPath: fpath(CA_CERT), ...chain, renewal: null };
   }
   // Mid-rotation, a chain minted here would be one no client trusts and would
   // overwrite the live slot the rotation is moving: stop and say so instead.
   const inRotation = await Promise.all([...SLOT_FILES.next, ...SLOT_FILES.prev, ROTATION_JOURNAL].map((n) => readIf(fpath(n))));
   if (inRotation.some(Boolean)) {
     throw new Error('the live MITM chain cannot be served and a CA rotation is in progress — run `teamclaude certs rotate-mitm --status`, then finish the --commit or --rollback');
+  }
+  if (!signed && stored.from === 'generation') {
+    throw new Error(`the MITM chain ${stored.gen ? join(certDir(), stored.gen) : '(no readable generation)'} named by ${fpath(POINTER)} is not a usable chain; refusing to mint over it (move ${fpath(POINTER)} and the generation aside)`);
   }
   if (!signed) {
     // Only a config dir with no chain file at all gets a first chain: a CA with no usable chain may be a proxy's CA
@@ -356,11 +388,16 @@ export async function ensureCerts(host) {
  * missing. @param {'live'|'next'|'prev'} slot
  */
 async function readSlot(slot) {
-  const [caCertPem, leafCertPem, leafKeyPem] = await Promise.all(SLOT_FILES[slot].map((n) => readIf(fpath(n))));
+  // live is the set the proxy serves (the generation the pointer names; the three names in an older layout)
+  const [caCertPem, leafCertPem, leafKeyPem] = slot === 'live'
+    ? await readStored().then((s) => [s.caCertPem, s.leafCertPem, s.leafKeyPem])
+    : await Promise.all(SLOT_FILES[slot].map((n) => readIf(fpath(n))));
   return caCertPem && leafCertPem && leafKeyPem ? { caCertPem, leafCertPem, leafKeyPem } : null;
 }
 /** @param {'live'|'next'|'prev'} slot @param {{ caCertPem: string, leafCertPem: string, leafKeyPem: string|Buffer }} c */
 async function writeSlot(slot, c) {
+  // live goes in as one set, as ensureCerts publishes it: a rotation step cut short never leaves a mixed live chain
+  if (slot === 'live') return publishChain({ caCertPem: c.caCertPem, leafCertPem: c.leafCertPem, leafKeyPem: String(c.leafKeyPem) });
   const [ca, leaf, key] = SLOT_FILES[slot];
   // Key first, as in ensureCerts: a crash between them leaves a pair
   // keyMatchesCert rejects rather than one that silently mismatches.

@@ -12,7 +12,7 @@ import { X509Certificate } from 'node:crypto';
 const TMP = mkdtempSync(join(tmpdir(), 'tc-mitm-'));
 process.env.TEAMCLAUDE_CONFIG = join(TMP, 'config.json');
 
-const { ensureCerts, clientCa, _setChainRename, caCertPath, TEST_HOST, leafCovers, chainShortfall, parseConnectAuthority } = await import('../src/mitm.js');
+const { ensureCerts, clientCa, _setChainRename, caCertPath, TEST_HOST, leafCovers, chainShortfall, keyMatchesCert, parseConnectAuthority } = await import('../src/mitm.js');
 const { AccountManager } = await import('../src/account-manager.js');
 const { createProxyServer } = await import('../src/server.js');
 const { allowLoopbackForward } = await import('../src/forward-target.js');
@@ -355,27 +355,80 @@ test('every chain state but an empty dir is refused, and all three files stay by
   }
 });
 
-// The lead's round 2 ruling: publishing is atomic as a set. The publish is cut at each of its renames in turn, from a
-// fresh dir, from plain files (the layout before this change) due for renewal, and from a linked chain due for
-// renewal; each cut leaves the old set or nothing, never a mix, and the next start publishes a whole chain.
-test('a publish cut at any rename leaves the old set or nothing, and the next publish is whole', async () => {
-  const { rename, readdir } = await import('node:fs/promises');
+// What the proxy serves (row be9d3488, the lead's ruling A): the generation the pointer names, never the three names.
+async function served() {
+  const { readFile } = await import('node:fs/promises');
+  const dir = join(caCertPath(), '..');
+  const gen = await readFile(join(dir, 'teamclaude-mitm.current'), 'utf8').then((s) => s.trim(), () => null);
+  if (!gen) return [null, null, null];
+  return Promise.all(['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key'].map((n) => readFile(join(dir, gen, n), 'utf8').catch(() => null)));
+}
+
+test('the proxy serves the generation, whatever the three exported names hold, and rewrites them from it', async () => {
+  const { writeFile, rm } = await import('node:fs/promises');
+  const dir = join(caCertPath(), '..');
+  const other = generateCertChain(['api.anthropic.com', TEST_HOST]);
+  await clearChain();
+  const first = await ensureCerts('api.anthropic.com');
+  const set = [first.caCertPem, first.leafCertPem, first.leafKeyPem];
+  assert.deepEqual(await served(), set);
+  assert.deepEqual(await stored(), set, 'the copies are not the served set');
+  const breaks = {
+    'mixed: another chain\'s leaf pair': async () => {
+      await writeFile(join(dir, 'teamclaude-leaf.pem'), other.leafCertPem); await writeFile(join(dir, 'teamclaude-leaf.key'), other.leafKeyPem);
+    },
+    'mixed: another CA': async () => { await writeFile(join(dir, 'teamclaude-ca.pem'), other.caCertPem); },
+    'missing: all three': async () => { for (const n of ['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key']) await rm(join(dir, n)); },
+    'missing: the key': async () => { await rm(join(dir, 'teamclaude-leaf.key')); },
+  };
+  for (const [shape, make] of Object.entries(breaks)) {
+    await make();
+    const r = await ensureCerts('api.anthropic.com');
+    assert.deepEqual([r.caCertPem, r.leafCertPem, r.leafKeyPem], set, `${shape}: the proxy did not serve its generation`);
+    assert.deepEqual(await served(), set, `${shape}: the generation changed`);
+    assert.deepEqual(await stored(), set, `${shape}: the copies were not rewritten from the generation`);
+  }
+});
+
+test('an older layout\'s usable chain in the three names is adopted as the first generation, as it is', async () => {
+  await clearChain();
+  const old = generateCertChain(['api.anthropic.com', TEST_HOST]);
+  await storeChain(old);
+  const r = await ensureCerts('api.anthropic.com');
+  const set = [old.caCertPem, old.leafCertPem, old.leafKeyPem];
+  assert.deepEqual([r.caCertPem, r.leafCertPem, r.leafKeyPem], set, 'adopting minted a new chain');
+  assert.deepEqual(await served(), set);
+  assert.deepEqual(await stored(), set);
+});
+
+// The lead's rulings on rounds 2 and 3: the set the proxy serves is published by ONE rename (the pointer), and the
+// copies after it. The publish is cut at each of its renames in turn, from a fresh dir, from an older layout's plain
+// files due for renewal, and from a published chain due for renewal. After each cut the proxy serves the old set or
+// nothing, never a mix; the next load serves a whole chain and rewrites the copies to equal it.
+test('a publish cut at any rename leaves the served set old or nothing, and the next load completes it', async () => {
+  const { rename, readdir, writeFile } = await import('node:fs/promises');
   const dir = join(caCertPath(), '..');
   const hosts = ['api.anthropic.com', TEST_HOST];
   const starts = {
     'a fresh dir': async () => {},
     'plain files due for renewal': async () => { await storeChain(generateCertChain(hosts, { leafDays: 5 })); },
-    'a linked chain due for renewal': async () => {
-      await ensureCerts('api.anthropic.com');   // publishes the linked layout
-      await storeChain(generateCertChain(hosts, { leafDays: 5 }));   // written through the links
+    'a published chain due for renewal': async () => {
+      await ensureCerts('api.anthropic.com');
+      const short = generateCertChain(hosts, { leafDays: 5 });
+      const gen = (await readFile(join(dir, 'teamclaude-mitm.current'), 'utf8')).trim();
+      for (const [n, body] of [['teamclaude-ca.pem', short.caCertPem], ['teamclaude-leaf.pem', short.leafCertPem], ['teamclaude-leaf.key', short.leafKeyPem]]) {
+        await writeFile(join(dir, gen, n), body); await writeFile(join(dir, n), body);
+      }
     },
   };
+  const { readFile } = await import('node:fs/promises');
   for (const [start, setup] of Object.entries(starts)) {
     let renames = 0;
     for (let k = 0; ; k++) {
       await clearChain();
       await setup();
-      const before = await stored();
+      // the set served before: the generation, or with no pointer the names (the older layout)
+      const servedBefore = (await served()).every((x) => x === null) ? await stored() : await served();
       let n = 0;
       _setChainRename(async (a, b) => { if (n++ === k) throw new Error('cut'); return rename(a, b); });
       let cut = false;
@@ -385,14 +438,18 @@ test('a publish cut at any rename leaves the old set or nothing, and the next pu
         if (e.message !== 'cut') throw e;
         cut = true;
       } finally { _setChainRename(null); }
-      const after = await stored();
       if (!cut) { renames = k; break; }
-      const nothing = after.every((x) => x === null);
-      assert.ok(nothing || JSON.stringify(after) === JSON.stringify(before), `${start}, cut at rename ${k + 1}: a mixed set ${JSON.stringify(after.map((x) => x?.slice(28, 60)))}`);
-      assert.deepEqual((await readdir(dir)).filter((f) => f.includes('.tmp')), [], `${start}, cut at rename ${k + 1}: a staged link left`);
+      const now = await served();
+      const nowOrNames = now.every((x) => x === null) ? await stored() : now;
+      const whole = now.every((x) => x !== null) && keyMatchesCert(/** @type {string} */ (now[1]), /** @type {string} */ (now[2])) && chainShortfall(/** @type {string} */ (now[0]), /** @type {string} */ (now[1]), hosts).signed;
+      assert.ok(nowOrNames.every((x) => x === null) || JSON.stringify(nowOrNames) === JSON.stringify(servedBefore) || whole,
+        `${start}, cut at rename ${k + 1}: the served set is mixed`);
+      assert.deepEqual((await readdir(dir)).filter((f) => f.includes('.tmp')), [], `${start}, cut at rename ${k + 1}: a temp file left`);
       const next = await ensureCerts('api.anthropic.com');
       assert.equal(leafCovers(next.caCertPem, next.leafCertPem, hosts), true);
-      assert.deepEqual(await stored(), [next.caCertPem, next.leafCertPem, next.leafKeyPem], `${start}, after a cut at ${k + 1}: the next publish is not whole`);
+      const set = [next.caCertPem, next.leafCertPem, next.leafKeyPem];
+      assert.deepEqual(await served(), set, `${start}, after a cut at ${k + 1}: the next load is not whole`);
+      assert.deepEqual(await stored(), set, `${start}, after a cut at ${k + 1}: the copies do not equal the served set`);
     }
     assert.ok(renames >= 1, `${start}: the publish made no rename to cut`);
   }

@@ -12,9 +12,11 @@
 //   api.anthropic.com → terminate + forward,  www.example.org → local test server,
 //   anything else      → blind tunnel (never to this machine — see forward-target.js).
 
-import { readFile, writeFile, mkdir, rename, unlink } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, unlink, stat, readdir, open } from 'node:fs/promises';
 import { X509Certificate, createPublicKey, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
+import { constants as fsConstants, openSync, writeFileSync, closeSync, renameSync, unlinkSync, mkdirSync, rmSync, readFileSync, fsync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import net from 'node:net';
 import tls from 'node:tls';
 import http2 from 'node:http2';
@@ -68,6 +70,308 @@ export function caCertPath() {
   return fpath(CA_CERT);
 }
 
+/**
+ * Whether a file is at `p`, following links: one that exists but cannot be read (or is empty) counts; a link
+ * whose target is not there does not (a first publish cut short leaves such links: nothing). @param {string} p
+ */
+async function present(p) {
+  try { await stat(p); return true; } catch (/** @type {any} */ e) { return e?.code !== 'ENOENT'; }
+}
+
+// THE SET THE PROXY SERVES IS PUBLISHED AS ONE (row be9d3488; the lead's ruling A, 2026-11-28 20:22). The proxy's
+// chain lives in a generation directory (`teamclaude-mitm.g-<id>/`, all three files), named by the pointer file
+// `teamclaude-mitm.current`. A new chain is staged in a new generation and switched in by ONE rename of the pointer,
+// so a publish cut at any point leaves the proxy serving the old set (or, on a first publish, nothing), never a mix.
+// The proxy reads its chain only from there. The three names beside them (teamclaude-ca.pem, -leaf.pem, -leaf.key)
+// are regular-file COPIES for clients and backups: rewritten after the switch, each by temp+rename, and re-checked
+// against the generation (and rewritten where they differ) every time the proxy loads its chain. All of it is plain
+// files and directories under the config dir, as ubox0's VM backup reads it (vm-guest-ro.py refuses links).
+// A config dir with no pointer is an older layout or a client host: there the three names are the stored chain.
+const POINTER = 'teamclaude-mitm.current';
+const GEN_PREFIX = 'teamclaude-mitm.g-';
+const LIVE_NAMES = /** @type {const} */ ([LEAF_KEY, LEAF_CERT, CA_CERT]);
+// Every change the publish makes on disk is ONE synchronous call made right after a lock check, with nothing between
+// them (the lead's round 8 ruling): the check reads the holder's real state at that moment (chainLockLive), and no
+// await can let the holder die between the check and the call. Awaits come only between such pairs (fsync, reads).
+/** @type {(from: string, to: string) => void} */
+let chainRename = renameSync;
+/** Test seam: the (synchronous) rename the chain publish goes through (null restores fs.renameSync). @param {((from: string, to: string) => void)|null} fn */
+export function _setChainRename(fn) { chainRename = fn ?? renameSync; }
+/** @typedef {{ sync: () => Promise<void> }} Syncable */
+/** @type {(fh: Syncable, path: string) => Promise<void>} */
+let chainFsync = (fh) => fh.sync();
+/** Test seam: the fsync the publish goes through, with the path it syncs (null restores the real fsync). @param {((fh: Syncable, path: string) => Promise<void>)|null} fn */
+export function _setChainFsync(fn) { chainFsync = fn ?? ((fh) => fh.sync()); }
+/** @type {((op: string, path: string) => void) | null} */
+let chainTrace = null;
+/** Test seam: told ('write', path) as each durable write begins, before its temp is opened (null: nothing). @param {((op: string, path: string) => void)|null} fn */
+export function _setChainTrace(fn) { chainTrace = fn; }
+
+/** A file descriptor as a Syncable. @param {number} fd @returns {Syncable} */
+const fdSyncable = (fd) => ({ sync: () => new Promise((res, rej) => fsync(fd, (e) => (e ? rej(e) : res()))) });
+/** Remove a temp of ours, only while the lock is still held: a lost lock removes nothing. @param {string} tmp */
+function dropTemp(tmp) {
+  if (!chainLockLive()) return;
+  try { unlinkSync(tmp); } catch { /* gone */ }
+}
+
+/**
+ * Write `data` to `path` DURABLY: a temp file written and fsynced, then renamed into place (through the publish's
+ * rename). The caller fsyncs the directory once its renames are done (fsyncDir). @param {string} path
+ * @param {string} data @param {number} mode
+ */
+async function publishWrite(path, data, mode) {
+  const tmp = `${path}.tmp${process.pid}.${randomBytes(4).toString('hex')}`;
+  chainTrace?.('write', path);
+  assertChainLockHeld(); const fd = openSync(tmp, 'wx', mode);
+  try {
+    assertChainLockHeld(); writeFileSync(fd, data);
+    await chainFsync(fdSyncable(fd), tmp);
+  } catch (err) { closeSync(fd); dropTemp(tmp); throw err; }
+  closeSync(fd);
+  try { assertChainLockHeld(); chainRename(tmp, path); } catch (err) { dropTemp(tmp); throw err; }
+}
+
+/** fsync a directory, so the renames and creations in it survive a power cut. @param {string} dir */
+async function fsyncDir(dir) {
+  const fh = await open(dir, 'r');
+  try {
+    await chainFsync(fh, dir);
+  } catch (/** @type {any} */ e) {
+    // a filesystem that cannot fsync a directory (EINVAL) has no stronger barrier to offer
+    if (e?.code !== 'EINVAL') throw e;
+  } finally { await fh.close(); }
+}
+
+// ONE PUBLISHER AT A TIME (the lead's round 6 ruling): every load, publish, copy sync and prune of the served chain
+// runs under flock(2) on the plain file `teamclaude-mitm.lock`, taken by util-linux flock(1) in a child process that
+// holds it for the whole critical section, and under a queue inside this process. The kernel owns the lock and it dies
+// with its holder: the child waits on its stdin, which closes on release or when this process dies. So there is no
+// staleness, identity, sequence or guard logic here. A lock not won within the wait fails closed, and with no usable
+// flock(1) (absent, or BusyBox's, which has no -w or -E) nothing is published, completed or pruned: no fallback lock.
+const CHAIN_LOCK = 'teamclaude-mitm.lock';
+const FLOCK_CONFLICT_EXIT = 75;   // flock -E: the exit code for "not won within -w", told apart from any other failure
+let chainLockWaitMs = 30_000;
+/** Test seam: how long a waiter waits for the chain lock before it fails closed (null restores 30 s). @param {number | null} ms */
+export function _setChainLockWait(ms) { chainLockWaitMs = ms ?? 30_000; }
+let flockBin = 'flock';
+/** Test seam: the flock(1) to run (null restores `flock` from PATH). @param {string | null} p */
+export function _setFlockBin(p) { flockBin = p ?? 'flock'; }
+/** @type {Map<string, Promise<void>>} */
+const chainLockQueues = new Map();
+
+// The lock this process holds now (the queue makes it one at a time), or null. Every change to the chain checks it
+// first (assertChainLockHeld) and the critical section aborts when it is lost, never continuing unlocked (the lead's
+// round 7 ruling). The check reads the holder's REAL state at that moment, not only a flag an event handler sets on a
+// later turn of the loop (round 8): the child's exit or signal as Node knows it, and /proc/<pid>/stat, where a holder
+// that is gone, a zombie (its descriptors, so the lock, already closed) or a different process (its start time
+// differs) has lost the lock even before Node has reaped it.
+/** @typedef {{ lost: boolean, pid: number | undefined, start: string | null, child: import('node:child_process').ChildProcess }} ChainGuard */
+/** @type {ChainGuard | null} */
+let chainGuard = null;
+const CHAIN_HANDSHAKE_GRACE_MS = 5_000;
+
+/** A process's start time from /proc (clock ticks since boot), or null when it is gone, a zombie or unreadable. @param {number} pid */
+function liveStartTime(pid) {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const f = stat.slice(stat.lastIndexOf(')') + 2).split(' ');   // f[0] is field 3 (state), f[19] field 22 (start time)
+    if (f[0] === 'Z' || f[0] === 'X') return null;
+    return /^\d+$/.test(f[19] || '') ? f[19] : null;
+  } catch { return null; }
+}
+/** Whether the chain lock is held right now (outside the lock: true, nothing to lose). Synchronous. */
+function chainLockLive() {
+  const g = chainGuard;
+  if (!g) return true;
+  if (g.lost || g.child.exitCode !== null || g.child.signalCode !== null || g.pid == null) return false;
+  return g.start !== null && liveStartTime(g.pid) === g.start;
+}
+/** Throw when the chain lock this process holds is lost. Outside the lock (no guard) it passes. */
+function assertChainLockHeld() {
+  if (!chainLockLive()) throw new Error('the MITM chain lock was lost (its flock holder exited); aborting before any further write');
+}
+/** Test seam: the pid of the flock(1) process holding the chain lock now, or undefined. */
+export function _chainLockHolderPid() { return chainGuard?.pid; }
+/** Test seam: whether the chain lock this process holds now has been lost, as the event handler records it. */
+export function _chainLockLost() { return !!chainGuard?.lost; }
+
+/**
+ * Take the chain lock: resolves once flock(1) holds it, rejects when it is not won within the wait, flock(1) cannot be
+ * run, or the handshake does not arrive within the wait plus a grace (the child is then killed). flock -o closes the
+ * lock's descriptor in the shell it runs, so the lock lives exactly as long as the flock process: its exit, however it
+ * comes, is the lock's end, and marks the guard lost.
+ * @param {string} lockPath @returns {Promise<ChainGuard & { release: () => Promise<void> }>}
+ */
+function takeChainLock(lockPath) {
+  const secs = String(chainLockWaitMs / 1000);
+  const noFlock = (/** @type {string} */ why) => new Error(`no usable flock(1) (${why}): refusing to publish, complete or prune the MITM chain without its lock`);
+  return new Promise((resolve, reject) => {
+    /** @type {import('node:child_process').ChildProcessWithoutNullStreams} */
+    let child;
+    try {
+      // `read` returns when stdin closes (release, or this process's death); only shell builtins, nothing on PATH
+      child = spawn(flockBin, ['-o', '-x', '-w', secs, '-E', String(FLOCK_CONFLICT_EXIT), lockPath, '/bin/sh', '-c', 'echo held; read _'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch (/** @type {any} */ e) { reject(noFlock(e?.code || e?.message)); return; }
+    let out = ''; let err = ''; let settled = false;
+    const exited = new Promise((r) => child.once('exit', r));
+    /** @type {ChainGuard & { release: () => Promise<void> }} */
+    const lock = { lost: false, pid: child.pid, start: null, child, release: async () => { child.stdin.end(); await exited; } };
+    const fail = (/** @type {Error} */ e) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      child.stdin.end(); child.kill('SIGKILL');   // a late 'held' can never authorise a write: nothing listens for it
+      reject(e);
+    };
+    const timer = setTimeout(() => fail(new Error(`the MITM chain lock ${lockPath}: no word from flock(1) within ${secs} s + ${CHAIN_HANDSHAKE_GRACE_MS / 1000} s; not touching the chain`)),
+      chainLockWaitMs + CHAIN_HANDSHAKE_GRACE_MS);
+    child.stdin.on('error', () => {});   // a child already gone: its exit says why
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('error', (/** @type {any} */ e) => fail(noFlock(e?.code || e?.message)));
+    child.stdout.on('data', (d) => {
+      out += d;
+      if (settled || !out.includes('held\n')) return;
+      // the holder's identity, so a check can tell it alive from gone, a zombie or a reused pid; none readable: refuse
+      lock.start = lock.pid == null ? null : liveStartTime(lock.pid);
+      if (lock.start === null) { fail(new Error('the MITM chain lock: cannot read its flock holder in /proc, so its loss could not be seen; not touching the chain')); return; }
+      settled = true; clearTimeout(timer);
+      resolve(lock);
+    });
+    child.once('exit', (code) => {
+      lock.lost = true;   // held or not, the lock is gone with its flock process
+      if (code === FLOCK_CONFLICT_EXIT) fail(new Error(`the MITM chain lock ${lockPath} is still held after ${secs} s; not touching the chain`));
+      else fail(noFlock(`exit ${code}${err.trim() ? `: ${safeLine(err.trim()).slice(0, 200)}` : ''}`));
+    });
+  });
+}
+
+/**
+ * Make the lock file this user's alone before flock(1) opens it. flock(2) needs only a readable descriptor, so a lock
+ * file another local user can read is one they can hold forever, and the proxy would then refuse every publish. So it
+ * is created 0600 here, never through a link (O_NOFOLLOW), a wider mode is narrowed, and a lock file that is not a
+ * regular file owned by this user is refused. @param {string} lockPath
+ */
+async function ownChainLockFile(lockPath) {
+  const fh = await open(lockPath, fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW, 0o600).catch((/** @type {any} */ e) => {
+    throw new Error(`the MITM chain lock ${lockPath} cannot be opened as a plain file (${e?.code || e?.message}); not touching the chain`);
+  });
+  try {
+    const s = await fh.stat();
+    const uid = process.getuid?.();
+    if (!s.isFile() || (uid != null && s.uid !== uid)) throw new Error(`the MITM chain lock ${lockPath} is not a plain file of this user's; not touching the chain`);
+    if (s.mode & 0o077) await fh.chmod(0o600);
+  } finally { await fh.close(); }
+}
+
+/**
+ * Run `fn` holding the chain lock: queued inside this process, flock(2) across processes. Throws when the lock cannot
+ * be won or flock(1) cannot be run; the lock is released whether `fn` resolves or throws.
+ * @template T @param {() => Promise<T>} fn @returns {Promise<T>}
+ */
+function withChainLock(fn) {
+  const dir = certDir();
+  const lockPath = join(dir, CHAIN_LOCK);
+  const run = async () => {
+    await mkdir(dir, { recursive: true });
+    await ownChainLockFile(lockPath);
+    const lock = await takeChainLock(lockPath);
+    chainGuard = lock;
+    try { return await fn(); } finally { chainGuard = null; await lock.release(); }
+  };
+  const prev = chainLockQueues.get(lockPath) || Promise.resolve();
+  const result = prev.then(run, run);
+  chainLockQueues.set(lockPath, result.then(() => {}, () => {}));
+  return result;
+}
+
+/**
+ * Test seam: publish `chain` as the served set under the chain lock, as a rotation step's live write does.
+ * @param {{ caCertPem: string, leafCertPem: string, leafKeyPem: string }} chain
+ */
+export function _publishChain(chain) { return withChainLock(() => publishChain(chain)); }
+
+/**
+ * Bound the generations (the lead's round 3 ruling): keep the one the pointer names, RE-READ HERE, and at most one
+ * other, the newest; remove every other one, and every publish's temp file left in the config dir. Call under the
+ * chain lock. A generation the pointer names is never removed.
+ */
+async function pruneGenerations() {
+  const dir = certDir();
+  const cur = (await readIf(fpath(POINTER)))?.trim() || null;
+  const entries = await readdir(dir).catch(() => /** @type {string[]} */ ([]));
+  const others = entries.filter((e) => e.startsWith(GEN_PREFIX) && e !== cur).sort().reverse();
+  for (const e of others.slice(cur ? 1 : 0)) { assertChainLockHeld(); rmSync(join(dir, e), { recursive: true, force: true }); }
+  for (const e of entries) {
+    if (/^(teamclaude-(ca\.pem|leaf\.pem|leaf\.key)|teamclaude-mitm\.current)\.tmp\d+\./.test(e)) { assertChainLockHeld(); try { unlinkSync(join(dir, e)); } catch { /* gone */ } }
+  }
+}
+
+/**
+ * The stored chain: the generation the pointer names, or, with no pointer, the three names (an older layout, or a
+ * client host's copy). `from` says which; `gen` is the generation's directory name.
+ * @returns {Promise<{ from: 'generation'|'names', gen: string|null, caCertPem: string|null, leafCertPem: string|null, leafKeyPem: string|null }>}
+ */
+async function readStored() {
+  const ptr = (await readIf(fpath(POINTER)))?.trim() ?? null;
+  if (ptr != null || await present(fpath(POINTER))) {
+    // only a plain generation name is followed: never a path out of the config dir
+    const gen = ptr && ptr.startsWith(GEN_PREFIX) && /^[A-Za-z0-9._-]+$/.test(ptr) ? ptr : null;
+    const [caCertPem, leafCertPem, leafKeyPem] = gen
+      ? await Promise.all([CA_CERT, LEAF_CERT, LEAF_KEY].map((n) => readIf(join(certDir(), gen, n))))
+      : [null, null, null];
+    return { from: 'generation', gen, caCertPem, leafCertPem, leafKeyPem };
+  }
+  const [caCertPem, leafCertPem, leafKeyPem] = await Promise.all([readIf(fpath(CA_CERT)), readIf(fpath(LEAF_CERT)), readIf(fpath(LEAF_KEY))]);
+  return { from: 'names', gen: null, caCertPem, leafCertPem, leafKeyPem };
+}
+
+/**
+ * Make the three exported names equal the served chain: each one that differs is rewritten by temp+rename.
+ * @param {{ caCertPem: string, leafCertPem: string, leafKeyPem: string }} chain
+ * @returns {Promise<number>} how many names were rewritten
+ */
+async function syncCopies(chain) {
+  const want = { [LEAF_KEY]: [chain.leafKeyPem, 0o600], [LEAF_CERT]: [chain.leafCertPem, 0o644], [CA_CERT]: [chain.caCertPem, 0o644] };
+  let n = 0;
+  for (const name of LIVE_NAMES) {
+    const [body, mode] = /** @type {[string, number]} */ (want[name]);
+    if ((await readIf(fpath(name))) !== body) { await publishWrite(fpath(name), body, mode); n++; }
+  }
+  if (n) await fsyncDir(certDir());
+  return n;
+}
+
+/**
+ * Publish `chain` as the set the proxy serves. Call under the chain lock. In order, each step durable before the next:
+ * the generation's three files (each temp, fsync, rename), the generation directory and the config dir fsynced, THEN
+ * the pointer (temp, fsync, rename: the one switch) and the config dir fsynced again; only then the copies and the
+ * prune. A power cut before the switch leaves the old pointer on its old generation; after it, a pointer on a whole
+ * generation, which the next load completes (copies, prune).
+ * @param {{ caCertPem: string, leafCertPem: string, leafKeyPem: string }} chain
+ */
+async function publishChain(chain) {
+  const dir = certDir();
+  assertChainLockHeld(); mkdirSync(dir, { recursive: true });
+  const gen = `${GEN_PREFIX}${Date.now().toString(36)}-${randomBytes(6).toString('hex')}`;
+  try {
+    assertChainLockHeld();
+    mkdirSync(join(dir, gen), { mode: 0o755 });
+    await publishWrite(join(dir, gen, LEAF_KEY), chain.leafKeyPem, 0o600);
+    await publishWrite(join(dir, gen, LEAF_CERT), chain.leafCertPem, 0o644);
+    await publishWrite(join(dir, gen, CA_CERT), chain.caCertPem, 0o644);
+    await fsyncDir(join(dir, gen));
+    await fsyncDir(dir);
+    await publishWrite(fpath(POINTER), `${gen}\n`, 0o644);   // THE switch: the proxy now serves this generation
+  } catch (err) {
+    // a lost lock removes nothing: the staged generation, never named by the pointer, is the next holder's to prune
+    if (chainLockLive()) { try { rmSync(join(dir, gen), { recursive: true, force: true }); } catch { /* gone */ } }
+    throw err;
+  }
+  await fsyncDir(dir);
+  await syncCopies(chain);
+  await pruneGenerations();
+}
+
 async function readIf(p) {
   try { return await readFile(p, 'utf8'); } catch { return null; }
 }
@@ -76,8 +380,9 @@ async function atomicWrite(path, data, mode) {
   // pid alone collides when two writes of one file overlap in this process
   // (two bundle refreshes); the random part keeps each rename its own.
   const tmp = `${path}.tmp${process.pid}.${randomBytes(4).toString('hex')}`;
-  await writeFile(tmp, data, { mode });
-  await rename(tmp, path);
+  // inside the chain lock each change is checked first (outside it, the check passes)
+  assertChainLockHeld(); writeFileSync(tmp, data, { mode, flag: 'wx' });
+  try { assertChainLockHeld(); renameSync(tmp, path); } catch (err) { if (chainLockLive()) { try { unlinkSync(tmp); } catch { /* gone */ } } throw err; }
 }
 
 // A stored chain is reused only while it has this much life left. Without a
@@ -183,57 +488,116 @@ export async function refreshCaBundle(dir = certDir()) {
   return path;
 }
 
+/** The hosts a leaf must name: those given, deduplicated, plus the test host. @param {string|string[]} host */
+function mitmHostSet(host) {
+  const named = Array.isArray(host) ? host : [host];
+  const hosts = [...new Set(named.filter(Boolean))];
+  if (!hosts.includes(TEST_HOST)) hosts.push(TEST_HOST);
+  return hosts;
+}
+
+/**
+ * The CA a client should trust, for `teamclaude env` and `run`. READ-ONLY,
+ * whatever the proxy port's state: it never mints, renews, writes, chmods or
+ * renames (row be9d3488). On the proxy's host the CA is the one the running
+ * proxy's leaf is signed by; on a client host it is the proxy's CA copied
+ * there, with no leaf. `caPath` is the CA file's path even before a proxy has
+ * written one (a client reads it at its own start); `present` says whether it
+ * is there. `renewal` says why a stored chain this host serves is due (the
+ * proxy renews it when it next starts), else null.
+ * @param {string|string[]} host
+ * @returns {Promise<{ caPath: string, present: boolean, renewal: string|null }>}
+ */
+export async function clientCa(host) {
+  const [caCertPem, leafCertPem, leafKeyPem] = await Promise.all([
+    readIf(fpath(CA_CERT)), readIf(fpath(LEAF_CERT)), readIf(fpath(LEAF_KEY)),
+  ]);
+  let renewal = null;
+  if (caCertPem && leafCertPem && leafKeyPem && keyMatchesCert(leafCertPem, leafKeyPem)) {
+    const { signed, shortfall } = chainShortfall(caCertPem, leafCertPem, mitmHostSet(host));
+    if (signed) renewal = shortfall;
+  }
+  return { caPath: fpath(CA_CERT), present: !!caCertPem || await present(fpath(CA_CERT)), renewal };
+}
+
 /**
  * Ensure a CA cert + a leaf for `host` exist in the config dir, generating them
  * if missing/mismatched. The CA *private* key is never persisted — we regenerate
  * the whole chain when needed, so the only on-disk secret is the leaf key (0600),
  * which only authenticates as `host` to a process that already trusts our CA.
  *
- * `keep` is for a caller that hands the CA to a client while a proxy is
- * running (`teamclaude env` and `run`). The running proxy presents the leaf it
- * read from these files, and a regenerated chain always comes with a new CA,
- * since the old CA's key is gone. Replacing the files then gave every client
- * launched afterwards a CA the proxy's leaf is not signed by, and each one
- * failed its TLS handshake until the proxy restarted. So with `keep` a stored
- * chain whose leaf the CA signed is reused even when it falls short, and
- * `renewal` says why it is due; the proxy renews it when it next starts.
+ * Only the proxy calls this (its start and its first intercepted CONNECT).
+ * Clients are handed the CA by `clientCa`, which never writes (row be9d3488).
  *
- * Returns { caPath, caCertPem, leafCertPem, leafKeyPem, renewal }, where
- * `renewal` is null unless a kept chain falls short.
+ * NEVER MINT OVER A CA THIS HOST CANNOT SERVE FROM. A regenerated chain always
+ * comes with a new CA, since the old CA's key is gone, so minting replaces the
+ * CA every client here trusts. That is right only for a chain this host serves:
+ * a leaf key that is the pair of the leaf cert, the leaf signed by the stored
+ * CA, falling short (expiring, or missing a host). Any other stored CA (no
+ * leaf, a leaf without a usable key, a key that is not the leaf's pair, a leaf
+ * another CA signed, a file that cannot be read) may be a proxy's CA copied to
+ * this host. On 2026-11-20 `teamclaude env --mitm` on familiar minted over such
+ * a copy, and every claude started there failed TLS for 8 h. So this throws,
+ * naming the file; only a config dir with no CA at all gets a first chain.
+ *
+ * A config dir with a leaf file but no CA is refused the same way, and so is a
+ * pointer whose generation is not a usable chain.
+ *
+ * The stored chain is the generation the pointer names (see publishChain); with
+ * no pointer (an older layout, or a client host) it is the three names, and a
+ * usable chain found there is adopted as the first generation as it is (same
+ * CA). A chain served from a generation re-syncs the three exported copies
+ * first, so a publish cut after its switch is completed by the next load.
+ *
+ * Returns { caPath, caCertPem, leafCertPem, leafKeyPem, renewal } (renewal: always null here).
  * @param {string|string[]} host
- * @param {{ keep?: boolean }} [opts]
  */
-export async function ensureCerts(host, { keep = false } = {}) {
-  const named = Array.isArray(host) ? host : [host];
-  const hosts = [...new Set(named.filter(Boolean))];
-  if (!hosts.includes(TEST_HOST)) hosts.push(TEST_HOST);
-  const [caCertPem, leafCertPem, leafKeyPem] = await Promise.all([
-    readIf(fpath(CA_CERT)), readIf(fpath(LEAF_CERT)), readIf(fpath(LEAF_KEY)),
-  ]);
+export function ensureCerts(host) {
+  return withChainLock(() => loadOrPublishChain(host));
+}
 
-  // keyMatchesCert (fork): a crash between writing the key and the cert leaves
-  // a mismatched pair; treat it as stale rather than serve a leaf whose key is
-  // not its own.
-  if (caCertPem && leafCertPem && leafKeyPem && keyMatchesCert(leafCertPem, leafKeyPem)) {
-    const { signed, shortfall } = chainShortfall(caCertPem, leafCertPem, hosts);
-    if (signed && (!shortfall || keep)) {
-      return { caPath: fpath(CA_CERT), caCertPem, leafCertPem, leafKeyPem, renewal: shortfall };
+/** ensureCerts, under the chain lock. @param {string|string[]} host */
+async function loadOrPublishChain(host) {
+  const hosts = mitmHostSet(host);
+  const stored = await readStored();
+  const { caCertPem, leafCertPem, leafKeyPem } = stored;
+  const usable = !!(caCertPem && leafCertPem && leafKeyPem && keyMatchesCert(leafCertPem, leafKeyPem));
+  const { signed, shortfall } = usable ? chainShortfall(caCertPem, leafCertPem, hosts) : { signed: false, shortfall: null };
+  if (signed && !shortfall) {
+    const chain = { caCertPem: /** @type {string} */ (caCertPem), leafCertPem: /** @type {string} */ (leafCertPem), leafKeyPem: /** @type {string} */ (leafKeyPem) };
+    if (stored.from === 'names') await publishChain(chain);
+    else {
+      // a publish cut after its switch is completed here: the copies, then the prune
+      if (await syncCopies(chain)) { assertChainLockHeld(); await refreshCaBundle().catch(() => {}); }
+      await pruneGenerations();
     }
+    return { caPath: fpath(CA_CERT), ...chain, renewal: null };
   }
-
   // Mid-rotation, a chain minted here would be one no client trusts and would
   // overwrite the live slot the rotation is moving: stop and say so instead.
   const inRotation = await Promise.all([...SLOT_FILES.next, ...SLOT_FILES.prev, ROTATION_JOURNAL].map((n) => readIf(fpath(n))));
   if (inRotation.some(Boolean)) {
     throw new Error('the live MITM chain cannot be served and a CA rotation is in progress — run `teamclaude certs rotate-mitm --status`, then finish the --commit or --rollback');
   }
+  if (!signed && stored.from === 'generation') {
+    throw new Error(`the MITM chain ${stored.gen ? join(certDir(), stored.gen) : '(no readable generation)'} named by ${fpath(POINTER)} is not a usable chain; refusing to mint over it (move ${fpath(POINTER)} and the generation aside)`);
+  }
+  if (!signed) {
+    // Only a config dir with no chain file at all gets a first chain: a CA with no usable chain may be a proxy's CA
+    // copied here, and a leaf with no CA is a stale or half-written chain. Either is named and left as it is.
+    const [caThere, leafThere, keyThere] = await Promise.all([CA_CERT, LEAF_CERT, LEAF_KEY].map((n) => present(fpath(n))));
+    if (caCertPem || caThere) {
+      throw new Error(`the MITM CA at ${fpath(CA_CERT)} has no usable leaf key and chain here, so it may be a proxy's CA copied from another host; refusing to mint over it (move it aside to make this host a proxy)`);
+    }
+    const stale = [[leafThere, LEAF_CERT], [keyThere, LEAF_KEY]].filter(([there]) => there).map(([, n]) => fpath(/** @type {string} */ (n)));
+    if (stale.length) {
+      throw new Error(`no MITM CA at ${fpath(CA_CERT)}, but a leaf is here (${stale.join(', ')}): a stale or half-written chain; refusing to mint over it (move it aside)`);
+    }
+  }
+
   const chain = generateCertChain(hosts, { caCn: mitmCaCn() }); // caKeyPem intentionally discarded
-  await mkdir(certDir(), { recursive: true });
-  // Key first: a crash after it and before the cert leaves a mismatched pair,
-  // which keyMatchesCert above now treats as stale on the next start.
-  await atomicWrite(fpath(LEAF_KEY), chain.leafKeyPem, 0o600);
-  await atomicWrite(fpath(LEAF_CERT), chain.leafCertPem, 0o644);
-  await atomicWrite(fpath(CA_CERT), chain.caCertPem, 0o644);
+  await publishChain({ caCertPem: chain.caCertPem, leafCertPem: chain.leafCertPem, leafKeyPem: String(chain.leafKeyPem) });
+  assertChainLockHeld();
   await refreshCaBundle().catch(() => {});
   return {
     caPath: fpath(CA_CERT),
@@ -249,11 +613,16 @@ export async function ensureCerts(host, { keep = false } = {}) {
  * missing. @param {'live'|'next'|'prev'} slot
  */
 async function readSlot(slot) {
-  const [caCertPem, leafCertPem, leafKeyPem] = await Promise.all(SLOT_FILES[slot].map((n) => readIf(fpath(n))));
+  // live is the set the proxy serves (the generation the pointer names; the three names in an older layout)
+  const [caCertPem, leafCertPem, leafKeyPem] = slot === 'live'
+    ? await readStored().then((s) => [s.caCertPem, s.leafCertPem, s.leafKeyPem])
+    : await Promise.all(SLOT_FILES[slot].map((n) => readIf(fpath(n))));
   return caCertPem && leafCertPem && leafKeyPem ? { caCertPem, leafCertPem, leafKeyPem } : null;
 }
 /** @param {'live'|'next'|'prev'} slot @param {{ caCertPem: string, leafCertPem: string, leafKeyPem: string|Buffer }} c */
 async function writeSlot(slot, c) {
+  // live goes in as one set, as ensureCerts publishes it: a rotation step cut short never leaves a mixed live chain
+  if (slot === 'live') return withChainLock(() => publishChain({ caCertPem: c.caCertPem, leafCertPem: c.leafCertPem, leafKeyPem: String(c.leafKeyPem) }));
   const [ca, leaf, key] = SLOT_FILES[slot];
   // Key first, as in ensureCerts: a crash between them leaves a pair
   // keyMatchesCert rejects rather than one that silently mismatches.

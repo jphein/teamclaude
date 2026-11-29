@@ -8,7 +8,8 @@
 #     5h-full     when its week has room but its 5 hours do not: back at its 5h reset,
 #     week-spent  when its week is 98 % or more used: back at its weekly reset,
 #     unknown     when its weekly use is not reported (missing or not a number): never serving, never spent; named.
-#   Every time on the line carries its zone (the host's local time, e.g. "Thu 20:59 PST").
+#   The per-seat back-at times, "week resets" and the line's "at" time carry their zone (the host's local time, e.g.
+#   "Thu 20:59 PST"); the touch times keep #108's form (HH:MM today, "Sat 14:00" another day) by the lead's rule.
 #   The touches (#108/#109): every seat's last reset and its keep-warm touch, from the stagger's follower; a touch more
 #   than 60 s late, or missing 60 s after its reset, warns. The weekly reset is named ("week resets").
 #   There is no weekly fail at a pool figure: the per-seat week state replaces it (a lane holds on "0 serving").

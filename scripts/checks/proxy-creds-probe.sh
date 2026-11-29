@@ -55,16 +55,24 @@ fwdfiles=$(
 tckf() { sed -n 's/^[[:space:]]*\(Environment=\|export[[:space:]]\+\)\{0,1\}//p' "$1" 2>/dev/null |
          grep -oE "TC_KEY_FILE=(\"[^\"]*\"|'[^']*'|[^\"' ]+)" | sed -E "s/^TC_KEY_FILE=//; s/^[\"'](.*)[\"']\$/\1/"; }
 expand() { case $1 in %h/*) printf '%s\n' "$HOME/${1#%h/}" ;; '~'/*) printf '%s\n' "$HOME/${1#'~'/}" ;; *) printf '%s\n' "$1" ;; esac; }
+# envfiles: every EnvironmentFile= a forwarder unit or drop-in names, one "OPT PATH" per line (OPT 1 for a leading "-",
+# which systemd lets be missing), the path's quotes removed ("path" and 'path' are what systemd accepts) and %h/~
+# expanded. They are read for TC_KEY_FILE below and scanned for the key like any other config file.
+envfiles=$(printf '%s\n' "$fwdfiles" | while IFS= read -r f; do
+  [ -n "$f" ] && [ -r "$f" ] || continue
+  sed -n 's/^EnvironmentFile=//p' "$f" | while IFS= read -r ef; do
+    opt=0; case $ef in -*) opt=1; ef=${ef#-} ;; esac
+    case $ef in \"*\") ef=${ef#\"}; ef=${ef%\"} ;; \'*\') ef=${ef#\'}; ef=${ef%\'} ;; esac
+    printf '%s %s\n' "$opt" "$(expand "$ef")"
+  done
+done)
 declared=$(
   printf '%s\n' "$fwdfiles" | while IFS= read -r f; do
-    [ -n "$f" ] && [ -r "$f" ] || continue
-    tckf "$f"
-    # EnvironmentFile=[-]PATH: a leading "-" means systemd ignores a missing file, and so does this probe
-    sed -n 's/^EnvironmentFile=//p' "$f" | while IFS= read -r ef; do
-      opt=; case $ef in -*) opt=1; ef=${ef#-} ;; esac
-      ef=$(expand "$ef")
-      if [ -r "$ef" ]; then tckf "$ef"; elif [ -z "$opt" ]; then printf 'MISSING-ENVFILE %s\n' "$ef"; fi
-    done
+    [ -n "$f" ] && [ -r "$f" ] && tckf "$f"
+  done
+  printf '%s\n' "$envfiles" | while read -r opt ef; do
+    [ -n "$ef" ] || continue
+    if [ -r "$ef" ]; then tckf "$ef"; elif [ "$opt" = 0 ]; then printf 'MISSING-ENVFILE %s\n' "$ef"; fi
   done)
 units=$(printf '%s\n' "$fwdfiles" | grep -E '\.service$|/etc/init\.d/' || true)
 if [ -z "$(printf '%s\n' "$declared" | grep -v '^MISSING-ENVFILE ' | grep -v '^$')" ] && [ -n "$units" ]; then
@@ -98,12 +106,17 @@ if [ ! -d "$proc" ]; then err "no process table at $proc"; else
   for p in "$proc"/[0-9]*; do
     [ -e "$p/environ" ] || continue
     [ -n "${CHECK_PROC_DIR:-}" ] || [ "$(stat -c %u "$p" 2>/dev/null)" = "$uid" ] || continue
-    # a kernel thread (empty cmdline) has no environment at all: there is nothing to read (a root probe owns them all)
-    [ -n "${CHECK_PROC_DIR:-}" ] || [ "$(head -c 1 "$p/cmdline" 2>/dev/null | wc -c)" -gt 0 ] || continue
+    pid=${p##*/}
     c=$(tr -d '\n' < "$p/comm" 2>/dev/null | tr -c 'A-Za-z0-9._-' '?' | cut -c1-20); c=${c:-?}
+    # The command line first. Unreadable is unclassifiable: an ERR naming pid and comm, never a skip. READABLE and empty
+    # is a kernel thread, which has no environment at all (a root probe owns them all).
+    if ! args=$(tr '\0' '\n' < "$p/cmdline" 2>/dev/null); then
+      [ -e "$p" ] && echo "$c(unclassifiable:pid$pid)" >> "$sess"
+      continue
+    fi
+    [ -n "$args" ] || [ -n "${CHECK_PROC_DIR:-}" ] || continue
     if ! envs=$(tr '\0' '\n' < "$p/environ" 2>/dev/null); then
       [ -e "$p" ] || continue
-      if ! args=$(tr '\0' '\n' < "$p/cmdline" 2>/dev/null); then echo "$c(unclassifiable)" >> "$sess"; continue; fi
       a0=$(printf '%s\n' "$args" | head -n 1); a0=${a0##*/}
       ex=$(readlink "$p/exe" 2>/dev/null); ex=${ex##*/}; ex=${ex% (deleted)}
       if issess "$c" || issess "$a0" || { [ -n "$ex" ] && issess "$ex"; } || printf '%s\n' "$args" | sed 1d | grep -qE '\.(c|m)?js$'; then
@@ -166,7 +179,7 @@ printf '%s\n' "$keyfiles" | while IFS= read -r kf; do
   if { [ "$mode" != 600 ] && [ "$mode" != 400 ]; } || [ "$owner" != "$uid" ]; then printf 'FWDKEY %s %s\n' "$(rel "$kf")" "$mode"; fi
 done
 if [ -n "$KEYS" ]; then
-  { printf '%s\n' "$fwdfiles"; cfglist; } | grep -v '^$' | sort -u | while IFS= read -r f; do
+  { printf '%s\n' "$fwdfiles"; printf '%s\n' "$envfiles" | cut -d' ' -f2-; cfglist; } | grep -v '^$' | sort -u | while IFS= read -r f; do
     [ -r "$f" ] && haskey "$f" && printf 'FWDLEAK %s\n' "$(rel "$f")"
   done
   if [ "$have_sysenv" = 1 ] && printf '%s\n' "$sysenv" | haskey; then echo 'FWDLEAK systemd-user-environment'; fi

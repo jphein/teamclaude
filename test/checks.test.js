@@ -1893,7 +1893,7 @@ test('proxy-creds r3: an unreadable process renamed away from claude/node is sti
   }
   const h = pcHome({ procs: [['worker', ['A=1']]] }); unreadableProc(h);
   rmSync(join(h.CHECK_PROC_DIR, '100', 'cmdline'));
-  assert.match(pc(h).line, /could not be read: worker\(unclassifiable\)×1/, 'no command line: unclassifiable is a fail');
+  assert.match(pc(h).line, /could not be read: worker\(unclassifiable:pid100\)×1/, 'no command line: unclassifiable is a fail naming pid and comm');
   const h2 = pcHome({ procs: [['2.1.319', ['HTTPS_PROXY=http://127.0.0.1:3456']], ['ssh', ['A=1'], ['ssh', 'host'], { ppid: 100 }]] }); unreadableProc(h2, 1);
   assert.match(pc(h2).line, /^CHECK proxy-creds warn · .*here: 1 \(ssh\(under:2\.1\.319\)×1\)/, 'a not-dumpable child of a session warns, named with its session');
 });
@@ -1932,6 +1932,36 @@ test('proxy-creds r3: a keyed proxy URL in the user manager, quoted the way syst
     const r = pc(pcHome({ sysenv: ['HOME=/home/x', line] }));
     assert.match(r.line, /^CHECK proxy-creds fail · .*here: systemd user environment/, `${line}: ${r.line}`);
   }
+});
+
+// ----- round 3 of PR 94 (xreview 7260957897; Sen 11:05 Sun)
+// Finding 1: a quoted EnvironmentFile= path is followed (systemd accepts "path" and 'path').
+test('proxy-creds r4: a quoted EnvironmentFile= path is followed to the key file it declares', () => {
+  for (const q of ['"', "'"]) {
+    const r = pc(pcHome({ files: { '.config/systemd/user/teamclaude-forwarder.service': `[Service]\nEnvironmentFile=${q}%h/.config/fwd.env${q}\n`,
+      '.config/fwd.env': 'TC_KEY_FILE=%h/.config/other.key\n', '.config/other.key': FAKE_KEY + '\n' }, modes: { '.config/other.key': 0o644 } }));
+    assert.match(r.line, /forwarder key file \.config\/other\.key mode 644/, `${q}: ${r.line}`);
+    assert.doesNotMatch(r.line, /EnvironmentFile missing/, `${q}: the quotes were kept in the path`);
+  }
+});
+
+// Finding 2: a process whose command line cannot be read is never skipped as a kernel thread: it is unclassifiable, a
+// fail naming its pid and comm, even when its environment is readable.
+test('proxy-creds r4: an unreadable command line fails naming pid and comm, even with a readable environment', () => {
+  if (process.getuid?.() === 0) return;
+  const h = pcHome({ procs: [['bash', ['HTTPS_PROXY=http://127.0.0.1:3456']], ['mystery', ['A=1']]] });
+  chmodSync(join(h.CHECK_PROC_DIR, '101', 'cmdline'), 0o000);
+  const r = pc(h);
+  assert.match(r.line, /^CHECK proxy-creds fail · could not inspect 1 host\(s\): here: 1 claude\/node session process environment\(s\) could not be read: mystery\(unclassifiable:pid101\)×1/, r.line);
+});
+
+// Finding 3: the forwarder's EnvironmentFile is scanned for the key like any other config file.
+test('proxy-creds r4: the current key inside a forwarder EnvironmentFile is a leak', () => {
+  const r = pc(pcHome({ files: { '.config/systemd/user/teamclaude-forwarder.service': '[Service]\nEnvironmentFile=%h/.config/fwd.env\n',
+    '.config/fwd.env': `TC_KEY_FILE=%h/.config/teamclaude-forwarder.key\nTC_KEY=${FAKE_KEY}\n`,
+    '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 } }));
+  assert.match(r.line, /forwarder key outside its file: [^;]*\.config\/fwd\.env/, r.line);
+  assert.ok(!r.stdout.includes(FAKE_KEY));
 });
 
 // Round 1 finding 1: the hosts come from the fleet registry, every entry of it, and a registry the check cannot read fails.

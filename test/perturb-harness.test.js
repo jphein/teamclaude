@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -38,3 +38,22 @@ for (const [what, tap, rc] of /** @type {Array<[string, string, number]>} */ ([
     assert.match(r.line, /^RED /);
   });
 }
+
+// The harness restores each mutation with `git checkout -- <file>`, which would also discard uncommitted work: it never
+// starts on a dirty tree, and leaves the uncommitted change exactly as it was.
+test('the harness refuses to start on a tree with uncommitted changes, touching nothing', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tc-perturb-dirty-'));
+  try {
+    const g = (...a) => spawnSync('git', a, { cwd: dir, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+    g('init', '-q');
+    mkdirSync(join(dir, 'src'));
+    writeFileSync(join(dir, 'src', 'mitm.js'), 'committed\n');
+    g('add', 'src/mitm.js'); g('commit', '-q', '-m', 'x');
+    writeFileSync(join(dir, 'src', 'mitm.js'), 'uncommitted work\n');
+    const r = spawnSync('sh', [harness], { cwd: dir, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /uncommitted changes.*commit first/);
+    assert.equal(readFileSync(join(dir, 'src', 'mitm.js'), 'utf8'), 'uncommitted work\n', 'the uncommitted change was discarded');
+    assert.doesNotMatch(r.stdout, /baseline/, 'a run started');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

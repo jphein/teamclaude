@@ -13,7 +13,7 @@ import { X509Certificate } from 'node:crypto';
 const TMP = mkdtempSync(join(tmpdir(), 'tc-mitm-'));
 process.env.TEAMCLAUDE_CONFIG = join(TMP, 'config.json');
 
-const { ensureCerts, clientCa, _setChainRename, _setChainFsync, _setChainTrace, _setChainLockWait, _setFlockBin, _publishChain, caCertPath, TEST_HOST, leafCovers, chainShortfall, keyMatchesCert, parseConnectAuthority } = await import('../src/mitm.js');
+const { ensureCerts, clientCa, _setChainRename, _setChainFsync, _setChainTrace, _setChainLockWait, _setFlockBin, _chainLockHolderPid, _chainLockLost, _publishChain, caCertPath, TEST_HOST, leafCovers, chainShortfall, keyMatchesCert, parseConnectAuthority } = await import('../src/mitm.js');
 const { AccountManager } = await import('../src/account-manager.js');
 const { createProxyServer } = await import('../src/server.js');
 const { allowLoopbackForward } = await import('../src/forward-target.js');
@@ -550,6 +550,87 @@ test('the lock file is 0600 and never followed through a link', async () => {
     await assert.rejects(_publishChain(nextChain()), /cannot be opened as a plain file/);
     assert.deepEqual(await chainSnapshot(), before, 'the chain changed under a linked lock file');
   } finally { await rm(lock, { force: true }); await rm(elsewhere, { recursive: true, force: true }); }
+});
+
+// The lead's round 7 ruling (1) and (3): the flock holder (not the publisher) SIGKILLed mid-publish, after the lock was
+// won and before the switch. A second process then wins the lock and publishes its own chain while the first is still
+// paused; when the first resumes it must abort before any further write: its chain is never served, the second's is
+// served whole with the copies equal, and everything that existed before is byte-identical apart from the second's set.
+test('a flock holder killed mid-publish aborts that publish before any further write, even after another has published', async () => {
+  const { readFile, readdir } = await import('node:fs/promises');
+  await clearChain();
+  const first = await ensureCerts('api.anthropic.com');
+  const dir = join(caCertPath(), '..');
+  const gensBefore = (await readdir(dir)).filter((e) => e.startsWith('teamclaude-mitm.g-'));
+  const mitm = JSON.stringify(new URL('../src/mitm.js', import.meta.url).href);
+  const x509 = JSON.stringify(new URL('../src/x509.js', import.meta.url).href);
+  const other = `const { _publishChain } = await import(${mitm}); const { generateCertChain } = await import(${x509});
+    const c = generateCertChain(['api.anthropic.com', 'teamclaude.test']);
+    await _publishChain({ caCertPem: c.caCertPem, leafCertPem: c.leafCertPem, leafKeyPem: String(c.leafKeyPem) });
+    process.stdout.write(JSON.stringify(c.caCertPem));`;
+  let secondCa = '';
+  let killed = false;
+  /** @type {string[]} */
+  const writesAfterKill = [];
+  _setChainTrace((op, p) => { if (killed) writesAfterKill.push(`${op} ${p}`); });
+  _setChainRename(async (a, b) => { if (killed) writesAfterKill.push(`rename ${b}`); const { rename } = await import('node:fs/promises'); return rename(a, b); });
+  _setChainFsync(async (fh) => {
+    if (!killed) {
+      killed = true;
+      const pid = _chainLockHolderPid();
+      assert.ok(pid, 'no flock holder while publishing');
+      process.kill(/** @type {number} */ (pid), 'SIGKILL');
+      for (let i = 0; i < 200 && !_chainLockLost(); i++) await new Promise((r) => setTimeout(r, 10));
+      assert.ok(_chainLockLost(), 'the holder\'s death was not seen');
+      const child = spawn(process.execPath, ['--input-type=module', '-e', other], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = ''; let err = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.stderr.on('data', (d) => { err += d; });
+      const [code] = await once(child, 'exit');
+      assert.equal(code, 0, `the second publisher failed: ${err.slice(0, 300)}`);
+      secondCa = JSON.parse(out);
+    }
+    return fh.sync();
+  });
+  const mine = nextChain();
+  try {
+    await assert.rejects(_publishChain(mine), /lock was lost/);
+  } finally { _setChainTrace(null); _setChainRename(null); _setChainFsync(null); }
+  assert.deepEqual(writesAfterKill, [], 'the publish wrote after its lock was lost');
+  const s = await served();
+  assert.equal(s[0], secondCa, 'the second publisher\'s chain is not the one served');
+  assert.notEqual(s[0], mine.caCertPem, 'the aborted publish\'s chain is served');
+  assert.equal(keyMatchesCert(s[1], s[2]), true, 'the served set is not whole');
+  assert.deepEqual(await stored(), s, 'the copies are not the served set');
+  assert.notEqual(s[0], first.caCertPem);
+  // what existed before is untouched by the aborted publish (the second's prune may have bounded old generations)
+  const ptr = (await readFile(join(dir, 'teamclaude-mitm.current'), 'utf8')).trim();
+  assert.ok(!gensBefore.includes(ptr), 'the pointer names an old generation');
+});
+
+// The lead's round 7 ruling (2): the handshake has its own deadline. A flock(1) that never says it holds the lock (one
+// stopped before or after acquiring it) is killed after the wait plus the grace, and the publish refused unwritten.
+test('a flock(1) that never answers is killed after the handshake deadline and nothing is written', async () => {
+  const { mkdtemp, writeFile, chmod, rm } = await import('node:fs/promises');
+  await clearChain();
+  await ensureCerts('api.anthropic.com');
+  const before = await chainSnapshot();
+  const bin = await mkdtemp(join(tmpdir(), 'tc-mute-flock-'));
+  try {
+    const mute = join(bin, 'flock');
+    await writeFile(mute, `#!/bin/sh\necho $$ > ${JSON.stringify(join(bin, 'pid'))}\nexec sleep 60\n`);
+    await chmod(mute, 0o755);
+    _setFlockBin(mute); _setChainLockWait(200);
+    const t0 = Date.now();
+    try { await assert.rejects(_publishChain(nextChain()), /no word from flock/); } finally { _setFlockBin(null); _setChainLockWait(null); }
+    const took = Date.now() - t0;
+    assert.ok(took < 9000, `the handshake deadline took ${took} ms`);
+    const { readFile } = await import('node:fs/promises');
+    const pid = Number((await readFile(join(bin, 'pid'), 'utf8')).trim());
+    await new Promise((r) => setTimeout(r, 100));
+    assert.throws(() => process.kill(pid, 0), /ESRCH/, 'the mute flock was left running');
+    assert.deepEqual(await chainSnapshot(), before, 'the chain changed without a lock');
+  } finally { await rm(bin, { recursive: true, force: true }); }
 });
 
 // A live holder, here a real flock(1) on the lock file in another process, is waited for and never broken: a publisher

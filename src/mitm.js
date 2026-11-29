@@ -109,10 +109,11 @@ export function _setChainTrace(fn) { chainTrace = fn; }
  */
 async function publishWrite(path, data, mode) {
   const tmp = `${path}.tmp${process.pid}.${randomBytes(4).toString('hex')}`;
+  assertChainLockHeld();
   chainTrace?.('write', path);
   const fh = await open(tmp, 'wx', mode);
   try { await fh.writeFile(data); await chainFsync(fh, tmp); } finally { await fh.close(); }
-  try { await chainRename(tmp, path); } catch (err) { await unlink(tmp).catch(() => {}); throw err; }
+  try { assertChainLockHeld(); await chainRename(tmp, path); } catch (err) { if (!chainGuard?.lost) await unlink(tmp).catch(() => {}); throw err; }
 }
 
 /** fsync a directory, so the renames and creations in it survive a power cut. @param {string} dir */
@@ -143,9 +144,27 @@ export function _setFlockBin(p) { flockBin = p ?? 'flock'; }
 /** @type {Map<string, Promise<void>>} */
 const chainLockQueues = new Map();
 
+// The lock this process holds now (the queue makes it one at a time), or null. Its `lost` turns true the moment the
+// flock(1) holder exits while the lock is held: every write of the chain checks it first (assertChainLockHeld) and
+// the critical section aborts, never continuing unlocked (the lead's round 7 ruling).
+/** @type {{ lost: boolean, pid: number | undefined } | null} */
+let chainGuard = null;
+const CHAIN_HANDSHAKE_GRACE_MS = 5_000;
+/** Throw when the chain lock this process holds was lost. Outside the lock (no guard) it passes. */
+function assertChainLockHeld() {
+  if (chainGuard?.lost) throw new Error('the MITM chain lock was lost (its flock holder exited); aborting before any further write');
+}
+/** Test seam: the pid of the flock(1) process holding the chain lock now, or undefined. */
+export function _chainLockHolderPid() { return chainGuard?.pid; }
+/** Test seam: whether the chain lock this process holds now has been lost. */
+export function _chainLockLost() { return !!chainGuard?.lost; }
+
 /**
- * Take the chain lock: resolves with its release once flock(1) holds it, rejects when it is not won within the wait or
- * flock(1) cannot be run. @param {string} lockPath @returns {Promise<() => Promise<void>>}
+ * Take the chain lock: resolves once flock(1) holds it, rejects when it is not won within the wait, flock(1) cannot be
+ * run, or the handshake does not arrive within the wait plus a grace (the child is then killed). flock -o closes the
+ * lock's descriptor in the shell it runs, so the lock lives exactly as long as the flock process: its exit, however it
+ * comes, is the lock's end, and marks the guard lost.
+ * @param {string} lockPath @returns {Promise<{ lost: boolean, pid: number | undefined, release: () => Promise<void> }>}
  */
 function takeChainLock(lockPath) {
   const secs = String(chainLockWaitMs / 1000);
@@ -155,23 +174,32 @@ function takeChainLock(lockPath) {
     let child;
     try {
       // `read` returns when stdin closes (release, or this process's death); only shell builtins, nothing on PATH
-      child = spawn(flockBin, ['-x', '-w', secs, '-E', String(FLOCK_CONFLICT_EXIT), lockPath, '/bin/sh', '-c', 'echo held; read _'], { stdio: ['pipe', 'pipe', 'pipe'] });
+      child = spawn(flockBin, ['-o', '-x', '-w', secs, '-E', String(FLOCK_CONFLICT_EXIT), lockPath, '/bin/sh', '-c', 'echo held; read _'], { stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (/** @type {any} */ e) { reject(noFlock(e?.code || e?.message)); return; }
-    let out = ''; let err = ''; let held = false;
-    const closed = new Promise((r) => child.once('close', r));
+    let out = ''; let err = ''; let settled = false;
+    const exited = new Promise((r) => child.once('exit', r));
+    const lock = { lost: false, pid: child.pid, release: async () => { child.stdin.end(); await exited; } };
+    const fail = (/** @type {Error} */ e) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      child.stdin.end(); child.kill('SIGKILL');   // a late 'held' can never authorise a write: nothing listens for it
+      reject(e);
+    };
+    const timer = setTimeout(() => fail(new Error(`the MITM chain lock ${lockPath}: no word from flock(1) within ${secs} s + ${CHAIN_HANDSHAKE_GRACE_MS / 1000} s; not touching the chain`)),
+      chainLockWaitMs + CHAIN_HANDSHAKE_GRACE_MS);
     child.stdin.on('error', () => {});   // a child already gone: its exit says why
     child.stderr.on('data', (d) => { err += d; });
-    child.on('error', (/** @type {any} */ e) => { if (!held) reject(noFlock(e?.code || e?.message)); });
+    child.on('error', (/** @type {any} */ e) => fail(noFlock(e?.code || e?.message)));
     child.stdout.on('data', (d) => {
       out += d;
-      if (held || !out.includes('held\n')) return;
-      held = true;
-      resolve(async () => { child.stdin.end(); await closed; });
+      if (settled || !out.includes('held\n')) return;
+      settled = true; clearTimeout(timer);
+      resolve(lock);
     });
-    child.once('close', (code) => {
-      if (held) return;
-      if (code === FLOCK_CONFLICT_EXIT) reject(new Error(`the MITM chain lock ${lockPath} is still held after ${secs} s; not touching the chain`));
-      else reject(noFlock(`exit ${code}${err.trim() ? `: ${safeLine(err.trim()).slice(0, 200)}` : ''}`));
+    child.once('exit', (code) => {
+      lock.lost = true;   // held or not, the lock is gone with its flock process
+      if (code === FLOCK_CONFLICT_EXIT) fail(new Error(`the MITM chain lock ${lockPath} is still held after ${secs} s; not touching the chain`));
+      else fail(noFlock(`exit ${code}${err.trim() ? `: ${safeLine(err.trim()).slice(0, 200)}` : ''}`));
     });
   });
 }
@@ -205,8 +233,9 @@ function withChainLock(fn) {
   const run = async () => {
     await mkdir(dir, { recursive: true });
     await ownChainLockFile(lockPath);
-    const release = await takeChainLock(lockPath);
-    try { return await fn(); } finally { await release(); }
+    const lock = await takeChainLock(lockPath);
+    chainGuard = lock;
+    try { return await fn(); } finally { chainGuard = null; await lock.release(); }
   };
   const prev = chainLockQueues.get(lockPath) || Promise.resolve();
   const result = prev.then(run, run);
@@ -230,9 +259,9 @@ async function pruneGenerations() {
   const cur = (await readIf(fpath(POINTER)))?.trim() || null;
   const entries = await readdir(dir).catch(() => /** @type {string[]} */ ([]));
   const others = entries.filter((e) => e.startsWith(GEN_PREFIX) && e !== cur).sort().reverse();
-  for (const e of others.slice(cur ? 1 : 0)) await rm(join(dir, e), { recursive: true, force: true });
+  for (const e of others.slice(cur ? 1 : 0)) { assertChainLockHeld(); await rm(join(dir, e), { recursive: true, force: true }); }
   for (const e of entries) {
-    if (/^(teamclaude-(ca\.pem|leaf\.pem|leaf\.key)|teamclaude-mitm\.current)\.tmp\d+\./.test(e)) await unlink(join(dir, e)).catch(() => {});
+    if (/^(teamclaude-(ca\.pem|leaf\.pem|leaf\.key)|teamclaude-mitm\.current)\.tmp\d+\./.test(e)) { assertChainLockHeld(); await unlink(join(dir, e)).catch(() => {}); }
   }
 }
 
@@ -284,6 +313,7 @@ async function publishChain(chain) {
   await mkdir(dir, { recursive: true });
   const gen = `${GEN_PREFIX}${Date.now().toString(36)}-${randomBytes(6).toString('hex')}`;
   try {
+    assertChainLockHeld();
     await mkdir(join(dir, gen), { mode: 0o755 });
     await publishWrite(join(dir, gen, LEAF_KEY), chain.leafKeyPem, 0o600);
     await publishWrite(join(dir, gen, LEAF_CERT), chain.leafCertPem, 0o644);
@@ -292,7 +322,8 @@ async function publishChain(chain) {
     await fsyncDir(dir);
     await publishWrite(fpath(POINTER), `${gen}\n`, 0o644);   // THE switch: the proxy now serves this generation
   } catch (err) {
-    await rm(join(dir, gen), { recursive: true, force: true }).catch(() => {});
+    // a lost lock removes nothing: the staged generation, never named by the pointer, is the next holder's to prune
+    if (!chainGuard?.lost) await rm(join(dir, gen), { recursive: true, force: true }).catch(() => {});
     throw err;
   }
   await fsyncDir(dir);
@@ -495,7 +526,7 @@ async function loadOrPublishChain(host) {
     if (stored.from === 'names') await publishChain(chain);
     else {
       // a publish cut after its switch is completed here: the copies, then the prune
-      if (await syncCopies(chain)) await refreshCaBundle().catch(() => {});
+      if (await syncCopies(chain)) { assertChainLockHeld(); await refreshCaBundle().catch(() => {}); }
       await pruneGenerations();
     }
     return { caPath: fpath(CA_CERT), ...chain, renewal: null };
@@ -524,6 +555,7 @@ async function loadOrPublishChain(host) {
 
   const chain = generateCertChain(hosts, { caCn: mitmCaCn() }); // caKeyPem intentionally discarded
   await publishChain({ caCertPem: chain.caCertPem, leafCertPem: chain.leafCertPem, leafKeyPem: String(chain.leafKeyPem) });
+  assertChainLockHeld();
   await refreshCaBundle().catch(() => {});
   return {
     caPath: fpath(CA_CERT),

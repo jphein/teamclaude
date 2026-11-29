@@ -198,6 +198,10 @@ export async function refreshCaBundle(dir = certDir()) {
  * chain whose leaf the CA signed is reused even when it falls short, and
  * `renewal` says why it is due; the proxy renews it when it next starts.
  *
+ * A CA stored with neither leaf file belongs to a proxy on another host (a
+ * client's copy): `keep` returns it with null leaf fields, and without `keep`
+ * this throws rather than mint over it (row be9d3488).
+ *
  * Returns { caPath, caCertPem, leafCertPem, leafKeyPem, renewal }, where
  * `renewal` is null unless a kept chain falls short.
  * @param {string|string[]} host
@@ -219,6 +223,18 @@ export async function ensureCerts(host, { keep = false } = {}) {
     if (signed && (!shortfall || keep)) {
       return { caPath: fpath(CA_CERT), caCertPem, leafCertPem, leafKeyPem, renewal: shortfall };
     }
+  }
+
+  // A CA with neither leaf file beside it was not minted here: every write
+  // here puts the leaf key down first, so even a crash mid-write leaves one.
+  // It is the CA of a proxy on another host, copied to this client (row
+  // be9d3488: on 2026-11-20 `teamclaude env --mitm` on familiar minted over
+  // it, and every claude started there afterwards failed TLS for 8 h). It is
+  // handed out as it is to a caller that only hands it to a client (`keep`),
+  // and anything that would serve from it is told why it cannot.
+  if (caCertPem && !leafCertPem && !leafKeyPem) {
+    if (keep) return { caPath: fpath(CA_CERT), caCertPem, leafCertPem: null, leafKeyPem: null, renewal: null };
+    throw new Error(`the MITM CA at ${fpath(CA_CERT)} has no leaf here, so it belongs to a proxy on another host; refusing to mint over it (move it aside to run a proxy on this host)`);
   }
 
   // Mid-rotation, a chain minted here would be one no client trusts and would

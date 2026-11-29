@@ -292,3 +292,31 @@ test('ensureCerts with keep reports nothing for a fit chain, and still replaces 
   assert.equal(replaced.renewal, null);
   assert.equal(leafCovers(replaced.caCertPem, replaced.leafCertPem, ['api.anthropic.com', TEST_HOST]), true);
 });
+
+// Row be9d3488 (2026-11-20 12:01 familiar): on a client host the config dir holds only the CA copied from the proxy's
+// host, with no leaf. `teamclaude env --mitm` there minted a new chain over it, and every claude started afterwards
+// trusted a CA the proxy does not present (policy_limits TLS failures until 20:2x).
+test('a stored CA with no leaf here is another host\'s: handed out read-only with keep, never minted over', async () => {
+  const { readFile, rm } = await import('node:fs/promises');
+  const dir = join(caCertPath(), '..');
+  const foreign = generateCertChain(['api.anthropic.com', TEST_HOST]);
+  await storeChain(foreign);
+  await rm(join(dir, 'teamclaude-leaf.pem'));
+  await rm(join(dir, 'teamclaude-leaf.key'));
+
+  const kept = await ensureCerts(['api.anthropic.com', 'chatgpt.com'], { keep: true });
+  assert.equal(kept.caCertPem, foreign.caCertPem, 'keep handed out a CA other than the stored one');
+  assert.equal(kept.caPath, caCertPath());
+  assert.equal(await readFile(caCertPath(), 'utf8'), foreign.caCertPem, 'the stored CA was replaced');
+  await assert.rejects(readFile(join(dir, 'teamclaude-leaf.key')), { code: 'ENOENT' }, 'a leaf was minted here');
+
+  await assert.rejects(ensureCerts('api.anthropic.com'), /another host/);
+  assert.equal(await readFile(caCertPath(), 'utf8'), foreign.caCertPem, 'the stored CA was replaced');
+
+  // A leaf key alone (a crash after the first write) is this host's own half-written chain: renewed as before.
+  await storeChain(foreign);
+  await rm(join(dir, 'teamclaude-leaf.pem'));
+  const renewed = await ensureCerts('api.anthropic.com');
+  assert.notEqual(renewed.caCertPem, foreign.caCertPem);
+  assert.equal(leafCovers(renewed.caCertPem, renewed.leafCertPem, ['api.anthropic.com', TEST_HOST]), true);
+});

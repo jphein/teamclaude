@@ -1747,7 +1747,15 @@ async function envCommand() {
   const proxyUp = await isProxyUp(port).catch(() => false);
   // The leaf has to name every host MITM will intercept, or the CONNECT for
   // a second provider fails the handshake instead of being served.
-  if (useMitm) ({ caPath, renewal } = await ensureCerts(mitmHosts(config), { keep: proxyUp }));
+  if (useMitm) {
+    try {
+      ({ caPath, renewal } = await ensureCerts(mitmHosts(config), { keep: proxyUp }));
+    } catch (/** @type {any} */ err) {
+      // Nothing reaches stdout: the shell is eval'ing it (e.g. another host's CA here and no proxy answering).
+      process.stderr.write(`teamclaude env: ${err.message}\n`);
+      process.exit(1);
+    }
+  }
 
   // Same pin as `teamclaude run`, so `eval "$(teamclaude env)"` and `run` agree.
   const account = (process.env.TC_ACCT || '').trim();

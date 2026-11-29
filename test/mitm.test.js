@@ -532,6 +532,26 @@ test('with no usable flock(1) nothing is published, completed or pruned', async 
   } finally { _setFlockBin(null); await rm(bin, { recursive: true, force: true }); }
 });
 
+// flock(2) needs only a readable descriptor, so the lock file is this user's alone: a lock file left world-readable is
+// narrowed to 0600 before it is used, and one that is a link is refused with the chain untouched.
+test('the lock file is 0600 and never followed through a link', async () => {
+  const { writeFile, chmod, stat, symlink, rm, mkdtemp } = await import('node:fs/promises');
+  await clearChain();
+  const lock = join(caCertPath(), '..', 'teamclaude-mitm.lock');
+  await writeFile(lock, '');
+  await chmod(lock, 0o644);
+  await ensureCerts('api.anthropic.com');
+  assert.equal((await stat(lock)).mode & 0o777, 0o600, 'a world-readable lock file was used as it was');
+  const before = await chainSnapshot();
+  const elsewhere = await mkdtemp(join(tmpdir(), 'tc-lock-link-'));
+  try {
+    await rm(lock);
+    await symlink(join(elsewhere, 'target'), lock);
+    await assert.rejects(_publishChain(nextChain()), /cannot be opened as a plain file/);
+    assert.deepEqual(await chainSnapshot(), before, 'the chain changed under a linked lock file');
+  } finally { await rm(lock, { force: true }); await rm(elsewhere, { recursive: true, force: true }); }
+});
+
 // A live holder, here a real flock(1) on the lock file in another process, is waited for and never broken: a publisher
 // fails closed after the wait and the chain is untouched; once the holder lets go the publish goes through.
 test('a live holder\'s lock is never taken: the publisher fails closed, then publishes once it is free', async () => {

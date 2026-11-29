@@ -15,6 +15,7 @@
 import { readFile, writeFile, mkdir, rename, unlink, stat, readdir, rm, open } from 'node:fs/promises';
 import { X509Certificate, createPublicKey, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
+import { constants as fsConstants } from 'node:fs';
 import { spawn } from 'node:child_process';
 import net from 'node:net';
 import tls from 'node:tls';
@@ -176,6 +177,24 @@ function takeChainLock(lockPath) {
 }
 
 /**
+ * Make the lock file this user's alone before flock(1) opens it. flock(2) needs only a readable descriptor, so a lock
+ * file another local user can read is one they can hold forever, and the proxy would then refuse every publish. So it
+ * is created 0600 here, never through a link (O_NOFOLLOW), a wider mode is narrowed, and a lock file that is not a
+ * regular file owned by this user is refused. @param {string} lockPath
+ */
+async function ownChainLockFile(lockPath) {
+  const fh = await open(lockPath, fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW, 0o600).catch((/** @type {any} */ e) => {
+    throw new Error(`the MITM chain lock ${lockPath} cannot be opened as a plain file (${e?.code || e?.message}); not touching the chain`);
+  });
+  try {
+    const s = await fh.stat();
+    const uid = process.getuid?.();
+    if (!s.isFile() || (uid != null && s.uid !== uid)) throw new Error(`the MITM chain lock ${lockPath} is not a plain file of this user's; not touching the chain`);
+    if (s.mode & 0o077) await fh.chmod(0o600);
+  } finally { await fh.close(); }
+}
+
+/**
  * Run `fn` holding the chain lock: queued inside this process, flock(2) across processes. Throws when the lock cannot
  * be won or flock(1) cannot be run; the lock is released whether `fn` resolves or throws.
  * @template T @param {() => Promise<T>} fn @returns {Promise<T>}
@@ -185,6 +204,7 @@ function withChainLock(fn) {
   const lockPath = join(dir, CHAIN_LOCK);
   const run = async () => {
     await mkdir(dir, { recursive: true });
+    await ownChainLockFile(lockPath);
     const release = await takeChainLock(lockPath);
     try { return await fn(); } finally { await release(); }
   };

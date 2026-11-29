@@ -3,10 +3,13 @@
   stdenvNoCC,
   nodejs_24,
   makeWrapper,
+  util-linux,
 }:
 
 let
   packageJson = lib.importJSON ../package.json;
+  # The MITM chain is published only under util-linux flock(1) (src/mitm.js); the proxy refuses without it.
+  flockPath = lib.optionalString stdenvNoCC.hostPlatform.isLinux "--prefix PATH : ${lib.makeBinPath [ util-linux ]}";
 in
 stdenvNoCC.mkDerivation {
   pname = "teamclaude";
@@ -27,7 +30,7 @@ stdenvNoCC.mkDerivation {
 
     makeWrapper ${lib.getExe nodejs_24} $out/bin/teamclaude \
       --add-flags "$out/share/teamclaude/src/index.js" \
-      --set-default TEAMCLAUDE_DISABLE_AUTOUPDATE 1
+      --set-default TEAMCLAUDE_DISABLE_AUTOUPDATE 1 ${flockPath}
 
     runHook postInstall
   '';

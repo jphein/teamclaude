@@ -13,7 +13,7 @@ import { X509Certificate } from 'node:crypto';
 const TMP = mkdtempSync(join(tmpdir(), 'tc-mitm-'));
 process.env.TEAMCLAUDE_CONFIG = join(TMP, 'config.json');
 
-const { ensureCerts, clientCa, _setChainRename, _setChainFsync, _setChainTrace, _setChainLockWait, _processIdentity, _chainLock, _publishChain, caCertPath, TEST_HOST, leafCovers, chainShortfall, keyMatchesCert, parseConnectAuthority } = await import('../src/mitm.js');
+const { ensureCerts, clientCa, _setChainRename, _setChainFsync, _setChainTrace, _setChainLockWait, _setFlockBin, _publishChain, caCertPath, TEST_HOST, leafCovers, chainShortfall, keyMatchesCert, parseConnectAuthority } = await import('../src/mitm.js');
 const { AccountManager } = await import('../src/account-manager.js');
 const { createProxyServer } = await import('../src/server.js');
 const { allowLoopbackForward } = await import('../src/forward-target.js');
@@ -483,129 +483,107 @@ test('a publish is durable in order: the whole write, fsync and rename sequence,
   ]);
 });
 
-// The chain lock's entries (teamclaude-mitm.lock.d/1, 2, …): the highest is the lock's state.
-async function lockState() {
-  const { readdir, readFile } = await import('node:fs/promises');
-  const d = _chainLock.dir();
-  const names = await readdir(d).catch(() => /** @type {string[]} */ ([]));
-  const nums = names.filter((e) => /^[1-9]\d*$/.test(e)).map(Number).sort((a, b) => b - a);
-  const top = nums[0] ?? 0;
-  const body = top ? JSON.parse(await readFile(join(d, String(top)), 'utf8')) : null;
-  return { d, nums, top, body, temps: names.filter((e) => e.startsWith('tmp.')) };
-}
-/** Plant entry n as `body`, its file age `ageMs` old. @param {number} n @param {object} body @param {number} [ageMs] */
-async function plantEntry(n, body, ageMs = 0) {
-  const { mkdir, writeFile, utimes } = await import('node:fs/promises');
-  const d = _chainLock.dir();
-  await mkdir(d, { recursive: true });
-  await writeFile(join(d, String(n)), JSON.stringify(body));
-  if (ageMs) { const t = (Date.now() - ageMs) / 1000; await utimes(join(d, String(n)), t, t); }
-}
 const nextChain = () => {
   const c = generateCertChain(['api.anthropic.com', TEST_HOST]);
   return { caCertPem: c.caCertPem, leafCertPem: c.leafCertPem, leafKeyPem: String(c.leafKeyPem) };
 };
+/** The chain's files as bytes: the copies, the pointer and every generation's set. */
+async function chainSnapshot() {
+  const { readdir, readFile } = await import('node:fs/promises');
+  const dir = join(caCertPath(), '..');
+  /** @type {Record<string, string>} */
+  const snap = {};
+  for (const e of (await readdir(dir)).sort()) {
+    if (/^teamclaude-(ca\.pem|leaf\.pem|leaf\.key)$|^teamclaude-mitm\.current$/.test(e)) snap[e] = await readFile(join(dir, e), 'utf8');
+    if (e.startsWith('teamclaude-mitm.g-')) for (const f of (await readdir(join(dir, e))).sort()) snap[`${e}/${f}`] = await readFile(join(dir, e, f), 'utf8');
+  }
+  return snap;
+}
 
-// The lead's round 4 condition: the stale rule never takes a LIVE holder's lock. A real other process holds it (its
-// pid and identity recorded, as a claim writes them) with its time and file age ten minutes old, past the age rule.
-// A publisher must wait and fail closed, leaving the lock and the chain untouched.
-test('a live holder\'s lock is never taken, however old: the publisher fails closed', async () => {
+// The lead's round 6 ruling: with no usable flock(1) the chain is never published, completed or pruned. Absent, and a
+// flock that is not util-linux's (BusyBox's refuses -w and -E), each refuse a mint on an empty dir, a load that would
+// complete a cut publish and prune, and a rotation step's live write; nothing on disk changes.
+test('with no usable flock(1) nothing is published, completed or pruned', async () => {
+  const { mkdtemp, writeFile, chmod, rm, mkdir } = await import('node:fs/promises');
+  const bin = await mkdtemp(join(tmpdir(), 'tc-noflock-'));
+  try {
+    const busybox = join(bin, 'flock');
+    await writeFile(busybox, '#!/bin/sh\necho "flock: unrecognized option: E" >&2\nexit 1\n');
+    await chmod(busybox, 0o755);
+    for (const [what, path] of [['absent', join(bin, 'no-such-flock')], ['not util-linux', busybox]]) {
+      await clearChain();
+      _setFlockBin(path);
+      try { await assert.rejects(ensureCerts('api.anthropic.com'), /no usable flock/, `${what}: an empty dir was minted into`); } finally { _setFlockBin(null); }
+      assert.deepEqual(await chainSnapshot(), {}, `${what}: the mint wrote files`);
+      // a served chain whose copies a cut publish left stale, and a third generation: a load would complete and prune
+      await ensureCerts('api.anthropic.com');
+      const dir = join(caCertPath(), '..');
+      await writeFile(join(dir, 'teamclaude-ca.pem'), 'stale copy');
+      await mkdir(join(dir, 'teamclaude-mitm.g-0-000000000000'));
+      await mkdir(join(dir, 'teamclaude-mitm.g-1-000000000000'));
+      const before = await chainSnapshot();
+      _setFlockBin(path);
+      try {
+        await assert.rejects(ensureCerts('api.anthropic.com'), /no usable flock/, `${what}: a load ran without the lock`);
+        await assert.rejects(_publishChain(nextChain()), /no usable flock/, `${what}: a publish ran without the lock`);
+      } finally { _setFlockBin(null); }
+      assert.deepEqual(await chainSnapshot(), before, `${what}: the chain changed without the lock`);
+    }
+  } finally { _setFlockBin(null); await rm(bin, { recursive: true, force: true }); }
+});
+
+// A live holder, here a real flock(1) on the lock file in another process, is waited for and never broken: a publisher
+// fails closed after the wait and the chain is untouched; once the holder lets go the publish goes through.
+test('a live holder\'s lock is never taken: the publisher fails closed, then publishes once it is free', async () => {
   await clearChain();
   const first = await ensureCerts('api.anthropic.com');
-  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const lock = join(caCertPath(), '..', 'teamclaude-mitm.lock');
+  const holder = spawn('flock', ['-x', lock, '/bin/sh', '-c', 'echo held; read _'], { stdio: ['pipe', 'pipe', 'ignore'] });
   try {
-    const pid = /** @type {number} */ (holder.pid);
-    const id = await _processIdentity(pid);
-    assert.ok(id, 'this host cannot read a process identity (no /proc); the live-holder rule is unverifiable here');
-    const before = await lockState();
-    const n = before.top + 1;
-    const body = { kind: 'held', pid, id, at: Date.now() - 10 * 60_000, tok: 'live-holder' };
-    await plantEntry(n, body, 10 * 60_000);
+    await new Promise((r) => holder.stdout.once('data', r));
     _setChainLockWait(400);
     try { await assert.rejects(_publishChain(nextChain()), /still held/); } finally { _setChainLockWait(null); }
-    const after = await lockState();
-    assert.equal(after.top, n, 'an entry was claimed past the live holder');
-    assert.deepEqual(after.body, body, 'the live holder\'s entry was changed');
     assert.deepEqual(await served(), [first.caCertPem, first.leafCertPem, first.leafKeyPem], 'the chain was published under a live holder');
-  } finally { holder.kill(); }
+  } finally { holder.stdin.end(); await once(holder, 'close'); }
+  const chain = nextChain();
+  await _publishChain(chain);
+  assert.deepEqual(await served(), [chain.caCertPem, chain.leafCertPem, chain.leafKeyPem]);
 });
 
-// An entry whose pid is alive but is another process (the pid was reused: the identity differs) is stale and taken at
-// once, as is one whose pid is dead; after the publish the lock is free and no temp is left.
-test('a lock held by a reused pid or a dead pid is taken at once', async () => {
+// The lead's round 6 ruling: a holder killed mid-publish (SIGKILL, inside its critical section, before its switch)
+// takes its lock with it. The next load wins the lock at once, serves the chain the pointer still names, completes the
+// copies and bounds the generations; the killed publisher's half-written generation is never served.
+test('a holder killed mid-publish frees the lock; the next load serves the old chain whole', async () => {
   await clearChain();
-  await ensureCerts('api.anthropic.com');
-  const live = await _processIdentity(process.pid);
-  assert.ok(live, 'this host cannot read a process identity (no /proc)');
-  const dead = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
-  await once(dead, 'exit');
-  for (const [what, held] of /** @type {Array<[string, object]>} */ ([
-    ['reused pid', { kind: 'held', pid: process.pid, id: `${live.split(':')[0]}:1`, at: Date.now(), tok: 'reused' }],
-    ['dead pid', { kind: 'held', pid: dead.pid, id: null, at: Date.now(), tok: 'dead' }],
-  ])) {
-    const n = (await lockState()).top + 1;
-    await plantEntry(n, held);
-    const chain = nextChain();
-    _setChainLockWait(2000);
-    try { await _publishChain(chain); } finally { _setChainLockWait(null); }
-    assert.deepEqual(await served(), [chain.caCertPem, chain.leafCertPem, chain.leafKeyPem], `${what}: not published`);
-    const s = await lockState();
-    assert.equal(s.top, n + 2, `${what}: the claim and release are not the next two entries`);
-    assert.equal(s.body.kind, 'free', `${what}: the lock was left held`);
-    assert.deepEqual(s.temps, [], `${what}: a temp was left`);
-  }
-});
-
-// The lead's round 5 ruling: two breakers, and a breaker racing a successor. Eight takers judge the same stale entry at
-// once: exactly one creates the next entry. A taker that judged the stale entry before the successor won (a stale view)
-// then fails to claim, and the successor's entry is untouched; so does one whose view is older than a cleanup.
-test('of eight takers breaking one stale entry exactly one wins; a breaker with a stale view takes nothing', async () => {
-  await clearChain();
-  await ensureCerts('api.anthropic.com');
-  const dead = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
-  await once(dead, 'exit');
-  const n = (await lockState()).top + 1;
-  await plantEntry(n, { kind: 'held', pid: dead.pid, id: null, at: Date.now(), tok: 'dead' });
-  const d = _chainLock.dir();
-  const got = await Promise.all(Array.from({ length: 8 }, () => _chainLock.tryOnce(d)));
-  const winners = got.filter(Boolean);
-  assert.equal(winners.length, 1, `${winners.length} takers won one stale entry`);
-  const won = /** @type {{ n: number, tok: string }} */ (winners[0]);
-  let s = await lockState();
-  assert.equal(s.top, n + 1);
-  assert.equal(s.body.tok, won.tok, 'the highest entry is not the winner\'s');
-  const successor = s.body;
-  // a breaker that judged entry n stale before the successor won now claims after it: nothing
-  assert.equal(await _chainLock.claimAfter(d, n), null, 'a breaker with a stale view took the lock');
-  // and one whose view predates the successor's cleanup (entry n is gone, so n can be recreated): nothing either
-  assert.equal(await _chainLock.claimAfter(d, n - 1), null, 'a breaker with a view older than a cleanup took the lock');
-  s = await lockState();
-  assert.equal(s.top, n + 1);
-  assert.deepEqual(s.body, successor, 'the successor\'s entry was changed');
-  assert.ok(!s.nums.includes(n), 'the stale-view breaker left its losing entry');
-  await _chainLock.release(d, won.n);
-  assert.equal((await lockState()).body.kind, 'free');
-});
-
-// The lead's round 5 ruling: a late release after a break. A holder whose identity cannot be read (as on macOS) and
-// whose entry aged past the rule is broken and its lock taken; its late release must not free or touch the successor's.
-test('a late release by a broken holder leaves its successor holding the lock', async () => {
-  await clearChain();
-  await ensureCerts('api.anthropic.com');
-  const n = (await lockState()).top + 1;
-  await plantEntry(n, { kind: 'held', pid: process.pid, id: null, at: Date.now() - 10 * 60_000, tok: 'old' }, 10 * 60_000);
-  const d = _chainLock.dir();
-  const b = await _chainLock.tryOnce(d);
-  assert.ok(b && b.n === n + 1, 'the aged unverifiable entry was not broken');
-  const successor = (await lockState()).body;
-  await _chainLock.release(d, n);                       // the broken holder finishes late
-  const s = await lockState();
-  assert.equal(s.top, n + 1, 'the late release freed the lock over its successor');
-  assert.deepEqual(s.body, successor, 'the late release changed the successor\'s entry');
-  _setChainLockWait(300);
-  try { await assert.rejects(_publishChain(nextChain()), /still held/, 'a publisher took the successor\'s lock'); } finally { _setChainLockWait(null); }
-  await _chainLock.release(d, b.n);
-  assert.equal((await lockState()).body.kind, 'free');
+  const first = await ensureCerts('api.anthropic.com');
+  const mitm = JSON.stringify(new URL('../src/mitm.js', import.meta.url).href);
+  const x509 = JSON.stringify(new URL('../src/x509.js', import.meta.url).href);
+  const script = `const { _publishChain, _setChainFsync } = await import(${mitm}); const { generateCertChain } = await import(${x509});
+    const c = generateCertChain(['api.anthropic.com', 'teamclaude.test']);
+    _setChainFsync(async () => { process.stdout.write('mid\\n'); await new Promise(() => {}); });
+    await _publishChain({ caCertPem: c.caCertPem, leafCertPem: c.leafCertPem, leafKeyPem: String(c.leafKeyPem) });`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let err = '';
+  child.stderr.on('data', (d) => { err += d; });
+  const mid = await Promise.race([
+    new Promise((r) => child.stdout.once('data', () => r(true))),
+    once(child, 'exit').then(() => false),
+  ]);
+  assert.ok(mid, `the publisher never reached its first fsync: ${err.slice(0, 300)}`);
+  child.kill('SIGKILL');
+  await once(child, 'exit');
+  _setChainLockWait(5000);
+  /** @type {any} */
+  let r;
+  const t0 = Date.now();
+  try { r = await ensureCerts('api.anthropic.com'); } finally { _setChainLockWait(null); }
+  assert.ok(Date.now() - t0 < 4000, `the dead holder's lock was waited out (${Date.now() - t0} ms), not freed with it`);
+  assert.deepEqual([r.caCertPem, r.leafCertPem, r.leafKeyPem], [first.caCertPem, first.leafCertPem, first.leafKeyPem]);
+  assert.deepEqual(await served(), [first.caCertPem, first.leafCertPem, first.leafKeyPem], 'the killed publisher\'s generation is served');
+  assert.deepEqual(await stored(), [first.caCertPem, first.leafCertPem, first.leafKeyPem]);
+  const { readdir } = await import('node:fs/promises');
+  const gens = (await readdir(join(caCertPath(), '..'))).filter((e) => e.startsWith('teamclaude-mitm.g-'));
+  assert.ok(gens.length <= 2, `generations after the load: ${gens.length}`);
 });
 
 // The lead's round 3 ruling (2): two processes publishing at once, as two overlapping proxy starts or a start and a
@@ -636,12 +614,6 @@ test('two processes publishing at once leave the pointer on a whole generation, 
       return { child, ready, done };
     });
     await Promise.all(children.map((c) => c.ready));
-    // both start against a stale lock, a dead holder's entry: both break it at once, and one must win
-    const { mkdir, writeFile } = await import('node:fs/promises');
-    const dead = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
-    await once(dead, 'exit');
-    await mkdir(join(home, 'teamclaude-mitm.lock.d'), { recursive: true });
-    await writeFile(join(home, 'teamclaude-mitm.lock.d', '5'), JSON.stringify({ kind: 'held', pid: dead.pid, id: null, at: Date.now(), tok: 'dead' }));
     for (const c of children) c.child.stdin.end('go\n');
     await Promise.all(children.map((c) => c.done));
     const gen = (await readFile(join(home, 'teamclaude-mitm.current'), 'utf8')).trim();
@@ -654,11 +626,6 @@ test('two processes publishing at once leave the pointer on a whole generation, 
     const gens = entries.filter((e) => e.startsWith('teamclaude-mitm.g-'));
     assert.ok(gens.includes(gen) && gens.length <= 2, `generations: ${gens.length}`);
     assert.deepEqual(entries.filter((e) => /\.steal|\.tmp/.test(e)), [], 'a temp file was left');
-    const lockNames = await readdir(join(home, 'teamclaude-mitm.lock.d'));
-    const top = Math.max(...lockNames.filter((e) => /^\d+$/.test(e)).map(Number));
-    assert.equal(top, 5 + 2 * 24, 'the 24 publishes did not each claim and release exactly one entry after the stale one');
-    assert.equal(JSON.parse(await readFile(join(home, 'teamclaude-mitm.lock.d', String(top)), 'utf8')).kind, 'free', 'the lock was left held');
-    assert.deepEqual(lockNames.filter((e) => e.startsWith('tmp.')), [], 'a lock temp was left');
   } finally { await rm(home, { recursive: true, force: true }); }
 });
 

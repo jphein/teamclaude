@@ -1715,25 +1715,47 @@ test('forge-models collect: malformed Wyoming wake data is no answer, never a cr
   }
 });
 
-// ---------- proxy-creds (Flow 0d1ee709: no client key in a proxy URL on any client host)
+// ---------- proxy-creds (Flow 0d1ee709: no client key in a proxy URL, nor the forwarder key out of its file, on any fleet host)
 const FAKE_KEY = 'tc-' + 'ab12'.repeat(12);
-function pcHome({ files = {}, procs = [] } = {}) {
+/** A host's HOME (and /proc stand-in): files, process environments, and optionally a systemd user environment. */
+function pcHome({ files = {}, procs = [], sysenv = null, modes = {} } = {}) {
   const home = fresh(), proc = join(home, 'proc');
   for (const [rel, body] of Object.entries(files)) { mkdirSync(dirname(join(home, rel)), { recursive: true }); writeFileSync(join(home, rel), body); }
+  for (const [rel, mode] of Object.entries(modes)) chmodSync(join(home, rel), mode);
   mkdirSync(proc);
   procs.forEach(([comm, env], i) => { const d = join(proc, String(100 + i)); mkdirSync(d); writeFileSync(join(d, 'comm'), comm + '\n'); writeFileSync(join(d, 'environ'), env.join('\0') + '\0'); });
-  return { HOME: home, CHECK_PROC_DIR: proc };
+  // no user manager unless the test gives one (never the real one of the host running the tests)
+  const env = { HOME: home, CHECK_PROC_DIR: proc, CHECK_PROXY_CREDS_SYSTEMCTL: 'none' };
+  if (sysenv !== null) {
+    const sc = join(home, 'systemctl-stub');
+    // exit 1 stands for a running user manager whose environment cannot be read
+    writeFileSync(sc, sysenv === false ? '#!/bin/sh\nexit 1\n' : `#!/bin/sh\n[ "$1 $2" = "--user show-environment" ] || exit 2\ncat <<'EOF'\n${sysenv.join('\n')}\nEOF\n`);
+    chmodSync(sc, 0o755);
+    env.CHECK_PROXY_CREDS_SYSTEMCTL = sc;
+  }
+  return env;
 }
-const pc = (env, hosts = 'local') => run('proxy-creds.sh', { CHECK_PROXY_CREDS_HOSTS: hosts, ...env });
+/** A fleet registry (hostos.json, and agentcreds.json's extra when given): {name: ssh}; "local" probes this host. */
+function pcRegistry(hosts = { here: 'local' }, extra = null, raw = null) {
+  const d = fresh();
+  writeFileSync(join(d, 'hostos.json'), raw ?? JSON.stringify(Object.fromEntries(Object.entries(hosts).map(([n, ssh]) => [n, { ssh }]))));
+  if (extra) writeFileSync(join(d, 'agentcreds.json'), JSON.stringify({ extra: Object.fromEntries(Object.entries(extra).map(([n, ssh]) => [n, { ssh }])) }));
+  return d;
+}
+const pc = (env, registry = pcRegistry()) => run('proxy-creds.sh', { CHECK_PROXY_CREDS_REGISTRY: registry, ...env });
 
 test('proxy-creds: loopback proxies without userinfo, everywhere, are ok', () => {
   const r = pc(pcHome({
     files: { '.config/claude-code/env.sh': 'export HTTPS_PROXY=http://127.0.0.1:3456\nexport NO_PROXY=localhost\n',
-             '.claude/settings.json': JSON.stringify({ env: { HTTPS_PROXY: 'http://127.0.0.1:3456', NOTE: 'mail me at a@b.c' } }) },
-    procs: [['claude', ['HTTPS_PROXY=http://127.0.0.1:3456', 'GIT_URL=https://u:p@github.com/x']]] }));
+             '.claude/settings.json': JSON.stringify({ env: { HTTPS_PROXY: 'http://127.0.0.1:3456', NOTE: 'mail me at a@b.c' } }),
+             '.config/systemd/user/teamclaude-forwarder.service': '[Service]\nEnvironment=TC_KEY_FILE=%h/.config/teamclaude-forwarder.key\n',
+             '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' },
+    modes: { '.config/teamclaude-forwarder.key': 0o600 },
+    procs: [['claude', ['HTTPS_PROXY=http://127.0.0.1:3456', 'GIT_URL=https://u:p@github.com/x']]],
+    sysenv: ['HOME=/home/x', 'HTTPS_PROXY=http://127.0.0.1:3456'] }));
   assert.equal(r.status, 0);
   assert.match(r.line, LINE);
-  assert.match(r.line, /^CHECK proxy-creds ok · no key in a proxy URL on 1 hosts \(/);
+  assert.match(r.line, /^CHECK proxy-creds ok · no key in a proxy URL on 1 hosts \(here\)/);
 });
 
 test('proxy-creds: a key in a proxy URL fails in each config syntax and in a process environment, naming paths, never the key', () => {
@@ -1745,7 +1767,7 @@ test('proxy-creds: a key in a proxy URL fails in each config syntax and in a pro
   ];
   for (const [rel, body] of cases) {
     const r = pc(pcHome({ files: { [rel]: body } }));
-    assert.match(r.line, new RegExp(`^CHECK proxy-creds fail · key in a proxy URL on 1 host\\(s\\): [^:]+: ${rel.replace(/[.]/g, '\\.')},`), rel);
+    assert.match(r.line, new RegExp(`^CHECK proxy-creds fail · key in a proxy URL or out of its file on 1 host\\(s\\): here: ${rel.replace(/[.]/g, '\\.')},`), rel);
     assert.ok(!r.stdout.includes(FAKE_KEY) && !readFileSync(join(r.state, 'proxy-creds.line'), 'utf8').includes(FAKE_KEY), `${rel}: key printed`);
   }
   const r = pc(pcHome({ procs: [['2.1.319', ['A=1', `HTTPS_PROXY=https://${FAKE_KEY}@10.0.6.145:3443`]], ['2.1.319', [`http_proxy=http://${FAKE_KEY}@x:1`]], ['bash', ['HTTPS_PROXY=http://127.0.0.1:3456']]] }));
@@ -1759,10 +1781,94 @@ test('proxy-creds: cc\'s teamclaude-remote.env fails (cc teams would write its k
   assert.ok(!r.stdout.includes(FAKE_KEY));
 });
 
-test('proxy-creds: a host that cannot be read warns by name and is never counted clean; with a finding it still fails', () => {
+// Round 1 finding 3: the live systemd user-manager environment (`systemctl --user set-environment`, in no file).
+test('proxy-creds: a key in the systemd user manager\'s environment fails, never printing it', () => {
+  const r = pc(pcHome({ sysenv: ['HOME=/home/x', `HTTPS_PROXY=https://${FAKE_KEY}@10.0.6.145:3443`] }));
+  assert.match(r.line, /^CHECK proxy-creds fail · .*here: systemd user environment, at /);
+  assert.ok(!r.stdout.includes(FAKE_KEY));
+});
+
+// Round 1 finding 3: the forwarder's own config. Its key lives in one 0600 file and nowhere else.
+test('proxy-creds: the forwarder key file readable by others, or its key in the unit, a drop-in or the user environment, fails', () => {
+  const unit = '[Service]\nEnvironment=TC_KEY_FILE=%h/.config/tc-fwd.key\n';
+  let r = pc(pcHome({ files: { '.config/systemd/user/teamclaude-forwarder.service': unit, '.config/tc-fwd.key': FAKE_KEY + '\n' }, modes: { '.config/tc-fwd.key': 0o644 } }));
+  assert.match(r.line, /^CHECK proxy-creds fail · .*forwarder key file \.config\/tc-fwd\.key mode 644, at /);
+  for (const [where, files, sysenv] of /** @type {Array<[string, Record<string, string>, string[] | null]>} */ ([
+    ['.config/systemd/user/teamclaude-forwarder.service', { '.config/systemd/user/teamclaude-forwarder.service': unit + `Environment=TC_KEY=${FAKE_KEY}\n` }, null],
+    ['.config/systemd/user/teamclaude-forwarder.service.d/key.conf', { '.config/systemd/user/teamclaude-forwarder.service': unit, '.config/systemd/user/teamclaude-forwarder.service.d/key.conf': `[Service]\nEnvironment=K=${FAKE_KEY}\n` }, null],
+    ['systemd-user-environment', { '.config/systemd/user/teamclaude-forwarder.service': unit }, ['HOME=/h', `TC_KEY=${FAKE_KEY}`]],
+  ])) {
+    r = pc(pcHome({ files: { ...files, '.config/tc-fwd.key': FAKE_KEY + '\n' }, modes: { '.config/tc-fwd.key': 0o600 }, sysenv }));
+    assert.match(r.line, new RegExp(`^CHECK proxy-creds fail · .*forwarder key outside its file: [^;]*${where.replace(/[.]/g, '\\.')}`), where);
+    assert.ok(!r.stdout.includes(FAKE_KEY), `${where}: key printed`);
+  }
+});
+
+// Round 1 finding 2: what could not be inspected is a fail with the reason, never a clean host.
+test('proxy-creds: an unreadable config file, an unreadable process environment, or an unreadable user manager fails', () => {
+  if (process.getuid?.() === 0) return;   // root reads mode-000 files: the case cannot be built
+  let r = pc(pcHome({ files: { '.bashrc': `export https_proxy=http://${FAKE_KEY}@127.0.0.1:3456\n` }, modes: { '.bashrc': 0o000 } }));
+  assert.match(r.line, /^CHECK proxy-creds fail · could not inspect 1 host\(s\): here: unreadable \.bashrc, at /);
+  // a claude or node session process is dumpable by design: an unreadable one is itself a finding (Sen 06:34 Sun)
+  for (const comm of ['claude', '2.1.319', 'node']) {
+    const h = pcHome({ procs: [[comm, ['HTTPS_PROXY=http://127.0.0.1:3456']]] });
+    chmodSync(join(h.CHECK_PROC_DIR, '100', 'environ'), 0o000);
+    r = pc(h);
+    assert.match(r.line, new RegExp(`^CHECK proxy-creds fail · could not inspect 1 host\\(s\\): here: 1 claude/node session process environment\\(s\\) could not be read: ${comm.replace(/[.]/g, '\\.')}×1, at `), comm);
+  }
+  r = pc({ ...pcHome(), CHECK_PROC_DIR: '/nonexistent-proc' });
+  assert.match(r.line, /could not inspect 1 host\(s\): here: no process table at \/nonexistent-proc/);
+  r = pc(pcHome({ sysenv: false }));
+  assert.match(r.line, /could not inspect 1 host\(s\): here: the systemd user manager runs but its environment could not be read/);
+});
+
+// Sen 06:34 Sun ruling (b): processes the kernel will not show (not dumpable: ssh, sandboxed services) are a WARN by comm
+// and count, never clean; a finding elsewhere still fails and names them too.
+test('proxy-creds: unreadable non-session processes warn by comm and count, never clean', () => {
+  if (process.getuid?.() === 0) return;
+  const h = pcHome({ procs: [['ssh', ['A=1']], ['rrdtool', ['A=1']], ['rrdtool', ['A=1']], ['bash', ['HTTPS_PROXY=http://127.0.0.1:3456']]] });
+  for (const i of [100, 101, 102]) chmodSync(join(h.CHECK_PROC_DIR, String(i), 'environ'), 0o000);
+  let r = pc(h);
+  assert.match(r.line, /^CHECK proxy-creds warn · no key in a proxy URL on 0 host\(s\) \(none\); process environments the kernel will not show \(not dumpable\), never counted clean: here: 3 \(rrdtool×2,ssh×1\), at /);
+  const h2 = pcHome({ files: { '.bashrc': `export https_proxy=http://${FAKE_KEY}@127.0.0.1:3456\n` }, procs: [['ssh', ['A=1']]] });
+  chmodSync(join(h2.CHECK_PROC_DIR, '100', 'environ'), 0o000);
+  r = pc(h2);
+  assert.match(r.line, /^CHECK proxy-creds fail · .*here: \.bashrc; environments not readable: here: 1 \(ssh×1\), at /);
+});
+
+// The probe is POSIX sh: the Alpine VMs (the teamclaude VM, oracle) have no bash.
+test('proxy-creds: the probe runs under a POSIX sh (dash, or BusyBox where present) with the same verdict', () => {
+  const env = pcHome({ files: { '.bashrc': `export https_proxy=http://${FAKE_KEY}@127.0.0.1:3456\n` } });
+  for (const sh of ['dash', 'busybox']) {
+    const which = spawnSync('sh', ['-c', `command -v ${sh}`], { encoding: 'utf8' });
+    if (which.status !== 0) continue;
+    const r = spawnSync(sh, sh === 'busybox' ? ['sh', join(C, 'proxy-creds-probe.sh')] : [join(C, 'proxy-creds-probe.sh')], { env: { ...BASE_ENV, ...env }, encoding: 'utf8' });
+    assert.equal(r.status, 0, `${sh}: ${r.stderr}`);
+    assert.match(r.stdout, /^FILE \.bashrc$/m, sh);
+    assert.match(r.stdout, /\nEND\n?$/, sh);
+    assert.ok(!r.stdout.includes(FAKE_KEY), sh);
+  }
+});
+
+// Round 1 finding 1: the hosts come from the fleet registry, every entry of it, and a registry the check cannot read fails.
+test('proxy-creds: every registry host is read (hostos.json and agentcreds extra); an unreachable one warns by name, never clean', () => {
   const clean = pcHome({ files: { '.config/claude-code/env.sh': 'export HTTPS_PROXY=http://127.0.0.1:3456\n' } });
-  let r = pc(clean, 'local nohost.invalid');
-  assert.match(r.line, /^CHECK proxy-creds warn · no key in a proxy URL on \S+; could not read nohost\.invalid, at /);
-  r = pc(pcHome({ files: { '.bashrc': `export https_proxy=http://${FAKE_KEY}@127.0.0.1:3456\n` } }), 'local nohost.invalid');
-  assert.match(r.line, /^CHECK proxy-creds fail · .*\.bashrc; unread: nohost\.invalid, at /);
+  let r = pc(clean, pcRegistry({ here: 'local', gone: 'nohost.invalid' }, { extrahost: 'nohost2.invalid' }));
+  assert.match(r.line, /^CHECK proxy-creds warn · no key in a proxy URL on 1 host\(s\) \(here\); could not read gone extrahost, at /);
+  r = pc(pcHome({ files: { '.bashrc': `export https_proxy=http://${FAKE_KEY}@127.0.0.1:3456\n` } }), pcRegistry({ here: 'local', gone: 'nohost.invalid' }));
+  assert.match(r.line, /^CHECK proxy-creds fail · .*here: \.bashrc; unread: gone, at /);
+});
+
+test('proxy-creds: a missing, unparseable or bad-entry registry fails; it never falls back to a fixed host list', () => {
+  const clean = pcHome();
+  let r = pc(clean, fresh());
+  assert.match(r.line, /^CHECK proxy-creds fail · fleet registry \(.*\): hostos\.json missing, at /);
+  r = pc(clean, pcRegistry({}, null, '{not json'));
+  assert.match(r.line, /fleet registry \(.*\): hostos\.json unreadable or not an object/);
+  r = pc(clean, pcRegistry({}, null, '[]'));
+  assert.match(r.line, /hostos\.json unreadable or not an object/);
+  r = pc(clean, pcRegistry({ here: 'local', 'bad name!': 'x' }));
+  assert.match(r.line, /^CHECK proxy-creds fail · fleet registry \(.*\): hostos\.json entry bad name\? is not a host, at /);
+  r = pc(clean, pcRegistry({}));
+  assert.match(r.line, /fleet registry \(.*\): no hosts in the registry/);
 });

@@ -21,7 +21,7 @@ How a run exits: always 0, whatever it found. A check reports, it never gates; `
 
 | Name | Timer | Cadence | Measures | Owner | The miss behind it |
 |---|---|---|---|---|---|
-| `pool-quota` | `teamclaude-check-pool-quota.timer` | every 15 min (:00/:15/:30/:45) | `GET 127.0.0.1:3456/teamclaude/quota`: the pool's five-hour and weekly-shared remaining, the seats ≥90 % used, seats not active, and stale buckets | teamclaude lane | Lanes found out about an empty pool by hitting it. The quota numbers can also go stale without anyone noticing. |
+| `pool-quota` | `teamclaude-check-pool-quota.timer` | every 15 min (:00/:15/:30/:45) | `GET 127.0.0.1:3456/teamclaude/quota`: which seats can serve now and when each barred seat comes back (5h-full or week-spent). It also shows seats whose weekly use is not reported (unknown: never counted serving or spent), the servable five-hour and the weekly-shared remaining, the weekly reset, seats not active, stale buckets, and each seat's keep-warm touch after its reset (late or missing over 60 s warns). Every time carries the host's zone, except the touches list, which keeps #108's form. The count is the seats it can name as serving; the proxy's `live_seats` never overrides it, and a disagreement is said and warns. It fails when no seat serves, including the 2026-11-19 shape where every week is spent and the raw 5h figure reads high. A pool whose only candidates have an unknown week warns; it never reads as serving. | teamclaude lane | Lanes found out about an empty pool by hitting it. The quota numbers can also go stale without anyone noticing. |
 | `proxy-wrapper` | `teamclaude-check-proxy-wrapper.timer` | every 5 min (:02/:07/…/:57; was 15 min until the 2026-11-15 outage) | On familiar, wakizashi and katana: whether `:3456` answers `/teamclaude/quota`, and whether `claude` fails closed | teamclaude lane | Before #66, the wrapper silently ran claude on the host's own login whenever `:3456` was down. That billed a seat outside the pool (Sen, 2026-11-14 06:4x). |
 | `forge-keys` | `teamclaude-check-forge-keys.timer` | daily 07:20 | The forge gateway's (LiteLLM, ubox0) virtual keys: spend outside a key's allowlist, keys unused for 30 days, spend by unknown keys, and refused calls by inactive keys | teamclaude lane; gateway owned by palace-nemotron | The 2026-11-14 Ember key rotation. A key fragment leaked, and the only way to tell whether anyone tried the old key was a manual SQL read. |
 | `fable-use` | `teamclaude-check-fable-use.timer` | daily 07:40 | `GET 127.0.0.1:3456/teamclaude/quota`: each seat's Fable weekly bucket (`buckets.weeklyFable`), its used % and when it resets | teamclaude lane | On 2026-11-16 every seat's Fable week stood at 0 % used. The proxy rations Fable to the `fable.allow` client keys (JP, 2026-10-11), so a whole week's Fable allowance can expire unused with nobody seeing it. This check is the mechanism for JP's "use down all credits" rule on this pool (Sen, 2026-11-16 08:0x). |
@@ -77,27 +77,40 @@ Each night it reads what is listed and what is reachable, and probes every liste
 
 ### pool-quota
 
+The line is the per-seat picture: which seats can serve now, and when each barred seat comes back. A lane reads it
+before treating a "usage limit" notice as a wall: a notice names one seat, and the proxy moves to the next one.
+(Sen 2026-11-19: the lead's session drew six per-seat notices in 18 h while this line read "5h 45-99% left". That was
+the five-hour capacity of seats whose week was already spent, so it could serve nothing.)
+
+- **Seat states** (seats not disabled and `active`):
+  - **serving**: week known and under 98 % used, five hours under 97 % (the proxy's servable rule and its 5h switch). Shown with both numbers.
+  - **5h-full**: the week has room but the five hours do not. Shown with the 5h reset.
+  - **week-spent**: the week is 98 % or more used. Shown with the time it serves again: the weekly reset, or the five-hour reset when that is later and the five hours are full too (`?` when either blocking reset is unknown).
+  - **unknown**: the weekly use is not reported (missing or not a number). Named, and never counted serving or spent: missing quota is not evidence of exhaustion, and a retained reset never becomes a "back at" time.
+- **The count:** the seats the line names as serving. The proxy's `live_seats` never overrides it. When the two disagree, the line says `proxy reports N live, the seats read M serving`, and the line warns.
+- **Times:** every time carries the host's zone (`Thu 20:59 PST`). Seats whose resets fall in the same minute share one entry. A missing or insane time prints `?` and sorts last. The exception is the touches list, whose times keep #108's form (`HH:MM` today, `Sat 14:00` on another day).
+- **Names:** the local part of the address, reduced to `[A-Za-z0-9._-]`; an empty one prints `?`.
+- **fail:**
+  - no seat serves and no seat's week is unknown: a real wall. The line names the first seat back. The 2026-11-19 shape, every week spent and every 5h window empty, fails with or without `live_seats`;
+  - the endpoint does not answer, or it answers with anything other than exactly one JSON document holding the aggregate numbers.
 - **warn:**
-  - five-hour remaining is under 0.15;
+  - exactly one seat serves;
+  - no seat is known to serve but some seat's week is unknown;
+  - the proxy's `live_seats` disagrees with the named count;
+  - the servable five-hour headroom (`aggregate.fiveHour.servableRemaining`; the raw figure when the proxy reports none) is under 0.15;
   - weekly-shared remaining is at or under 0.15;
   - a seat bucket's `resetAt` is more than 15 minutes in the past and it still shows usage. The numbers have stopped updating; that is the stale data JP named;
-  - a seat's keep-warm touch came more than 60 s after its reset (`touch late: <seat> +Ns`), or its reset is more than 60 s past with no touch, whatever its note says (`touch missing: <seat>`; the note, such as a failure or a skip, is appended). This is row f8f91adf, from JP on 2026-11-27. The stagger's follower touches each seat 10 s after its reset, and a window a request started right after the reset counts as that reset's touch.
-- **Touches:** every seat is listed in one of three forms, set by the lead's ruling on PR 108:
+  - a seat's keep-warm touch came more than 60 s after its reset (`touch late: <seat> +Ns`), or its reset is more than 60 s past with no touch, whatever its note says (`touch missing: <seat>`).
+- **No weekly fail at a pool figure:** the per-seat week state replaces it. A lane holds on "0 serving", never on a pool percentage (the lead's ruling on PR 95 round 4). Seats are used to the end of their week; the 7-day switch threshold has been 1.00 since JP's 2026-11-15 10:03 change.
+- **Touches** (row f8f91adf; the lead's ruling on PR 108): every seat is listed in one of three forms:
   - `reset HH:MM, touch HH:MM, lag Ns`, for a known reset;
   - `reset unknown, slot HH:MM starts it`, for a cold seat its morning slot starts;
   - `reset unknown, no touch planned (<why>)`, for a seat with no slot.
 
-  For example: `touches: claude2 reset 12:00, touch 12:00, lag 10s; claude6 reset unknown, slot 04:30 starts it; claude3 reset unknown, no touch planned (weekly limit reached)`. When the stagger is off, it says `stagger off`.
-- **fail:**
-  - weekly-shared remaining is at or under 0.05;
-  - the endpoint does not answer, or it answers with anything other than exactly one JSON document holding the aggregate numbers.
-- **Why these weekly numbers:** they follow the dashboard's 7-day switch threshold (`switchThreshold.unified7d`). JP moved it from 0.90 to 1.00 on 2026-11-15 at 10:03 (log: `Switch threshold (unified7d) set to 100% via SSO as "jp"`), so seats are used to the end of their week. Under the old 0.30 floor the check would read WARN most of every week by construction. If the slider moves again, move these numbers with it.
-- **Informational:**
-  - The weekly reset (`aggregate.weeklyShared.nextResetAt`) is printed as `week resets <day> <mm-dd> <hh:mm>` whenever the proxy reports a sane one.
-  - Seats at or above 90 % used (five-hour or weekly) are named by the local part of their address.
-  - Seats that are not `active` are listed.
-  - None of these causes a warn.
-- **Example:** `CHECK pool-quota warn · 5h 63% left, week 12% left (week at or under 15%), week resets Mon 11-16 17:00, seats ≥90% used: claude3 jp claude2 claude4, at 10:45 · next run in 15 min · owner teamclaude lane`
+  A reset that is not today carries its weekday. `stagger off` is printed when the stagger is disabled.
+- **The weekly reset** (`aggregate.weeklyShared.nextResetAt`) is printed as `week resets <day> <mm-dd> <hh:mm> <zone>` whenever the proxy reports a sane one.
+- Seats that are not `active` are listed, and are not counted as serving.
+- **Example:** `CHECK pool-quota warn · serving 1 of 6 seats: claude5 (5h 79%, week 86% used); week-spent, back: claude4 Mon 16:59 PST, claude3 Mon 23:00 PST, claude6 Thu 11:00 PST, claude2 Thu 20:59 PST, claude Fri 12:00 PST; 5h servable 3% (raw 89%), week 2% left (one seat serves; 5h servable under 15%; week at or under 15%), week resets Mon 11-30 16:59 PST, touches: …, at 06:22 PST · a seat notice is not a wall while a seat serves · next run in 15 min · owner teamclaude lane`
 
 ### proxy-wrapper
 

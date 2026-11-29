@@ -9,7 +9,8 @@
 #     week-spent  when its week is 98 % or more used: back at its weekly reset,
 #     unknown     when its weekly use is not reported (missing or not a number): never serving, never spent; named.
 #   Every time on the line carries its zone (the host's local time, e.g. "Thu 20:59 PST").
-#   The count of serving seats is the proxy's own live_seats when it reports one, else the count above.
+#   The count of serving seats is the seats named serving above; the proxy's live_seats never overrides it, and a
+#   disagreement with it is said in the line and warns (an unknown-only pool can never read as serving).
 #   fail: no seat serves (a real wall: the line names when the first seat comes back), the endpoint does not answer,
 #         or it answers without the aggregate numbers
 #   warn: one seat serves, the servable 5h headroom is under 15 % (the raw figure when the proxy reports no servable
@@ -63,7 +64,7 @@ r=$(jq -r -s --argjson now "$now_ms" '
       | [ $a.fiveHour.remaining,
           ($a.fiveHour.servableRemaining | if type == "number" then . else "" end),
           $a.weeklyShared.remaining,
-          (.live_seats | if type == "number" then . else ($srv | length) end),
+          (.live_seats | if type == "number" then . else "" end),
           ($seats | length),
           ([$srv[] | "\(who) (5h \(u("fiveHour") | p), week \(u("weeklyShared") | p) used)"] | join(", ")),
           ([$f5[] | {t: at("fiveHour"), who: who}] | backs),
@@ -83,27 +84,28 @@ r=$(jq -r -s --argjson now "$now_ms" '
 # \x1f, not a tab: read collapses runs of a whitespace IFS, so an empty field would shift the rest
 IFS=$'\x1f' read -r five servable week live total serving fivefull spent stale inactive first_s nlocal unknown <<<"$r"
 pct() { awk -v x="$1" 'BEGIN { printf "%d%%", x * 100 + 0.5 }'; }
-[[ $live =~ ^[0-9]+$ ]] || live=0
+[[ $live =~ ^[0-9]+$ ]] || live=   # the proxy's live_seats, or empty when it reports none
 [[ $total =~ ^[0-9]+$ ]] || total=0
 [[ $nlocal =~ ^[0-9]+$ ]] || nlocal=0
+# The verdict follows the seats the line can NAME as serving (in window, week known and not spent). live_seats never
+# overrides it (Sen 06:24 Sun): an unknown-only pool can never read as serving. A disagreement is said, and warns.
 status=ok; why=()
-if [ "$live" = 0 ]; then status=fail; why+=("no seat serves: a wall")
-elif [ "$live" = 1 ]; then status=warn; why+=("one seat serves"); fi
+if [ "$nlocal" = 0 ]; then
+  if [ -n "$unknown" ]; then status=warn; why+=("no seat known to serve: weekly use unknown")
+  else status=fail; why+=("no seat serves: a wall"); fi
+elif [ "$nlocal" = 1 ]; then status=warn; why+=("one seat serves"); fi
+if [ -n "$live" ] && [ "$live" != "$nlocal" ]; then
+  [ "$status" = fail ] || status=warn
+  why+=("proxy reports $live live, the seats read $nlocal serving")
+fi
 room=${servable:-$five}
 awk -v x="$room" 'BEGIN { exit !(x < 0.15) }' && { [ "$status" = fail ] || status=warn; why+=("5h servable under 15%"); }
 awk -v x="$week" 'BEGIN { exit !(x <= 0.15) }' && { [ "$status" = fail ] || status=warn; why+=("week at or under 15%"); }
 [ -n "$stale" ] && { [ "$status" = fail ] || status=warn; why+=("stale buckets: $stale"); }
 
-# The proxy's count is the truth about serving; the seat data only explains it. When they disagree, say so.
-if [ "$live" = 0 ]; then
-  fact="serving 0 of $total seats"
-  [ -n "$first_s" ] && fact+=", first back $first_s"
-  [ "$nlocal" -gt 0 ] && fact+="; the seat data calls $nlocal servable ($serving): why the proxy serves none is unknown here"
-else
-  fact="serving $live of $total seats"
-  [ -n "$serving" ] && fact+=": $serving"
-  [ "$nlocal" != "$live" ] && fact+=" (the proxy's count; the seat data calls $nlocal servable)"
-fi
+fact="serving $nlocal of $total seats"
+if [ "$nlocal" = 0 ]; then [ -n "$first_s" ] && fact+=", first back $first_s"
+else fact+=": $serving"; fi
 [ -n "$fivefull" ] && fact+="; 5h-full, back: $fivefull"
 [ -n "$spent" ] && fact+="; week-spent, back: $spent"
 [ -n "$unknown" ] && fact+="; weekly use unknown (never counted serving or spent): $unknown"

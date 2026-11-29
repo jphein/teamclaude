@@ -4,7 +4,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, execFile, spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, mkdirSync, rmSync, utimesSync, copyFileSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, mkdirSync, rmSync, utimesSync, copyFileSync, existsSync, symlinkSync, readdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, dirname } from 'node:path';
 import { tmpdir, hostname, userInfo } from 'node:os';
@@ -89,18 +89,41 @@ test('pool-quota: the servable 5h figure decides the 5h warning when the proxy r
   assert.match(r.line, /^CHECK pool-quota ok · .*week 29% left, /, 'the old 30% weekly floor no longer warns (7-day cap 100%)');
 });
 
-test('pool-quota: the proxy\'s live_seats is the count; without it the seats are counted here', () => {
+// Round 2 of PR 95 (Sen 06:24 Sun): the count is the seats the line can NAME as serving; live_seats never overrides it.
+// A disagreement is said in the line and warns.
+test('pool-quota: the named serving seats are the count; a live_seats that disagrees is said and warns, never overrides', () => {
   let r = pq(quota(0.8, 0.6, [seat('a', 0.1, 0.2), seat('b', 0.1, 0.2)], { live_seats: 1 }));
-  assert.match(r.line, /^CHECK pool-quota warn · serving 1 of 2 seats: a .*, b .* \(the proxy's count; the seat data calls 2 servable\).*\(one seat serves\)/, r.line);
+  assert.match(r.line, /^CHECK pool-quota warn · serving 2 of 2 seats: a .*, b .*\(proxy reports 1 live, the seats read 2 serving\)/, r.line);
+  r = pq(quota(0.8, 0.6, [seat('a', 0.1, 0.2), seat('b', 0.1, 0.2)], { live_seats: 2 }));
+  assert.match(r.line, /^CHECK pool-quota ok · serving 2 of 2 seats/, 'agreeing counts are ok');
+  assert.doesNotMatch(r.line, /proxy reports/, 'no disagreement note when the counts agree');
   r = pq(quota(0.8, 0.6, [seat('a', 0.1, 0.2), seat('b', 0.1, 0.2)], { live_seats: 'many' }));
-  assert.match(r.line, /^CHECK pool-quota ok · serving 2 of 2 seats/);
-  assert.doesNotMatch(r.line, /the proxy's count/, 'no disagreement note when the counts agree');
+  assert.match(r.line, /^CHECK pool-quota ok · serving 2 of 2 seats/, 'no live_seats: the seats alone');
 });
 
-test('pool-quota: the proxy serving none while the seat data calls seats servable fails and says the cause is unknown', () => {
+test('pool-quota: the proxy serving none while the seats read two serving warns with both counts, naming the seats', () => {
   const r = pq(quota(0.8, 0.6, [seat('a', 0.1, 0.2), seat('b', 0.1, 0.2), at(seat('c', 0.1, 1), 'weeklyShared', NOW + 3 * PQH)], { live_seats: 0 }));
-  assert.match(r.line, new RegExp(`^CHECK pool-quota fail · serving 0 of 3 seats, first back ${hm(NOW + 3 * PQH)}; the seat data calls 2 servable \\(a \\(5h 10%, week 20% used\\), b .*\\): why the proxy serves none is unknown here; .*\\(no seat serves: a wall`), r.line);
-  assert.doesNotMatch(r.line, /serving 0 of 3 seats: /, 'never lists seats as serving under a count of zero');
+  assert.match(r.line, new RegExp(`^CHECK pool-quota warn · serving 2 of 3 seats: a \\(5h 10%, week 20% used\\), b .*; week-spent, back: c ${hm(NOW + 3 * PQH)}; .*\\(proxy reports 0 live, the seats read 2 serving\\)`), r.line);
+});
+
+// Round 2 of PR 95, finding 1: an unknown-only pool can never read as serving, whatever live_seats says.
+test('pool-quota: every seat\'s week unknown with live_seats 2 reads warn/unknown, never serving', () => {
+  const unk = (n) => { const s = seat(n, 0.1, 0.5); s.buckets.weeklyShared.utilization = null; return s; };
+  const r = pq(quota(0.8, 0.6, [unk('u1'), unk('u2')], { live_seats: 2 }));
+  assert.match(r.line, /^CHECK pool-quota warn · serving 0 of 2 seats; weekly use unknown \(never counted serving or spent\): u1 u2; .*\(no seat known to serve: weekly use unknown; proxy reports 2 live, the seats read 0 serving\)/, r.line);
+  assert.doesNotMatch(r.line, /u1 \(5h|serving [12] of/, 'an unknown seat was called serving');
+});
+
+// Round 2 of PR 95, finding 2: the diff flipped pool-quota.sh to 100644; a check a unit runs must stay executable in git.
+test('units: every check script a unit runs is executable in git (mode 100755)', () => {
+  const ls = spawnSync('git', ['ls-files', '-s', '--', 'scripts/checks/*.sh'], { cwd: join(C, '..', '..'), encoding: 'utf8' });
+  assert.equal(ls.status, 0, ls.stderr);
+  const modes = Object.fromEntries(ls.stdout.trim().split('\n').map((l) => { const [mode, , , path] = l.split(/\s+/); return [path.replace('scripts/checks/', ''), mode]; }));
+  for (const svc of readdirSync(join(C, 'systemd')).filter((f) => f.endsWith('.service'))) {
+    const m = /^ExecStart=%h\/\.local\/libexec\/teamclaude-checks\/(\S+\.sh)$/m.exec(readFileSync(join(C, 'systemd', svc), 'utf8'));
+    if (!m) continue;
+    assert.equal(modes[m[1]], '100755', `${m[1]} (run by ${svc}) is ${modes[m[1]] ?? 'not tracked'} in git`);
+  }
 });
 
 test('pool-quota: a week-spent seat whose 5 hours are also full comes back at the later reset; unknown if either is unknown', () => {
@@ -166,10 +189,10 @@ test('pool-quota: a seat whose weekly use is missing or not a number is unknown,
     assert.doesNotMatch(r.line, /week-spent/, `${bad}: an unknown week was called spent`);
     assert.doesNotMatch(r.line, /odd \(5h/, `${bad}: an unknown week was called serving`);
   }
-  // alone in the pool it is not a serving seat: the wall stands, with nothing called back
+  // alone in the pool it is not a serving seat, nor a proven wall: unknown, a warn, with nothing called back
   const odd = seat('odd', 0.1, 0.5); odd.buckets.weeklyShared.utilization = null;
   const r = pq(quota(0.8, 0.6, [odd]));
-  assert.match(r.line, /^CHECK pool-quota fail · serving 0 of 1 seats; weekly use unknown \(never counted serving or spent\): odd; /, r.line);
+  assert.match(r.line, /^CHECK pool-quota warn · serving 0 of 1 seats; weekly use unknown \(never counted serving or spent\): odd; .*\(no seat known to serve: weekly use unknown\)/, r.line);
 });
 
 // Round 1 of PR 95 / the 2026-11-19 shape the check exists for: every seat's week spent, their 5-hour windows empty, so

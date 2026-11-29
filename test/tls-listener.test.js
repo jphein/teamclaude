@@ -180,12 +180,15 @@ test('M1: a torn cert/key pair is treated as stale and regenerated, for the list
   assert.equal(keyMatchesCert(b.cert, b.key), true);
   tls.createServer({ key: b.key, cert: b.cert }).close(); // would throw on a mismatch
 
-  // MITM chain: same rule (ensureCerts writes under TEAMCLAUDE_CONFIG's dir).
+  // MITM chain: a torn pair is never served either, but its CA is not minted over: a key that is not the
+  // leaf's pair does not show the CA is this host's (row be9d3488, round 1 ruling). The operator moves it aside.
   const home = dirname(/** @type {string} */ (process.env.TEAMCLAUDE_CONFIG));
   const m1 = await ensureCerts(['api.anthropic.com']);
   await writeFile(join(home, 'teamclaude-leaf.key'), other.leafKeyPem);
+  await assert.rejects(ensureCerts(['api.anthropic.com']), /copied from another host/);
+  assert.equal(await readFile(join(home, 'teamclaude-ca.pem'), 'utf8'), m1.caCertPem, 'the CA was minted over');
+  for (const f of ['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key']) await rm(join(home, f), { force: true });
   const m2 = await ensureCerts(['api.anthropic.com']);
-  assert.notEqual(m2.leafCertPem, m1.leafCertPem, 'regenerated');
   assert.equal(keyMatchesCert(m2.leafCertPem, m2.leafKeyPem), true);
 });
 

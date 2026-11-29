@@ -114,10 +114,19 @@ test('env --mitm on a client host (a CA here, no leaf): the CA is exported as it
   } finally {
     await new Promise((r) => fwd.close(r));
   }
-  // the forwarder down (the port closed now): refused on stderr, nothing for the shell to eval, the CA untouched
+  // the forwarder down (the port closed now): env is read-only whatever the port says, so the same CA, untouched
   const down = await runEnv(['--mitm'], { config: { proxy: { port, apiKey: 'test' } }, setup: seed, inspect: look });
-  assert.equal(down.code, 1);
-  assert.equal(down.stdout, '');
-  assert.match(down.stderr, /teamclaude env: .*another host/);
+  assert.match(down.stdout, /^export NODE_EXTRA_CA_CERTS='?[^'\n]*teamclaude-ca\.pem'?$/m);
   assert.equal(after, caCertPem, 'env replaced the CA a client host holds');
+  assert.deepEqual(files.filter((f) => f.startsWith('teamclaude-leaf')), [], 'env minted a leaf on a client host');
+});
+
+test('env --mitm with no CA yet writes nothing: the path is exported and the proxy writes the CA at its start', async () => {
+  const { readdir } = await import('node:fs/promises');
+  /** @type {string[]} */ let files = [];
+  const r = await runEnv(['--mitm'], { inspect: async (dir) => { files = (await readdir(dir)).sort(); } });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /^export NODE_EXTRA_CA_CERTS='?[^'\n]*teamclaude-ca\.pem'?$/m);
+  assert.match(r.stderr, /no MITM CA at .* yet/);
+  assert.deepEqual(files, ['config.json'], 'env wrote into the config dir');
 });

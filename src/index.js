@@ -2,7 +2,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { createWriteStream, existsSync } from 'node:fs';
+import { createWriteStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import net from 'node:net';
 import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, saveConfig, atomicConfigUpdate, getConfigPath, getCrashLogPath, loadState, saveState } from './config.js';
@@ -33,7 +33,7 @@ import { publicSettings, saveSettings } from './settings.js';
 import { mergeAccountsForSave, syncRefreshedTokens, removedAccountIds, clearRemovedAccountIds, clearAddedAccountIds, markAccountRemoved, configIndexFor } from './account-pairing.js';
 import { ensureAccountIds, accountIdsComplete } from './account-id.js';
 import * as alias from './alias.js';
-import { ensureCerts, mitmHosts, caCertPath, rotateMitm, probeProxyListening } from './mitm.js';
+import { ensureCerts, clientCa, mitmHosts, rotateMitm, probeProxyListening } from './mitm.js';
 import { Prober, probeApplicable } from './prober.js';
 import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { ClaudeResetRedeemer } from './claude-resets.js';
@@ -1112,16 +1112,17 @@ async function serverCommand() {
     nameTaken: (/** @type {string} */ name) => accountManager.accounts.some(a => a.name === name),
   });
 
-  // A stored MITM chain that falls short (a host the accounts now need, or
-  // under 30 days left) is renewed here, before the port opens. From then on
-  // `env` and `run` find a proxy up and keep whatever is on disk (see
-  // ensureCerts), so a renewal left to the first intercepted CONNECT would
-  // land after a client had been launched trusting the CA it replaces. With
-  // no stored chain, no client holds a CA yet, and the chain is still minted
-  // on first use. Skipped when something already listens on the port: this
-  // start is about to fail, and the server holding the port presents the
-  // chain on disk.
-  if (existsSync(caCertPath()) && !(await isProxyUp(port).catch(() => true))) {
+  // The MITM chain is minted or renewed here, before the port opens: a first
+  // chain when the config dir has none, or a stored one that falls short (a
+  // host the accounts now need, or under 30 days left). `env` and `run` only
+  // read the CA (clientCa, row be9d3488), so this start is where a client's
+  // CA comes from; a renewal left to the first intercepted CONNECT would land
+  // after a client had been launched trusting the CA it replaces. A CA this
+  // host cannot serve from (a client's copy of another proxy's) is refused and
+  // logged, never minted over. Skipped when something already listens on the
+  // port: this start is about to fail, and the server holding the port
+  // presents the chain on disk.
+  if (!(await isProxyUp(port).catch(() => true))) {
     await ensureCerts(mitmHosts(config)).catch((err) => console.error(`[TeamClaude] Could not renew the MITM certificate: ${err.message}`));
   }
   const server = createProxyServer(accountManager, config, hooks, sx, clientUsage, dimensionUsage, { bindHost });
@@ -1742,19 +1743,16 @@ async function envCommand() {
   let caPath = null;
   let renewal = null;
   // Probed first: while a proxy runs, the stored chain is the one it presents,
-  // so it is kept even when it falls short (see ensureCerts). A port that is
+  // so it is kept even when it falls short (clientCa only reads). A port that is
   // not a port reads as down here and is refused below.
   const proxyUp = await isProxyUp(port).catch(() => false);
   // The leaf has to name every host MITM will intercept, or the CONNECT for
   // a second provider fails the handshake instead of being served.
+  // Read-only, whatever the port says (row be9d3488): env never mints or renews; the proxy does, at its start.
   if (useMitm) {
-    try {
-      ({ caPath, renewal } = await ensureCerts(mitmHosts(config), { keep: proxyUp }));
-    } catch (/** @type {any} */ err) {
-      // Nothing reaches stdout: the shell is eval'ing it (e.g. another host's CA here and no proxy answering).
-      process.stderr.write(`teamclaude env: ${err.message}\n`);
-      process.exit(1);
-    }
+    const ca = await clientCa(mitmHosts(config));
+    ({ caPath, renewal } = ca);
+    if (!ca.present) process.stderr.write(`# note: no MITM CA at ${caPath} yet; the proxy writes it when it starts (on a client host, copy the proxy host's CA there)\n`);
   }
 
   // Same pin as `teamclaude run`, so `eval "$(teamclaude env)"` and `run` agree.
@@ -1852,7 +1850,7 @@ async function runCommand() {
       // real token injected. claude trusts our MITM leaf via NODE_EXTRA_CA_CERTS.
       // The proxy is up, so the stored chain is the one it presents: kept even
       // when it falls short, since a new one would come with a new CA.
-      const { caPath, renewal } = await ensureCerts(mitmHosts(config), { keep: true });
+      const { caPath, renewal } = await clientCa(mitmHosts(config));
       if (renewal) console.error(`[TeamClaude] The MITM certificate ${renewal}. The running proxy presents it, so it is kept; restart the proxy to renew it.`);
       // The pin rides in the proxy URL's userinfo, which the client forwards as
       // `Proxy-Authorization: Basic <acct>:<key>` on each CONNECT — the only pin

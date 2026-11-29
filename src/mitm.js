@@ -12,7 +12,7 @@
 //   api.anthropic.com → terminate + forward,  www.example.org → local test server,
 //   anything else      → blind tunnel (never to this machine — see forward-target.js).
 
-import { readFile, writeFile, mkdir, rename, unlink } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rename, unlink, lstat } from 'node:fs/promises';
 import { X509Certificate, createPublicKey, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import net from 'node:net';
@@ -66,6 +66,11 @@ const fpath = (n) => join(certDir(), n);
 /** Path to the CA cert clients should trust via NODE_EXTRA_CA_CERTS. */
 export function caCertPath() {
   return fpath(CA_CERT);
+}
+
+/** Whether anything is at `p`: a file that exists but cannot be read (or is empty) still counts. @param {string} p */
+async function present(p) {
+  try { await lstat(p); return true; } catch (/** @type {any} */ e) { return e?.code !== 'ENOENT'; }
 }
 
 async function readIf(p) {
@@ -183,73 +188,98 @@ export async function refreshCaBundle(dir = certDir()) {
   return path;
 }
 
+/** The hosts a leaf must name: those given, deduplicated, plus the test host. @param {string|string[]} host */
+function mitmHostSet(host) {
+  const named = Array.isArray(host) ? host : [host];
+  const hosts = [...new Set(named.filter(Boolean))];
+  if (!hosts.includes(TEST_HOST)) hosts.push(TEST_HOST);
+  return hosts;
+}
+
+/**
+ * The CA a client should trust, for `teamclaude env` and `run`. READ-ONLY,
+ * whatever the proxy port's state: it never mints, renews, writes, chmods or
+ * renames (row be9d3488). On the proxy's host the CA is the one the running
+ * proxy's leaf is signed by; on a client host it is the proxy's CA copied
+ * there, with no leaf. `caPath` is the CA file's path even before a proxy has
+ * written one (a client reads it at its own start); `present` says whether it
+ * is there. `renewal` says why a stored chain this host serves is due (the
+ * proxy renews it when it next starts), else null.
+ * @param {string|string[]} host
+ * @returns {Promise<{ caPath: string, present: boolean, renewal: string|null }>}
+ */
+export async function clientCa(host) {
+  const [caCertPem, leafCertPem, leafKeyPem] = await Promise.all([
+    readIf(fpath(CA_CERT)), readIf(fpath(LEAF_CERT)), readIf(fpath(LEAF_KEY)),
+  ]);
+  let renewal = null;
+  if (caCertPem && leafCertPem && leafKeyPem && keyMatchesCert(leafCertPem, leafKeyPem)) {
+    const { signed, shortfall } = chainShortfall(caCertPem, leafCertPem, mitmHostSet(host));
+    if (signed) renewal = shortfall;
+  }
+  return { caPath: fpath(CA_CERT), present: !!caCertPem || await present(fpath(CA_CERT)), renewal };
+}
+
 /**
  * Ensure a CA cert + a leaf for `host` exist in the config dir, generating them
  * if missing/mismatched. The CA *private* key is never persisted — we regenerate
  * the whole chain when needed, so the only on-disk secret is the leaf key (0600),
  * which only authenticates as `host` to a process that already trusts our CA.
  *
- * `keep` is for a caller that hands the CA to a client while a proxy is
- * running (`teamclaude env` and `run`). The running proxy presents the leaf it
- * read from these files, and a regenerated chain always comes with a new CA,
- * since the old CA's key is gone. Replacing the files then gave every client
- * launched afterwards a CA the proxy's leaf is not signed by, and each one
- * failed its TLS handshake until the proxy restarted. So with `keep` a stored
- * chain whose leaf the CA signed is reused even when it falls short, and
- * `renewal` says why it is due; the proxy renews it when it next starts.
+ * Only the proxy calls this (its start and its first intercepted CONNECT).
+ * Clients are handed the CA by `clientCa`, which never writes (row be9d3488).
  *
- * A CA stored with neither leaf file belongs to a proxy on another host (a
- * client's copy): `keep` returns it with null leaf fields, and without `keep`
- * this throws rather than mint over it (row be9d3488).
+ * NEVER MINT OVER A CA THIS HOST CANNOT SERVE FROM. A regenerated chain always
+ * comes with a new CA, since the old CA's key is gone, so minting replaces the
+ * CA every client here trusts. That is right only for a chain this host serves:
+ * a leaf key that is the pair of the leaf cert, the leaf signed by the stored
+ * CA, falling short (expiring, or missing a host). Any other stored CA (no
+ * leaf, a leaf without a usable key, a key that is not the leaf's pair, a leaf
+ * another CA signed, a file that cannot be read) may be a proxy's CA copied to
+ * this host. On 2026-11-20 `teamclaude env --mitm` on familiar minted over such
+ * a copy, and every claude started there failed TLS for 8 h. So this throws,
+ * naming the file; only a config dir with no CA at all gets a first chain.
  *
- * Returns { caPath, caCertPem, leafCertPem, leafKeyPem, renewal }, where
- * `renewal` is null unless a kept chain falls short.
+ * The three files are staged as temp files first and renamed only once all are
+ * written, so a failed write leaves the stored chain as it was.
+ *
+ * Returns { caPath, caCertPem, leafCertPem, leafKeyPem, renewal } (renewal: always null here).
  * @param {string|string[]} host
- * @param {{ keep?: boolean }} [opts]
  */
-export async function ensureCerts(host, { keep = false } = {}) {
-  const named = Array.isArray(host) ? host : [host];
-  const hosts = [...new Set(named.filter(Boolean))];
-  if (!hosts.includes(TEST_HOST)) hosts.push(TEST_HOST);
+export async function ensureCerts(host) {
+  const hosts = mitmHostSet(host);
   const [caCertPem, leafCertPem, leafKeyPem] = await Promise.all([
     readIf(fpath(CA_CERT)), readIf(fpath(LEAF_CERT)), readIf(fpath(LEAF_KEY)),
   ]);
-
-  // keyMatchesCert (fork): a crash between writing the key and the cert leaves
-  // a mismatched pair; treat it as stale rather than serve a leaf whose key is
-  // not its own.
-  if (caCertPem && leafCertPem && leafKeyPem && keyMatchesCert(leafCertPem, leafKeyPem)) {
-    const { signed, shortfall } = chainShortfall(caCertPem, leafCertPem, hosts);
-    if (signed && (!shortfall || keep)) {
-      return { caPath: fpath(CA_CERT), caCertPem, leafCertPem, leafKeyPem, renewal: shortfall };
-    }
+  const usable = !!(caCertPem && leafCertPem && leafKeyPem && keyMatchesCert(leafCertPem, leafKeyPem));
+  const { signed, shortfall } = usable ? chainShortfall(caCertPem, leafCertPem, hosts) : { signed: false, shortfall: null };
+  if (signed && !shortfall) {
+    return { caPath: fpath(CA_CERT), caCertPem, leafCertPem, leafKeyPem, renewal: null };
   }
-
-  // A CA with neither leaf file beside it was not minted here: every write
-  // here puts the leaf key down first, so even a crash mid-write leaves one.
-  // It is the CA of a proxy on another host, copied to this client (row
-  // be9d3488: on 2026-11-20 `teamclaude env --mitm` on familiar minted over
-  // it, and every claude started there afterwards failed TLS for 8 h). It is
-  // handed out as it is to a caller that only hands it to a client (`keep`),
-  // and anything that would serve from it is told why it cannot.
-  if (caCertPem && !leafCertPem && !leafKeyPem) {
-    if (keep) return { caPath: fpath(CA_CERT), caCertPem, leafCertPem: null, leafKeyPem: null, renewal: null };
-    throw new Error(`the MITM CA at ${fpath(CA_CERT)} has no leaf here, so it belongs to a proxy on another host; refusing to mint over it (move it aside to run a proxy on this host)`);
-  }
-
   // Mid-rotation, a chain minted here would be one no client trusts and would
   // overwrite the live slot the rotation is moving: stop and say so instead.
   const inRotation = await Promise.all([...SLOT_FILES.next, ...SLOT_FILES.prev, ROTATION_JOURNAL].map((n) => readIf(fpath(n))));
   if (inRotation.some(Boolean)) {
     throw new Error('the live MITM chain cannot be served and a CA rotation is in progress — run `teamclaude certs rotate-mitm --status`, then finish the --commit or --rollback');
   }
+  if (!signed && (caCertPem || await present(fpath(CA_CERT)))) {
+    throw new Error(`the MITM CA at ${fpath(CA_CERT)} has no usable leaf key and chain here, so it may be a proxy's CA copied from another host; refusing to mint over it (move it aside to make this host a proxy)`);
+  }
+
   const chain = generateCertChain(hosts, { caCn: mitmCaCn() }); // caKeyPem intentionally discarded
   await mkdir(certDir(), { recursive: true });
-  // Key first: a crash after it and before the cert leaves a mismatched pair,
-  // which keyMatchesCert above now treats as stale on the next start.
-  await atomicWrite(fpath(LEAF_KEY), chain.leafKeyPem, 0o600);
-  await atomicWrite(fpath(LEAF_CERT), chain.leafCertPem, 0o644);
-  await atomicWrite(fpath(CA_CERT), chain.caCertPem, 0o644);
+  // All three staged before any is renamed: a failed write leaves the stored chain whole.
+  const tag = `.tmp${process.pid}.${randomBytes(4).toString('hex')}`;
+  const staged = /** @type {Array<[string, string, number]>} */ ([
+    [fpath(LEAF_KEY), chain.leafKeyPem, 0o600], [fpath(LEAF_CERT), chain.leafCertPem, 0o644], [fpath(CA_CERT), chain.caCertPem, 0o644],
+  ]);
+  try {
+    for (const [p, data, mode] of staged) await writeFile(p + tag, data, { mode });
+  } catch (err) {
+    await Promise.all(staged.map(([p]) => unlink(p + tag).catch(() => {})));
+    throw err;
+  }
+  for (const [p] of staged) await rename(p + tag, p);
   await refreshCaBundle().catch(() => {});
   return {
     caPath: fpath(CA_CERT),

@@ -12,7 +12,7 @@ import { X509Certificate } from 'node:crypto';
 const TMP = mkdtempSync(join(tmpdir(), 'tc-mitm-'));
 process.env.TEAMCLAUDE_CONFIG = join(TMP, 'config.json');
 
-const { ensureCerts, caCertPath, TEST_HOST, leafCovers, chainShortfall, parseConnectAuthority } = await import('../src/mitm.js');
+const { ensureCerts, clientCa, caCertPath, TEST_HOST, leafCovers, chainShortfall, parseConnectAuthority } = await import('../src/mitm.js');
 const { AccountManager } = await import('../src/account-manager.js');
 const { createProxyServer } = await import('../src/server.js');
 const { allowLoopbackForward } = await import('../src/forward-target.js');
@@ -234,10 +234,6 @@ test('ensureCerts regenerates a stored chain that is about to expire', async () 
   assert.equal(again.leafCertPem, renewed.leafCertPem);
 });
 
-// A client handed the CA while a proxy runs has to get the CA that proxy's
-// leaf is signed by. Regenerating replaces the CA too, so `env` and `run`
-// keep a stored chain that falls short and say why (`keep`); they still
-// replace a pair that no server could be presenting.
 
 async function storeChain(chain) {
   const { writeFile } = await import('node:fs/promises');
@@ -259,64 +255,104 @@ test('chainShortfall names the missing host or the expiry, and nothing for a fit
   assert.equal(chainShortfall(other.caCertPem, fresh.leafCertPem, hosts).signed, false);
 });
 
-test('ensureCerts with keep reuses a stored chain that falls short, and says why', async () => {
-  const stored = generateCertChain(['api.anthropic.com', TEST_HOST]);
-  await storeChain(stored);
-  const kept = await ensureCerts(['api.anthropic.com', 'chatgpt.com'], { keep: true });
-  assert.equal(kept.caCertPem, stored.caCertPem);
-  assert.equal(kept.leafCertPem, stored.leafCertPem);
-  assert.equal(kept.renewal, 'does not name chatgpt.com');
+
+// The three chain files as stored (null when absent), to show a call left them byte-equal.
+async function stored() {
+  const { readFile } = await import('node:fs/promises');
+  const dir = join(caCertPath(), '..');
+  return Promise.all(['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key']
+    .map((n) => readFile(join(dir, n), 'utf8').catch(() => null)));
+}
+async function clearChain() {
+  const { rm } = await import('node:fs/promises');
+  const dir = join(caCertPath(), '..');
+  for (const n of ['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key']) await rm(join(dir, n), { force: true });
+}
+
+// `teamclaude env` and `run` hand a client the CA through clientCa, which only reads (row be9d3488).
+test('clientCa reads a stored chain that falls short and says why, and writes nothing', async () => {
+  const chain = generateCertChain(['api.anthropic.com', TEST_HOST]);
+  await storeChain(chain);
+  const before = await stored();
+  const ca = await clientCa(['api.anthropic.com', 'chatgpt.com']);
+  assert.deepEqual(ca, { caPath: caCertPath(), present: true, renewal: 'does not name chatgpt.com' });
+  assert.equal((await clientCa('api.anthropic.com')).renewal, null);
+  assert.deepEqual(await stored(), before, 'clientCa changed the stored chain');
 
   const short = generateCertChain(['api.anthropic.com', TEST_HOST], { leafDays: 5 });
   await storeChain(short);
-  const keptShort = await ensureCerts('api.anthropic.com', { keep: true });
-  assert.equal(keptShort.caCertPem, short.caCertPem);
-  assert.match(keptShort.renewal, /^expires on /);
+  const shortBefore = await stored();
+  assert.match((await clientCa('api.anthropic.com')).renewal, /^expires on /);
+  assert.deepEqual(await stored(), shortBefore, 'clientCa renewed a chain that falls short');
 
-  // Without keep, the same chain is renewed, as before.
+  // The proxy's own path still renews a chain this host serves.
   const renewed = await ensureCerts('api.anthropic.com');
   assert.notEqual(renewed.caCertPem, short.caCertPem);
-  assert.equal(renewed.renewal, null);
-});
-
-test('ensureCerts with keep reports nothing for a fit chain, and still replaces a mismatched pair', async () => {
-  const fit = await ensureCerts('api.anthropic.com', { keep: true });
-  assert.equal(fit.renewal, null);
-
-  // A leaf the stored CA did not sign is no chain any server presents.
-  const a = generateCertChain(['api.anthropic.com', TEST_HOST]);
-  const b = generateCertChain(['api.anthropic.com', TEST_HOST]);
-  await storeChain({ ...a, leafCertPem: b.leafCertPem, leafKeyPem: b.leafKeyPem });
-  const replaced = await ensureCerts('api.anthropic.com', { keep: true });
-  assert.notEqual(replaced.caCertPem, a.caCertPem);
-  assert.equal(replaced.renewal, null);
-  assert.equal(leafCovers(replaced.caCertPem, replaced.leafCertPem, ['api.anthropic.com', TEST_HOST]), true);
-});
-
-// Row be9d3488 (2026-11-20 12:01 familiar): on a client host the config dir holds only the CA copied from the proxy's
-// host, with no leaf. `teamclaude env --mitm` there minted a new chain over it, and every claude started afterwards
-// trusted a CA the proxy does not present (policy_limits TLS failures until 20:2x).
-test('a stored CA with no leaf here is another host\'s: handed out read-only with keep, never minted over', async () => {
-  const { readFile, rm } = await import('node:fs/promises');
-  const dir = join(caCertPath(), '..');
-  const foreign = generateCertChain(['api.anthropic.com', TEST_HOST]);
-  await storeChain(foreign);
-  await rm(join(dir, 'teamclaude-leaf.pem'));
-  await rm(join(dir, 'teamclaude-leaf.key'));
-
-  const kept = await ensureCerts(['api.anthropic.com', 'chatgpt.com'], { keep: true });
-  assert.equal(kept.caCertPem, foreign.caCertPem, 'keep handed out a CA other than the stored one');
-  assert.equal(kept.caPath, caCertPath());
-  assert.equal(await readFile(caCertPath(), 'utf8'), foreign.caCertPem, 'the stored CA was replaced');
-  await assert.rejects(readFile(join(dir, 'teamclaude-leaf.key')), { code: 'ENOENT' }, 'a leaf was minted here');
-
-  await assert.rejects(ensureCerts('api.anthropic.com'), /another host/);
-  assert.equal(await readFile(caCertPath(), 'utf8'), foreign.caCertPem, 'the stored CA was replaced');
-
-  // A leaf key alone (a crash after the first write) is this host's own half-written chain: renewed as before.
-  await storeChain(foreign);
-  await rm(join(dir, 'teamclaude-leaf.pem'));
-  const renewed = await ensureCerts('api.anthropic.com');
-  assert.notEqual(renewed.caCertPem, foreign.caCertPem);
   assert.equal(leafCovers(renewed.caCertPem, renewed.leafCertPem, ['api.anthropic.com', TEST_HOST]), true);
+});
+
+test('an empty cert dir: clientCa writes nothing, and the proxy still mints its first chain', async () => {
+  await clearChain();
+  const ca = await clientCa('api.anthropic.com');
+  assert.deepEqual(ca, { caPath: caCertPath(), present: false, renewal: null });
+  assert.deepEqual(await stored(), [null, null, null], 'clientCa wrote a file');
+  const first = await ensureCerts('api.anthropic.com');
+  assert.equal(leafCovers(first.caCertPem, first.leafCertPem, ['api.anthropic.com', TEST_HOST]), true);
+  assert.deepEqual(await stored(), [first.caCertPem, first.leafCertPem, first.leafKeyPem]);
+});
+
+// Row be9d3488 (2026-11-20 12:01 familiar): a client host holds the CA copied from the proxy's host. `teamclaude env
+// --mitm` there minted a new chain over it, and every claude started afterwards trusted a CA the proxy does not
+// present. No CA this host cannot serve a usable chain from is ever minted over, whatever else lies beside it.
+test('every stored CA with no usable leaf key and chain here is refused, and stays byte-equal', async () => {
+  const { writeFile, rm, chmod } = await import('node:fs/promises');
+  const dir = join(caCertPath(), '..');
+  const hosts = ['api.anthropic.com', TEST_HOST];
+  const own = generateCertChain(hosts);
+  const other = generateCertChain(hosts);
+  const shapes = {
+    'the CA alone (a client host)': async () => { await rm(join(dir, 'teamclaude-leaf.pem')); await rm(join(dir, 'teamclaude-leaf.key')); },
+    'a leaf cert with no key': async () => { await rm(join(dir, 'teamclaude-leaf.key')); },
+    'a leaf key with no cert': async () => { await rm(join(dir, 'teamclaude-leaf.pem')); },
+    'an empty key': async () => { await writeFile(join(dir, 'teamclaude-leaf.key'), ''); },
+    'a key that is not the leaf\'s pair': async () => { await writeFile(join(dir, 'teamclaude-leaf.key'), other.leafKeyPem); },
+    'a pair another CA signed': async () => {
+      await writeFile(join(dir, 'teamclaude-leaf.pem'), other.leafCertPem); await writeFile(join(dir, 'teamclaude-leaf.key'), other.leafKeyPem);
+    },
+  };
+  // an unreadable key, and an unreadable CA, only mean something where permissions bind (not as root)
+  if (process.getuid?.() !== 0) {
+    shapes['an unreadable key'] = async () => { await chmod(join(dir, 'teamclaude-leaf.key'), 0o000); };
+    shapes['an unreadable CA, no leaf'] = async () => {
+      await rm(join(dir, 'teamclaude-leaf.pem')); await rm(join(dir, 'teamclaude-leaf.key')); await chmod(join(dir, 'teamclaude-ca.pem'), 0o000);
+    };
+  }
+  for (const [shape, make] of Object.entries(shapes)) {
+    await clearChain();
+    await storeChain(own);
+    await make();
+    const restore = () => Promise.all(['teamclaude-ca.pem', 'teamclaude-leaf.key'].map((n) => chmod(join(dir, n), 0o600).catch(() => {})));
+    try {
+      await assert.rejects(ensureCerts('api.anthropic.com'), /copied from another host/, `${shape}: minted`);
+      assert.equal((await clientCa('api.anthropic.com')).present, true, `${shape}: CA not seen`);
+    } finally { await restore(); }
+    const [ca] = await stored();
+    assert.equal(ca, own.caCertPem, `${shape}: the stored CA changed`);
+  }
+});
+
+test('a chain that cannot be written leaves the stored one whole and no temp file behind', async (t) => {
+  if (process.getuid?.() === 0) { t.skip('permissions do not bind as root'); return; }
+  const { chmod, readdir } = await import('node:fs/promises');
+  const dir = join(caCertPath(), '..');
+  await clearChain();
+  const short = generateCertChain(['api.anthropic.com', TEST_HOST], { leafDays: 5 });   // due: the proxy renews it
+  await storeChain(short);
+  const before = await stored();
+  await chmod(dir, 0o555);
+  try {
+    await assert.rejects(ensureCerts('api.anthropic.com'));
+  } finally { await chmod(dir, 0o755); }
+  assert.deepEqual(await stored(), before);
+  assert.deepEqual((await readdir(dir)).filter((f) => f.includes('.tmp')), []);
 });

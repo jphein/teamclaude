@@ -28,27 +28,34 @@ safe() { printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._,;:()/ ?\n\303\227-' '?';
 # --- the registry: every entry a host, or the check fails (a host it cannot see is never a pass)
 regerr=(); targets=()
 read_reg() {   # read_reg FILE JQ-PATH REQUIRED
-  local f=$1 path=$2 req=$3 rows
+  local f=$1 path=$2 req=$3 rows tag name ssh via
   if [ ! -e "$f" ]; then [ "$req" = 1 ] && regerr+=("$(basename "$f") missing"); return; fi
-  if ! rows=$(jq -r "($path) | if type == \"object\" then to_entries[] | [.key, (.value.ssh // \"\"), (.value.via // \"\")] | @tsv else error(\"not an object\") end" "$f" 2>/dev/null); then
+  # each entry: OK name ssh via, or BAD name. An entry is an object whose ssh is a string and whose via is a string or
+  # absent; anything else (a number, a missing ssh, a via without an ssh) is BAD, never coerced.
+  if ! rows=$(jq -r "($path) | if type != \"object\" then error(\"not an object\") else to_entries[]
+      | if (.value | type) == \"object\" and (.value.ssh | type) == \"string\"
+           and ((.value.via | type) == \"string\" or (.value | has(\"via\") | not))
+        then [\"OK\", .key, .value.ssh, (.value.via // \"\")] else [\"BAD\", .key] end
+      | map(tostring | gsub(\"[\\u0000-\\u001f]\"; \"?\")) | join(\"\\u001f\") end" "$f" 2>/dev/null); then
     regerr+=("$(basename "$f") unreadable or not an object"); return
   fi
-  while IFS=$'\t' read -r name ssh via; do
-    [ -n "$name" ] || continue
-    if [[ ! $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || [[ ! $ssh =~ ^[A-Za-z0-9._@-]{1,100}$ ]] || { [ -n "$via" ] && [[ ! $via =~ ^[A-Za-z0-9._@-]{1,100}$ ]]; }; then
+  while IFS=$'\x1f' read -r tag name ssh via; do
+    [ -n "$tag$name" ] || continue
+    if [ "$tag" != OK ] || [[ ! $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || [[ ! $ssh =~ ^[A-Za-z0-9._@-]{1,100}$ ]] || { [ -n "$via" ] && [[ ! $via =~ ^[A-Za-z0-9._@-]{1,100}$ ]]; }; then
       regerr+=("$(basename "$f") entry $(safe "${name:0:30}") is not a host"); continue
     fi
-    targets+=("$name"$'\t'"$ssh"$'\t'"$via")
+    targets+=("$name"$'\x1f'"$ssh"$'\x1f'"$via")
   done <<<"$rows"
 }
 read_reg "$reg/hostos.json" '.' 1
-read_reg "$reg/agentcreds.json" '.extra // {}' 0
+# "extra" absent is no hosts; "extra" present must be an object (false, a list or a string is a bad registry)
+read_reg "$reg/agentcreds.json" 'if type == "object" and has("extra") then .extra elif type == "object" then {} else error("x") end' 0
 [ ${#targets[@]} -gt 0 ] || [ ${#regerr[@]} -gt 0 ] || regerr+=("no hosts in the registry")
 
 bad=(); errs=(); unread=(); clean=(); partial=()
 me=$(hostname -s 2>/dev/null)
 for t in "${targets[@]}"; do
-  IFS=$'\t' read -r name ssh via <<<"$t"
+  IFS=$'\x1f' read -r name ssh via <<<"$t"
   if [ "$ssh" = local ] || [ "$ssh" = localhost ] || [ "$name" = "$me" ]; then
     out=$(sh "$probe" 2>/dev/null)
   else

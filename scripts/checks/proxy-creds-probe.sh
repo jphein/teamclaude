@@ -40,10 +40,61 @@ cfglist | while IFS= read -r f; do
 done
 [ -e "$HOME/.config/claude-code/teamclaude-remote.env" ] && printf 'REMOTE %s\n' ".config/claude-code/teamclaude-remote.env"
 
-# --- process environments: vanished mid-read is skipped; unreadable is UNREAD (warn), or ERR for a claude/node session
+# --- the forwarder's key files, resolved first: the process and user-manager scans below look for its key too.
+# A key file is DECLARED by TC_KEY_FILE in a forwarder unit, any of its drop-ins (systemd quoting: Environment=X=Y,
+# Environment="X=Y" "Z=W"), an EnvironmentFile= it names, or an OpenRC forwarder's init script or conf.d (the Alpine
+# hosts). A declared file that is missing or unreadable is an ERR: the forwarder's credential could not be inspected.
+# With a forwarder unit and no declaration, the forwarder's default path is the declaration. With no forwarder at all,
+# a key file at the default path is still checked; its absence is not a finding.
+fwdfiles=$(
+  for u in "$HOME/.config/systemd/user/"*forwarder*.service "$HOME/.config/systemd/user/"*forwarder*.service.d/*.conf \
+           /etc/init.d/*forwarder* /etc/conf.d/*forwarder*; do
+    [ -e "$u" ] && printf '%s\n' "$u"
+  done)
+# tckf FILE: the TC_KEY_FILE values FILE assigns (systemd Environment= in either quoting, or shell VAR=, export VAR=)
+tckf() { sed -n 's/^[[:space:]]*\(Environment=\|export[[:space:]]\+\)\{0,1\}//p' "$1" 2>/dev/null |
+         grep -oE "TC_KEY_FILE=(\"[^\"]*\"|'[^']*'|[^\"' ]+)" | sed -E "s/^TC_KEY_FILE=//; s/^[\"'](.*)[\"']\$/\1/"; }
+expand() { case $1 in %h/*) printf '%s\n' "$HOME/${1#%h/}" ;; '~'/*) printf '%s\n' "$HOME/${1#'~'/}" ;; *) printf '%s\n' "$1" ;; esac; }
+declared=$(
+  printf '%s\n' "$fwdfiles" | while IFS= read -r f; do
+    [ -n "$f" ] && [ -r "$f" ] || continue
+    tckf "$f"
+    # EnvironmentFile=[-]PATH: a leading "-" means systemd ignores a missing file, and so does this probe
+    sed -n 's/^EnvironmentFile=//p' "$f" | while IFS= read -r ef; do
+      opt=; case $ef in -*) opt=1; ef=${ef#-} ;; esac
+      ef=$(expand "$ef")
+      if [ -r "$ef" ]; then tckf "$ef"; elif [ -z "$opt" ]; then printf 'MISSING-ENVFILE %s\n' "$ef"; fi
+    done
+  done)
+units=$(printf '%s\n' "$fwdfiles" | grep -E '\.service$|/etc/init\.d/' || true)
+if [ -z "$(printf '%s\n' "$declared" | grep -v '^MISSING-ENVFILE ' | grep -v '^$')" ] && [ -n "$units" ]; then
+  declared=$(printf '%s\n%s\n' "$declared" '%h/.config/teamclaude-forwarder.key')   # the forwarder's own default
+fi
+printf '%s\n' "$declared" | sed -n 's/^MISSING-ENVFILE //p' | while IFS= read -r ef; do err "forwarder EnvironmentFile missing: $(rel "$ef")"; done
+keyfiles=$(
+  printf '%s\n' "$declared" | grep -v '^MISSING-ENVFILE ' | grep -v '^$' | while IFS= read -r kf; do expand "$kf"; done
+  [ -e "$HOME/.config/teamclaude-forwarder.key" ] && printf '%s\n' "$HOME/.config/teamclaude-forwarder.key"
+)
+keyfiles=$(printf '%s\n' "$keyfiles" | grep -v '^$' | sort -u)
+# the keys themselves, held in this shell only (never argv, never a file); one per line
+KEYS=$(printf '%s\n' "$keyfiles" | while IFS= read -r kf; do
+  [ -n "$kf" ] && [ -r "$kf" ] || continue
+  tr -d '\n' < "$kf" 2>/dev/null; echo
+done | grep -v '^$')
+# haskey [FILE]: whether FILE (or stdin) contains any current forwarder key. The keys reach awk in its environment
+# (readable only by this user, like the key file itself), never on a command line and never in a temp file.
+haskey() { [ -n "$KEYS" ] || return 1
+  KS=$KEYS awk 'BEGIN { n = split(ENVIRON["KS"], k, "\n") } { for (i = 1; i <= n; i++) if (k[i] != "" && index($0, k[i])) { f = 1; exit } } END { exit !f }' ${1:+"$1"} 2>/dev/null; }
+
+# --- process environments: a keyed proxy URL, or a current forwarder key under any name (TC_KEY=…), in any process.
+# Vanished mid-read is skipped. Unreadable is UNREAD (warn) unless the process is a claude/node session (ERR): its
+# comm, its argv[0], its /proc/PID/exe where that can be read, or a JS program among its arguments says so. One whose
+# command line cannot be read either cannot be classified, and is an ERR. Each UNREAD entry names the nearest session
+# above it in the parent chain ("ssh(under:claude)"), so a not-dumpable child of a session is visible as one.
+issess() { case $1 in claude|node|nodejs|bun|deno|[0-9]*.[0-9]*.[0-9]*) return 0 ;; esac; return 1; }
 proc=${CHECK_PROC_DIR:-/proc}
 if [ ! -d "$proc" ]; then err "no process table at $proc"; else
-  hits=$(mktemp); unr=$(mktemp); sess=$(mktemp)
+  hits=$(mktemp); keyhits=$(mktemp); unr=$(mktemp); sess=$(mktemp)
   for p in "$proc"/[0-9]*; do
     [ -e "$p/environ" ] || continue
     [ -n "${CHECK_PROC_DIR:-}" ] || [ "$(stat -c %u "$p" 2>/dev/null)" = "$uid" ] || continue
@@ -52,59 +103,72 @@ if [ ! -d "$proc" ]; then err "no process table at $proc"; else
     c=$(tr -d '\n' < "$p/comm" 2>/dev/null | tr -c 'A-Za-z0-9._-' '?' | cut -c1-20); c=${c:-?}
     if ! envs=$(tr '\0' '\n' < "$p/environ" 2>/dev/null); then
       [ -e "$p" ] || continue
-      # claude names its process by its version (2.1.319); node runs the proxy, the forwarder and the CLIs
-      case $c in claude|node|[0-9]*.[0-9]*.[0-9]*) echo "$c" >> "$sess" ;; *) echo "$c" >> "$unr" ;; esac
-      continue
+      if ! args=$(tr '\0' '\n' < "$p/cmdline" 2>/dev/null); then echo "$c(unclassifiable)" >> "$sess"; continue; fi
+      a0=$(printf '%s\n' "$args" | head -n 1); a0=${a0##*/}
+      ex=$(readlink "$p/exe" 2>/dev/null); ex=${ex##*/}; ex=${ex% (deleted)}
+      if issess "$c" || issess "$a0" || { [ -n "$ex" ] && issess "$ex"; } || printf '%s\n' "$args" | sed 1d | grep -qE '\.(c|m)?js$'; then
+        echo "$c" >> "$sess"; continue
+      fi
+      # the parent chain: the nearest session above it, named in the warn
+      up=; q=$(awk '/^PPid:/ { print $2 }' "$p/status" 2>/dev/null); hops=0
+      while [ -n "$q" ] && [ "$q" -gt 1 ] 2>/dev/null && [ "$hops" -lt 12 ]; do
+        qc=$(tr -d '\n' < "$proc/$q/comm" 2>/dev/null | tr -c 'A-Za-z0-9._-' '?' | cut -c1-20)
+        if issess "$qc"; then up="(under:$qc)"; break; fi
+        q=$(awk '/^PPid:/ { print $2 }' "$proc/$q/status" 2>/dev/null); hops=$((hops + 1))
+      done
+      echo "$c$up" >> "$unr"; continue
     fi
     printf '%s\n' "$envs" | grep -qE "$envre" && echo "$c" >> "$hits"
+    printf '%s\n' "$envs" | haskey && echo "$c" >> "$keyhits"
   done
   n=$(wc -l < "$hits"); [ "$n" -gt 0 ] && printf 'PROC %s %s\n' "$n" "$(tally < "$hits")"
+  n=$(wc -l < "$keyhits"); [ "$n" -gt 0 ] && printf 'FWDLEAK process-environment:%s\n' "$(tally < "$keyhits")"
   n=$(wc -l < "$unr"); [ "$n" -gt 0 ] && printf 'UNREAD %s %s\n' "$n" "$(tally < "$unr")"
   n=$(wc -l < "$sess"); [ "$n" -gt 0 ] && err "$n claude/node session process environment(s) could not be read: $(tally < "$sess")"
-  rm -f "$hits" "$unr" "$sess"
+  rm -f "$hits" "$keyhits" "$unr" "$sess"
 fi
 
-# --- the systemd user manager's environment (only where a user manager runs: none on Alpine VMs or without lingering)
+# --- the systemd user manager's environment (only where a user manager runs: none on Alpine VMs or without lingering).
+# `systemctl --user show-environment` shell-quotes a value that needs it (NAME='v' or NAME=$'v'): the quotes are
+# removed (never evaluated) before matching, so a quoted keyed URL is still seen.
 sysenv=; have_sysenv=0
 sc=${CHECK_PROXY_CREDS_SYSTEMCTL:-}
 rt=${XDG_RUNTIME_DIR:-/run/user/$uid}   # an ssh `sh -s` may not have it set; systemctl --user needs it
 if [ "$sc" = none ]; then sc=
 elif [ -z "$sc" ] && command -v systemctl >/dev/null 2>&1 && [ -S "$rt/systemd/private" ]; then sc=systemctl; fi
 if [ -n "$sc" ]; then
-  if sysenv=$(XDG_RUNTIME_DIR=$rt "$sc" --user show-environment 2>/dev/null); then
+  if raw=$(XDG_RUNTIME_DIR=$rt "$sc" --user show-environment 2>/dev/null); then
     have_sysenv=1
+    sysenv=$(printf '%s\n' "$raw" | awk '{
+      n = index($0, "=")
+      if (n > 1) { v = substr($0, n + 1)
+        if (v ~ /^\$'"'"'.*'"'"'$/) v = substr(v, 3, length(v) - 3)
+        else if (v ~ /^'"'"'.*'"'"'$/) v = substr(v, 2, length(v) - 2)
+        print substr($0, 1, n) v } else print }')
     printf '%s\n' "$sysenv" | grep -qE "$envre" && echo SYSENV
   else
     err "the systemd user manager runs but its environment could not be read"
   fi
 fi
 
-# --- the forwarder: its key file is 0600 and this user's, and the key appears nowhere else
-# has KEY [FILE]: whether FILE (or stdin) contains KEY. The key reaches awk in its environment (readable only by this
-# user, like the key file itself), never on a command line (which every user can read) and never in a temp file.
-has() { K=$1 awk 'BEGIN { k = ENVIRON["K"] } index($0, k) { f = 1; exit } END { exit !f }' ${2:+"$2"} 2>/dev/null; }
-keyfiles=$(
-  for u in "$HOME/.config/systemd/user/"*forwarder*.service; do
-    [ -r "$u" ] || continue   # an unreadable unit was reported above
-    kf=$(sed -n 's/^Environment=TC_KEY_FILE=//p' "$u" | tail -n 1)
-    case $kf in %h/*) kf=$HOME/${kf#%h/} ;; esac
-    printf '%s\n' "${kf:-$HOME/.config/teamclaude-forwarder.key}"
-  done
-  [ -e "$HOME/.config/teamclaude-forwarder.key" ] && printf '%s\n' "$HOME/.config/teamclaude-forwarder.key"
-)
-printf '%s\n' "$keyfiles" | sort -u | while IFS= read -r kf; do
-  [ -n "$kf" ] && [ -e "$kf" ] || continue
+# --- the forwarder's key files: each declared one readable, 0600 and this user's; its key nowhere else
+printf '%s\n' "$keyfiles" | while IFS= read -r kf; do
+  [ -n "$kf" ] || continue
+  if [ ! -e "$kf" ]; then
+    # declared by a forwarder (a unit, a drop-in, an EnvironmentFile, OpenRC) but not there: not inspectable
+    printf '%s\n' "$declared" | while IFS= read -r d; do [ "$(expand "$d")" = "$kf" ] && echo x; done | grep -q x \
+      && err "forwarder key file declared but missing: $(rel "$kf")"
+    continue
+  fi
   if [ ! -r "$kf" ]; then err "forwarder key file unreadable: $(rel "$kf")"; continue; fi
   mode=$(stat -c %a "$kf" 2>/dev/null) || { err "forwarder key file mode unreadable: $(rel "$kf")"; continue; }
   owner=$(stat -c %u "$kf" 2>/dev/null)
   if { [ "$mode" != 600 ] && [ "$mode" != 400 ]; } || [ "$owner" != "$uid" ]; then printf 'FWDKEY %s %s\n' "$(rel "$kf")" "$mode"; fi
-  key=$(tr -d '\n' < "$kf" 2>/dev/null)
-  [ -n "$key" ] || continue
-  { for f in "$HOME/.config/systemd/user/"*forwarder*.service "$HOME/.config/systemd/user/"*forwarder*.service.d/*.conf; do
-      [ -e "$f" ] && printf '%s\n' "$f"
-    done; cfglist; } | sort -u | while IFS= read -r f; do
-    [ -r "$f" ] && has "$key" "$f" && printf 'FWDLEAK %s\n' "$(rel "$f")"
-  done
-  if [ "$have_sysenv" = 1 ] && printf '%s\n' "$sysenv" | has "$key"; then echo 'FWDLEAK systemd-user-environment'; fi
 done
+if [ -n "$KEYS" ]; then
+  { printf '%s\n' "$fwdfiles"; cfglist; } | grep -v '^$' | sort -u | while IFS= read -r f; do
+    [ -r "$f" ] && haskey "$f" && printf 'FWDLEAK %s\n' "$(rel "$f")"
+  done
+  if [ "$have_sysenv" = 1 ] && printf '%s\n' "$sysenv" | haskey; then echo 'FWDLEAK systemd-user-environment'; fi
+fi
 echo END

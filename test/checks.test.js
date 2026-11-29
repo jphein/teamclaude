@@ -1723,7 +1723,14 @@ function pcHome({ files = {}, procs = [], sysenv = null, modes = {} } = {}) {
   for (const [rel, body] of Object.entries(files)) { mkdirSync(dirname(join(home, rel)), { recursive: true }); writeFileSync(join(home, rel), body); }
   for (const [rel, mode] of Object.entries(modes)) chmodSync(join(home, rel), mode);
   mkdirSync(proc);
-  procs.forEach(([comm, env], i) => { const d = join(proc, String(100 + i)); mkdirSync(d); writeFileSync(join(d, 'comm'), comm + '\n'); writeFileSync(join(d, 'environ'), env.join('\0') + '\0'); });
+  // [comm, env, argv?, {exe?, ppid?}]: argv defaults to [comm]; exe is a symlink target; ppid feeds /proc/PID/status
+  procs.forEach(([comm, env, argv = [comm], o = {}], i) => {
+    const d = join(proc, String(100 + i)); mkdirSync(d);
+    writeFileSync(join(d, 'comm'), comm + '\n'); writeFileSync(join(d, 'environ'), env.join('\0') + '\0');
+    writeFileSync(join(d, 'cmdline'), argv.join('\0') + '\0');
+    writeFileSync(join(d, 'status'), `Name:\t${comm}\nPPid:\t${o.ppid ?? 1}\n`);
+    if (o.exe) symlinkSync(o.exe, join(d, 'exe'));
+  });
   // no user manager unless the test gives one (never the real one of the host running the tests)
   const env = { HOME: home, CHECK_PROC_DIR: proc, CHECK_PROXY_CREDS_SYSTEMCTL: 'none' };
   if (sysenv !== null) {
@@ -1847,6 +1854,83 @@ test('proxy-creds: the probe runs under a POSIX sh (dash, or BusyBox where prese
     assert.match(r.stdout, /^FILE \.bashrc$/m, sh);
     assert.match(r.stdout, /\nEND\n?$/, sh);
     assert.ok(!r.stdout.includes(FAKE_KEY), sh);
+  }
+});
+
+// ----- round 2 of PR 94 (xreview 7257251630; Sen 06:50 Sun): one test per finding
+const unreadableProc = (h, i = 0) => chmodSync(join(h.CHECK_PROC_DIR, String(100 + i), 'environ'), 0o000);
+
+// Finding 1: each registry entry is type-checked before serialisation; a hop never becomes the destination.
+test('proxy-creds r3: a registry entry with a via and no ssh, a numeric ssh, or a non-object extra is a bad registry', () => {
+  const clean = pcHome();
+  for (const [what, host, extra] of /** @type {Array<[string, string, string | null]>} */ ([
+    ['a via and no ssh', JSON.stringify({ here: { ssh: 'local' }, guest: { via: 'attacker.example' } }), null],
+    ['a numeric ssh', JSON.stringify({ here: { ssh: 'local' }, num: { ssh: 42 } }), null],
+    ['a non-string via', JSON.stringify({ here: { ssh: 'local' }, v: { ssh: 'x', via: 7 } }), null],
+    ['an entry that is not an object', JSON.stringify({ here: { ssh: 'local' }, s: 'host' }), null],
+    ['extra: false', JSON.stringify({ here: { ssh: 'local' } }), JSON.stringify({ extra: false })],
+  ])) {
+    const d = fresh();
+    writeFileSync(join(d, 'hostos.json'), host);
+    if (extra) writeFileSync(join(d, 'agentcreds.json'), extra);
+    const r = pc(clean, d);
+    assert.match(r.line, /^CHECK proxy-creds fail · fleet registry \(.*\): (hostos|agentcreds)\.json (entry \S+ is not a host|unreadable or not an object)/, `${what}: ${r.line}`);
+    assert.doesNotMatch(r.line, /attacker/, `${what}: the hop was used as a destination`);
+  }
+});
+
+// Finding 2: an unreadable session is known by more than its comm: argv[0], /proc/PID/exe, or a JS program argument;
+// an unclassifiable one fails; a not-dumpable child of a session is named with it.
+test('proxy-creds r3: an unreadable process renamed away from claude/node is still a session by argv, exe or a JS argument', () => {
+  for (const [what, proc] of /** @type {Array<[string, any]>} */ ([
+    ['argv[0] node', ['worker', ['A=1'], ['/usr/bin/node', 'x']]],
+    ['exe node', ['worker', ['A=1'], ['worker'], { exe: '/usr/lib/node-v24/bin/node' }]],
+    ['a JS program argument', ['worker', ['A=1'], ['worker', '/srv/app/main.mjs']]],
+  ])) {
+    const h = pcHome({ procs: [proc] }); unreadableProc(h);
+    const r = pc(h);
+    assert.match(r.line, /^CHECK proxy-creds fail · could not inspect 1 host\(s\): here: 1 claude\/node session process environment\(s\) could not be read: worker×1/, `${what}: ${r.line}`);
+  }
+  const h = pcHome({ procs: [['worker', ['A=1']]] }); unreadableProc(h);
+  rmSync(join(h.CHECK_PROC_DIR, '100', 'cmdline'));
+  assert.match(pc(h).line, /could not be read: worker\(unclassifiable\)×1/, 'no command line: unclassifiable is a fail');
+  const h2 = pcHome({ procs: [['2.1.319', ['HTTPS_PROXY=http://127.0.0.1:3456']], ['ssh', ['A=1'], ['ssh', 'host'], { ppid: 100 }]] }); unreadableProc(h2, 1);
+  assert.match(pc(h2).line, /^CHECK proxy-creds warn · .*here: 1 \(ssh\(under:2\.1\.319\)×1\)/, 'a not-dumpable child of a session warns, named with its session');
+});
+
+// Findings 3 and 4: the key file a forwarder declares, in any systemd spelling, a drop-in or an EnvironmentFile, is the
+// one checked; a declared one that is missing fails.
+test('proxy-creds r3: a quoted Environment=, a drop-in or an EnvironmentFile declaring the key file is followed; declared and missing fails', () => {
+  const k = '.config/other.key';
+  for (const [what, files] of /** @type {Array<[string, Record<string, string>]>} */ ([
+    ['quoted Environment=', { '.config/systemd/user/teamclaude-forwarder.service': `[Service]\nEnvironment="TC_UPSTREAM_PORT=3443" "TC_KEY_FILE=%h/${k}"\n` }],
+    ['a drop-in', { '.config/systemd/user/teamclaude-forwarder.service': '[Service]\nExecStart=/x\n', '.config/systemd/user/teamclaude-forwarder.service.d/key.conf': `[Service]\nEnvironment=TC_KEY_FILE=%h/${k}\n` }],
+    ['an EnvironmentFile', { '.config/systemd/user/teamclaude-forwarder.service': '[Service]\nEnvironmentFile=%h/.config/fwd.env\n', '.config/fwd.env': `TC_KEY_FILE=%h/${k}\n` }],
+  ])) {
+    const r = pc(pcHome({ files: { ...files, [k]: FAKE_KEY + '\n' }, modes: { [k]: 0o644 } }));
+    assert.match(r.line, /forwarder key file \.config\/other\.key mode 644/, `${what}: ${r.line}`);
+  }
+  let r = pc(pcHome({ files: { '.config/systemd/user/teamclaude-forwarder.service': `[Service]\nEnvironment="TC_KEY_FILE=%h/${k}"\n` } }));
+  assert.match(r.line, /^CHECK proxy-creds fail · could not inspect 1 host\(s\): here: forwarder key file declared but missing: \.config\/other\.key/, r.line);
+  r = pc(pcHome({ files: { '.config/systemd/user/teamclaude-forwarder.service': '[Service]\nEnvironmentFile=%h/.config/gone.env\n' } }));
+  assert.match(r.line, /forwarder EnvironmentFile missing: \.config\/gone\.env/, r.line);
+  r = pc(pcHome({ files: { '.config/systemd/user/teamclaude-forwarder.service': '[Service]\nEnvironmentFile=-%h/.config/gone.env\n' } }));
+  assert.doesNotMatch(r.line, /EnvironmentFile missing/, 'an optional (-) EnvironmentFile may be absent');
+});
+
+// Finding 5: the current forwarder key in a process environment, under any name, fails without printing it.
+test('proxy-creds r3: the current forwarder key in a process environment under a non-proxy name fails', () => {
+  const r = pc(pcHome({ files: { '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 },
+    procs: [['bash', ['HTTPS_PROXY=http://127.0.0.1:3456', `TC_KEY=${FAKE_KEY}`]]] }));
+  assert.match(r.line, /^CHECK proxy-creds fail · .*forwarder key outside its file: process-environment:bash×1/, r.line);
+  assert.ok(!r.stdout.includes(FAKE_KEY));
+});
+
+// Finding 6: systemctl --user show-environment shell-quotes values that need it; a quoted keyed URL is still found.
+test('proxy-creds r3: a keyed proxy URL in the user manager, quoted the way systemctl prints it, fails', () => {
+  for (const line of [`HTTPS_PROXY='https://old$k@proxy.example:3443'`, `https_proxy=$'https://old\\tk@proxy.example:3443'`]) {
+    const r = pc(pcHome({ sysenv: ['HOME=/home/x', line] }));
+    assert.match(r.line, /^CHECK proxy-creds fail · .*here: systemd user environment/, `${line}: ${r.line}`);
   }
 });
 

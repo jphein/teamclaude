@@ -26,6 +26,14 @@ judge() {   # judge TAPFILE RC BASE -> prints "RED|green (counts)" and returns 0
 }
 
 if [ "${1:-}" = --judge ]; then judge "$2" "$3" "$4"; exit $?; fi
+# Every mutation is undone with `git checkout -- <file>`, which also discards UNCOMMITTED work in that file (2026-11-29:
+# a lane's restore of a whole directory wiped a round's uncommitted scripts). So a run never starts on a dirty tree.
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo "perturb: not in a git work tree; refusing" >&2; exit 2; fi
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  echo "perturb: the tree has uncommitted changes, and restoring a mutation would discard them; commit first. Refusing:" >&2
+  git status --short --untracked-files=no >&2
+  exit 2
+fi
 ONLY=
 [ "${1:-}" = --only ] && ONLY=$2
 

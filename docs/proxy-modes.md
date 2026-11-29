@@ -33,7 +33,17 @@ A pool with Codex accounts also intercepts `chatgpt.com`. Inside that tunnel onl
 - The CA is generated locally, stored in the config dir, and trusted **only** by the claude process you launch via `teamclaude run` (through `NODE_EXTRA_CA_CERTS`) — it is **never** added to your system trust store. The leaf private key is `0600`; the CA private key is never written to disk.
 - TeamClaude still verifies the **real** Anthropic certificate on the upstream leg.
 - Plain-HTTP forwarding consumes `x-api-key` values matching the shared proxy key or a configured client key instead of sending them to the destination. Unrelated application API keys remain intact, including on key-exempt loopback connections and when no proxy key is configured.
-- The chain is renewed when the leaf no longer names every intercepted host (the first Codex account adds `chatgpt.com`) or either certificate has under 30 days left. Since the CA key is not kept, a renewal always brings a new CA. So while the proxy runs, `teamclaude env` and `teamclaude run` keep the stored chain, which is the one the proxy presents, and print a warning that a renewal is due. Restart the proxy to renew it: a starting server renews a stored chain that falls short before it opens its port. Clients launched before a renewal still trust the old CA and need a restart of their own.
+- The chain is renewed when the leaf no longer names every intercepted host (the first Codex account adds `chatgpt.com`) or either certificate has under 30 days left. Since the CA key is not kept, a renewal always brings a new CA. Only the proxy writes its chain, at start before its port opens, or on the first CONNECT. `teamclaude env` and `teamclaude run` only read the stored CA and warn when a renewal is due; restart the proxy to renew it. Clients launched before a renewal still trust the old CA and need a restart of their own.
+- **Where the chain lives.** The proxy serves the chain in the generation directory `teamclaude-mitm.g-<id>/` (CA, leaf and key) that the pointer file `teamclaude-mitm.current` names.
+  - A new chain is written into a new generation and fsynced, then switched in by one rename of the pointer. A crash or power cut never leaves the proxy serving a torn set.
+  - `teamclaude-ca.pem`, `teamclaude-leaf.pem` and `teamclaude-leaf.key` beside it are **copies** of the served set, for clients and backups. They are rewritten after each switch and re-checked at every start.
+  - At most the current generation and one previous are kept.
+  - A config dir with no pointer (an older install, a restored backup) has its three files adopted as the first generation, with the same CA. A CA without a usable chain beside it is refused, never replaced.
+- **The chain lock needs util-linux `flock(1)`.** Every write, completion and prune of the chain runs under `flock -o` on `teamclaude-mitm.lock` (mode `0600`, never followed through a link), with a 30 s wait.
+  - The holder's loss is read from `/proc` before each change, and the write aborts on it.
+  - Without util-linux `flock` (BusyBox's lacks `-w`/`-E`/`-o`) or without `/proc`, the proxy **refuses** to write its chain and MITM mode cannot start. There is no fallback lock. So a proxy on **macOS** refuses MITM; `--no-mitm` (base URL mode) still works there.
+  - The Nix package puts util-linux on the wrapper's PATH. An Alpine host needs the `flock` package; the ubox0 VM gets it from its bootstrap (ubox0#198).
+  - Client hosts, which only read the CA through `env`/`run`, need none of this.
 
 Verify the proxy and CA without any credentials — the proxy always answers a built-in test host:
 

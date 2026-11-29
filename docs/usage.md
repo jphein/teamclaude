@@ -179,7 +179,7 @@ Only the export lines go to stdout (so `eval` is safe); a short summary and any 
 
 **Your own `NO_PROXY` is kept.** `run` and `env` both set `NO_PROXY=localhost,127.0.0.1,::1` and append whatever the launching shell already had. That matters for local development: a dev server on a name like `app.test` resolves to 127.0.0.1 through a local resolver, and a forward to loopback is refused, so a client that proxied it would get a 403 on every retry. `export NO_PROXY=.test` before the eval (or before `run`) and the launched client gets `localhost,127.0.0.1,::1,.test`. The one entry that is dropped is `*` — it would send `api.anthropic.com` around the proxy as well, silently ending rotation; use `--no-mitm` for a direct launch.
 
-**On a client host** (no proxy of its own: a local forwarder on the proxy port relays to the proxy on another host), the config dir holds only that proxy's CA, `teamclaude-ca.pem`, copied from the proxy's host. There is no leaf beside it, and that is how `env` and `run` tell this CA belongs to another host.
+**On a client host** (no proxy of its own: a local forwarder on the proxy port relays to the proxy on another host), the config dir holds only that proxy's CA, `teamclaude-ca.pem`, copied from the proxy's host.
 - `teamclaude env --mitm` and `teamclaude run` only **read** the CA, whatever the port says, and export it as it is (`NODE_EXTRA_CA_CERTS`). They never mint, renew or rewrite a chain.
 - The proxy writes its own chain at start, before its port opens: a first chain into a config dir with none, or a renewal of a chain it serves.
 - A CA it cannot serve a usable chain from is refused, naming the file, and kept byte-for-byte. That covers a CA alone, a leaf with no usable key, and a pair another CA signed.

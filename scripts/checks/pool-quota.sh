@@ -6,7 +6,9 @@
 #   A seat (not disabled, status active) is
 #     serving     when its week is under 98 % used and its 5 hours under 97 % (the proxy's servable rule and 5h switch),
 #     5h-full     when its week has room but its 5 hours do not: back at its 5h reset,
-#     week-spent  when its week is 98 % or more used: back at its weekly reset.
+#     week-spent  when its week is 98 % or more used: back at its weekly reset,
+#     unknown     when its weekly use is not reported (missing or not a number): never serving, never spent; named.
+#   Every time on the line carries its zone (the host's local time, e.g. "Thu 20:59 PST").
 #   The count of serving seats is the proxy's own live_seats when it reports one, else the count above.
 #   fail: no seat serves (a real wall: the line names when the first seat comes back), the endpoint does not answer,
 #         or it answers without the aggregate numbers
@@ -37,7 +39,7 @@ r=$(jq -r -s --argjson now "$now_ms" '
   def u($b): (.buckets[$b].utilization // null) | if type == "number" then . else null end;
   def at($b): (.buckets[$b].resetAt // null) | if type == "number" and . > 0 and . < 1e14 then (. / 1000 | floor) else null end;
   def p: if . == null then "?" else (. * 100 + 0.5 | floor | tostring) + "%" end;
-  def hm: if . == null then "?" else strflocaltime("%a %H:%M") end;
+  def hm: if . == null then "?" else strflocaltime("%a %H:%M %Z") end;
   # a week-spent seat serves again only when every blocking bucket has reset: its week, and its 5 hours too when those
   # are full; an unknown blocking reset makes the return unknown
   def wkback: at("weeklyShared") as $w
@@ -53,9 +55,10 @@ r=$(jq -r -s --argjson now "$now_ms" '
     else
       [.accounts[]? | select(.disabled != true)] as $seats
       | [$seats[] | select(.status == "active")] as $act
-      | [$act[] | select((u("weeklyShared") // 1) < 0.98 and (u("fiveHour") // 0) < 0.97)] as $srv
-      | [$act[] | select((u("weeklyShared") // 1) < 0.98 and (u("fiveHour") // 0) >= 0.97)] as $f5
-      | [$act[] | select((u("weeklyShared") // 1) >= 0.98)] as $wk
+      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") < 0.98 and (u("fiveHour") // 0) < 0.97)] as $srv
+      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") < 0.98 and (u("fiveHour") // 0) >= 0.97)] as $f5
+      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") >= 0.98)] as $wk
+      | [$act[] | select(u("weeklyShared") == null)] as $unk
       | ([$f5[] | at("fiveHour")] + [$wk[] | wkback] | map(select(. != null)) | min) as $first
       | [ $a.fiveHour.remaining,
           ($a.fiveHour.servableRemaining | if type == "number" then . else "" end),
@@ -71,13 +74,14 @@ r=$(jq -r -s --argjson now "$now_ms" '
               | select(length > 0) | $s | who] | unique | join(" ")),
           ([$seats[] | select(.status != "active") | "\(who)=\(.status | tostring | gsub("[^A-Za-z0-9._-]"; "?"))"] | join(" ")),
           (if $first == null then "" else ($first | hm) end),
-          ($srv | length)
+          ($srv | length),
+          ([$unk[] | who] | join(" "))
         ] | map(tostring) | join("\u001f") end end' <<<"$body" 2>/dev/null) || r=BAD
-# exactly one record of twelve fields, or nothing here can be trusted
-[ "$(printf '%s' "$r" | grep -c '')" = 1 ] && [ "$(printf '%s' "$r" | tr -cd '\037' | wc -c)" = 11 ] || r=BAD
+# exactly one record of thirteen fields, or nothing here can be trusted
+[ "$(printf '%s' "$r" | grep -c '')" = 1 ] && [ "$(printf '%s' "$r" | tr -cd '\037' | wc -c)" = 12 ] || r=BAD
 [ "$r" = BAD ] || [ -z "$r" ] && check_emit "$NAME" fail "quota endpoint answered without aggregate numbers at $(check_now)" "$NEXT"
 # \x1f, not a tab: read collapses runs of a whitespace IFS, so an empty field would shift the rest
-IFS=$'\x1f' read -r five servable week live total serving fivefull spent stale inactive first_s nlocal <<<"$r"
+IFS=$'\x1f' read -r five servable week live total serving fivefull spent stale inactive first_s nlocal unknown <<<"$r"
 pct() { awk -v x="$1" 'BEGIN { printf "%d%%", x * 100 + 0.5 }'; }
 [[ $live =~ ^[0-9]+$ ]] || live=0
 [[ $total =~ ^[0-9]+$ ]] || total=0
@@ -102,9 +106,10 @@ else
 fi
 [ -n "$fivefull" ] && fact+="; 5h-full, back: $fivefull"
 [ -n "$spent" ] && fact+="; week-spent, back: $spent"
+[ -n "$unknown" ] && fact+="; weekly use unknown (never counted serving or spent): $unknown"
 if [ -n "$servable" ]; then fact+="; 5h servable $(pct "$servable") (raw $(pct "$five")), week $(pct "$week") left"
 else fact+="; 5h $(pct "$five") left, week $(pct "$week") left"; fi
 [ ${#why[@]} -gt 0 ] && fact+=" ($(IFS=';'; echo "${why[*]}" | sed 's/;/; /g'))"
 [ -n "$inactive" ] && fact+=", not active: $inactive"
-fact+=", at $(check_now)"
+fact+=", at $(date '+%H:%M %Z')"
 check_emit "$NAME" "$status" "$fact" "$NEXT"

@@ -29,7 +29,8 @@ const LINE = /^CHECK [a-z-]+ (ok|warn|fail) · .+ · .+$/;
 // ---------- pool-quota
 const NOW = 1_794_680_000_000; // a fixed instant; the line's clock times are read in TZ=UTC
 const PQH = 3_600_000;
-const hm = (ms) => new Date(ms).toLocaleString('en-US', { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' }).replace(',', '');
+// every time on the line carries its zone (round 1 of PR 95): under TZ=UTC that is " UTC"
+const hm = (ms) => new Date(ms).toLocaleString('en-US', { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' }).replace(',', '') + ' UTC';
 const seat = (name, fiveUtil, weekUtil, extra = {}) => ({
   name, type: 'oauth', disabled: false, status: 'active',
   buckets: {
@@ -50,7 +51,7 @@ test('pool-quota: two seats serving is ok; each serving seat shows its 5h and we
   const r = pq(quota(0.8, 0.6, [seat('a@x.org', 0.1, 0.2), seat('b@x.org', null, 0.5)]));
   assert.equal(r.status, 0);
   assert.match(r.line, LINE);
-  assert.match(r.line, /^CHECK pool-quota ok · serving 2 of 2 seats: a \(5h 10%, week 20% used\), b \(5h \?, week 50% used\); 5h 80% left, week 60% left, at \d\d:\d\d · a seat notice is not a wall while a seat serves · /);
+  assert.match(r.line, /^CHECK pool-quota ok · serving 2 of 2 seats: a \(5h 10%, week 20% used\), b \(5h \?, week 50% used\); 5h 80% left, week 60% left, at \d\d:\d\d UTC · a seat notice is not a wall while a seat serves · /);
   assert.doesNotMatch(r.line, /@/);
   assert.equal(readFileSync(join(r.state, 'pool-quota.line'), 'utf8').trim(), r.line);
 });
@@ -142,6 +143,48 @@ test('pool-quota: 5 hours at exactly 97 % is full; just under serves', () => {
 test('pool-quota: a low weekly pool with seats serving warns and never fails (the weekly fail is gone)', () => {
   const r = pq(quota(0.8, 0.04, [seat('a', 0.1, 0.9), seat('b', 0.1, 0.95)]));
   assert.match(r.line, /^CHECK pool-quota warn · serving 2 of 2 seats: .*week 4% left \(week at or under 15%\)/, r.line);
+});
+
+// Round 1 of PR 95: the zone is on every time, in the host's own zone (a lane elsewhere reads it unambiguously).
+test('pool-quota: every time carries the host\'s zone, in a non-UTC zone too', () => {
+  const t1 = NOW + 10 * PQH;
+  const body = quota(0.5, 0.5, [seat('a', 0.1, 0.2), at(seat('wk', 0.1, 1), 'weeklyShared', t1)]);
+  const la = new Date(t1).toLocaleString('en-US', { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'America/Los_Angeles', timeZoneName: 'short' }).replace(',', '');
+  const r = pq(body, { TZ: 'America/Los_Angeles' });
+  assert.match(r.line, new RegExp(`week-spent, back: wk ${la.replace(/ (PST|PDT)$/, ' $1')}; `), r.line);
+  assert.match(r.line, /, at \d\d:\d\d P[SD]T · /, r.line);
+});
+
+// Round 1 of PR 95: a weekly use that is not reported is UNKNOWN, never serving and never spent (missing quota is not
+// evidence of exhaustion, and a retained reset must not become a "back at" time).
+test('pool-quota: a seat whose weekly use is missing or not a number is unknown, never serving nor week-spent', () => {
+  for (const bad of [null, 'x', undefined]) {
+    const odd = seat('odd@x.org', 0.1, 0.5);
+    if (bad === undefined) delete odd.buckets.weeklyShared; else odd.buckets.weeklyShared.utilization = bad;
+    const r = pq(quota(0.8, 0.6, [seat('a', 0.1, 0.2), seat('b', 0.1, 0.3), odd]));
+    assert.match(r.line, /^CHECK pool-quota ok · serving 2 of 3 seats: a .*, b [^;]*; weekly use unknown \(never counted serving or spent\): odd; /, `${bad}: ${r.line}`);
+    assert.doesNotMatch(r.line, /week-spent/, `${bad}: an unknown week was called spent`);
+    assert.doesNotMatch(r.line, /odd \(5h/, `${bad}: an unknown week was called serving`);
+  }
+  // alone in the pool it is not a serving seat: the wall stands, with nothing called back
+  const odd = seat('odd', 0.1, 0.5); odd.buckets.weeklyShared.utilization = null;
+  const r = pq(quota(0.8, 0.6, [odd]));
+  assert.match(r.line, /^CHECK pool-quota fail · serving 0 of 1 seats; weekly use unknown \(never counted serving or spent\): odd; /, r.line);
+});
+
+// Round 1 of PR 95 / the 2026-11-19 shape the check exists for: every seat's week spent, their 5-hour windows empty, so
+// the raw 5h figure reads high (0.82) while nothing can serve. That is a FAIL, with live_seats 0 and without it.
+test('pool-quota: the 11-19 shape (every week spent, every 5h window empty, raw 5h high) is a fail, with or without live_seats', () => {
+  const seats = () => [
+    at(seat('claude@x.org', 0, 1), 'weeklyShared', NOW + 20 * PQH),
+    at(seat('claude2@x.org', 0, 0.99), 'weeklyShared', NOW + 30 * PQH),
+    at(seat('claude3@x.org', 0, 1), 'weeklyShared', NOW + 44 * PQH),
+    at(seat('claude6', 0, 0.985), 'weeklyShared', NOW + 50 * PQH),
+  ];
+  for (const extra of [{ live_seats: 0 }, {}]) {
+    const r = pq(quota(0.82, 0.01, seats(), extra));
+    assert.match(r.line, new RegExp(`^CHECK pool-quota fail · serving 0 of 4 seats, first back ${hm(NOW + 20 * PQH)}; week-spent, back: claude ${hm(NOW + 20 * PQH)}, claude2 ${hm(NOW + 30 * PQH)}, claude3 ${hm(NOW + 44 * PQH)}, claude6 ${hm(NOW + 50 * PQH)}; 5h 82% left, week 1% left \\(no seat serves: a wall; week at or under 15%\\)`), `${JSON.stringify(extra)}: ${r.line}`);
+  }
 });
 
 test('pool-quota: a reset time that is missing or insane prints as ?', () => {

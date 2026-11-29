@@ -13,7 +13,7 @@ import { X509Certificate } from 'node:crypto';
 const TMP = mkdtempSync(join(tmpdir(), 'tc-mitm-'));
 process.env.TEAMCLAUDE_CONFIG = join(TMP, 'config.json');
 
-const { ensureCerts, clientCa, _setChainRename, _setChainFsync, _publishChain, caCertPath, TEST_HOST, leafCovers, chainShortfall, keyMatchesCert, parseConnectAuthority } = await import('../src/mitm.js');
+const { ensureCerts, clientCa, _setChainRename, _setChainFsync, _setChainTrace, _setChainLockWait, _processIdentity, _publishChain, caCertPath, TEST_HOST, leafCovers, chainShortfall, keyMatchesCert, parseConnectAuthority } = await import('../src/mitm.js');
 const { AccountManager } = await import('../src/account-manager.js');
 const { createProxyServer } = await import('../src/server.js');
 const { allowLoopbackForward } = await import('../src/forward-target.js');
@@ -456,37 +456,106 @@ test('a publish cut at any rename leaves the served set old or nothing, and the 
   }
 });
 
-// The lead's round 3 ruling (1): each step durable before the next. The publish's renames and fsyncs are recorded
-// in order: every generation file's temp is fsynced before its rename, the generation dir and the config dir are
-// fsynced before the pointer switch, the pointer's temp before it, and the config dir again before any copy.
-test('a publish is durable in order: the generation before the pointer switch, the pointer before the copies', async () => {
+// The lead's round 3 ruling (1), round 4 finding 2: each step durable before the next, asserted as the WHOLE sequence
+// of a publish (every write's start, fsync and rename, and every directory fsync), not as pairwise counts. A barrier
+// moved, dropped or doubled, or a write begun early, changes the sequence.
+test('a publish is durable in order: the whole write, fsync and rename sequence, generation, switch, copies', async () => {
   const { rename, readFile } = await import('node:fs/promises');
   const dir = join(caCertPath(), '..');
   const ptr = join(dir, 'teamclaude-mitm.current');
   await clearChain();
-  /** @type {Array<[string, string]>} */
+  /** @type {string[]} */
   const log = [];
-  _setChainRename(async (a, b) => { log.push(['rename', b]); return rename(a, b); });
-  _setChainFsync(async (fh, p) => { log.push(['fsync', p]); return fh.sync(); });
-  try { await ensureCerts('api.anthropic.com'); } finally { _setChainRename(null); _setChainFsync(null); }
+  _setChainTrace((op, p) => { log.push(`${op} ${p}`); });
+  _setChainRename(async (a, b) => { log.push(`rename ${b}`); return rename(a, b); });
+  _setChainFsync(async (fh, p) => { log.push(`fsync ${p}`); return fh.sync(); });
+  try { await ensureCerts('api.anthropic.com'); } finally { _setChainTrace(null); _setChainRename(null); _setChainFsync(null); }
   const gen = (await readFile(ptr, 'utf8')).trim();
-  const at = (/** @type {(e: [string, string], i: number) => boolean} */ pred) => log.findIndex(pred);
-  const sw = at(([op, p]) => op === 'rename' && p === ptr);
-  assert.ok(sw > 0, 'no pointer switch recorded');
-  for (const n of ['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key']) {
-    const target = join(dir, gen, n);
-    const r = at(([op, p]) => op === 'rename' && p === target);
-    const s = at(([op, p]) => op === 'fsync' && p.startsWith(`${target}.tmp`));
-    assert.ok(s >= 0 && s < r && r < sw, `${n}: fsync ${s}, rename ${r}, switch ${sw}`);
+  const short = log.map((l) => l.split(dir).join('.').split(gen).join('G').replace(/\.tmp\d+\.[0-9a-f]+$/, '.tmp'));
+  const file = (/** @type {string} */ p) => [`write ${p}`, `fsync ${p}.tmp`, `rename ${p}`];
+  assert.deepEqual(short, [
+    ...file('./G/teamclaude-leaf.key'), ...file('./G/teamclaude-leaf.pem'), ...file('./G/teamclaude-ca.pem'),
+    'fsync ./G', 'fsync .',                                   // the generation whole on disk before the switch
+    ...file('./teamclaude-mitm.current'),                     // the switch
+    'fsync .',                                                // the switch on disk before any copy is begun
+    ...file('./teamclaude-leaf.key'), ...file('./teamclaude-leaf.pem'), ...file('./teamclaude-ca.pem'),
+    'fsync .',
+  ]);
+});
+
+// The lead's round 4 condition: the stale rule never takes a LIVE holder's lock. A real other process holds the lock
+// (its pid and identity recorded, as tryChainLock writes them) with the lock's time and file age ten minutes old, past
+// the age rule. A publisher must wait and fail closed, leaving the lock and the chain untouched.
+test('a live holder\'s lock is never taken, however old: the publisher fails closed', async () => {
+  const { writeFile, readFile, utimes, unlink } = await import('node:fs/promises');
+  const dir = join(caCertPath(), '..');
+  const lock = join(dir, 'teamclaude-mitm.lock');
+  await clearChain();
+  const first = await ensureCerts('api.anthropic.com');
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  try {
+    const pid = /** @type {number} */ (holder.pid);
+    const id = await _processIdentity(pid);
+    assert.ok(id, 'this host cannot read a process identity (no /proc); the live-holder rule is unverifiable here');
+    const old = Date.now() - 10 * 60_000;
+    const body = JSON.stringify({ pid, at: old, id, tok: 'live-holder' });
+    await writeFile(lock, body);
+    await utimes(lock, old / 1000, old / 1000);
+    const next = generateCertChain(['api.anthropic.com', TEST_HOST]);
+    _setChainLockWait(400);
+    try {
+      await assert.rejects(_publishChain({ caCertPem: next.caCertPem, leafCertPem: next.leafCertPem, leafKeyPem: String(next.leafKeyPem) }), /still held/);
+    } finally { _setChainLockWait(null); }
+    assert.equal(await readFile(lock, 'utf8'), body, 'the live holder\'s lock was taken or rewritten');
+    assert.deepEqual(await served(), [first.caCertPem, first.leafCertPem, first.leafKeyPem], 'the chain was published under a live holder');
+  } finally { holder.kill(); await unlink(lock).catch(() => {}); }
+});
+
+// A lock whose pid is alive but is a different process (the pid was reused: the identity differs) is stale and taken
+// at once, as is one whose pid is dead; the taker's own lock is gone after its publish.
+test('a lock held by a reused pid or a dead pid is taken at once', async () => {
+  const { writeFile, readdir } = await import('node:fs/promises');
+  const dir = join(caCertPath(), '..');
+  const lock = join(dir, 'teamclaude-mitm.lock');
+  await clearChain();
+  await ensureCerts('api.anthropic.com');
+  const live = await _processIdentity(process.pid);
+  assert.ok(live, 'this host cannot read a process identity (no /proc)');
+  const dead = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
+  await once(dead, 'exit');
+  for (const [what, held] of /** @type {Array<[string, object]>} */ ([
+    ['reused pid', { pid: process.pid, at: Date.now(), id: `${live.split(':')[0]}:1`, tok: 'reused' }],
+    ['dead pid', { pid: dead.pid, at: Date.now(), id: null, tok: 'dead' }],
+  ])) {
+    await writeFile(lock, JSON.stringify(held));
+    const next = generateCertChain(['api.anthropic.com', TEST_HOST]);
+    const chain = { caCertPem: next.caCertPem, leafCertPem: next.leafCertPem, leafKeyPem: String(next.leafKeyPem) };
+    _setChainLockWait(2000);
+    try { await _publishChain(chain); } finally { _setChainLockWait(null); }
+    assert.deepEqual(await served(), [chain.caCertPem, chain.leafCertPem, chain.leafKeyPem], `${what}: not published`);
+    assert.deepEqual((await readdir(dir)).filter((e) => /\.lock|\.steal/.test(e)), [], `${what}: a lock was left`);
   }
-  const genSync = at(([op, p]) => op === 'fsync' && p === join(dir, gen));
-  const dirSync = at(([op, p], i) => op === 'fsync' && p === dir && i > genSync);
-  const ptrSync = at(([op, p]) => op === 'fsync' && p.startsWith(`${ptr}.tmp`));
-  assert.ok(genSync >= 0 && genSync < dirSync && dirSync < sw, `generation dir ${genSync}, config dir ${dirSync}, switch ${sw}`);
-  assert.ok(ptrSync >= 0 && ptrSync < sw, `pointer temp ${ptrSync}, switch ${sw}`);
-  const after = at(([op, p], i) => op === 'fsync' && p === dir && i > sw);
-  const firstCopy = at(([op, p], i) => op === 'rename' && i > sw && dirname(p) === dir);
-  assert.ok(after > sw && (firstCopy < 0 || after < firstCopy), `config dir after the switch ${after}, first copy ${firstCopy}`);
+});
+
+// Round 4 finding 1, the release half: a holder whose lock was broken and taken by a successor (only possible where
+// the identity cannot be read) must not remove the successor's lock when it finishes.
+test('a holder releases the lock only while it is still its own', async () => {
+  const { writeFile, readFile, unlink } = await import('node:fs/promises');
+  const dir = join(caCertPath(), '..');
+  const lock = join(dir, 'teamclaude-mitm.lock');
+  await clearChain();
+  await ensureCerts('api.anthropic.com');
+  const successor = JSON.stringify({ pid: process.pid, at: Date.now(), id: null, tok: 'successor' });
+  let swapped = false;
+  _setChainFsync(async (fh) => { if (!swapped) { swapped = true; await unlink(lock); await writeFile(lock, successor); } return fh.sync(); });
+  const next = generateCertChain(['api.anthropic.com', TEST_HOST]);
+  try {
+    await _publishChain({ caCertPem: next.caCertPem, leafCertPem: next.leafCertPem, leafKeyPem: String(next.leafKeyPem) });
+  } finally { _setChainFsync(null); }
+  assert.ok(swapped, 'the publish made no fsync to swap the lock at');
+  try {
+    assert.equal(await readFile(lock, 'utf8'), successor, 'the first holder removed its successor\'s lock');
+  } finally { await unlink(lock).catch(() => {}); }
 });
 
 // The lead's round 3 ruling (2): two processes publishing at once, as two overlapping proxy starts or a start and a

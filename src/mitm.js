@@ -12,7 +12,7 @@
 //   api.anthropic.com → terminate + forward,  www.example.org → local test server,
 //   anything else      → blind tunnel (never to this machine — see forward-target.js).
 
-import { readFile, writeFile, mkdir, rename, unlink, stat, readdir, rm, open } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rename, unlink, stat, readdir, rm, open, link } from 'node:fs/promises';
 import { X509Certificate, createPublicKey, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import net from 'node:net';
@@ -95,6 +95,10 @@ export function _setChainRename(fn) { chainRename = fn ?? rename; }
 let chainFsync = (fh) => fh.sync();
 /** Test seam: the fsync the publish goes through, with the path it syncs (null restores FileHandle.sync). @param {((fh: import("node:fs/promises").FileHandle, path: string) => Promise<void>)|null} fn */
 export function _setChainFsync(fn) { chainFsync = fn ?? ((fh) => fh.sync()); }
+/** @type {((op: string, path: string) => void) | null} */
+let chainTrace = null;
+/** Test seam: told ('write', path) as each durable write begins, before its temp is opened (null: nothing). @param {((op: string, path: string) => void)|null} fn */
+export function _setChainTrace(fn) { chainTrace = fn; }
 
 /**
  * Write `data` to `path` DURABLY: a temp file written and fsynced, then renamed into place (through the publish's
@@ -103,6 +107,7 @@ export function _setChainFsync(fn) { chainFsync = fn ?? ((fh) => fh.sync()); }
  */
 async function publishWrite(path, data, mode) {
   const tmp = `${path}.tmp${process.pid}.${randomBytes(4).toString('hex')}`;
+  chainTrace?.('write', path);
   const fh = await open(tmp, 'wx', mode);
   try { await fh.writeFile(data); await chainFsync(fh, tmp); } finally { await fh.close(); }
   try { await chainRename(tmp, path); } catch (err) { await unlink(tmp).catch(() => {}); throw err; }
@@ -123,28 +128,77 @@ async function fsyncDir(dir) {
 // runs under the lock file `teamclaude-mitm.lock`, across processes, and under a queue inside this one. Node has no
 // flock(2), and spawning flock(1) would put a binary on the proxy's start path that the NixOS module and macOS do not
 // promise; so this is config.js's exclusive-create protocol, made fail-closed: a lock not won within CHAIN_LOCK_WAIT_MS
-// throws, it never proceeds without it. A lock is stale only when its holder is gone: its pid is not alive, or it is
-// older than CHAIN_LOCK_STALE_MS (a publish takes milliseconds; this covers a reused pid). Breaking one is serialised
-// by `<lock>.steal` and re-judged under it, as in config.js.
+// throws, it never proceeds without it.
+//
+// A LIVE HOLDER'S LOCK IS NEVER TAKEN (the lead's round 4 condition). The lock records the holder's pid and its process
+// identity (the boot id and the process start time, from /proc). A lock is stale when its pid is dead, or alive with a
+// different identity (the pid was reused). A live pid with the same identity holds the lock however old it is: a slow
+// publisher is waited for, and the waiter fails closed. Only when the identity cannot be read (no /proc, as on macOS,
+// or a garbled lock) does age decide, after CHAIN_LOCK_STALE_MS. The lock is written whole to a temp and linked into
+// place, so it is never seen empty. Breaking one is serialised by `<lock>.steal` and re-judged under it, as in config.js.
 const CHAIN_LOCK = 'teamclaude-mitm.lock';
-const CHAIN_LOCK_WAIT_MS = 30_000;
 const CHAIN_LOCK_STALE_MS = 5 * 60_000;
+let chainLockWaitMs = 30_000;
+/** Test seam: how long a waiter waits for the chain lock before it fails closed (null restores 30 s). @param {number | null} ms */
+export function _setChainLockWait(ms) { chainLockWaitMs = ms ?? 30_000; }
 /** @type {Map<string, Promise<void>>} */
 const chainLockQueues = new Map();
 
-/** @param {string} lockPath */
-async function chainLockStale(lockPath) {
-  let pid, at;
+/** @type {Promise<string | null> | undefined} */
+let bootIdP;
+/**
+ * The identity of a live process: the boot id and its start time in clock ticks since boot (field 22 of
+ * /proc/<pid>/stat, counted after the last ')' since the command name may hold spaces). Null when unreadable.
+ * @param {number} pid @returns {Promise<string | null>}
+ */
+async function processIdentity(pid) {
+  bootIdP ??= readFile('/proc/sys/kernel/random/boot_id', 'utf8').then((s) => s.trim() || null, () => null);
+  const boot = await bootIdP;
+  if (!boot) return null;
   try {
-    ({ pid, at } = JSON.parse(await readFile(lockPath, 'utf8')));
-  } catch (/** @type {any} */ e) {
-    if (e?.code === 'ENOENT') return false;
-    // empty or garbled: the holder is between its create and its write, or died there; only age tells
-    try { return Date.now() - (await stat(lockPath)).mtimeMs > 10_000; } catch { return false; }
+    const stat = await readFile(`/proc/${pid}/stat`, 'utf8');
+    const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+    return /^\d+$/.test(start || '') ? `${boot}:${start}` : null;
+  } catch { return null; }
+}
+/** Test seam: the identity this module would record for `pid`. @param {number} pid */
+export function _processIdentity(pid) { return processIdentity(pid); }
+
+/** @param {string} lockPath @returns {Promise<boolean>} */
+async function chainLockStale(lockPath) {
+  let raw;
+  try { raw = await readFile(lockPath, 'utf8'); } catch { return false; }   // released under us
+  /** @type {any} */
+  let held = null;
+  try { held = JSON.parse(raw); } catch { /* garbled: unverifiable */ }
+  const pid = held?.pid;
+  if (Number.isInteger(pid) && pid > 0) {
+    let alive = true;
+    try { process.kill(pid, 0); } catch (/** @type {any} */ e) { if (e?.code === 'ESRCH') alive = false; }
+    if (!alive) return true;
+    const now = typeof held.id === 'string' ? await processIdentity(pid) : null;
+    if (now) return now !== held.id;          // verified: the same process holds it (never stale), or the pid was reused
   }
-  if (!(Date.now() - at <= CHAIN_LOCK_STALE_MS)) return true;
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return false; } catch (/** @type {any} */ e) { return e?.code === 'ESRCH'; }
+  // unverifiable (no /proc, no identity recorded, garbled): only age decides
+  try { return Date.now() - (await stat(lockPath)).mtimeMs > CHAIN_LOCK_STALE_MS; } catch { return false; }
+}
+
+/**
+ * Take the lock file once: written whole to a temp, then link(2)ed into place, which fails EEXIST when it is held.
+ * @param {string} lockPath @returns {Promise<string | null>} this holder's token when taken, null when held
+ */
+async function tryChainLock(lockPath) {
+  const tok = randomBytes(8).toString('hex');
+  const tmp = `${lockPath}.${process.pid}.${tok}`;
+  const id = await processIdentity(process.pid);
+  await writeFile(tmp, JSON.stringify({ pid: process.pid, at: Date.now(), id, tok }), { flag: 'wx', mode: 0o600 });
+  try {
+    await link(tmp, lockPath);
+    return tok;
+  } catch (/** @type {any} */ e) {
+    if (e?.code === 'EEXIST') return null;
+    throw new Error(`cannot take the MITM chain lock ${lockPath}: ${e?.code || e?.message}`);
+  } finally { await unlink(tmp).catch(() => {}); }
 }
 
 /** @param {string} lockPath @returns {Promise<boolean>} true when a stale lock was removed (retry at once) */
@@ -166,6 +220,16 @@ async function breakChainLock(lockPath) {
 }
 
 /**
+ * Release the lock only while it is still this holder's (its token): a holder whose lock was broken never removes its
+ * successor's. @param {string} lockPath @param {string} tok
+ */
+async function releaseChainLock(lockPath, tok) {
+  try {
+    if (JSON.parse(await readFile(lockPath, 'utf8'))?.tok === tok) await unlink(lockPath);
+  } catch { /* gone, or garbled: not ours to remove */ }
+}
+
+/**
  * Run `fn` holding the chain lock: queued inside this process, the lock file across processes. Throws when the lock
  * cannot be won; the lock is released whether `fn` resolves or throws.
  * @template T @param {() => Promise<T>} fn @returns {Promise<T>}
@@ -175,19 +239,15 @@ function withChainLock(fn) {
   const lockPath = join(dir, CHAIN_LOCK);
   const run = async () => {
     await mkdir(dir, { recursive: true });
-    const deadline = Date.now() + CHAIN_LOCK_WAIT_MS;
+    const deadline = Date.now() + chainLockWaitMs;
+    let tok;
     for (;;) {
-      try {
-        await writeFile(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx', mode: 0o600 });
-        break;
-      } catch (/** @type {any} */ e) {
-        if (e?.code !== 'EEXIST') throw new Error(`cannot take the MITM chain lock ${lockPath}: ${e?.code || e?.message}`);
-      }
+      if ((tok = await tryChainLock(lockPath))) break;
       if (await chainLockStale(lockPath) && await breakChainLock(lockPath)) continue;
-      if (Date.now() >= deadline) throw new Error(`the MITM chain lock ${lockPath} is still held after ${CHAIN_LOCK_WAIT_MS / 1000} s; not touching the chain`);
+      if (Date.now() >= deadline) throw new Error(`the MITM chain lock ${lockPath} is still held after ${chainLockWaitMs / 1000} s; not touching the chain`);
       await new Promise((r) => setTimeout(r, 25));
     }
-    try { return await fn(); } finally { await unlink(lockPath).catch(() => {}); }
+    try { return await fn(); } finally { await releaseChainLock(lockPath, tok); }
   };
   const prev = chainLockQueues.get(lockPath) || Promise.resolve();
   const result = prev.then(run, run);
@@ -214,6 +274,10 @@ async function pruneGenerations() {
   for (const e of others.slice(cur ? 1 : 0)) await rm(join(dir, e), { recursive: true, force: true });
   for (const e of entries) {
     if (/^(teamclaude-(ca\.pem|leaf\.pem|leaf\.key)|teamclaude-mitm\.current)\.tmp\d+\./.test(e)) await unlink(join(dir, e)).catch(() => {});
+    // a lock temp lives from its write to its link, microseconds; one a minute old was left by a holder that died there
+    if (/^teamclaude-mitm\.lock\.\d+\.[0-9a-f]+$/.test(e)) {
+      try { if (Date.now() - (await stat(join(dir, e))).mtimeMs > 60_000) await unlink(join(dir, e)); } catch { /* gone */ }
+    }
   }
 }
 

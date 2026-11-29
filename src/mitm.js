@@ -12,7 +12,7 @@
 //   api.anthropic.com → terminate + forward,  www.example.org → local test server,
 //   anything else      → blind tunnel (never to this machine — see forward-target.js).
 
-import { readFile, writeFile, mkdir, rename, unlink, stat, readdir, rm } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rename, unlink, stat, readdir, rm, open } from 'node:fs/promises';
 import { X509Certificate, createPublicKey, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import net from 'node:net';
@@ -91,12 +91,130 @@ const LIVE_NAMES = /** @type {const} */ ([LEAF_KEY, LEAF_CERT, CA_CERT]);
 let chainRename = rename;
 /** Test seam: the rename the chain publish goes through (null restores fs.rename). @param {typeof rename|null} fn */
 export function _setChainRename(fn) { chainRename = fn ?? rename; }
+/** @type {(fh: import("node:fs/promises").FileHandle, path: string) => Promise<void>} */
+let chainFsync = (fh) => fh.sync();
+/** Test seam: the fsync the publish goes through, with the path it syncs (null restores FileHandle.sync). @param {((fh: import("node:fs/promises").FileHandle, path: string) => Promise<void>)|null} fn */
+export function _setChainFsync(fn) { chainFsync = fn ?? ((fh) => fh.sync()); }
 
-/** `atomicWrite` through the publish's rename. @param {string} path @param {string} data @param {number} mode */
+/**
+ * Write `data` to `path` DURABLY: a temp file written and fsynced, then renamed into place (through the publish's
+ * rename). The caller fsyncs the directory once its renames are done (fsyncDir). @param {string} path
+ * @param {string} data @param {number} mode
+ */
 async function publishWrite(path, data, mode) {
   const tmp = `${path}.tmp${process.pid}.${randomBytes(4).toString('hex')}`;
-  await writeFile(tmp, data, { mode });
+  const fh = await open(tmp, 'wx', mode);
+  try { await fh.writeFile(data); await chainFsync(fh, tmp); } finally { await fh.close(); }
   try { await chainRename(tmp, path); } catch (err) { await unlink(tmp).catch(() => {}); throw err; }
+}
+
+/** fsync a directory, so the renames and creations in it survive a power cut. @param {string} dir */
+async function fsyncDir(dir) {
+  const fh = await open(dir, 'r');
+  try {
+    await chainFsync(fh, dir);
+  } catch (/** @type {any} */ e) {
+    // a filesystem that cannot fsync a directory (EINVAL) has no stronger barrier to offer
+    if (e?.code !== 'EINVAL') throw e;
+  } finally { await fh.close(); }
+}
+
+// ONE PUBLISHER AT A TIME (the lead's round 3 ruling): every load, publish, copy sync and prune of the served chain
+// runs under the lock file `teamclaude-mitm.lock`, across processes, and under a queue inside this one. Node has no
+// flock(2), and spawning flock(1) would put a binary on the proxy's start path that the NixOS module and macOS do not
+// promise; so this is config.js's exclusive-create protocol, made fail-closed: a lock not won within CHAIN_LOCK_WAIT_MS
+// throws, it never proceeds without it. A lock is stale only when its holder is gone: its pid is not alive, or it is
+// older than CHAIN_LOCK_STALE_MS (a publish takes milliseconds; this covers a reused pid). Breaking one is serialised
+// by `<lock>.steal` and re-judged under it, as in config.js.
+const CHAIN_LOCK = 'teamclaude-mitm.lock';
+const CHAIN_LOCK_WAIT_MS = 30_000;
+const CHAIN_LOCK_STALE_MS = 5 * 60_000;
+/** @type {Map<string, Promise<void>>} */
+const chainLockQueues = new Map();
+
+/** @param {string} lockPath */
+async function chainLockStale(lockPath) {
+  let pid, at;
+  try {
+    ({ pid, at } = JSON.parse(await readFile(lockPath, 'utf8')));
+  } catch (/** @type {any} */ e) {
+    if (e?.code === 'ENOENT') return false;
+    // empty or garbled: the holder is between its create and its write, or died there; only age tells
+    try { return Date.now() - (await stat(lockPath)).mtimeMs > 10_000; } catch { return false; }
+  }
+  if (!(Date.now() - at <= CHAIN_LOCK_STALE_MS)) return true;
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return false; } catch (/** @type {any} */ e) { return e?.code === 'ESRCH'; }
+}
+
+/** @param {string} lockPath @returns {Promise<boolean>} true when a stale lock was removed (retry at once) */
+async function breakChainLock(lockPath) {
+  const guard = `${lockPath}.steal`;
+  try {
+    await writeFile(guard, '', { flag: 'wx', mode: 0o600 });
+  } catch (/** @type {any} */ e) {
+    if (e?.code === 'EEXIST') {
+      try { if (Date.now() - (await stat(guard)).mtimeMs > 10_000) await unlink(guard); } catch { /* released under us */ }
+    }
+    return false;
+  }
+  try {
+    if (!(await chainLockStale(lockPath))) return false;
+    try { await unlink(lockPath); } catch (/** @type {any} */ e) { return e?.code === 'ENOENT'; }
+    return true;
+  } finally { await unlink(guard).catch(() => {}); }
+}
+
+/**
+ * Run `fn` holding the chain lock: queued inside this process, the lock file across processes. Throws when the lock
+ * cannot be won; the lock is released whether `fn` resolves or throws.
+ * @template T @param {() => Promise<T>} fn @returns {Promise<T>}
+ */
+function withChainLock(fn) {
+  const dir = certDir();
+  const lockPath = join(dir, CHAIN_LOCK);
+  const run = async () => {
+    await mkdir(dir, { recursive: true });
+    const deadline = Date.now() + CHAIN_LOCK_WAIT_MS;
+    for (;;) {
+      try {
+        await writeFile(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx', mode: 0o600 });
+        break;
+      } catch (/** @type {any} */ e) {
+        if (e?.code !== 'EEXIST') throw new Error(`cannot take the MITM chain lock ${lockPath}: ${e?.code || e?.message}`);
+      }
+      if (await chainLockStale(lockPath) && await breakChainLock(lockPath)) continue;
+      if (Date.now() >= deadline) throw new Error(`the MITM chain lock ${lockPath} is still held after ${CHAIN_LOCK_WAIT_MS / 1000} s; not touching the chain`);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    try { return await fn(); } finally { await unlink(lockPath).catch(() => {}); }
+  };
+  const prev = chainLockQueues.get(lockPath) || Promise.resolve();
+  const result = prev.then(run, run);
+  chainLockQueues.set(lockPath, result.then(() => {}, () => {}));
+  return result;
+}
+
+/**
+ * Test seam: publish `chain` as the served set under the chain lock, as a rotation step's live write does.
+ * @param {{ caCertPem: string, leafCertPem: string, leafKeyPem: string }} chain
+ */
+export function _publishChain(chain) { return withChainLock(() => publishChain(chain)); }
+
+/**
+ * Bound the generations (the lead's round 3 ruling): keep the one the pointer names, RE-READ HERE, and at most one
+ * other, the newest; remove every other one, and every publish's temp file left in the config dir. Call under the
+ * chain lock. A generation the pointer names is never removed.
+ */
+async function pruneGenerations() {
+  const dir = certDir();
+  const cur = (await readIf(fpath(POINTER)))?.trim() || null;
+  const entries = await readdir(dir).catch(() => /** @type {string[]} */ ([]));
+  const others = entries.filter((e) => e.startsWith(GEN_PREFIX) && e !== cur).sort().reverse();
+  for (const e of others.slice(cur ? 1 : 0)) await rm(join(dir, e), { recursive: true, force: true });
+  for (const e of entries) {
+    if (/^(teamclaude-(ca\.pem|leaf\.pem|leaf\.key)|teamclaude-mitm\.current)\.tmp\d+\./.test(e)) await unlink(join(dir, e)).catch(() => {});
+  }
 }
 
 /**
@@ -130,12 +248,16 @@ async function syncCopies(chain) {
     const [body, mode] = /** @type {[string, number]} */ (want[name]);
     if ((await readIf(fpath(name))) !== body) { await publishWrite(fpath(name), body, mode); n++; }
   }
+  if (n) await fsyncDir(certDir());
   return n;
 }
 
 /**
- * Publish `chain` as the set the proxy serves: stage a generation, switch the pointer (the one rename), then
- * rewrite the copies and drop older generations.
+ * Publish `chain` as the set the proxy serves. Call under the chain lock. In order, each step durable before the next:
+ * the generation's three files (each temp, fsync, rename), the generation directory and the config dir fsynced, THEN
+ * the pointer (temp, fsync, rename: the one switch) and the config dir fsynced again; only then the copies and the
+ * prune. A power cut before the switch leaves the old pointer on its old generation; after it, a pointer on a whole
+ * generation, which the next load completes (copies, prune).
  * @param {{ caCertPem: string, leafCertPem: string, leafKeyPem: string }} chain
  */
 async function publishChain(chain) {
@@ -144,18 +266,19 @@ async function publishChain(chain) {
   const gen = `${GEN_PREFIX}${Date.now().toString(36)}-${randomBytes(6).toString('hex')}`;
   try {
     await mkdir(join(dir, gen), { mode: 0o755 });
-    await writeFile(join(dir, gen, LEAF_KEY), chain.leafKeyPem, { mode: 0o600 });
-    await writeFile(join(dir, gen, LEAF_CERT), chain.leafCertPem, { mode: 0o644 });
-    await writeFile(join(dir, gen, CA_CERT), chain.caCertPem, { mode: 0o644 });
+    await publishWrite(join(dir, gen, LEAF_KEY), chain.leafKeyPem, 0o600);
+    await publishWrite(join(dir, gen, LEAF_CERT), chain.leafCertPem, 0o644);
+    await publishWrite(join(dir, gen, CA_CERT), chain.caCertPem, 0o644);
+    await fsyncDir(join(dir, gen));
+    await fsyncDir(dir);
     await publishWrite(fpath(POINTER), `${gen}\n`, 0o644);   // THE switch: the proxy now serves this generation
   } catch (err) {
     await rm(join(dir, gen), { recursive: true, force: true }).catch(() => {});
     throw err;
   }
+  await fsyncDir(dir);
   await syncCopies(chain);
-  for (const e of await readdir(dir).catch(() => [])) {
-    if (e.startsWith(GEN_PREFIX) && e !== gen) await rm(join(dir, e), { recursive: true, force: true }).catch(() => {});
-  }
+  await pruneGenerations();
 }
 
 async function readIf(p) {
@@ -337,7 +460,12 @@ export async function clientCa(host) {
  * Returns { caPath, caCertPem, leafCertPem, leafKeyPem, renewal } (renewal: always null here).
  * @param {string|string[]} host
  */
-export async function ensureCerts(host) {
+export function ensureCerts(host) {
+  return withChainLock(() => loadOrPublishChain(host));
+}
+
+/** ensureCerts, under the chain lock. @param {string|string[]} host */
+async function loadOrPublishChain(host) {
   const hosts = mitmHostSet(host);
   const stored = await readStored();
   const { caCertPem, leafCertPem, leafKeyPem } = stored;
@@ -346,7 +474,11 @@ export async function ensureCerts(host) {
   if (signed && !shortfall) {
     const chain = { caCertPem: /** @type {string} */ (caCertPem), leafCertPem: /** @type {string} */ (leafCertPem), leafKeyPem: /** @type {string} */ (leafKeyPem) };
     if (stored.from === 'names') await publishChain(chain);
-    else if (await syncCopies(chain)) await refreshCaBundle().catch(() => {});
+    else {
+      // a publish cut after its switch is completed here: the copies, then the prune
+      if (await syncCopies(chain)) await refreshCaBundle().catch(() => {});
+      await pruneGenerations();
+    }
     return { caPath: fpath(CA_CERT), ...chain, renewal: null };
   }
   // Mid-rotation, a chain minted here would be one no client trusts and would
@@ -397,7 +529,7 @@ async function readSlot(slot) {
 /** @param {'live'|'next'|'prev'} slot @param {{ caCertPem: string, leafCertPem: string, leafKeyPem: string|Buffer }} c */
 async function writeSlot(slot, c) {
   // live goes in as one set, as ensureCerts publishes it: a rotation step cut short never leaves a mixed live chain
-  if (slot === 'live') return publishChain({ caCertPem: c.caCertPem, leafCertPem: c.leafCertPem, leafKeyPem: String(c.leafKeyPem) });
+  if (slot === 'live') return withChainLock(() => publishChain({ caCertPem: c.caCertPem, leafCertPem: c.leafCertPem, leafKeyPem: String(c.leafKeyPem) }));
   const [ca, leaf, key] = SLOT_FILES[slot];
   // Key first, as in ensureCerts: a crash between them leaves a pair
   // keyMatchesCert rejects rather than one that silently mismatches.

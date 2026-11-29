@@ -5,14 +5,15 @@ import tls from 'node:tls';
 import { once } from 'node:events';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
+import { spawn } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
 
 // Point cert storage at a temp dir before importing modules that read the path.
 const TMP = mkdtempSync(join(tmpdir(), 'tc-mitm-'));
 process.env.TEAMCLAUDE_CONFIG = join(TMP, 'config.json');
 
-const { ensureCerts, clientCa, _setChainRename, caCertPath, TEST_HOST, leafCovers, chainShortfall, keyMatchesCert, parseConnectAuthority } = await import('../src/mitm.js');
+const { ensureCerts, clientCa, _setChainRename, _setChainFsync, _publishChain, caCertPath, TEST_HOST, leafCovers, chainShortfall, keyMatchesCert, parseConnectAuthority } = await import('../src/mitm.js');
 const { AccountManager } = await import('../src/account-manager.js');
 const { createProxyServer } = await import('../src/server.js');
 const { allowLoopbackForward } = await import('../src/forward-target.js');
@@ -453,4 +454,97 @@ test('a publish cut at any rename leaves the served set old or nothing, and the 
     }
     assert.ok(renames >= 1, `${start}: the publish made no rename to cut`);
   }
+});
+
+// The lead's round 3 ruling (1): each step durable before the next. The publish's renames and fsyncs are recorded
+// in order: every generation file's temp is fsynced before its rename, the generation dir and the config dir are
+// fsynced before the pointer switch, the pointer's temp before it, and the config dir again before any copy.
+test('a publish is durable in order: the generation before the pointer switch, the pointer before the copies', async () => {
+  const { rename, readFile } = await import('node:fs/promises');
+  const dir = join(caCertPath(), '..');
+  const ptr = join(dir, 'teamclaude-mitm.current');
+  await clearChain();
+  /** @type {Array<[string, string]>} */
+  const log = [];
+  _setChainRename(async (a, b) => { log.push(['rename', b]); return rename(a, b); });
+  _setChainFsync(async (fh, p) => { log.push(['fsync', p]); return fh.sync(); });
+  try { await ensureCerts('api.anthropic.com'); } finally { _setChainRename(null); _setChainFsync(null); }
+  const gen = (await readFile(ptr, 'utf8')).trim();
+  const at = (/** @type {(e: [string, string], i: number) => boolean} */ pred) => log.findIndex(pred);
+  const sw = at(([op, p]) => op === 'rename' && p === ptr);
+  assert.ok(sw > 0, 'no pointer switch recorded');
+  for (const n of ['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key']) {
+    const target = join(dir, gen, n);
+    const r = at(([op, p]) => op === 'rename' && p === target);
+    const s = at(([op, p]) => op === 'fsync' && p.startsWith(`${target}.tmp`));
+    assert.ok(s >= 0 && s < r && r < sw, `${n}: fsync ${s}, rename ${r}, switch ${sw}`);
+  }
+  const genSync = at(([op, p]) => op === 'fsync' && p === join(dir, gen));
+  const dirSync = at(([op, p], i) => op === 'fsync' && p === dir && i > genSync);
+  const ptrSync = at(([op, p]) => op === 'fsync' && p.startsWith(`${ptr}.tmp`));
+  assert.ok(genSync >= 0 && genSync < dirSync && dirSync < sw, `generation dir ${genSync}, config dir ${dirSync}, switch ${sw}`);
+  assert.ok(ptrSync >= 0 && ptrSync < sw, `pointer temp ${ptrSync}, switch ${sw}`);
+  const after = at(([op, p], i) => op === 'fsync' && p === dir && i > sw);
+  const firstCopy = at(([op, p], i) => op === 'rename' && i > sw && dirname(p) === dir);
+  assert.ok(after > sw && (firstCopy < 0 || after < firstCopy), `config dir after the switch ${after}, first copy ${firstCopy}`);
+});
+
+// The lead's round 3 ruling (2): two processes publishing at once, as two overlapping proxy starts or a start and a
+// rotation step. Under the chain lock the pointer always ends on a whole generation, the copies equal it, and at most
+// two generations remain; no lock is left behind.
+test('two processes publishing at once leave the pointer on a whole generation, the copies equal, two generations at most', async () => {
+  const { mkdtemp, readFile, readdir, rm } = await import('node:fs/promises');
+  const home = await mkdtemp(join(tmpdir(), 'tc-mitm-two-'));
+  try {
+    const mitm = JSON.stringify(new URL('../src/mitm.js', import.meta.url).href);
+    const x509 = JSON.stringify(new URL('../src/x509.js', import.meta.url).href);
+    const script = `const { _publishChain } = await import(${mitm}); const { generateCertChain } = await import(${x509});
+      for (let i = 0; i < 12; i++) { const c = generateCertChain(['api.anthropic.com', 'teamclaude.test']);
+        await _publishChain({ caCertPem: c.caCertPem, leafCertPem: c.leafCertPem, leafKeyPem: String(c.leafKeyPem) }); }`;
+    const run = () => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script],
+        { env: { ...process.env, TEAMCLAUDE_CONFIG: join(home, 'config.json') }, stdio: ['ignore', 'ignore', 'pipe'] });
+      let err = '';
+      child.stderr.on('data', (d) => { err += d; });
+      child.on('exit', (code) => (code === 0 ? resolve(null) : reject(new Error(`a publisher exited ${code}: ${err.slice(0, 400)}`))));
+    });
+    await Promise.all([run(), run()]);
+    const gen = (await readFile(join(home, 'teamclaude-mitm.current'), 'utf8')).trim();
+    const set = await Promise.all(['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key'].map((n) => readFile(join(home, gen, n), 'utf8')));
+    assert.equal(keyMatchesCert(set[1], set[2]), true, 'the served key is not the leaf\'s pair');
+    assert.equal(chainShortfall(set[0], set[1], ['api.anthropic.com']).signed, true, 'the served leaf is not signed by its CA');
+    const copies = await Promise.all(['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key'].map((n) => readFile(join(home, n), 'utf8')));
+    assert.deepEqual(copies, set, 'the copies are not the served set');
+    const entries = await readdir(home);
+    const gens = entries.filter((e) => e.startsWith('teamclaude-mitm.g-'));
+    assert.ok(gens.includes(gen) && gens.length <= 2, `generations: ${gens.length}`);
+    assert.deepEqual(entries.filter((e) => /\.lock|\.steal|\.tmp/.test(e)), [], 'a lock or temp file was left');
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+// The lead's round 3 ruling (3): a publish cut after its switch (pointer moved, copies not synced, no prune) is
+// completed at the next load: the copies equal the served set and the generations are bounded to two.
+test('publishes cut after their switch are completed at the next load, and the generations bounded', async () => {
+  const { rename, readdir, readFile } = await import('node:fs/promises');
+  const dir = join(caCertPath(), '..');
+  const ptr = join(dir, 'teamclaude-mitm.current');
+  const hosts = ['api.anthropic.com', TEST_HOST];
+  await clearChain();
+  await ensureCerts('api.anthropic.com');
+  for (let i = 0; i < 4; i++) {
+    const c = generateCertChain(hosts);
+    const chain = { caCertPem: c.caCertPem, leafCertPem: c.leafCertPem, leafKeyPem: String(c.leafKeyPem) };
+    _setChainRename(async (a, b) => { if (dirname(b) === dir && b !== ptr) throw new Error('cut'); return rename(a, b); });
+    try { await assert.rejects(_publishChain(chain), /cut/); } finally { _setChainRename(null); }
+    assert.deepEqual(await served(), [chain.caCertPem, chain.leafCertPem, chain.leafKeyPem], 'the switch did not happen before the cut');
+    assert.notDeepEqual(await stored(), await served(), 'the copies were synced despite the cut');
+  }
+  const before = (await readdir(dir)).filter((e) => e.startsWith('teamclaude-mitm.g-'));
+  assert.ok(before.length >= 3, `the cut publishes left ${before.length} generations`);
+  const r = await ensureCerts('api.anthropic.com');
+  assert.deepEqual(await stored(), [r.caCertPem, r.leafCertPem, r.leafKeyPem], 'the copies were not completed');
+  assert.deepEqual(await served(), [r.caCertPem, r.leafCertPem, r.leafKeyPem]);
+  const gens = (await readdir(dir)).filter((e) => e.startsWith('teamclaude-mitm.g-'));
+  const cur = (await readFile(ptr, 'utf8')).trim();
+  assert.ok(gens.includes(cur) && gens.length <= 2, `generations after the load: ${gens.length}`);
 });

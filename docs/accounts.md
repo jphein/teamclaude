@@ -535,6 +535,9 @@ reset, at the same moment the Codex redeemer would: selection refuses the
 request before choosing anyone, the redeemer spends a reset, and the request is
 selected again against the account it cleared.
 
+- The order: the candidates are tried longest wait first, one claim at a time, until one is redeemed or the
+  redeem time budget runs out. A candidate is an account that is not disabled, has an organization id, is not
+  exempted, did not last read zero held resets, and is out of its own cooldown.
 - It spends on the account that would otherwise wait longest for its own
   windows to reset, since that is where a reset buys the most.
 - Only on an account upstream itself reports **at** a limit, and only when a

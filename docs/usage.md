@@ -179,6 +179,13 @@ Only the export lines go to stdout (so `eval` is safe); a short summary and any 
 
 **Your own `NO_PROXY` is kept.** `run` and `env` both set `NO_PROXY=localhost,127.0.0.1,::1` and append whatever the launching shell already had. That matters for local development: a dev server on a name like `app.test` resolves to 127.0.0.1 through a local resolver, and a forward to loopback is refused, so a client that proxied it would get a 403 on every retry. `export NO_PROXY=.test` before the eval (or before `run`) and the launched client gets `localhost,127.0.0.1,::1,.test`. The one entry that is dropped is `*` — it would send `api.anthropic.com` around the proxy as well, silently ending rotation; use `--no-mitm` for a direct launch.
 
+**On a client host** (no proxy of its own: a local forwarder on the proxy port relays to the proxy on another host), the config dir holds only that proxy's CA, `teamclaude-ca.pem`, copied from the proxy's host. There is no leaf beside it, and that is how `env` and `run` tell this CA belongs to another host.
+- While the forwarder answers on the port, `teamclaude env --mitm` exports that CA as it is (`NODE_EXTRA_CA_CERTS`).
+- With nothing listening there, `env` refuses on stderr (`… belongs to a proxy on another host …`), exits 1 and prints nothing for the shell to eval.
+- Either way it never writes a chain over the copy. Before fork PR 113 it did: on 2026-11-20 one `env --mitm` on such a host gave every `claude` started there a CA the real proxy does not present, and each one failed TLS until the copy was restored.
+
+To run a proxy on a host that holds such a copy, move the copy aside first.
+
 **Using an agent multiplexer or a tool that spawns `claude` itself?** Export this environment in the process that launches those `claude` instances — e.g. `eval "$(teamclaude env)"` in the shell you start the multiplexer from. Every spawned `claude` then gets the same routing (and MITM interception of hardcoded endpoints) without going through `teamclaude run`. The trade-off: `run`'s proxy-up/down guard only applies when you launch via `run`, so start the server before the multiplexer.
 
 ### Presenting a client key (Fable/Mythos rationing)

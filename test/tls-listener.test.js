@@ -166,7 +166,7 @@ test('a client that does not trust the listener CA is refused at the handshake',
 
 // ── review findings (Oracle, PR #14) ─────────────────────────────────────────
 
-test('M1: a torn cert/key pair is treated as stale and regenerated, for the listener and the MITM chain', async (t) => {
+test('M1: a torn cert/key pair is never served: the listener regenerates, the MITM chain refuses and keeps its CA', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'tc-tls-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const a = await ensureListenerCerts(['localhost'], dir);

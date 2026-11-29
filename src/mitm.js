@@ -372,7 +372,7 @@ export async function ensureCerts(host) {
   }
 
   const chain = generateCertChain(hosts, { caCn: mitmCaCn() }); // caKeyPem intentionally discarded
-  await publishChain(chain);
+  await publishChain({ caCertPem: chain.caCertPem, leafCertPem: chain.leafCertPem, leafKeyPem: String(chain.leafKeyPem) });
   await refreshCaBundle().catch(() => {});
   return {
     caPath: fpath(CA_CERT),

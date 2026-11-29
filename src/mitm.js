@@ -12,10 +12,10 @@
 //   api.anthropic.com → terminate + forward,  www.example.org → local test server,
 //   anything else      → blind tunnel (never to this machine — see forward-target.js).
 
-import { readFile, writeFile, mkdir, rename, unlink, stat, readdir, rm, open } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, unlink, stat, readdir, open } from 'node:fs/promises';
 import { X509Certificate, createPublicKey, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, openSync, writeFileSync, closeSync, renameSync, unlinkSync, mkdirSync, rmSync, readFileSync, fsync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import net from 'node:net';
 import tls from 'node:tls';
@@ -90,17 +90,30 @@ async function present(p) {
 const POINTER = 'teamclaude-mitm.current';
 const GEN_PREFIX = 'teamclaude-mitm.g-';
 const LIVE_NAMES = /** @type {const} */ ([LEAF_KEY, LEAF_CERT, CA_CERT]);
-let chainRename = rename;
-/** Test seam: the rename the chain publish goes through (null restores fs.rename). @param {typeof rename|null} fn */
-export function _setChainRename(fn) { chainRename = fn ?? rename; }
-/** @type {(fh: import("node:fs/promises").FileHandle, path: string) => Promise<void>} */
+// Every change the publish makes on disk is ONE synchronous call made right after a lock check, with nothing between
+// them (the lead's round 8 ruling): the check reads the holder's real state at that moment (chainLockLive), and no
+// await can let the holder die between the check and the call. Awaits come only between such pairs (fsync, reads).
+/** @type {(from: string, to: string) => void} */
+let chainRename = renameSync;
+/** Test seam: the (synchronous) rename the chain publish goes through (null restores fs.renameSync). @param {((from: string, to: string) => void)|null} fn */
+export function _setChainRename(fn) { chainRename = fn ?? renameSync; }
+/** @typedef {{ sync: () => Promise<void> }} Syncable */
+/** @type {(fh: Syncable, path: string) => Promise<void>} */
 let chainFsync = (fh) => fh.sync();
-/** Test seam: the fsync the publish goes through, with the path it syncs (null restores FileHandle.sync). @param {((fh: import("node:fs/promises").FileHandle, path: string) => Promise<void>)|null} fn */
+/** Test seam: the fsync the publish goes through, with the path it syncs (null restores the real fsync). @param {((fh: Syncable, path: string) => Promise<void>)|null} fn */
 export function _setChainFsync(fn) { chainFsync = fn ?? ((fh) => fh.sync()); }
 /** @type {((op: string, path: string) => void) | null} */
 let chainTrace = null;
 /** Test seam: told ('write', path) as each durable write begins, before its temp is opened (null: nothing). @param {((op: string, path: string) => void)|null} fn */
 export function _setChainTrace(fn) { chainTrace = fn; }
+
+/** A file descriptor as a Syncable. @param {number} fd @returns {Syncable} */
+const fdSyncable = (fd) => ({ sync: () => new Promise((res, rej) => fsync(fd, (e) => (e ? rej(e) : res()))) });
+/** Remove a temp of ours, only while the lock is still held: a lost lock removes nothing. @param {string} tmp */
+function dropTemp(tmp) {
+  if (!chainLockLive()) return;
+  try { unlinkSync(tmp); } catch { /* gone */ }
+}
 
 /**
  * Write `data` to `path` DURABLY: a temp file written and fsynced, then renamed into place (through the publish's
@@ -109,11 +122,14 @@ export function _setChainTrace(fn) { chainTrace = fn; }
  */
 async function publishWrite(path, data, mode) {
   const tmp = `${path}.tmp${process.pid}.${randomBytes(4).toString('hex')}`;
-  assertChainLockHeld();
   chainTrace?.('write', path);
-  const fh = await open(tmp, 'wx', mode);
-  try { await fh.writeFile(data); await chainFsync(fh, tmp); } finally { await fh.close(); }
-  try { assertChainLockHeld(); await chainRename(tmp, path); } catch (err) { if (!chainGuard?.lost) await unlink(tmp).catch(() => {}); throw err; }
+  assertChainLockHeld(); const fd = openSync(tmp, 'wx', mode);
+  try {
+    assertChainLockHeld(); writeFileSync(fd, data);
+    await chainFsync(fdSyncable(fd), tmp);
+  } catch (err) { closeSync(fd); dropTemp(tmp); throw err; }
+  closeSync(fd);
+  try { assertChainLockHeld(); chainRename(tmp, path); } catch (err) { dropTemp(tmp); throw err; }
 }
 
 /** fsync a directory, so the renames and creations in it survive a power cut. @param {string} dir */
@@ -144,19 +160,40 @@ export function _setFlockBin(p) { flockBin = p ?? 'flock'; }
 /** @type {Map<string, Promise<void>>} */
 const chainLockQueues = new Map();
 
-// The lock this process holds now (the queue makes it one at a time), or null. Its `lost` turns true the moment the
-// flock(1) holder exits while the lock is held: every write of the chain checks it first (assertChainLockHeld) and
-// the critical section aborts, never continuing unlocked (the lead's round 7 ruling).
-/** @type {{ lost: boolean, pid: number | undefined } | null} */
+// The lock this process holds now (the queue makes it one at a time), or null. Every change to the chain checks it
+// first (assertChainLockHeld) and the critical section aborts when it is lost, never continuing unlocked (the lead's
+// round 7 ruling). The check reads the holder's REAL state at that moment, not only a flag an event handler sets on a
+// later turn of the loop (round 8): the child's exit or signal as Node knows it, and /proc/<pid>/stat, where a holder
+// that is gone, a zombie (its descriptors, so the lock, already closed) or a different process (its start time
+// differs) has lost the lock even before Node has reaped it.
+/** @typedef {{ lost: boolean, pid: number | undefined, start: string | null, child: import('node:child_process').ChildProcess }} ChainGuard */
+/** @type {ChainGuard | null} */
 let chainGuard = null;
 const CHAIN_HANDSHAKE_GRACE_MS = 5_000;
-/** Throw when the chain lock this process holds was lost. Outside the lock (no guard) it passes. */
+
+/** A process's start time from /proc (clock ticks since boot), or null when it is gone, a zombie or unreadable. @param {number} pid */
+function liveStartTime(pid) {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const f = stat.slice(stat.lastIndexOf(')') + 2).split(' ');   // f[0] is field 3 (state), f[19] field 22 (start time)
+    if (f[0] === 'Z' || f[0] === 'X') return null;
+    return /^\d+$/.test(f[19] || '') ? f[19] : null;
+  } catch { return null; }
+}
+/** Whether the chain lock is held right now (outside the lock: true, nothing to lose). Synchronous. */
+function chainLockLive() {
+  const g = chainGuard;
+  if (!g) return true;
+  if (g.lost || g.child.exitCode !== null || g.child.signalCode !== null || g.pid == null) return false;
+  return g.start !== null && liveStartTime(g.pid) === g.start;
+}
+/** Throw when the chain lock this process holds is lost. Outside the lock (no guard) it passes. */
 function assertChainLockHeld() {
-  if (chainGuard?.lost) throw new Error('the MITM chain lock was lost (its flock holder exited); aborting before any further write');
+  if (!chainLockLive()) throw new Error('the MITM chain lock was lost (its flock holder exited); aborting before any further write');
 }
 /** Test seam: the pid of the flock(1) process holding the chain lock now, or undefined. */
 export function _chainLockHolderPid() { return chainGuard?.pid; }
-/** Test seam: whether the chain lock this process holds now has been lost. */
+/** Test seam: whether the chain lock this process holds now has been lost, as the event handler records it. */
 export function _chainLockLost() { return !!chainGuard?.lost; }
 
 /**
@@ -178,7 +215,8 @@ function takeChainLock(lockPath) {
     } catch (/** @type {any} */ e) { reject(noFlock(e?.code || e?.message)); return; }
     let out = ''; let err = ''; let settled = false;
     const exited = new Promise((r) => child.once('exit', r));
-    const lock = { lost: false, pid: child.pid, release: async () => { child.stdin.end(); await exited; } };
+    /** @type {ChainGuard & { release: () => Promise<void> }} */
+    const lock = { lost: false, pid: child.pid, start: null, child, release: async () => { child.stdin.end(); await exited; } };
     const fail = (/** @type {Error} */ e) => {
       if (settled) return;
       settled = true; clearTimeout(timer);
@@ -193,6 +231,9 @@ function takeChainLock(lockPath) {
     child.stdout.on('data', (d) => {
       out += d;
       if (settled || !out.includes('held\n')) return;
+      // the holder's identity, so a check can tell it alive from gone, a zombie or a reused pid; none readable: refuse
+      lock.start = lock.pid == null ? null : liveStartTime(lock.pid);
+      if (lock.start === null) { fail(new Error('the MITM chain lock: cannot read its flock holder in /proc, so its loss could not be seen; not touching the chain')); return; }
       settled = true; clearTimeout(timer);
       resolve(lock);
     });
@@ -259,9 +300,9 @@ async function pruneGenerations() {
   const cur = (await readIf(fpath(POINTER)))?.trim() || null;
   const entries = await readdir(dir).catch(() => /** @type {string[]} */ ([]));
   const others = entries.filter((e) => e.startsWith(GEN_PREFIX) && e !== cur).sort().reverse();
-  for (const e of others.slice(cur ? 1 : 0)) { assertChainLockHeld(); await rm(join(dir, e), { recursive: true, force: true }); }
+  for (const e of others.slice(cur ? 1 : 0)) { assertChainLockHeld(); rmSync(join(dir, e), { recursive: true, force: true }); }
   for (const e of entries) {
-    if (/^(teamclaude-(ca\.pem|leaf\.pem|leaf\.key)|teamclaude-mitm\.current)\.tmp\d+\./.test(e)) { assertChainLockHeld(); await unlink(join(dir, e)).catch(() => {}); }
+    if (/^(teamclaude-(ca\.pem|leaf\.pem|leaf\.key)|teamclaude-mitm\.current)\.tmp\d+\./.test(e)) { assertChainLockHeld(); try { unlinkSync(join(dir, e)); } catch { /* gone */ } }
   }
 }
 
@@ -310,11 +351,11 @@ async function syncCopies(chain) {
  */
 async function publishChain(chain) {
   const dir = certDir();
-  await mkdir(dir, { recursive: true });
+  assertChainLockHeld(); mkdirSync(dir, { recursive: true });
   const gen = `${GEN_PREFIX}${Date.now().toString(36)}-${randomBytes(6).toString('hex')}`;
   try {
     assertChainLockHeld();
-    await mkdir(join(dir, gen), { mode: 0o755 });
+    mkdirSync(join(dir, gen), { mode: 0o755 });
     await publishWrite(join(dir, gen, LEAF_KEY), chain.leafKeyPem, 0o600);
     await publishWrite(join(dir, gen, LEAF_CERT), chain.leafCertPem, 0o644);
     await publishWrite(join(dir, gen, CA_CERT), chain.caCertPem, 0o644);
@@ -323,7 +364,7 @@ async function publishChain(chain) {
     await publishWrite(fpath(POINTER), `${gen}\n`, 0o644);   // THE switch: the proxy now serves this generation
   } catch (err) {
     // a lost lock removes nothing: the staged generation, never named by the pointer, is the next holder's to prune
-    if (!chainGuard?.lost) await rm(join(dir, gen), { recursive: true, force: true }).catch(() => {});
+    if (chainLockLive()) { try { rmSync(join(dir, gen), { recursive: true, force: true }); } catch { /* gone */ } }
     throw err;
   }
   await fsyncDir(dir);
@@ -339,8 +380,9 @@ async function atomicWrite(path, data, mode) {
   // pid alone collides when two writes of one file overlap in this process
   // (two bundle refreshes); the random part keeps each rename its own.
   const tmp = `${path}.tmp${process.pid}.${randomBytes(4).toString('hex')}`;
-  await writeFile(tmp, data, { mode });
-  await rename(tmp, path);
+  // inside the chain lock each change is checked first (outside it, the check passes)
+  assertChainLockHeld(); writeFileSync(tmp, data, { mode, flag: 'wx' });
+  try { assertChainLockHeld(); renameSync(tmp, path); } catch (err) { if (chainLockLive()) { try { unlinkSync(tmp); } catch { /* gone */ } } throw err; }
 }
 
 // A stored chain is reused only while it has this much life left. Without a

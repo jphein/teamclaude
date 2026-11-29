@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import tls from 'node:tls';
 import { once } from 'node:events';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, renameSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -431,7 +431,7 @@ test('a publish cut at any rename leaves the served set old or nothing, and the 
       // the set served before: the generation, or with no pointer the names (the older layout)
       const servedBefore = (await served()).every((x) => x === null) ? await stored() : await served();
       let n = 0;
-      _setChainRename(async (a, b) => { if (n++ === k) throw new Error('cut'); return rename(a, b); });
+      _setChainRename((a, b) => { if (n++ === k) throw new Error('cut'); renameSync(a, b); });
       let cut = false;
       try {
         await ensureCerts('api.anthropic.com');
@@ -467,7 +467,7 @@ test('a publish is durable in order: the whole write, fsync and rename sequence,
   /** @type {string[]} */
   const log = [];
   _setChainTrace((op, p) => { log.push(`${op} ${p}`); });
-  _setChainRename(async (a, b) => { log.push(`rename ${b}`); return rename(a, b); });
+  _setChainRename((a, b) => { log.push(`rename ${b}`); renameSync(a, b); });
   _setChainFsync(async (fh, p) => { log.push(`fsync ${p}`); return fh.sync(); });
   try { await ensureCerts('api.anthropic.com'); } finally { _setChainTrace(null); _setChainRename(null); _setChainFsync(null); }
   const gen = (await readFile(ptr, 'utf8')).trim();
@@ -573,7 +573,7 @@ test('a flock holder killed mid-publish aborts that publish before any further w
   /** @type {string[]} */
   const writesAfterKill = [];
   _setChainTrace((op, p) => { if (killed) writesAfterKill.push(`${op} ${p}`); });
-  _setChainRename(async (a, b) => { if (killed) writesAfterKill.push(`rename ${b}`); const { rename } = await import('node:fs/promises'); return rename(a, b); });
+  _setChainRename((a, b) => { if (killed) writesAfterKill.push(`rename ${b}`); renameSync(a, b); });
   _setChainFsync(async (fh) => {
     if (!killed) {
       killed = true;
@@ -607,6 +607,71 @@ test('a flock holder killed mid-publish aborts that publish before any further w
   const ptr = (await readFile(join(dir, 'teamclaude-mitm.current'), 'utf8')).trim();
   assert.ok(!gensBefore.includes(ptr), 'the pointer names an old generation');
 });
+
+// The lead's round 8 ruling: the check reads the holder's real state, not a flag the exit handler sets later. Each
+// test kills the flock holder and waits for its death SYNCHRONOUSLY (the kernel's view, /proc), so Node has not run its
+// exit handler when the publish resumes (asserted: the flag is still false). The publish must abort with no further
+// write: no rename, no temp written or removed, the staged generation not removed, the served chain unchanged.
+/** SIGKILL the chain lock's holder and spin (never yielding to the loop) until the kernel has it dead. */
+function killHolderSync() {
+  const pid = _chainLockHolderPid();
+  assert.ok(pid, 'no flock holder while publishing');
+  process.kill(/** @type {number} */ (pid), 'SIGKILL');
+  const end = Date.now() + 5000;
+  for (;;) {
+    let st = null;
+    try { const s = readFileSync(`/proc/${pid}/stat`, 'utf8'); st = s.slice(s.lastIndexOf(')') + 2).split(' ')[0]; } catch { return; }
+    if (st === 'Z' || st === 'X') return;
+    if (Date.now() > end) throw new Error(`the holder ${pid} did not die (state ${st})`);
+  }
+}
+/** The staged generations (not the one the pointer names) and their files. */
+function staged() {
+  const dir = join(caCertPath(), '..');
+  const cur = readFileSync(join(dir, 'teamclaude-mitm.current'), 'utf8').trim();
+  return readdirSync(dir).filter((e) => e.startsWith('teamclaude-mitm.g-') && e !== cur).map((g) => [g, readdirSync(join(dir, g)).sort()]);
+}
+
+for (const where of ['at the fsync await after the temp is written', 'as the temp is about to be opened', 'on the rename\'s error path']) {
+  test(`a holder dead before Node notices, ${where}: the publish aborts with no further write`, async () => {
+    await clearChain();
+    const first = await ensureCerts('api.anthropic.com');
+    const stagedBefore = staged();
+    let killed = false; let flagAtKill = null;
+    /** @type {string[]} */
+    const after = [];
+    const kill = () => { killHolderSync(); killed = true; flagAtKill = _chainLockLost(); };
+    _setChainTrace((op, p) => {
+      if (killed) after.push(`${op} ${p}`);
+      else if (where.startsWith('as the temp')) kill();
+    });
+    _setChainFsync(async (fh) => {
+      if (killed) { after.push('fsync'); return; }
+      if (where.startsWith('at the fsync')) { kill(); return; }   // resolves at once: a microtask, no turn of the loop
+      return fh.sync();
+    });
+    _setChainRename((a, b) => {
+      if (killed) { after.push(`rename ${b}`); renameSync(a, b); return; }
+      if (where.startsWith('on the rename')) { kill(); throw new Error('cut'); }
+      renameSync(a, b);
+    });
+    try {
+      await assert.rejects(_publishChain(nextChain()), where.startsWith('on the rename') ? /cut/ : /lock was lost/);
+    } finally { _setChainTrace(null); _setChainFsync(null); _setChainRename(null); }
+    assert.ok(killed, 'the holder was never killed');
+    assert.equal(flagAtKill, false, 'Node had already seen the exit: the gap is not exercised');
+    assert.deepEqual(after, [], 'the publish wrote after its lock was lost');
+    assert.deepEqual(await served(), [first.caCertPem, first.leafCertPem, first.leafKeyPem], 'the served chain changed');
+    assert.deepEqual(await stored(), [first.caCertPem, first.leafCertPem, first.leafKeyPem], 'the copies changed');
+    // the aborted publish's staging is left exactly as the lock's loss found it: nothing removed, nothing added
+    const now = staged();
+    assert.equal(now.length, stagedBefore.length + 1, 'the staged generation was removed after the lock was lost');
+    const [, files] = /** @type {[string, string[]]} */ (now.find(([g]) => !stagedBefore.some(([b]) => b === g)));
+    const temps = files.filter((f) => /\.tmp\d+\./.test(f));
+    if (where.startsWith('as the temp')) assert.deepEqual(files, [], 'a temp was created after the lock was lost');
+    else assert.equal(temps.length, 1, `the temp was removed (or another made) after the lock was lost: ${files.join(', ')}`);
+  });
+}
 
 // The lead's round 7 ruling (2): the handshake has its own deadline. A flock(1) that never says it holds the lock (one
 // stopped before or after acquiring it) is killed after the wait plus the grace, and the publish refused unwritten.
@@ -742,7 +807,7 @@ test('publishes cut after their switch are completed at the next load, and the g
   for (let i = 0; i < 4; i++) {
     const c = generateCertChain(hosts);
     const chain = { caCertPem: c.caCertPem, leafCertPem: c.leafCertPem, leafKeyPem: String(c.leafKeyPem) };
-    _setChainRename(async (a, b) => { if (dirname(b) === dir && b !== ptr) throw new Error('cut'); return rename(a, b); });
+    _setChainRename((a, b) => { if (dirname(b) === dir && b !== ptr) throw new Error('cut'); renameSync(a, b); });
     try { await assert.rejects(_publishChain(chain), /cut/); } finally { _setChainRename(null); }
     assert.deepEqual(await served(), [chain.caCertPem, chain.leafCertPem, chain.leafKeyPem], 'the switch did not happen before the cut');
     assert.notDeepEqual(await stored(), await served(), 'the copies were synced despite the cut');

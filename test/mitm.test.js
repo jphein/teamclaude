@@ -12,7 +12,7 @@ import { X509Certificate } from 'node:crypto';
 const TMP = mkdtempSync(join(tmpdir(), 'tc-mitm-'));
 process.env.TEAMCLAUDE_CONFIG = join(TMP, 'config.json');
 
-const { ensureCerts, clientCa, caCertPath, TEST_HOST, leafCovers, chainShortfall, parseConnectAuthority } = await import('../src/mitm.js');
+const { ensureCerts, clientCa, _setChainRename, caCertPath, TEST_HOST, leafCovers, chainShortfall, parseConnectAuthority } = await import('../src/mitm.js');
 const { AccountManager } = await import('../src/account-manager.js');
 const { createProxyServer } = await import('../src/server.js');
 const { allowLoopbackForward } = await import('../src/forward-target.js');
@@ -263,10 +263,13 @@ async function stored() {
   return Promise.all(['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key']
     .map((n) => readFile(join(dir, n), 'utf8').catch(() => null)));
 }
+// Every chain file and link: the three names, the generation link and directories, and any staged link.
 async function clearChain() {
-  const { rm } = await import('node:fs/promises');
+  const { rm, readdir } = await import('node:fs/promises');
   const dir = join(caCertPath(), '..');
-  for (const n of ['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key']) await rm(join(dir, n), { force: true });
+  for (const n of await readdir(dir)) {
+    if (/^(teamclaude-(ca\.pem|leaf\.pem|leaf\.key)|teamclaude-mitm\.|\.teamclaude-)/.test(n)) await rm(join(dir, n), { recursive: true, force: true });
+  }
 }
 
 // `teamclaude env` and `run` hand a client the CA through clientCa, which only reads (row be9d3488).
@@ -303,56 +306,94 @@ test('an empty cert dir: clientCa writes nothing, and the proxy still mints its 
 
 // Row be9d3488 (2026-11-20 12:01 familiar): a client host holds the CA copied from the proxy's host. `teamclaude env
 // --mitm` there minted a new chain over it, and every claude started afterwards trusted a CA the proxy does not
-// present. No CA this host cannot serve a usable chain from is ever minted over, whatever else lies beside it.
-test('every stored CA with no usable leaf key and chain here is refused, and stays byte-equal', async () => {
+// present. Only a config dir with no chain file at all gets a first chain: every other shape is refused and all
+// three files stay byte-equal (the lead's rulings on rounds 1 and 2).
+test('every chain state but an empty dir is refused, and all three files stay byte-equal', async () => {
   const { writeFile, rm, chmod } = await import('node:fs/promises');
   const dir = join(caCertPath(), '..');
+  const at = (/** @type {string} */ n) => join(dir, n);
   const hosts = ['api.anthropic.com', TEST_HOST];
   const own = generateCertChain(hosts);
   const other = generateCertChain(hosts);
+  const CA = /copied from another host/;
+  const STALE = /a leaf is here/;
+  /** @type {Record<string, { make: () => Promise<void>, lock?: () => Promise<void>, error: RegExp }>} */
   const shapes = {
-    'the CA alone (a client host)': async () => { await rm(join(dir, 'teamclaude-leaf.pem')); await rm(join(dir, 'teamclaude-leaf.key')); },
-    'a leaf cert with no key': async () => { await rm(join(dir, 'teamclaude-leaf.key')); },
-    'a leaf key with no cert': async () => { await rm(join(dir, 'teamclaude-leaf.pem')); },
-    'an empty key': async () => { await writeFile(join(dir, 'teamclaude-leaf.key'), ''); },
-    'a key that is not the leaf\'s pair': async () => { await writeFile(join(dir, 'teamclaude-leaf.key'), other.leafKeyPem); },
-    'a pair another CA signed': async () => {
-      await writeFile(join(dir, 'teamclaude-leaf.pem'), other.leafCertPem); await writeFile(join(dir, 'teamclaude-leaf.key'), other.leafKeyPem);
+    'the CA alone (a client host)': { make: async () => { await rm(at('teamclaude-leaf.pem')); await rm(at('teamclaude-leaf.key')); }, error: CA },
+    'a leaf cert with no key': { make: async () => { await rm(at('teamclaude-leaf.key')); }, error: CA },
+    'a leaf key with no cert': { make: async () => { await rm(at('teamclaude-leaf.pem')); }, error: CA },
+    'an empty key': { make: async () => { await writeFile(at('teamclaude-leaf.key'), ''); }, error: CA },
+    'a key that is not the leaf\'s pair': { make: async () => { await writeFile(at('teamclaude-leaf.key'), other.leafKeyPem); }, error: CA },
+    'a pair another CA signed': {
+      make: async () => { await writeFile(at('teamclaude-leaf.pem'), other.leafCertPem); await writeFile(at('teamclaude-leaf.key'), other.leafKeyPem); },
+      error: CA,
     },
+    'no CA, a stale leaf cert': { make: async () => { await rm(at('teamclaude-ca.pem')); await rm(at('teamclaude-leaf.key')); }, error: STALE },
+    'no CA, a stale leaf key': { make: async () => { await rm(at('teamclaude-ca.pem')); await rm(at('teamclaude-leaf.pem')); }, error: STALE },
+    'no CA, a stale leaf pair': { make: async () => { await rm(at('teamclaude-ca.pem')); }, error: STALE },
   };
   // an unreadable key, and an unreadable CA, only mean something where permissions bind (not as root)
   if (process.getuid?.() !== 0) {
-    shapes['an unreadable key'] = async () => { await chmod(join(dir, 'teamclaude-leaf.key'), 0o000); };
-    shapes['an unreadable CA, no leaf'] = async () => {
-      await rm(join(dir, 'teamclaude-leaf.pem')); await rm(join(dir, 'teamclaude-leaf.key')); await chmod(join(dir, 'teamclaude-ca.pem'), 0o000);
+    shapes['an unreadable key'] = { make: async () => {}, lock: () => chmod(at('teamclaude-leaf.key'), 0o000), error: CA };
+    shapes['an unreadable CA, no leaf'] = {
+      make: async () => { await rm(at('teamclaude-leaf.pem')); await rm(at('teamclaude-leaf.key')); },
+      lock: () => chmod(at('teamclaude-ca.pem'), 0o000), error: CA,
     };
   }
-  for (const [shape, make] of Object.entries(shapes)) {
+  for (const [shape, { make, lock, error }] of Object.entries(shapes)) {
     await clearChain();
     await storeChain(own);
     await make();
-    const restore = () => Promise.all(['teamclaude-ca.pem', 'teamclaude-leaf.key'].map((n) => chmod(join(dir, n), 0o600).catch(() => {})));
+    const before = await stored();   // all three, read before any lock
+    if (lock) await lock();
     try {
-      await assert.rejects(ensureCerts('api.anthropic.com'), /copied from another host/, `${shape}: minted`);
-      assert.equal((await clientCa('api.anthropic.com')).present, true, `${shape}: CA not seen`);
-    } finally { await restore(); }
-    const [ca] = await stored();
-    assert.equal(ca, own.caCertPem, `${shape}: the stored CA changed`);
+      await assert.rejects(ensureCerts('api.anthropic.com'), error, `${shape}: minted`);
+    } finally {
+      await Promise.all(['teamclaude-ca.pem', 'teamclaude-leaf.key'].map((n) => chmod(at(n), 0o600).catch(() => {})));
+    }
+    assert.deepEqual(await stored(), before, `${shape}: a chain file changed`);
   }
 });
 
-test('a chain that cannot be written leaves the stored one whole and no temp file behind', async (t) => {
-  if (process.getuid?.() === 0) { t.skip('permissions do not bind as root'); return; }
-  const { chmod, readdir } = await import('node:fs/promises');
+// The lead's round 2 ruling: publishing is atomic as a set. The publish is cut at each of its renames in turn, from a
+// fresh dir, from plain files (the layout before this change) due for renewal, and from a linked chain due for
+// renewal; each cut leaves the old set or nothing, never a mix, and the next start publishes a whole chain.
+test('a publish cut at any rename leaves the old set or nothing, and the next publish is whole', async () => {
+  const { rename, readdir } = await import('node:fs/promises');
   const dir = join(caCertPath(), '..');
-  await clearChain();
-  const short = generateCertChain(['api.anthropic.com', TEST_HOST], { leafDays: 5 });   // due: the proxy renews it
-  await storeChain(short);
-  const before = await stored();
-  await chmod(dir, 0o555);
-  try {
-    await assert.rejects(ensureCerts('api.anthropic.com'));
-  } finally { await chmod(dir, 0o755); }
-  assert.deepEqual(await stored(), before);
-  assert.deepEqual((await readdir(dir)).filter((f) => f.includes('.tmp')), []);
+  const hosts = ['api.anthropic.com', TEST_HOST];
+  const starts = {
+    'a fresh dir': async () => {},
+    'plain files due for renewal': async () => { await storeChain(generateCertChain(hosts, { leafDays: 5 })); },
+    'a linked chain due for renewal': async () => {
+      await ensureCerts('api.anthropic.com');   // publishes the linked layout
+      await storeChain(generateCertChain(hosts, { leafDays: 5 }));   // written through the links
+    },
+  };
+  for (const [start, setup] of Object.entries(starts)) {
+    let renames = 0;
+    for (let k = 0; ; k++) {
+      await clearChain();
+      await setup();
+      const before = await stored();
+      let n = 0;
+      _setChainRename(async (a, b) => { if (n++ === k) throw new Error('cut'); return rename(a, b); });
+      let cut = false;
+      try {
+        await ensureCerts('api.anthropic.com');
+      } catch (/** @type {any} */ e) {
+        if (e.message !== 'cut') throw e;
+        cut = true;
+      } finally { _setChainRename(null); }
+      const after = await stored();
+      if (!cut) { renames = k; break; }
+      const nothing = after.every((x) => x === null);
+      assert.ok(nothing || JSON.stringify(after) === JSON.stringify(before), `${start}, cut at rename ${k + 1}: a mixed set ${JSON.stringify(after.map((x) => x?.slice(28, 60)))}`);
+      assert.deepEqual((await readdir(dir)).filter((f) => f.includes('.tmp')), [], `${start}, cut at rename ${k + 1}: a staged link left`);
+      const next = await ensureCerts('api.anthropic.com');
+      assert.equal(leafCovers(next.caCertPem, next.leafCertPem, hosts), true);
+      assert.deepEqual(await stored(), [next.caCertPem, next.leafCertPem, next.leafKeyPem], `${start}, after a cut at ${k + 1}: the next publish is not whole`);
+    }
+    assert.ok(renames >= 1, `${start}: the publish made no rename to cut`);
+  }
 });

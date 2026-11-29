@@ -12,7 +12,7 @@
 //   api.anthropic.com → terminate + forward,  www.example.org → local test server,
 //   anything else      → blind tunnel (never to this machine — see forward-target.js).
 
-import { readFile, writeFile, mkdir, rename, unlink, lstat } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rename, unlink, stat, symlink, readlink, readdir, rm } from 'node:fs/promises';
 import { X509Certificate, createPublicKey, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import net from 'node:net';
@@ -68,9 +68,71 @@ export function caCertPath() {
   return fpath(CA_CERT);
 }
 
-/** Whether anything is at `p`: a file that exists but cannot be read (or is empty) still counts. @param {string} p */
+/**
+ * Whether a file is at `p`, following links: one that exists but cannot be read (or is empty) counts; a link
+ * whose target is not there does not (a first publish cut short leaves such links: nothing). @param {string} p
+ */
 async function present(p) {
-  try { await lstat(p); return true; } catch (/** @type {any} */ e) { return e?.code !== 'ENOENT'; }
+  try { await stat(p); return true; } catch (/** @type {any} */ e) { return e?.code !== 'ENOENT'; }
+}
+
+// THE LIVE CHAIN IS PUBLISHED AS ONE SET (row be9d3488, the lead's round 2 ruling). The three live names are links
+// through CHAIN_LINK (`teamclaude-ca.pem` -> `teamclaude-mitm.d/teamclaude-ca.pem`, and so on), and CHAIN_LINK is a
+// link to one generation directory holding all three files. A new chain is staged in a new generation directory and
+// switched in by ONE rename of CHAIN_LINK, so a publish cut at any point leaves every name reading the old set (or,
+// on a first publish, nothing), never a mix. Readers open the names as before.
+const CHAIN_LINK = 'teamclaude-mitm.d';
+const GEN_PREFIX = 'teamclaude-mitm.g-';
+const LIVE_NAMES = /** @type {const} */ ([LEAF_KEY, LEAF_CERT, CA_CERT]);
+let chainRename = rename;
+/** Test seam: the rename the chain publish goes through (null restores fs.rename). @param {typeof rename|null} fn */
+export function _setChainRename(fn) { chainRename = fn ?? rename; }
+
+/** Point the link `name` in `dir` at `target` with one rename. @param {string} dir @param {string} name @param {string} target */
+async function swapLink(dir, name, target) {
+  const tmp = join(dir, `.${name}.tmp${process.pid}.${randomBytes(4).toString('hex')}`);
+  await symlink(target, tmp);
+  try { await chainRename(tmp, join(dir, name)); } catch (err) { await unlink(tmp).catch(() => {}); throw err; }
+}
+
+/**
+ * Make the three live names links through CHAIN_LINK without changing what any of them reads. A name that is a
+ * plain file (an older layout, or a rotation step's write) has its content copied into a generation CHAIN_LINK is
+ * pointed at first, so turning it into a link changes no bytes; an absent name becomes a link to nothing.
+ * @param {string} dir
+ */
+async function linkLiveNames(dir) {
+  const ours = await Promise.all(LIVE_NAMES.map((n) => readlink(join(dir, n)).then((t) => t === `${CHAIN_LINK}/${n}`, () => false)));
+  if (ours.every(Boolean)) return;
+  const cur = `${GEN_PREFIX}cur-${randomBytes(6).toString('hex')}`;
+  await mkdir(join(dir, cur), { mode: 0o755 });
+  for (const n of LIVE_NAMES) {
+    const body = await readFile(join(dir, n)).catch((/** @type {any} */ e) => { if (e?.code === 'ENOENT') return null; throw e; });
+    if (body != null) await writeFile(join(dir, cur, n), body, { mode: n === LEAF_KEY ? 0o600 : 0o644 });
+  }
+  await swapLink(dir, CHAIN_LINK, cur);
+  for (const [i, n] of LIVE_NAMES.entries()) if (!ours[i]) await swapLink(dir, n, `${CHAIN_LINK}/${n}`);
+}
+
+/** Publish `chain` as the live set: stage a generation, link the names, then one switch. @param {{ caCertPem: string, leafCertPem: string, leafKeyPem: string }} chain */
+async function publishChain(chain) {
+  const dir = certDir();
+  await mkdir(dir, { recursive: true });
+  const gen = `${GEN_PREFIX}${Date.now().toString(36)}-${randomBytes(6).toString('hex')}`;
+  try {
+    await mkdir(join(dir, gen), { mode: 0o755 });
+    await writeFile(join(dir, gen, LEAF_KEY), chain.leafKeyPem, { mode: 0o600 });
+    await writeFile(join(dir, gen, LEAF_CERT), chain.leafCertPem, { mode: 0o644 });
+    await writeFile(join(dir, gen, CA_CERT), chain.caCertPem, { mode: 0o644 });
+    await linkLiveNames(dir);
+    await swapLink(dir, CHAIN_LINK, gen);   // THE switch: all three names now read the new generation
+  } catch (err) {
+    await rm(join(dir, gen), { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+  for (const e of await readdir(dir).catch(() => [])) {
+    if (e.startsWith(GEN_PREFIX) && e !== gen) await rm(join(dir, e), { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 async function readIf(p) {
@@ -240,8 +302,10 @@ export async function clientCa(host) {
  * a copy, and every claude started there failed TLS for 8 h. So this throws,
  * naming the file; only a config dir with no CA at all gets a first chain.
  *
- * The three files are staged as temp files first and renamed only once all are
- * written, so a failed write leaves the stored chain as it was.
+ * A config dir with a leaf file but no CA is refused the same way. A new chain
+ * is published as one set (publishChain): staged in its own generation
+ * directory and switched in by one rename, so a cut publish leaves the old set
+ * or nothing.
  *
  * Returns { caPath, caCertPem, leafCertPem, leafKeyPem, renewal } (renewal: always null here).
  * @param {string|string[]} host
@@ -262,24 +326,21 @@ export async function ensureCerts(host) {
   if (inRotation.some(Boolean)) {
     throw new Error('the live MITM chain cannot be served and a CA rotation is in progress — run `teamclaude certs rotate-mitm --status`, then finish the --commit or --rollback');
   }
-  if (!signed && (caCertPem || await present(fpath(CA_CERT)))) {
-    throw new Error(`the MITM CA at ${fpath(CA_CERT)} has no usable leaf key and chain here, so it may be a proxy's CA copied from another host; refusing to mint over it (move it aside to make this host a proxy)`);
+  if (!signed) {
+    // Only a config dir with no chain file at all gets a first chain: a CA with no usable chain may be a proxy's CA
+    // copied here, and a leaf with no CA is a stale or half-written chain. Either is named and left as it is.
+    const [caThere, leafThere, keyThere] = await Promise.all([CA_CERT, LEAF_CERT, LEAF_KEY].map((n) => present(fpath(n))));
+    if (caCertPem || caThere) {
+      throw new Error(`the MITM CA at ${fpath(CA_CERT)} has no usable leaf key and chain here, so it may be a proxy's CA copied from another host; refusing to mint over it (move it aside to make this host a proxy)`);
+    }
+    const stale = [[leafThere, LEAF_CERT], [keyThere, LEAF_KEY]].filter(([there]) => there).map(([, n]) => fpath(/** @type {string} */ (n)));
+    if (stale.length) {
+      throw new Error(`no MITM CA at ${fpath(CA_CERT)}, but a leaf is here (${stale.join(', ')}): a stale or half-written chain; refusing to mint over it (move it aside)`);
+    }
   }
 
   const chain = generateCertChain(hosts, { caCn: mitmCaCn() }); // caKeyPem intentionally discarded
-  await mkdir(certDir(), { recursive: true });
-  // All three staged before any is renamed: a failed write leaves the stored chain whole.
-  const tag = `.tmp${process.pid}.${randomBytes(4).toString('hex')}`;
-  const staged = /** @type {Array<[string, string, number]>} */ ([
-    [fpath(LEAF_KEY), chain.leafKeyPem, 0o600], [fpath(LEAF_CERT), chain.leafCertPem, 0o644], [fpath(CA_CERT), chain.caCertPem, 0o644],
-  ]);
-  try {
-    for (const [p, data, mode] of staged) await writeFile(p + tag, data, { mode });
-  } catch (err) {
-    await Promise.all(staged.map(([p]) => unlink(p + tag).catch(() => {})));
-    throw err;
-  }
-  for (const [p] of staged) await rename(p + tag, p);
+  await publishChain(chain);
   await refreshCaBundle().catch(() => {});
   return {
     caPath: fpath(CA_CERT),

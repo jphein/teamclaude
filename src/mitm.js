@@ -201,7 +201,7 @@ export function _chainLockLost() { return !!chainGuard?.lost; }
  * run, or the handshake does not arrive within the wait plus a grace (the child is then killed). flock -o closes the
  * lock's descriptor in the shell it runs, so the lock lives exactly as long as the flock process: its exit, however it
  * comes, is the lock's end, and marks the guard lost.
- * @param {string} lockPath @returns {Promise<{ lost: boolean, pid: number | undefined, release: () => Promise<void> }>}
+ * @param {string} lockPath @returns {Promise<ChainGuard & { release: () => Promise<void> }>}
  */
 function takeChainLock(lockPath) {
   const secs = String(chainLockWaitMs / 1000);

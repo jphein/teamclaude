@@ -498,17 +498,27 @@ test('two processes publishing at once leave the pointer on a whole generation, 
   try {
     const mitm = JSON.stringify(new URL('../src/mitm.js', import.meta.url).href);
     const x509 = JSON.stringify(new URL('../src/x509.js', import.meta.url).href);
-    const script = `const { _publishChain } = await import(${mitm}); const { generateCertChain } = await import(${x509});
-      for (let i = 0; i < 12; i++) { const c = generateCertChain(['api.anthropic.com', 'teamclaude.test']);
-        await _publishChain({ caCertPem: c.caCertPem, leafCertPem: c.leafCertPem, leafKeyPem: String(c.leafKeyPem) }); }`;
-    const run = () => new Promise((resolve, reject) => {
+    // Each child makes its chains first, says "ready", and publishes them all on "go", so both publish at the same
+    // time; each fsync waits a few random ms, as a slow disk does, which is what lets unlocked publishes interleave.
+    const script = `const { _publishChain, _setChainFsync } = await import(${mitm}); const { generateCertChain } = await import(${x509});
+      const chains = Array.from({ length: 12 }, () => { const c = generateCertChain(['api.anthropic.com', 'teamclaude.test']);
+        return { caCertPem: c.caCertPem, leafCertPem: c.leafCertPem, leafKeyPem: String(c.leafKeyPem) }; });
+      _setChainFsync(async (fh) => { await new Promise((r) => setTimeout(r, Math.random() * 6)); return fh.sync(); });
+      process.stdout.write('ready\\n');
+      await new Promise((r) => process.stdin.once('data', r));
+      for (const c of chains) await _publishChain(c);`;
+    const children = [0, 1].map(() => {
       const child = spawn(process.execPath, ['--input-type=module', '-e', script],
-        { env: { ...process.env, TEAMCLAUDE_CONFIG: join(home, 'config.json') }, stdio: ['ignore', 'ignore', 'pipe'] });
+        { env: { ...process.env, TEAMCLAUDE_CONFIG: join(home, 'config.json') }, stdio: ['pipe', 'pipe', 'pipe'] });
       let err = '';
       child.stderr.on('data', (d) => { err += d; });
-      child.on('exit', (code) => (code === 0 ? resolve(null) : reject(new Error(`a publisher exited ${code}: ${err.slice(0, 400)}`))));
+      const ready = new Promise((r) => child.stdout.once('data', r));
+      const done = new Promise((resolve, reject) => child.on('exit', (code) => (code === 0 ? resolve(null) : reject(new Error(`a publisher exited ${code}: ${err.slice(0, 400)}`)))));
+      return { child, ready, done };
     });
-    await Promise.all([run(), run()]);
+    await Promise.all(children.map((c) => c.ready));
+    for (const c of children) c.child.stdin.end('go\n');
+    await Promise.all(children.map((c) => c.done));
     const gen = (await readFile(join(home, 'teamclaude-mitm.current'), 'utf8')).trim();
     const set = await Promise.all(['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key'].map((n) => readFile(join(home, gen, n), 'utf8')));
     assert.equal(keyMatchesCert(set[1], set[2]), true, 'the served key is not the leaf\'s pair');
@@ -547,4 +557,22 @@ test('publishes cut after their switch are completed at the next load, and the g
   const gens = (await readdir(dir)).filter((e) => e.startsWith('teamclaude-mitm.g-'));
   const cur = (await readFile(ptr, 'utf8')).trim();
   assert.ok(gens.includes(cur) && gens.length <= 2, `generations after the load: ${gens.length}`);
+});
+
+// The lead's round 3 ruling (2): prune never removes the generation the pointer names, even when a generation that
+// sorts newer is on disk (a staged one a crash left, or one written by hand). It keeps the current and the newest other.
+test('a load keeps the generation the pointer names, even with a newer one on disk', async () => {
+  const { mkdir, writeFile, readdir, readFile } = await import('node:fs/promises');
+  const dir = join(caCertPath(), '..');
+  await clearChain();
+  const first = await ensureCerts('api.anthropic.com');
+  const cur = (await readFile(join(dir, 'teamclaude-mitm.current'), 'utf8')).trim();
+  const newer = 'teamclaude-mitm.g-zzzzzzzz-000000000000';   // sorts after every real generation name
+  await mkdir(join(dir, newer));
+  await writeFile(join(dir, newer, 'teamclaude-ca.pem'), 'not a chain');
+  const r = await ensureCerts('api.anthropic.com');
+  assert.deepEqual([r.caCertPem, r.leafCertPem, r.leafKeyPem], [first.caCertPem, first.leafCertPem, first.leafKeyPem]);
+  const gens = (await readdir(dir)).filter((e) => e.startsWith('teamclaude-mitm.g-')).sort();
+  assert.deepEqual(gens, [cur, newer].sort(), 'prune removed the generation the pointer names, or kept more than two');
+  assert.deepEqual(await served(), [first.caCertPem, first.leafCertPem, first.leafKeyPem]);
 });

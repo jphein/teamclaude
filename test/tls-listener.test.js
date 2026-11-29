@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { X509Certificate } from 'node:crypto';
-import { mkdtemp, writeFile, readFile, stat, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, readFile, stat, rm, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import tls from 'node:tls';
@@ -166,7 +166,7 @@ test('a client that does not trust the listener CA is refused at the handshake',
 
 // ── review findings (Oracle, PR #14) ─────────────────────────────────────────
 
-test('M1: a torn cert/key pair is treated as stale and regenerated, for the listener and the MITM chain', async (t) => {
+test('M1: a torn cert/key pair is never served: the listener regenerates; the MITM copy is healed, a torn generation refused', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'tc-tls-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const a = await ensureListenerCerts(['localhost'], dir);
@@ -180,18 +180,28 @@ test('M1: a torn cert/key pair is treated as stale and regenerated, for the list
   assert.equal(keyMatchesCert(b.cert, b.key), true);
   tls.createServer({ key: b.key, cert: b.cert }).close(); // would throw on a mismatch
 
-  // MITM chain: same rule (ensureCerts writes under TEAMCLAUDE_CONFIG's dir).
+  // MITM chain (row be9d3488, design A): the proxy serves the generation the pointer names. A torn exported copy is
+  // rewritten from it on the next load; a torn generation is never served, and its CA is not minted over (a key that
+  // is not the leaf's pair does not show the CA is this host's). The operator moves it aside.
   const home = dirname(/** @type {string} */ (process.env.TEAMCLAUDE_CONFIG));
   const m1 = await ensureCerts(['api.anthropic.com']);
   await writeFile(join(home, 'teamclaude-leaf.key'), other.leafKeyPem);
+  const healed = await ensureCerts(['api.anthropic.com']);
+  assert.equal(healed.leafKeyPem, m1.leafKeyPem, 'a torn copy was served');
+  assert.equal(await readFile(join(home, 'teamclaude-leaf.key'), 'utf8'), m1.leafKeyPem, 'the torn copy was not rewritten');
+  const gen = (await readFile(join(home, 'teamclaude-mitm.current'), 'utf8')).trim();
+  await writeFile(join(home, gen, 'teamclaude-leaf.key'), other.leafKeyPem);
+  await assert.rejects(ensureCerts(['api.anthropic.com']), /not a usable chain/);
+  assert.equal(await readFile(join(home, gen, 'teamclaude-ca.pem'), 'utf8'), m1.caCertPem, 'the CA was minted over');
+  assert.equal(await readFile(join(home, 'teamclaude-ca.pem'), 'utf8'), m1.caCertPem, 'the CA copy was minted over');
+  for (const f of ['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key', 'teamclaude-mitm.current', gen]) await rm(join(home, f), { recursive: true, force: true });
   const m2 = await ensureCerts(['api.anthropic.com']);
-  assert.notEqual(m2.leafCertPem, m1.leafCertPem, 'regenerated');
   assert.equal(keyMatchesCert(m2.leafCertPem, m2.leafKeyPem), true);
 });
 
 test('M2: the CA bundle follows the MITM chain when it is minted after the listener started', async () => {
   const home = dirname(/** @type {string} */ (process.env.TEAMCLAUDE_CONFIG));
-  for (const f of ['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key']) await rm(join(home, f), { force: true });
+  for (const f of ['teamclaude-ca.pem', 'teamclaude-leaf.pem', 'teamclaude-leaf.key', ...(await readdir(home)).filter((n) => n.startsWith('teamclaude-mitm.'))]) await rm(join(home, f), { recursive: true, force: true });
   const l = await ensureListenerCerts(['localhost'], home);
   let bundle = await readFile(l.bundlePath, 'utf8');
   assert.equal((bundle.match(/BEGIN CERTIFICATE/g) || []).length, 1, 'only the listener CA before any MITM chain exists');

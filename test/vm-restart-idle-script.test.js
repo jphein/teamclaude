@@ -128,10 +128,15 @@ test('idle check: a malformed config exits 2 and prints nothing', async () => {
 // :3456 listener table and a real local quota server.
 const remote = script.slice(script.indexOf("<<'REMOTE'\n") + 11, script.indexOf('\nREMOTE\n'));
 const BUSYBOX = ['/usr/bin/busybox', '/bin/busybox'].find(p => { try { readFileSync(p); return true; } catch { return false; } });
+// The verify window (TC_VERIFY_WAIT, s). A failing proof waits it out, so the failure tests keep 3 s. A passing
+// proof returns the moment it completes, so the success tests get WIDE at no cost: at load 15.6 (the #102 gate)
+// no :3456 lookup fit in 3 s and a correct restart read "not verified" (row f9776f22).
+const WIDE = '20';
 
 /**
- * @param {{ restart: string, quota?: number, delayMs?: number, idle?: string, before?: string }} o
+ * @param {{ restart: string, quota?: number, delayMs?: number, idle?: string, before?: string, verifyWait?: string }} o
  *   restart: shell run as the "restart"; OLDGONE, NEWCHILD(pid,start[,state]) and LISTENER(pid) expand to fixture edits.
+ *   verifyWait: TC_VERIFY_WAIT, default 3 (see WIDE).
  */
 async function restartRun(o) {
   const d = mkdtempSync(join(tmpdir(), 'tc-restart-'));
@@ -162,7 +167,7 @@ async function restartRun(o) {
           PATH: process.env.PATH ?? '', HOME: d, WAIT: o.idle === 'false' ? '2' : '20', TC_IDLE_CMD: o.idle ?? 'true',
           TC_RESTART_CMD: expand(o.restart), TC_CHILD_FILE: `${d}/${o.childFile ?? 'child_pid'}`, TC_PROC: `${d}/proc`,
           TC_LISTENER_CMD: o.listenerCmd ? expand(o.listenerCmd) : `cat ${d}/listener`, TC_QUOTA_URL: `http://127.0.0.1:${port}/teamclaude/quota`,
-          TC_VERIFY_WAIT: '3', TC_STEP: '1', ...(o.phase ? { PHASE: o.phase } : {}),
+          TC_VERIFY_WAIT: o.verifyWait ?? '3', TC_STEP: '1', ...(o.phase ? { PHASE: o.phase } : {}),
         },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -186,7 +191,7 @@ test('the remote body runs under BusyBox sh in these tests (the VM shell)', () =
 });
 
 test('restart verified: old child gone, new child recorded, owns :3456 and serves → exit 0, says which', async () => {
-  const r = await restartRun({ restart: 'OLDGONE; NEWCHILD(5151,200); LISTENER(5151)' });
+  const r = await restartRun({ verifyWait: WIDE, restart: 'OLDGONE; NEWCHILD(5151,200); LISTENER(5151)' });
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /old child 4242:100 gone, new child 5151:200 alone on :3456 and serving/);
 });
@@ -256,12 +261,12 @@ test('the child record never changes (restart did nothing) → exit 3', async ()
 });
 
 test('the old child exits a moment after the record changes → still verified within the window', async () => {
-  const r = await restartRun({ restart: 'NEWCHILD(5151,200); LISTENER(5151); (sleep 1; rm -rf $D/proc/4242) &' });
+  const r = await restartRun({ verifyWait: WIDE, restart: 'NEWCHILD(5151,200); LISTENER(5151); (sleep 1; rm -rf $D/proc/4242) &' });
   assert.equal(r.code, 0, r.err);
 });
 
 test('the same pid reused by a new child (new start time) counts as a new child', async () => {
-  const r = await restartRun({ restart: 'OLDGONE; NEWCHILD(4242,999); LISTENER(4242)' });
+  const r = await restartRun({ verifyWait: WIDE, restart: 'OLDGONE; NEWCHILD(4242,999); LISTENER(4242)' });
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /new child 4242:999 alone on :3456/);
 });
@@ -274,7 +279,7 @@ test('wait phase never idle → exit 1, no restart attempted', async () => {
 });
 
 test('wait phase idle → exit 0 and nothing restarted (the restart is the second phase)', async () => {
-  const r = await restartRun({ restart: 'touch $D/restarted', phase: 'wait' });
+  const r = await restartRun({ verifyWait: WIDE, restart: 'touch $D/restarted', phase: 'wait' });
   assert.equal(r.code, 0);
   assert.equal(existsSync(join(r.dir, 'restarted')), false);
 });
@@ -302,7 +307,7 @@ test('an unreadable child record before the restart → refuse to restart (exit 
 });
 
 test('a record whose pid is already gone before the restart counts as "none on record"', async () => {
-  const r = await restartRun({ before: 'mkdir -p $D/proc; echo 4242 > $D/child_pid', restart: 'NEWCHILD(5151,200); LISTENER(5151)' });
+  const r = await restartRun({ verifyWait: WIDE, before: 'mkdir -p $D/proc; echo 4242 > $D/child_pid', restart: 'NEWCHILD(5151,200); LISTENER(5151)' });
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /old child none on record gone, new child 5151:200/);
 });
@@ -320,7 +325,7 @@ test('the respawn fixture is complete before the answer, however slow the edit (
 });
 
 test("the live VM's answer, the proxy's own 401 authentication_error (trustLoopback false), counts as serving", async () => {
-  const r = await restartRun({ restart: 'OLDGONE; NEWCHILD(5151,200); LISTENER(5151)', quota: 401, body: '{"type":"error","error":{"type":"authentication_error","message":"Invalid proxy API key"}}' });
+  const r = await restartRun({ verifyWait: WIDE, restart: 'OLDGONE; NEWCHILD(5151,200); LISTENER(5151)', quota: 401, body: '{"type":"error","error":{"type":"authentication_error","message":"Invalid proxy API key"}}' });
   assert.equal(r.code, 0, r.err);
 });
 

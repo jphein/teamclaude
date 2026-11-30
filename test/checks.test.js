@@ -2004,21 +2004,50 @@ test('proxy-creds r5: a continued Environment= line is followed; TC_KEY_FILE out
   assert.match(r.line, /forwarder key outside its file: [^;]*teamclaude-forwarder\.service/, r.line);
 });
 
-// Test 3: the key is compared with the values systemd constructs: split by quoting, or broken by a backslash escape, or
-// continued across lines, it is still the key; raw text alone would miss each.
-test('proxy-creds r5: a key split by quoting, an escape or a continuation in an EnvironmentFile is found in the constructed value', () => {
+// Test 3 (round 5 of PR 94, xreview 7266851437): the key is compared with what SYSTEMD builds, and the fixtures are
+// the constructions systemd 259 itself produced (scratch/lane/sd-env-probe.sh: real units, their environment read back
+// through `env`). EnvironmentFile: quoted pieces concatenate; unquoted, a backslash drops and keeps the next character;
+// a backslash-newline joins lines; inside "…" a backslash before an ordinary character STAYS, so that value is not the key.
+test('proxy-creds r6: EnvironmentFile values are built as systemd builds them (each fixture verified against systemd 259)', () => {
   const half = FAKE_KEY.length / 2;
-  const [a, b] = [FAKE_KEY.slice(0, half), FAKE_KEY.slice(half)];
-  for (const [what, line] of [['quoting', `TC_KEY="${a}"'${b}'`], ['an escape', `TC_KEY=${a}\\${b}`], ['a continuation', `TC_KEY=${a}\\\n${b}`]]) {
-    const r = pc(pcHome({ files: { [UNIT]: '[Service]\nEnvironmentFile=%h/.config/fwd.env\n', '.config/fwd.env': line + '\n',
-      '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 } }));
+  const [a, b] = [FAKE_KEY.slice(0, half), FAKE_KEY.slice(half)];   // b starts with "a": an ordinary character
+  const env = (line) => pc(pcHome({ files: { [UNIT]: '[Service]\nEnvironmentFile=%h/.config/fwd.env\n', '.config/fwd.env': line + '\n',
+    '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 } }));
+  for (const [what, line] of [
+    ['"…"\'…\' concatenated (systemd: F_CONCAT="x"\'y\' is xy)', `TC_KEY="${a}"'${b}'`],
+    ['an unquoted backslash dropped (systemd: F_UNQ_ORD=a\\qb is aqb)', `TC_KEY=${a}\\${b}`],
+    ['a backslash-newline joined (systemd: F_CONT=a\\<nl>b is ab)', `TC_KEY=${a}\\\n${b}`],
+    ['a "…" backslash-newline joined (systemd: F_DQ_CONT is ab)', `TC_KEY="${a}\\\n${b}"`],
+  ]) {
+    const r = env(line);
     assert.match(r.line, /forwarder key outside its file: [^;]*\.config\/fwd\.env/, `${what}: ${r.line}`);
     assert.ok(!r.stdout.includes(FAKE_KEY), `${what}: key printed`);
   }
-  // and in a unit's Environment= words, quoted in pieces
-  const r = pc(pcHome({ files: { [UNIT]: `[Service]\nEnvironment="TC_KEY=${a}"'${b}' "X=1"\n`,
+  // systemd: F_DQ_ORD="a\qb" is a\qb: inside double quotes the backslash stays, so the variable does NOT hold the key
+  const r = env(`TC_KEY="${a}\\${b}"`);
+  assert.match(r.line, /^CHECK proxy-creds ok · /, `a "…" backslash before an ordinary character is kept: ${r.line}`);
+});
+
+// Round 5 finding 1: a unit's Environment= words get systemd's C escapes, in both quote kinds (systemd: U_X="\x61\x62" is
+// ab, U_OCT=\101 is A, U_U=A is A, U_SQ='a\x61b' is aab). A key written with any of them is the key.
+test('proxy-creds r6: a key written with systemd C escapes in a unit Environment= is found', () => {
+  const rest = FAKE_KEY.slice(4);   // FAKE_KEY is "tc-a" + rest: its fourth character is "a" (0x61, octal 141)
+  for (const [what, word] of [['\\x61 in "…"', `"TC_KEY=tc-\\x61${rest}"`], ['octal \\141', `TC_KEY=tc-\\141${rest}`],
+    ['\\u0061', `"TC_KEY=tc-\\u0061${rest}"`], ['\\x61 inside \'…\'', `'TC_KEY=tc-\\x61${rest}'`], ['\\s and \\\\ around it', `"X=a\\sb\\\\c" "TC_KEY=tc-\\x61${rest}"`]]) {
+    const r = pc(pcHome({ files: { [UNIT]: `[Service]\nEnvironment=${word}\n`, '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 } }));
+    assert.match(r.line, /forwarder key outside its file: [^;]*teamclaude-forwarder\.service/, `${what}: ${r.line}`);
+    assert.ok(!r.stdout.includes(FAKE_KEY), `${what}: key printed`);
+  }
+});
+
+// Round 5 finding 3: a constructed path can BE the key. Every path and message is redacted of current keys, in the line
+// and in the saved CHECK state.
+test('proxy-creds r6: a declared key-file path that contains the key is reported redacted, never printed', () => {
+  const r = pc(pcHome({ files: { [UNIT]: `[Service]\nEnvironment=TC_KEY_FILE=/nonexistent/${FAKE_KEY}\n`,
     '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 } }));
-  assert.match(r.line, /forwarder key outside its file: [^;]*teamclaude-forwarder\.service/, r.line);
+  assert.match(r.line, /forwarder key file declared but missing: \/nonexistent\/KEY-REDACTED/, r.line);
+  assert.ok(!r.stdout.includes(FAKE_KEY), 'the key reached stdout');
+  assert.ok(!readFileSync(join(r.state, 'proxy-creds.line'), 'utf8').includes(FAKE_KEY), 'the key reached the saved CHECK state');
 });
 
 // Round 1 finding 1: the hosts come from the fleet registry, every entry of it, and a registry the check cannot read fails.

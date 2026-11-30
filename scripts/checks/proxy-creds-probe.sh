@@ -18,8 +18,11 @@
 # Inputs (tests): HOME, CHECK_PROC_DIR (default /proc), CHECK_PROXY_CREDS_SYSTEMCTL (a systemctl stand-in, or "none").
 set -u
 uid=$(id -u)
-err() { printf 'ERR %s\n' "$*" | LC_ALL=C tr -c 'A-Za-z0-9._,:/ ()\n\303\227-' '?'; }
-rel() { printf '%s' "${1#"$HOME"/}"; }
+# redact: every current forwarder key in the text replaced by "KEY-REDACTED" (a literal match; the keys reach awk in its
+# environment). Every path and message this probe prints goes through it (xreview round 5: a constructed path can BE a key).
+redact() { if [ -n "${KEYS:-}" ]; then KS=$KEYS awk 'BEGIN { n = split(ENVIRON["KS"], k, "\n") } { s = $0; for (i = 1; i <= n; i++) if (k[i] != "") while ((p = index(s, k[i])) > 0) s = substr(s, 1, p - 1) "KEY-REDACTED" substr(s, p + length(k[i])); print s }'; else cat; fi; }
+err() { printf 'ERR %s\n' "$*" | redact | LC_ALL=C tr -c 'A-Za-z0-9._,:/ ()\n\303\227-' '?'; }
+rel() { printf '%s\n' "${1#"$HOME"/}" | redact | tr -d '\n'; }
 tally() { sort | uniq -c | awk '{printf "%s%s×%s", (NR>1?",":""), $2, $1}'; }
 # a proxy variable set to scheme://<userinfo>@… in shell, JSON or systemd syntax
 re='(HTTPS?_PROXY|https?_proxy|ALL_PROXY|all_proxy)["'"'"']?[[:space:]]*[=:][[:space:]]*["'"'"']?[A-Za-z][A-Za-z0-9+.-]*://[^@/[:space:]"'"'"']+@'
@@ -51,20 +54,41 @@ fwdfiles=$(
            /etc/init.d/*forwarder* /etc/conf.d/*forwarder*; do
     [ -e "$u" ] && printf '%s\n' "$u"
   done)
-# What systemd constructs, never raw text (the lead's round 4 ruling). Two parsers, POSIX awk, never evaluating:
-#   sdenv_unit FILE  the NAME=VALUE words of a unit's or drop-in's Environment= lines: words split on whitespace,
-#                    "…" and '…' quoting, backslash escapes; comment lines (# or ;) ignored
-#   sdenv_file FILE  the NAME=VALUE assignments of an EnvironmentFile (or an OpenRC conf.d / init script): blank and
-#                    comment lines ignored, a trailing backslash continues a line, an optional "export ", one value
-#                    per name with "…" / '…' quoting and backslash escapes, unquoted trailing whitespace dropped
-# A newline inside a value is printed as a space, so every assignment stays one line.
+# What systemd constructs, never raw text (the lead's rulings on rounds 4 and 5). Two parsers, POSIX awk, never
+# evaluating, each matching what systemd 259 builds (scratch/lane/sd-env-probe.sh ran real units through `env`):
+#   sdenv_unit FILE  a unit's or drop-in's Environment= words: split on whitespace, "…" and '…' quoting (pieces
+#                    concatenate), and C escapes decoded INSIDE BOTH quote kinds and outside them: \a \b \f \n \r \t
+#                    \v \\ \" \' \s \xNN \NNN (octal) \uNNNN \UNNNNNNNN; comment lines (# or ;) ignored
+#   sdenv_file FILE  an EnvironmentFile's (or OpenRC conf.d / init script's) assignments: blank and comment lines
+#                    ignored, a trailing backslash joins the next line, an optional "export ". Its value, by context:
+#                    unquoted, a backslash drops and keeps the next character (a\x61 is ax61) and trailing blanks go;
+#                    in "…" only \" \\ \` \$ are escapes and any other backslash stays (a\qb is a\qb); '…' is literal;
+#                    quoted pieces concatenate
+# A newline inside a value is printed as a space, so every assignment stays one line. A decoded code point outside
+# printable ASCII prints as "?": a forwarder key is printable ASCII, so it can never be part of a key.
 SDAWK='
-function unq(v,   out, i, c, q, rest) { out = ""; q = ""; sub(/^[ \t]+/, "", v)
-  for (i = 1; i <= length(v); i++) { c = substr(v, i, 1)
-    if (q == "" && (c == "\"" || c == "\047")) { q = c; continue }
-    if (q != "" && c == q) { q = ""; continue }
-    if (c == "\\" && q != "\047" && i < length(v)) { i++; c = substr(v, i, 1); if (c == "n") c = " "; else if (c == "t") c = "\t" }
-    else if (q == "" && (c == " " || c == "\t")) { rest = substr(v, i); if (rest ~ /^[ \t]*$/) break }
+function hexv(s,   i, n, d) { n = 0; for (i = 1; i <= length(s); i++) { d = index("0123456789abcdef", tolower(substr(s, i, 1))); if (!d) return -1; n = n * 16 + d - 1 } return n }
+function chr(n) { return (n >= 32 && n < 127) ? sprintf("%c", n) : (n == 9 ? "\t" : (n == 10 ? " " : "?")) }
+# cesc(s, i): systemd C unescape of the escape at s[i] (the character after the backslash); sets ESC_LEN to its length
+function cesc(s, i,   c, h, k) { c = substr(s, i, 1); ESC_LEN = 1
+  if (c == "a") return chr(7);  if (c == "b") return chr(8);  if (c == "f") return chr(12); if (c == "n") return " "
+  if (c == "r") return chr(13); if (c == "t") return "\t";    if (c == "v") return chr(11); if (c == "s") return " "
+  if (c == "x") { h = hexv(substr(s, i + 1, 2)); if (h >= 0) { ESC_LEN = 3; return chr(h) } return c }
+  if (c == "u") { h = hexv(substr(s, i + 1, 4)); if (h >= 0) { ESC_LEN = 5; return chr(h) } return c }
+  if (c == "U") { h = hexv(substr(s, i + 1, 8)); if (h >= 0) { ESC_LEN = 9; return chr(h) } return c }
+  if (c ~ /[0-7]/ && substr(s, i, 3) ~ /^[0-7][0-7][0-7]$/) { k = substr(s, i, 3); ESC_LEN = 3
+    return chr((substr(k, 1, 1) + 0) * 64 + (substr(k, 2, 1) + 0) * 8 + (substr(k, 3, 1) + 0)) }
+  return c }
+function unq(v,   out, i, c, q, rest, n) { out = ""; q = ""; sub(/^[ \t]+/, "", v); n = length(v)
+  for (i = 1; i <= n; i++) { c = substr(v, i, 1)
+    if (q == "\047") { if (c == "\047") q = ""; else out = out c; continue }
+    if (q == "\"") {
+      if (c == "\"") { q = ""; continue }
+      if (c == "\\" && i < n && index("\"\\`$", substr(v, i + 1, 1))) { i++; out = out substr(v, i, 1); continue }
+      out = out c; continue }
+    if (c == "\"" || c == "\047") { q = c; continue }
+    if (c == "\\" && i < n) { i++; out = out substr(v, i, 1); continue }
+    if (c == " " || c == "\t") { rest = substr(v, i); if (rest ~ /^[ \t]*$/) break }
     out = out c }
   gsub(/\n/, " ", out); return out }
 function words(s, arr,   n, i, c, q, w, have) { n = 0; w = ""; q = ""; have = 0
@@ -72,7 +96,7 @@ function words(s, arr,   n, i, c, q, w, have) { n = 0; w = ""; q = ""; have = 0
     if (q == "" && (c == " " || c == "\t")) { if (have) { arr[++n] = w; w = ""; have = 0 } continue }
     if (q == "" && (c == "\"" || c == "\047")) { q = c; have = 1; continue }
     if (q != "" && c == q) { q = ""; continue }
-    if (c == "\\" && q != "\047" && i < length(s)) { i++; c = substr(s, i, 1); if (c == "n") c = " "; else if (c == "t") c = "\t" }
+    if (c == "\\" && i < length(s)) { c = cesc(s, i + 1); i += ESC_LEN }
     w = w c; have = 1 }
   if (have) arr[++n] = w; return n }'
 sdenv_unit() { awk "$SDAWK"'
@@ -128,8 +152,6 @@ units=$(printf '%s\n' "$fwdfiles" | grep -E '\.service$|/etc/init\.d/' || true)
 if [ -z "$(printf '%s\n' "$declared" | grep -vE '^(MISSING-ENVFILE|UNPARSED-DECL) ' | grep -v '^$')" ] && [ -n "$units" ]; then
   declared=$(printf '%s\n%s\n' "$declared" '%h/.config/teamclaude-forwarder.key')   # the forwarder's own default
 fi
-printf '%s\n' "$declared" | sed -n 's/^MISSING-ENVFILE //p' | while IFS= read -r ef; do err "forwarder EnvironmentFile missing: $(rel "$ef")"; done
-printf '%s\n' "$declared" | sed -n 's/^UNPARSED-DECL //p' | while IFS= read -r f; do err "forwarder TC_KEY_FILE outside a parsed declaration: $(rel "$f")"; done
 keyfiles=$(
   printf '%s\n' "$declared" | grep -vE '^(MISSING-ENVFILE|UNPARSED-DECL) ' | grep -v '^$' | while IFS= read -r kf; do expand "$kf"; done
   [ -e "$HOME/.config/teamclaude-forwarder.key" ] && printf '%s\n' "$HOME/.config/teamclaude-forwarder.key"
@@ -140,6 +162,9 @@ KEYS=$(printf '%s\n' "$keyfiles" | while IFS= read -r kf; do
   [ -n "$kf" ] && [ -r "$kf" ] || continue
   tr -d '\n' < "$kf" 2>/dev/null; echo
 done | grep -v '^$')
+# the declaration errors, now that the keys are known (they are redacted from every message)
+printf '%s\n' "$declared" | sed -n 's/^MISSING-ENVFILE //p' | while IFS= read -r ef; do err "forwarder EnvironmentFile missing: $(rel "$ef")"; done
+printf '%s\n' "$declared" | sed -n 's/^UNPARSED-DECL //p' | while IFS= read -r f; do err "forwarder TC_KEY_FILE outside a parsed declaration: $(rel "$f")"; done
 # haskey [FILE]: whether FILE (or stdin) contains any current forwarder key. The keys reach awk in its environment
 # (readable only by this user, like the key file itself), never on a command line and never in a temp file.
 haskey() { [ -n "$KEYS" ] || return 1

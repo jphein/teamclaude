@@ -610,7 +610,7 @@ export class AccountManager {
     this.sessionPins = new SessionPins();
     // The operator's seat override (row 3b5541e3; JP 2026-11-29 "teamclaude needs a change token button"): every
     // request goes to one named seat until `until`, then rotation resumes on its own. Runtime only, never persisted.
-    /** @type {{ index: number, until: number, setAt: number, by: string } | null} */
+    /** @type {{ name: string, until: number, setAt: number, by: string } | null} -- the seat by NAME, resolved at selection */
     this.seatOverride = null;
     // 'off' | 'even' | 'adaptive' | 'load'. `distributeSessions` stays a boolean beside
     // it ("is distribution on at all") because the status readout, the TUI

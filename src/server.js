@@ -499,6 +499,8 @@ const CLIENT_KEY_REFUSED_PATHS = new Map([
   // Not a config write, but it names a session and moves it: one tenant must
   // not be able to put another tenant's session on an account of its choosing.
   ['/teamclaude/session-pin', 'a client key cannot pin sessions'],
+  // It moves EVERY request onto one seat, a seat kept out of rotation included: the operator's call alone.
+  ['/teamclaude/seat', 'a client key cannot override the seat'],
   // Fork routes (Oracle, 2026-10-21): every lane on a host holds a client key
   // (familiar's forwarder injects one), so a tenant must not be able to take an
   // account out of rotation or restart the service. Reauth stays open to client
@@ -1553,6 +1555,43 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           + (eligible ? '' : ` — ${reason}, so rotation will not use it`));
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, account: name, eligible, ...(reason ? { reason } : {}) }));
+        return;
+      }
+
+      // Seat override (row 3b5541e3; JP 2026-11-29 "teamclaude needs a change token button"): put EVERY request on one
+      // named seat for a while, the admin seat included, then let rotation resume. Body {"account": "<name>",
+      // "minutes": 1-720 (default 60)} sets it; {"clear": true} ends it. Stronger than /teamclaude/switch (which moves
+      // a cursor rotation abandons at once), so it is the operator's alone: a client key is refused above, and a
+      // scoped key cannot reach it. The answer says whether it is in effect now, and why not.
+      if (req.method === 'POST' && req.url === '/teamclaude/seat') {
+        const names = () => (accountManager.accounts || []).map((/** @type {any} */ a) => a.name);
+        /** @type {any} */
+        let body;
+        try {
+          body = JSON.parse((await readControlBody(req)) || '{}');
+        } catch (/** @type {any} */ err) {
+          const tooLarge = err?.message === 'body too large';
+          json(res, tooLarge ? 413 : 400, { ok: false, error: tooLarge ? 'request body too large' : 'invalid request body' });
+          return;
+        }
+        if (body?.clear === true) {
+          const had = accountManager.clearSeatOverride();
+          if (had) { console.log('[TeamClaude] Seat override cleared (manual); rotation resumes'); emitActivity({ type: 'seat-override', account: null }); }
+          json(res, 200, { ok: true, cleared: had });
+          return;
+        }
+        const target = body?.account;
+        if (typeof target !== 'string' || !target.trim()) { json(res, 400, { ok: false, error: 'missing "account" (or {"clear": true})', accounts: names() }); return; }
+        const minutes = body.minutes === undefined ? 60 : body.minutes;
+        const index = resolveAccountPin(accountManager, target);
+        if (index == null) { json(res, 404, { ok: false, error: `no such account "${safeLine(target, 80)}"`, accounts: names() }); return; }
+        const set = accountManager.setSeatOverride(index, minutes, req.tcClient ? `client:${req.tcClient}` : (sso ? `sso:${sso}` : 'operator'));
+        if (!set.ok) { json(res, 400, { ok: false, error: set.reason }); return; }
+        const state = accountManager.seatOverrideState();
+        console.log(`[TeamClaude] Seat override: every request goes to "${set.account}" until ${set.until} (manual)`
+          + (state?.inEffect ? '' : ` — not in effect now: ${state?.reason}, so rotation carries requests until it can serve`));
+        emitActivity({ type: 'seat-override', account: set.account });
+        json(res, 200, { ok: true, account: set.account, until: set.until, inEffect: !!state?.inEffect, ...(state?.reason ? { reason: state.reason } : {}) });
         return;
       }
 

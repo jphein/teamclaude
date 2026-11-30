@@ -1964,6 +1964,63 @@ test('proxy-creds r4: the current key inside a forwarder EnvironmentFile is a le
   assert.ok(!r.stdout.includes(FAKE_KEY));
 });
 
+// ----- round 4 of PR 94 (xreview 7261056436; Sen 11:14 Sun): EnvironmentFile parsed as systemd does
+const UNIT = '.config/systemd/user/teamclaude-forwarder.service';
+// Test 1: the directive's quotes come off first, THEN the dash: "-path" is an optional file that may be missing.
+test('proxy-creds r5: EnvironmentFile="-path" is unquoted first, then optional by its dash', () => {
+  for (const v of ['"-%h/.config/gone.env"', "'-%h/.config/gone.env'", '-%h/.config/gone.env']) {
+    const r = pc(pcHome({ files: { [UNIT]: `[Service]\nEnvironmentFile=${v}\n` } }));
+    assert.doesNotMatch(r.line, /EnvironmentFile missing/, `${v}: an optional file was required: ${r.line}`);
+  }
+  const r = pc(pcHome({ files: { [UNIT]: '[Service]\nEnvironmentFile="%h/.config/gone.env"\n' } }));
+  assert.match(r.line, /forwarder EnvironmentFile missing: \.config\/gone\.env/, r.line);
+});
+
+// Test 2: comment and blank lines are not part of the environment: a commented TC_KEY_FILE declares nothing and a
+// commented EnvironmentFile= names no file. A key written in a comment is still a key on disk, though: the leak scan
+// reads the raw text as well as the constructed values (the commit security review, round 5).
+test('proxy-creds r5: comment lines declare nothing; a key in a comment is still a leak', () => {
+  const base = { [UNIT]: '[Service]\n# EnvironmentFile=%h/.config/never.env\n;Environment=TC_KEY_FILE=%h/.config/never.key\nEnvironmentFile=%h/.config/fwd.env\n',
+    '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' };
+  const modes = { '.config/teamclaude-forwarder.key': 0o600 };
+  let r = pc(pcHome({ files: { ...base, '.config/fwd.env': '# TC_KEY_FILE=%h/.config/nope.key\n\n; a comment\nTC_UPSTREAM_PORT=3443\n' }, modes }));
+  assert.match(r.line, /^CHECK proxy-creds ok · /, r.line);
+  r = pc(pcHome({ files: { ...base, '.config/fwd.env': `#TC_KEY=${FAKE_KEY}\nTC_UPSTREAM_PORT=3443\n` }, modes }));
+  assert.match(r.line, /forwarder key outside its file: [^;]*\.config\/fwd\.env/, r.line);
+});
+
+// The commit security review, round 5: a unit line continued with a backslash is one line to systemd; TC_KEY_FILE named
+// where no declaration is parsed (an ExecStart= argument) is an unresolved key file, a fail.
+test('proxy-creds r5: a continued Environment= line is followed; TC_KEY_FILE outside a parsed declaration fails', () => {
+  let r = pc(pcHome({ files: { [UNIT]: '[Service]\nEnvironment="X=1" \\\n  "TC_KEY_FILE=%h/.config/other.key"\n', '.config/other.key': FAKE_KEY + '\n' }, modes: { '.config/other.key': 0o644 } }));
+  assert.match(r.line, /forwarder key file \.config\/other\.key mode 644/, r.line);
+  r = pc(pcHome({ files: { [UNIT]: '[Service]\nExecStart=/usr/bin/env TC_KEY_FILE=/srv/k.key node fwd.mjs\n' } }));
+  assert.match(r.line, /^CHECK proxy-creds fail · could not inspect 1 host\(s\): here: forwarder TC_KEY_FILE outside a parsed declaration: \.config\/systemd\/user\/teamclaude-forwarder\.service/, r.line);
+  // even beside a declaration the parser did read
+  r = pc(pcHome({ files: { [UNIT]: '[Service]\nEnvironment=TC_KEY_FILE=%h/.config/other.key\nExecStart=/usr/bin/env TC_KEY_FILE=/srv/k.key node fwd.mjs\n', '.config/other.key': FAKE_KEY + '\n' }, modes: { '.config/other.key': 0o600 } }));
+  assert.match(r.line, /forwarder TC_KEY_FILE outside a parsed declaration/, r.line);
+  // a key in a comment of the unit is still a key on disk
+  r = pc(pcHome({ files: { [UNIT]: `[Service]\n# old: TC_KEY=${FAKE_KEY}\n`, '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 } }));
+  assert.match(r.line, /forwarder key outside its file: [^;]*teamclaude-forwarder\.service/, r.line);
+});
+
+// Test 3: the key is compared with the values systemd constructs: split by quoting, or broken by a backslash escape, or
+// continued across lines, it is still the key; raw text alone would miss each.
+test('proxy-creds r5: a key split by quoting, an escape or a continuation in an EnvironmentFile is found in the constructed value', () => {
+  const half = FAKE_KEY.length / 2;
+  const [a, b] = [FAKE_KEY.slice(0, half), FAKE_KEY.slice(half)];
+  for (const [what, line] of [['quoting', `TC_KEY="${a}"'${b}'`], ['an escape', `TC_KEY=${a}\\${b}`], ['a continuation', `TC_KEY=${a}\\\n${b}`]]) {
+    const r = pc(pcHome({ files: { [UNIT]: '[Service]\nEnvironmentFile=%h/.config/fwd.env\n', '.config/fwd.env': line + '\n',
+      '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 } }));
+    assert.match(r.line, /forwarder key outside its file: [^;]*\.config\/fwd\.env/, `${what}: ${r.line}`);
+    assert.ok(!r.stdout.includes(FAKE_KEY), `${what}: key printed`);
+  }
+  // and in a unit's Environment= words, quoted in pieces
+  const r = pc(pcHome({ files: { [UNIT]: `[Service]\nEnvironment="TC_KEY=${a}"'${b}' "X=1"\n`,
+    '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 } }));
+  assert.match(r.line, /forwarder key outside its file: [^;]*teamclaude-forwarder\.service/, r.line);
+});
+
 // Round 1 finding 1: the hosts come from the fleet registry, every entry of it, and a registry the check cannot read fails.
 test('proxy-creds: every registry host is read (hostos.json and agentcreds extra); an unreachable one warns by name, never clean', () => {
   const clean = pcHome({ files: { '.config/claude-code/env.sh': 'export HTTPS_PROXY=http://127.0.0.1:3456\n' } });

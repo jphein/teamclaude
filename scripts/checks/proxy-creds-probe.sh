@@ -51,36 +51,87 @@ fwdfiles=$(
            /etc/init.d/*forwarder* /etc/conf.d/*forwarder*; do
     [ -e "$u" ] && printf '%s\n' "$u"
   done)
-# tckf FILE: the TC_KEY_FILE values FILE assigns (systemd Environment= in either quoting, or shell VAR=, export VAR=)
-tckf() { sed -n 's/^[[:space:]]*\(Environment=\|export[[:space:]]\+\)\{0,1\}//p' "$1" 2>/dev/null |
-         grep -oE "TC_KEY_FILE=(\"[^\"]*\"|'[^']*'|[^\"' ]+)" | sed -E "s/^TC_KEY_FILE=//; s/^[\"'](.*)[\"']\$/\1/"; }
+# What systemd constructs, never raw text (the lead's round 4 ruling). Two parsers, POSIX awk, never evaluating:
+#   sdenv_unit FILE  the NAME=VALUE words of a unit's or drop-in's Environment= lines: words split on whitespace,
+#                    "…" and '…' quoting, backslash escapes; comment lines (# or ;) ignored
+#   sdenv_file FILE  the NAME=VALUE assignments of an EnvironmentFile (or an OpenRC conf.d / init script): blank and
+#                    comment lines ignored, a trailing backslash continues a line, an optional "export ", one value
+#                    per name with "…" / '…' quoting and backslash escapes, unquoted trailing whitespace dropped
+# A newline inside a value is printed as a space, so every assignment stays one line.
+SDAWK='
+function unq(v,   out, i, c, q, rest) { out = ""; q = ""; sub(/^[ \t]+/, "", v)
+  for (i = 1; i <= length(v); i++) { c = substr(v, i, 1)
+    if (q == "" && (c == "\"" || c == "\047")) { q = c; continue }
+    if (q != "" && c == q) { q = ""; continue }
+    if (c == "\\" && q != "\047" && i < length(v)) { i++; c = substr(v, i, 1); if (c == "n") c = " "; else if (c == "t") c = "\t" }
+    else if (q == "" && (c == " " || c == "\t")) { rest = substr(v, i); if (rest ~ /^[ \t]*$/) break }
+    out = out c }
+  gsub(/\n/, " ", out); return out }
+function words(s, arr,   n, i, c, q, w, have) { n = 0; w = ""; q = ""; have = 0
+  for (i = 1; i <= length(s); i++) { c = substr(s, i, 1)
+    if (q == "" && (c == " " || c == "\t")) { if (have) { arr[++n] = w; w = ""; have = 0 } continue }
+    if (q == "" && (c == "\"" || c == "\047")) { q = c; have = 1; continue }
+    if (q != "" && c == q) { q = ""; continue }
+    if (c == "\\" && q != "\047" && i < length(s)) { i++; c = substr(s, i, 1); if (c == "n") c = " "; else if (c == "t") c = "\t" }
+    w = w c; have = 1 }
+  if (have) arr[++n] = w; return n }'
+sdenv_unit() { awk "$SDAWK"'
+  { line = $0
+    # a trailing backslash continues a unit line, as systemd reads it
+    while (line ~ /\\$/ && (getline nxt) > 0) line = substr(line, 1, length(line) - 1) " " nxt
+    if (line ~ /^[ \t]*[#;]/) next
+    if (line !~ /^[ \t]*Environment[ \t]*=/) next
+    v = line; sub(/^[ \t]*Environment[ \t]*=/, "", v); n = words(v, a)
+    for (i = 1; i <= n; i++) if (index(a[i], "=") > 1) { gsub(/\n/, " ", a[i]); print a[i] } }' "$1" 2>/dev/null; }
+sdenv_file() { awk "$SDAWK"'
+  { line = $0
+    while (line ~ /\\$/ && (getline nxt) > 0) line = substr(line, 1, length(line) - 1) nxt
+    if (line ~ /^[ \t]*([#;]|$)/) next
+    sub(/^[ \t]*export[ \t]+/, "", line)
+    n = index(line, "="); if (n < 2) next
+    name = substr(line, 1, n - 1); gsub(/^[ \t]+|[ \t]+$/, "", name)
+    if (name !~ /^[A-Za-z_][A-Za-z0-9_]*$/) next
+    print name "=" unq(substr(line, n + 1)) }' "$1" 2>/dev/null; }
+# sdenv FILE: a forwarder file's constructed assignments, by its kind (a unit or drop-in, else shell-style)
+sdenv() { case $1 in *.service|*.conf) case $1 in /etc/conf.d/*) sdenv_file "$1" ;; *) sdenv_unit "$1" ;; esac ;; *) sdenv_file "$1" ;; esac; }
 expand() { case $1 in %h/*) printf '%s\n' "$HOME/${1#%h/}" ;; '~'/*) printf '%s\n' "$HOME/${1#'~'/}" ;; *) printf '%s\n' "$1" ;; esac; }
-# envfiles: every EnvironmentFile= a forwarder unit or drop-in names, one "OPT PATH" per line (OPT 1 for a leading "-",
-# which systemd lets be missing), the path's quotes removed ("path" and 'path' are what systemd accepts) and %h/~
-# expanded. They are read for TC_KEY_FILE below and scanned for the key like any other config file.
+# envfiles: every EnvironmentFile= a forwarder unit or drop-in names (comment lines ignored), one "OPT PATH" per line.
+# As systemd reads it: the value's quotes come off first ("…" or '…'), THEN a leading "-" marks it optional (OPT 1:
+# systemd lets it be missing); %h/~ expanded. They are read for TC_KEY_FILE and their constructed values are scanned.
 envfiles=$(printf '%s\n' "$fwdfiles" | while IFS= read -r f; do
   [ -n "$f" ] && [ -r "$f" ] || continue
-  sed -n 's/^EnvironmentFile=//p' "$f" | while IFS= read -r ef; do
-    opt=0; case $ef in -*) opt=1; ef=${ef#-} ;; esac
+  grep -v '^[[:space:]]*[#;]' "$f" 2>/dev/null | sed -n 's/^[[:space:]]*EnvironmentFile[[:space:]]*=[[:space:]]*//p' | while IFS= read -r ef; do
     case $ef in \"*\") ef=${ef#\"}; ef=${ef%\"} ;; \'*\') ef=${ef#\'}; ef=${ef%\'} ;; esac
-    printf '%s %s\n' "$opt" "$(expand "$ef")"
+    opt=0; case $ef in -*) opt=1; ef=${ef#-} ;; esac
+    [ -n "$ef" ] && printf '%s %s\n' "$opt" "$(expand "$ef")"
   done
 done)
 declared=$(
   printf '%s\n' "$fwdfiles" | while IFS= read -r f; do
-    [ -n "$f" ] && [ -r "$f" ] && tckf "$f"
+    [ -n "$f" ] && [ -r "$f" ] || continue
+    sdenv "$f" | sed -n 's/^TC_KEY_FILE=//p'
+    # TC_KEY_FILE on ANY non-comment line this probe does not parse as a declaration (an ExecStart= argument, a shell
+    # line), whether or not other declarations were parsed: that key file could not be resolved, so it is not inspected.
+    # Lines are joined at a trailing backslash first, as systemd and the shell join them.
+    case $f in *.service|*.conf) case $f in /etc/conf.d/*) decl='^[[:space:]]*(export[[:space:]]+)?TC_KEY_FILE=' ;; *) decl='^[[:space:]]*Environment[[:space:]]*=' ;; esac ;;
+               *) decl='^[[:space:]]*(export[[:space:]]+)?TC_KEY_FILE=' ;; esac
+    if awk '{ l = $0; while (l ~ /\\$/ && (getline n) > 0) l = substr(l, 1, length(l) - 1) " " n; print l }' "$f" 2>/dev/null \
+         | grep -v '^[[:space:]]*[#;]' | grep -vE "$decl" | grep -q 'TC_KEY_FILE'; then
+      printf 'UNPARSED-DECL %s\n' "$f"
+    fi
   done
   printf '%s\n' "$envfiles" | while read -r opt ef; do
     [ -n "$ef" ] || continue
-    if [ -r "$ef" ]; then tckf "$ef"; elif [ "$opt" = 0 ]; then printf 'MISSING-ENVFILE %s\n' "$ef"; fi
+    if [ -r "$ef" ]; then sdenv_file "$ef" | sed -n 's/^TC_KEY_FILE=//p'; elif [ "$opt" = 0 ]; then printf 'MISSING-ENVFILE %s\n' "$ef"; fi
   done)
 units=$(printf '%s\n' "$fwdfiles" | grep -E '\.service$|/etc/init\.d/' || true)
-if [ -z "$(printf '%s\n' "$declared" | grep -v '^MISSING-ENVFILE ' | grep -v '^$')" ] && [ -n "$units" ]; then
+if [ -z "$(printf '%s\n' "$declared" | grep -vE '^(MISSING-ENVFILE|UNPARSED-DECL) ' | grep -v '^$')" ] && [ -n "$units" ]; then
   declared=$(printf '%s\n%s\n' "$declared" '%h/.config/teamclaude-forwarder.key')   # the forwarder's own default
 fi
 printf '%s\n' "$declared" | sed -n 's/^MISSING-ENVFILE //p' | while IFS= read -r ef; do err "forwarder EnvironmentFile missing: $(rel "$ef")"; done
+printf '%s\n' "$declared" | sed -n 's/^UNPARSED-DECL //p' | while IFS= read -r f; do err "forwarder TC_KEY_FILE outside a parsed declaration: $(rel "$f")"; done
 keyfiles=$(
-  printf '%s\n' "$declared" | grep -v '^MISSING-ENVFILE ' | grep -v '^$' | while IFS= read -r kf; do expand "$kf"; done
+  printf '%s\n' "$declared" | grep -vE '^(MISSING-ENVFILE|UNPARSED-DECL) ' | grep -v '^$' | while IFS= read -r kf; do expand "$kf"; done
   [ -e "$HOME/.config/teamclaude-forwarder.key" ] && printf '%s\n' "$HOME/.config/teamclaude-forwarder.key"
 )
 keyfiles=$(printf '%s\n' "$keyfiles" | grep -v '^$' | sort -u)
@@ -179,7 +230,20 @@ printf '%s\n' "$keyfiles" | while IFS= read -r kf; do
   if { [ "$mode" != 600 ] && [ "$mode" != 400 ]; } || [ "$owner" != "$uid" ]; then printf 'FWDKEY %s %s\n' "$(rel "$kf")" "$mode"; fi
 done
 if [ -n "$KEYS" ]; then
-  { printf '%s\n' "$fwdfiles"; printf '%s\n' "$envfiles" | cut -d' ' -f2-; cfglist; } | grep -v '^$' | sort -u | while IFS= read -r f; do
+  # a forwarder unit, drop-in or OpenRC file: its non-comment lines as written (a key in ExecStart= is a leak) and
+  # the values systemd constructs from it (a key split by quoting or escapes is still the key)
+  printf '%s\n' "$fwdfiles" | grep -v '^$' | while IFS= read -r f; do
+    [ -r "$f" ] || continue
+    { cat "$f" 2>/dev/null; sdenv "$f"; } | haskey && printf 'FWDLEAK %s\n' "$(rel "$f")"   # raw text, comments included, OR constructed values
+  done
+  # an EnvironmentFile: the values systemd constructs (comments and blank lines are not part of the environment)
+  printf '%s\n' "$envfiles" | while read -r opt ef; do
+    [ -n "$ef" ] && [ -r "$ef" ] || continue
+    # raw text OR constructed values: a key in a comment is still a key on disk; a key split by quoting is still the key
+    { cat "$ef" 2>/dev/null; sdenv_file "$ef"; } | haskey && printf 'FWDLEAK %s\n' "$(rel "$ef")"
+  done
+  # every other config file, as written
+  cfglist | grep -vxF "$fwdfiles" | while IFS= read -r f; do
     [ -r "$f" ] && haskey "$f" && printf 'FWDLEAK %s\n' "$(rel "$f")"
   done
   if [ "$have_sysenv" = 1 ] && printf '%s\n' "$sysenv" | haskey; then echo 'FWDLEAK systemd-user-environment'; fi

@@ -21,13 +21,14 @@ How a run exits: always 0, whatever it found. A check reports, it never gates; `
 
 | Name | Timer | Cadence | Measures | Owner | The miss behind it |
 |---|---|---|---|---|---|
-| `pool-quota` | `teamclaude-check-pool-quota.timer` | every 15 min (:00/:15/:30/:45) | `GET 127.0.0.1:3456/teamclaude/quota`: the pool's five-hour and weekly-shared remaining, the seats ≥90 % used, seats not active, and stale buckets | teamclaude lane | Lanes found out about an empty pool by hitting it. The quota numbers can also go stale without anyone noticing. |
+| `pool-quota` | `teamclaude-check-pool-quota.timer` | every 15 min (:00/:15/:30/:45) | `GET 127.0.0.1:3456/teamclaude/quota`: which seats can serve now and when each barred seat comes back (5h-full or week-spent). It also shows seats whose weekly use is not reported (unknown: never counted serving or spent), the servable five-hour and the weekly-shared remaining, the weekly reset, seats not active, stale buckets, and each seat's keep-warm touch after its reset (late or missing over 60 s warns). Every time carries the host's zone, except the touches list, which keeps #108's form. The count is the seats it can name as serving; the proxy's `live_seats` never overrides it, and a disagreement is said and warns. It fails when no seat serves, including the 2026-11-19 shape where every week is spent and the raw 5h figure reads high. A pool whose only candidates have an unknown week warns; it never reads as serving. | teamclaude lane | Lanes found out about an empty pool by hitting it. The quota numbers can also go stale without anyone noticing. |
 | `proxy-wrapper` | `teamclaude-check-proxy-wrapper.timer` | every 5 min (:02/:07/…/:57; was 15 min until the 2026-11-15 outage) | On familiar, wakizashi and katana: whether `:3456` answers `/teamclaude/quota`, and whether `claude` fails closed | teamclaude lane | Before #66, the wrapper silently ran claude on the host's own login whenever `:3456` was down. That billed a seat outside the pool (Sen, 2026-11-14 06:4x). |
 | `forge-keys` | `teamclaude-check-forge-keys.timer` | daily 07:20 | The forge gateway's (LiteLLM, ubox0) virtual keys: spend outside a key's allowlist, keys unused for 30 days, spend by unknown keys, and refused calls by inactive keys | teamclaude lane; gateway owned by palace-nemotron | The 2026-11-14 Ember key rotation. A key fragment leaked, and the only way to tell whether anyone tried the old key was a manual SQL read. |
 | `fable-use` | `teamclaude-check-fable-use.timer` | daily 07:40 | `GET 127.0.0.1:3456/teamclaude/quota`: each seat's Fable weekly bucket (`buckets.weeklyFable`), its used % and when it resets | teamclaude lane | On 2026-11-16 every seat's Fable week stood at 0 % used. The proxy rations Fable to the `fable.allow` client keys (JP, 2026-10-11), so a whole week's Fable allowance can expire unused with nobody seeing it. This check is the mechanism for JP's "use down all credits" rule on this pool (Sen, 2026-11-16 08:0x). |
 | `resets-banked` | `teamclaude-check-resets-banked.timer` | daily 07:45 | `GET 127.0.0.1:3456/teamclaude/quota` → `seats[].resets`: banked Claude usage-limit resets split weekly-clearing / 5h-only with each soonest expiry, and `resetsSpent7d` | teamclaude lane | On 2026-11-16 every seat's reset count read empty to the fleet lead (the field it looked at did not exist) and 5 of 7 seats' readings were 3–8 h stale behind 401s. A reset that expires unspent is lost, and the automatic reset strategy (JP, 2026-11-16 08:26) needs the count to be trusted. |
 | `forge-models` | `teamclaude-check-forge-models.timer` | daily 04:50 | Every model the fleet can reach is listed on the plan's Hearth › Forge, and every listed one answers a live probe. Listed = the gateway registry (`forge route show`), the host feed's stems, and `scripts/checks/forge-direct.json` (Claude seats, Azure Speech, Foundry media, other local, AI vendor keys). Every AI-vendor key in the vault must be listed or accounted for. Reachable = each provider's own catalog. Writes the direct rows to the plan's `data/forge/direct.json` | teamclaude lane; gateway owned by palace-nemotron; page owned by the plan lane | On 2026-11-17 at 05:03 JP said "Make sure the forge has comprehensive of all available models I notice some missing". The page listed 14 rows, 2 of them dead, out of 64 reachable models. Nothing compared the page with what the providers serve. |
 | `proxy-creds` | `teamclaude-check-proxy-creds.timer` | hourly at :25 | On every host of the fleet registry, the one fleetwatch reads (`hostos.json` targets plus `agentcreds.json` "extra"; a guest reached through its `via` hop as fleetwatch reaches it). The probe is POSIX sh (`scripts/checks/proxy-creds-probe.sh`, over ssh), so the Alpine VMs are read too. It fails on any of: a proxy variable set to a URL with userinfo in `env.sh`, `~/.claude/settings*.json`, shell rc files, `environment.d` or user units; any of the user's processes whose environment holds one; the systemd user manager's environment holding one (`systemctl --user set-environment`); cc's `teamclaude-remote.env`, which makes `cc teams` write the key into `env.sh`; the forwarder's key file not `0600` and the user's; or the forwarder's key appearing outside that file (its unit, a drop-in, a config file, the user environment). It also fails on whatever must be readable and is not: a config file, the process table, the user manager, or a claude/node session process (dumpable by design). It also fails when the registry is missing, unparseable, or holds an entry that is not a host. Processes the kernel will not show (not dumpable: ssh, sandboxed services) warn by name and count. A registered host it cannot reach warns by name. Neither is ever counted clean. It names the path or process name, never the value, and every line it prints or saves is redacted of the host's current forwarder keys. No key-bearing path or key reaches any argv or environment: the keys reach awk only on a pipe, files reach children by redirection, and a registry `ssh` or `via` (which ssh must take as an argument) or a `CHECK_PROC_DIR` carrying a key is refused, never run. `/proc/PID` paths carry no key. | teamclaude lane | At 21:14 on 2026-11-17 a git error printed katana's client key into a transcript. katana's `env.sh` set `HTTPS_PROXY=https://<key>@VM`, so every process carried the key. It was replaced (Flow 438265ac), and every client host now points at its own loopback forwarder with no userinfo (Flow 0d1ee709). This check keeps it that way. |
+| `security-scan` | `teamclaude-check-security-scan.timer` | daily 06:40 | For teamclaude and the LiteLLM gateway: gitleaks over both repos' main history; npm audit of teamclaude (dev tools only, since it has no runtime deps); OSV advisories for the pinned LiteLLM version; upstream KarpelesLab commits that are new since the last run; open PRs that change dependencies or bring upstream code in; the sha256 of every file the VM runs against the merged commit's tree, and no file newer than the running node; the forge containers' runtime digests against the pins in compose. A probe that can't see is never clean. Each warn or fail finding is filed as a Flow row the same day, once. | teamclaude lane; gateway owned by palace-nemotron | On 2026-11-23 18:3x JP said "make sure we are scanning teamclaude and litellm all the time for any exploits or bad code coming in from upstream or our own tainted processes" (row f3fb83d4). Nothing compared what runs with what was merged, and nothing watched upstream. |
 
 ### forge-models
 
@@ -64,11 +65,11 @@ Each night it reads what is listed and what is reachable, and probes every liste
 
 **States:**
 - **fail:** a reachable model is unlisted; a listed one did not answer, or left the seat catalog; deployment drift.
-- **warn:** a source could not be read (each is named); a desktop host is asleep. Katana's failed probe is then not counted as dead.
+- **warn:** a source could not be read (each is named); a desktop host is asleep. Katana's failed probe is then not counted as dead. Also warn: a model unlisted on purpose. That is a gateway registry row with `enabled: false` and a non-empty `disabled_reason`, which accounts for its upstream (a Nebius id or a Foundry deployment). `disabled_reason` is a **code**, compared exactly: `no-published-price`, `upstream-deprecated`, `cost`, `quality`, `duplicate`, `policy` or `other`. The line names the model with its code (`unlisted on purpose: nebius:<id> (no-published-price)`). Any other value still accounts for the model, but prints `reason not shown`: the line never prints free text from the registry (the lead's ruling on PR 102). A human note, if wanted, goes in a field the check does not read, such as the row's `note`. A disabled row with no reason accounts for nothing (fail). Added 2026-11-24 (row 1d742c98): Nebius publishes no price for its `-fast` tier, so it cannot get an enabled row.
 - **ok:** every listed model answered, and nothing reachable is unlisted.
 
 **When it fails on an unlisted model:**
-- A gateway-capable cloud model goes in forge-gateway's `registry/models.yaml` plus the code allowlist (`azureModes` or `nebiusModes`), through that repo's gate.
+- A gateway-capable cloud model goes in forge-gateway's `registry/models.yaml` plus the code allowlist (`azureModes` or `nebiusModes`), through that repo's gate. If it must stay off, add it there with `enabled: false` and a `disabled_reason` code from the list above: the line turns warn and names the code.
 - Anything else is a row in `scripts/checks/forge-direct.json` here.
 
 **The page:** `data/forge/direct.json` (`forge.direct/v1`, 0640, temp file then rename) carries each direct row with its result from last night. Vendor rows come first (`route: "vendor"`, with `provider`, `modality`, `tier`, `policy` and `vault`, the item name, never its value), then `vendorsWithoutKey` and `vaultAccounted`. The plan lane renders it on Hearth › Forge.
@@ -77,20 +78,40 @@ Each night it reads what is listed and what is reachable, and probes every liste
 
 ### pool-quota
 
-- **warn:**
-  - five-hour remaining is under 0.15;
-  - weekly-shared remaining is at or under 0.15;
-  - a seat bucket's `resetAt` is more than 15 minutes in the past and it still shows usage. The numbers have stopped updating; that is the stale data JP named.
+The line is the per-seat picture: which seats can serve now, and when each barred seat comes back. A lane reads it
+before treating a "usage limit" notice as a wall: a notice names one seat, and the proxy moves to the next one.
+(Sen 2026-11-19: the lead's session drew six per-seat notices in 18 h while this line read "5h 45-99% left". That was
+the five-hour capacity of seats whose week was already spent, so it could serve nothing.)
+
+- **Seat states** (seats not disabled and `active`):
+  - **serving**: week known and under 98 % used, five hours under 97 % (the proxy's servable rule and its 5h switch). Shown with both numbers.
+  - **5h-full**: the week has room but the five hours do not. Shown with the 5h reset.
+  - **week-spent**: the week is 98 % or more used. Shown with the time it serves again: the weekly reset, or the five-hour reset when that is later and the five hours are full too (`?` when either blocking reset is unknown).
+  - **unknown**: the weekly use is not reported (missing or not a number). Named, and never counted serving or spent: missing quota is not evidence of exhaustion, and a retained reset never becomes a "back at" time.
+- **The count:** the seats the line names as serving. The proxy's `live_seats` never overrides it. When the two disagree, the line says `proxy reports N live, the seats read M serving`, and the line warns.
+- **Times:** every time carries the host's zone (`Thu 20:59 PST`). Seats whose resets fall in the same minute share one entry. A missing or insane time prints `?` and sorts last. The exception is the touches list, whose times keep #108's form (`HH:MM` today, `Sat 14:00` on another day).
+- **Names:** the local part of the address, reduced to `[A-Za-z0-9._-]`; an empty one prints `?`.
 - **fail:**
-  - weekly-shared remaining is at or under 0.05;
+  - no seat serves and no seat's week is unknown: a real wall. The line names the first seat back. The 2026-11-19 shape, every week spent and every 5h window empty, fails with or without `live_seats`;
   - the endpoint does not answer, or it answers with anything other than exactly one JSON document holding the aggregate numbers.
-- **Why these weekly numbers:** they follow the dashboard's 7-day switch threshold (`switchThreshold.unified7d`). JP moved it from 0.90 to 1.00 on 2026-11-15 at 10:03 (log: `Switch threshold (unified7d) set to 100% via SSO as "jp"`), so seats are used to the end of their week. Under the old 0.30 floor the check would read WARN most of every week by construction. If the slider moves again, move these numbers with it.
-- **Informational:**
-  - The weekly reset (`aggregate.weeklyShared.nextResetAt`) is printed as `week resets <day> <mm-dd> <hh:mm>` whenever the proxy reports a sane one.
-  - Seats at or above 90 % used (five-hour or weekly) are named by the local part of their address.
-  - Seats that are not `active` are listed.
-  - None of these causes a warn.
-- **Example:** `CHECK pool-quota warn · 5h 63% left, week 12% left (week at or under 15%), week resets Mon 11-16 17:00, seats ≥90% used: claude3 jp claude2 claude4, at 10:45 · next run in 15 min · owner teamclaude lane`
+- **warn:**
+  - exactly one seat serves;
+  - no seat is known to serve but some seat's week is unknown;
+  - the proxy's `live_seats` disagrees with the named count;
+  - the servable five-hour headroom (`aggregate.fiveHour.servableRemaining`; the raw figure when the proxy reports none) is under 0.15;
+  - weekly-shared remaining is at or under 0.15;
+  - a seat bucket's `resetAt` is more than 15 minutes in the past and it still shows usage. The numbers have stopped updating; that is the stale data JP named;
+  - a seat's keep-warm touch came more than 60 s after its reset (`touch late: <seat> +Ns`), or its reset is more than 60 s past with no touch, whatever its note says (`touch missing: <seat>`).
+- **No weekly fail at a pool figure:** the per-seat week state replaces it. A lane holds on "0 serving", never on a pool percentage (the lead's ruling on PR 95 round 4). Seats are used to the end of their week; the 7-day switch threshold has been 1.00 since JP's 2026-11-15 10:03 change.
+- **Touches** (row f8f91adf; the lead's ruling on PR 108): every seat is listed in one of three forms:
+  - `reset HH:MM, touch HH:MM, lag Ns`, for a known reset;
+  - `reset unknown, slot HH:MM starts it`, for a cold seat its morning slot starts;
+  - `reset unknown, no touch planned (<why>)`, for a seat with no slot.
+
+  A reset that is not today carries its weekday. `stagger off` is printed when the stagger is disabled.
+- **The weekly reset** (`aggregate.weeklyShared.nextResetAt`) is printed as `week resets <day> <mm-dd> <hh:mm> <zone>` whenever the proxy reports a sane one.
+- Seats that are not `active` are listed, and are not counted as serving.
+- **Example:** `CHECK pool-quota warn · serving 1 of 6 seats: claude5 (5h 79%, week 86% used); week-spent, back: claude4 Mon 16:59 PST, claude3 Mon 23:00 PST, claude6 Thu 11:00 PST, claude2 Thu 20:59 PST, claude Fri 12:00 PST; 5h servable 3% (raw 89%), week 2% left (one seat serves; 5h servable under 15%; week at or under 15%), week resets Mon 11-30 16:59 PST, touches: …, at 06:22 PST · a seat notice is not a wall while a seat serves · next run in 15 min · owner teamclaude lane`
 
 ### proxy-wrapper
 
@@ -140,6 +161,60 @@ Each night it reads what is listed and what is reachable, and probes every liste
 - **Informational:** seats without a reading are named.
 - **Example:** `CHECK resets-banked ok · banked: weekly-clearing 2 (soonest expiry Dec 10), 5h-only 14 (soonest expiry Mar 9); spent in 7 days: 2, at 07:45 · next run tomorrow 07:45 · owner teamclaude lane`
 
+### security-scan
+
+**A probe that can't see never reads as clean.** A blind scanner (gitleaks, npm audit, OSV) fails. A failed fetch, or an unreadable VM, ubox0 or PR list, warns. (This is from xreview round 1, Sen 2026-11-23.)
+
+**What runs** (read-only apart from `git fetch`):
+- `gitleaks git --redact` over each main history. It honours the `.gitleaksignore` committed on that main, which holds fingerprints only, never values.
+- `npm audit --package-lock-only` on teamclaude's master `package.json` and committed `package-lock.json`, in a temp dir. Nothing is resolved or installed and no scripts run. CI installs exactly that lockfile with `npm ci --ignore-scripts` (`.github/workflows/ci.yml`), so what is audited **is the graph CI tests** (row 5bb792b5). A master without a lockfile is a blind audit: fail.
+- An OSV query for the LiteLLM version written on the compose image line (`# vX.Y.Z`).
+- `gh api --paginate` for open PRs, with their files and commits.
+- On the VM, a script that prints the git mode and blob id (`git hash-object --no-filters`, a hash of the bytes) of every file in the checkout except `.git`, dotfiles included, and the node's start time (from `/proc/<pid>/stat`). This side lists the same for the merged commit the VM names, with `git ls-tree -r`. The VM's index and HEAD are never trusted for the comparison.
+- On ubox0, each `forge-` container's compose service label, image id, and that image's runtime `RepoDigests`.
+
+**fail:**
+- **gitleaks:**
+  - a finding (rule and file only, never the value);
+  - an exit other than 0 or 1, a report that is not a JSON array, or an exit that disagrees with the report.
+- **npm audit:**
+  - an advisory at or above `CHECK_SCAN_AUDIT_FAIL` (default `high`: high or critical);
+  - an error exit, no lockfile on master, missing counts, or an exit that disagrees with the counts (0 means no advisories, 1 means some);
+  - a threshold outside `low moderate high critical`, or a warn threshold above the fail one.
+- **OSV:**
+  - **any** advisory on the pinned LiteLLM, so no severity mapping can under-classify one. The line and the row name each advisory's severity or CVSS vector;
+  - a non-zero exit; an answer that is not an object; a `vulns` key that is present but not an array (`null` included); an advisory that is not an object with a non-empty string `id`. OSV answers a version with no advisory as `{}`, without the key; that was measured on 2026-11-24 (litellm 1.106.9 → `{}`, 1.40.0 → 60 advisories), so an absent key is zero;
+  - no version written on the compose image line.
+- **The VM** (the expected set, named in the line: one proxy process, `node src/index.js server`):
+  - that process is not running, or its start time can't be read; this is never a clean inventory;
+  - it names a commit that is not on origin/master;
+  - any file differs from that commit's tree in bytes or mode, is missing, or isn't in it;
+  - that commit's tree can't be read here.
+- **ubox0** (the expected set, named in the line: every service in forge-gateway's compose):
+  - a forge container whose runtime digests (or image id) are not **its own service's** pinned digest (matched by the `com.docker.compose.service` label), or whose service isn't in compose;
+  - a service with no digest pin, or two;
+  - a service with no running container.
+
+**warn:**
+- an npm advisory at or above `CHECK_SCAN_AUDIT_WARN` (default `moderate`) and below the fail threshold. The line counts every severity and names both thresholds: `npm audit 0 critical 0 high 0 moderate 0 low (fail at high+, warn at moderate+)`;
+- an upstream commit that is new since the baseline. The first baseline is written at the end of a run, and only if every probe saw and every row was filed (123 commits on 2026-11-24). All the commits new on one run share ONE row, which lists their SHAs (12 hex, oldest first) and never a commit's own text. When they don't all fit in one Flow line (300 characters), the row names as many as fit and the state file `security-scan.upstream-<first sha>.txt`, which lists every full SHA. The commits join the baseline only after that row is filed;
+- an open PR that:
+  - changes `package*.json`, `deploy/compose.yaml`, `go.mod` or `go.sum`;
+  - has more files or commits than the API lists;
+  - or brings upstream commits in;
+- a VM file newer than the running node, meaning what runs is not what is on disk;
+- a failed fetch;
+- an unreadable VM, ubox0, PR list or upstream list;
+- a row that couldn't be filed.
+
+**Rows:** every warn or fail files one row with `flow order` under the teamclaude lane, once per finding key (kept in `security-scan.filed`). A failed filing is retried on the next run.
+- A probe that couldn't see also files a row ("security-scan could not see: …"), once while it stays blind. Its key is dropped on a run where it sees again, so the next outage files a new row.
+- The only warn without a row is a row that couldn't be filed.
+
+**Not covered yet:** the weekly Claude Security scan. It needs a Claude session, so it waits for a seat (row f3fb83d4).
+
+**Example:** `CHECK security-scan ok · teamclaude gitleaks 0; forge-gateway gitleaks 0; npm audit 0 critical 0 high 0 moderate 0 low (fail at high+, warn at moderate+); litellm 1.106.9 OSV 0; upstream 123 not in the fork, 0 new; VM 1a1d8e9 v24.22.1 proxy running, files = merged tree (491 files); forge services (db litellm redis): each running its pin; rows filed 0, at 06:42 · findings are Flow rows · next run tomorrow 06:40 · owner teamclaude lane`
+
 ## Install, update and rollback
 
 Install only from a merged commit, never from a working tree:
@@ -149,16 +224,16 @@ scripts/checks/install.sh <commit on origin/master>
 ```
 
 The script does the following:
-1. Extracts every script, the reviewed `claude-wrapper.sh` and the units into a staging directory. It checks that each script is present and parses, and that `scripts/checks/systemd/` holds exactly the ten check units. A missing or extra file publishes nothing.
-2. Takes an exclusive lock for the whole run (a second install is refused). Records which timers are running (an unreadable state refuses before anything stops). Stops the five timers, and refuses if one did not stop or its state cannot be read (an unreachable user manager is not "stopped"), and waits (up to 5 minutes) for any running check to finish, so no check runs while its files are half replaced. On any exit after the stop that is not a finished install (a refusal, a failed move, an unexpected error), all five timers are stopped first (a failed `enable --now` may have started some) and any running check is waited for; then every file already published is restored and systemd reloads it; then the timers that were running are started again, and only those. Every rollback step is checked: if a file cannot be restored or systemd cannot reload, the backups are kept and no timer is started; if the timers do not start again, the exact `systemctl --user start …` command is printed. If a timer did not stop or a check is still running after the wait, no file is replaced under it: the previous files are moved (one rename) to `~/.local/libexec/teamclaude-checks/.rollback-<time>/` with a `MANIFEST`, or, if that fails, left in the named staging directory; every timer stays stopped, and the install reports `ROLLBACK INCOMPLETE`.
+1. Extracts every script, the reviewed `claude-wrapper.sh` and the units into a staging directory. It checks that each script is present and parses, and that `scripts/checks/systemd/` holds exactly the fourteen check units (two per check). A missing or extra file publishes nothing.
+2. Takes an exclusive lock for the whole run (a second install is refused). Records which timers are running (an unreadable state refuses before anything stops). Stops every check timer, and refuses if one did not stop or its state cannot be read (an unreachable user manager is not "stopped"), and waits (up to 5 minutes) for any running check to finish, so no check runs while its files are half replaced. On any exit after the stop that is not a finished install (a refusal, a failed move, an unexpected error), all the check timers are stopped first (a failed `enable --now` may have started some) and any running check is waited for; then every file already published is restored and systemd reloads it; then the timers that were running are started again, and only those. Every rollback step is checked: if a file cannot be restored or systemd cannot reload, the backups are kept and no timer is started; if the timers do not start again, the exact `systemctl --user start …` command is printed. If a timer did not stop or a check is still running after the wait, no file is replaced under it: the previous files are moved (one rename) to `~/.local/libexec/teamclaude-checks/.rollback-<time>/` with a `MANIFEST`, or, if that fails, left in the named staging directory; every timer stays stopped, and the install reports `ROLLBACK INCOMPLETE`.
 3. Preflights the destinations (writable directories, existing targets are regular files), keeps a copy of each existing file, and moves the payload into place: scripts to `~/.local/libexec/teamclaude-checks/`, units to `~/.config/systemd/user/`. If any move fails, every file already moved is restored.
 4. Reloads systemd.
-5. Enables and starts exactly the five named timers.
+5. Enables and starts exactly the named check timers.
 
 To update, run it again with the newer commit. To roll back:
 
 ```
-systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked}.timer
+systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan}.timer
 ```
 
 ## Adding a check
@@ -167,4 +242,7 @@ systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-
 2. Add its `.service` and `.timer` under `scripts/checks/systemd/`.
 3. Give it a case in `summary.sh` with its maximum age.
 4. Add a row here, including the miss behind it.
-5. Add tests in `test/checks.test.js`, and show one red perturbation per guard.
+5. Add tests in `test/checks.test.js`, and show one red perturbation per guard. A CHECK whose tests run for more
+   than about 15 s gets its own `test/checks-<name>.test.js` (like install, forge-models and security-scan), with
+   the shared harness from `test-helpers/checks-harness.js`. Each test file must stay well inside the runner's
+   120 s per-file timeout under load.

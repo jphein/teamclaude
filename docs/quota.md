@@ -21,8 +21,46 @@ curl -H "x-api-key: $TEAMCLAUDE_API_KEY" https://proxy.example.com/teamclaude/qu
 ```
 
 Fork additions:
-- The top level carries `live_seats`, `next_reset` (when the next barred seat returns), `next_refresh` (`{at, seat, in_minutes}`: the soonest 5h reset on a seat whose week has room) and `stagger` (slots, next touch and last outcome per seat; see `warmupStagger` in [configuration](configuration.md)).
+- The top level carries `live_seats`, `next_reset` (when the next barred seat returns), `next_refresh` (`{at, seat, in_minutes}`: the soonest 5h reset on a seat whose week has room) and `stagger` (slots, next touch and last outcome per seat; see `warmupStagger` in [configuration](configuration.md)). Each seat there also carries its follower:
+  - `lastResetAt`: the last reset a touch succeeded for;
+  - `touchedAt`, `touchLagSeconds`, `touchedBy` and `touchRequestId`: that touch. `touchedBy` is `stagger`, or `request` when the response to a request started the window first; `touchRequestId` names that request;
+  - `pendingResetAt`: a later reset with no successful touch yet: being retried (3 tries in all, 60 s then 120 s apart), given up, or skipped;
+  - `followNote`: what happened to it (a skip, a failure and its try, a missed reset, a request);
+  - `nextFollowAt`: the reset it waits for.
+
+  CHECK pool-quota prints every seat, reporting a pending reset newer than the last success as that seat's reset. It warns on a touch more than 60 s after its reset, and on a reset over 60 s past with no touch, whatever the note says.
 - Each `fiveHour` bucket gains `windowStart` (reset − 5 h).
+
+### Is the pool walled? Read `live_seats`, not the aggregate
+
+`live_seats` is the number of seats the proxy would route a request to right now. It is counted with the proxy's own routing verdict (`unavailableReason`), the same call a real request goes through. **`live_seats: 0` is a wall**, and `next_reset` says when the first barred seat comes back.
+
+`aggregate.fiveHour.remaining` is not a wall instrument:
+- It averages every seat's 5-hour window, including the empty windows of seats whose **week** is spent. Those windows serve nothing.
+- On 2026-11-21 it read 0.67–0.82 through two real walls.
+- On 2026-11-16 it read 84 % while two of seven seats could serve.
+
+`aggregate.fiveHour.servableRemaining` counts only the seats `live_seats` counts, with the same verdict per seat, so the two never disagree about a seat. It is still advisory:
+- A live seat with an unknown tier, or no 5-hour reading yet, adds 0 to it.
+- So `live_seats > 0` with `servableRemaining` 0 is normal right after a restart.
+
+A lane deciding whether to stop or resume reads `live_seats` only. A usage-limit notice in one session is about that session's seat, not the pool.
+
+### What a client sees at a wall
+
+dreamteam's `quota_resume` reads two texts, so their shape is a contract.
+
+- **Wall.** A request no seat can serve gets a `429` starting `No account can serve this request`. The message has one of three shapes:
+  - `all N accounts are at their quota or rate limit`;
+  - the blocked accounts named first (`… need re-login …; N accounts are at their quota or rate limit`);
+  - every account blocked by something a wait does not fix, which has no reset clause.
+
+  Claude Code shows the 429 as `API Error: Server is temporarily limiting requests …`, and `quota_resume` matches that prefix, so all three shapes are caught. When a window is being waited on, the message ends `Quota resets in <wait>.`
+  - `<wait>` is `formatWait`: `42s` under 2 min, `7m` under an hour, `1h 55m` under a day, and `2d 5h` or `3d` past a day (minutes are dropped there).
+  - `quota_resume` waits the named time plus 30 s, but at most 1 h, before it asks this endpoint again. It types `continue` only when `live_seats` is above 0 (dreamteam PR 303).
+- **Stand-in.** A turn answered by the local failover model, which only a client named in `failover.standInClients` ever gets, opens with the line `⚠ FAILOVER: local <model> served this turn; no tools ran; treat as unavailable`. The response carries the header `x-teamclaude-failover: local/<model>`. `quota_resume` treats a pane whose last turn starts with that line as stalled and resumes it after 120 s, at most 3 times an hour.
+
+Changing either text changes what every lane does at a wall: change `quota_resume`'s patterns (`ERR`, `RESET`, `FAILOVER`) and its tests in the same wave.
 
 `GET /teamclaude/events` (fork) lists the last 300 routing decisions as JSON, newest last: `{ts, kind, text}`. Kinds are `switch`, `rebalance`, `refresh-routing`, `window-start`, `window-spent`, `session-reset`, `near-limit`, `stagger`, `keep-warm`, `threshold`, `account`, `reauth`, `quota-429` and `exhausted`. Filter with `?since=<ISO>&kind=<kind>&limit=<n>`. It takes the same key as `/teamclaude/status` and is kept in memory, so a restart empties it.
 

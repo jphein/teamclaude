@@ -2072,3 +2072,26 @@ test('proxy-creds: a missing, unparseable or bad-entry registry fails; it never 
   r = pc(clean, pcRegistry({}));
   assert.match(r.line, /fleet registry \(.*\): no hosts in the registry/);
 });
+
+// ----- round 6 of PR 94 (Sen 18:27 Sun): the CHECK's own rule holds for the probe
+// (1) the keys are loaded before any path is printed: a config path that holds the key is printed redacted.
+test('proxy-creds r7: a FILE path that contains the current key is printed redacted', () => {
+  const r = pc(pcHome({ files: { [`.config/environment.d/${FAKE_KEY}.conf`]: `HTTPS_PROXY=http://u:${FAKE_KEY}@127.0.0.1:3456\n`,
+    '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 } }));
+  assert.match(r.line, /\.config\/environment\.d\/KEY-REDACTED\.conf/, r.line);
+  assert.ok(!r.stdout.includes(FAKE_KEY), 'the key was printed in a path');
+});
+
+// (2) no key in any child's environment or command line: every awk the probe starts is recorded, and none carries it.
+test('proxy-creds r7: no awk the probe runs carries the key in its environment or argv', () => {
+  const realAwk = spawnSync('sh', ['-c', 'command -v awk'], { encoding: 'utf8' }).stdout.trim();
+  const bin = fresh(); const log = join(bin, 'awk.log');
+  writeFileSync(join(bin, 'awk'), `#!/bin/sh\n{ env; printf 'ARGV %s\\n' "$*"; } >> '${log}'\nexec '${realAwk}' "$@"\n`); chmodSync(join(bin, 'awk'), 0o755);
+  const env = pcHome({ files: { [UNIT]: `[Service]\nEnvironment="TC_KEY=${FAKE_KEY}"\n`, '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' },
+    modes: { '.config/teamclaude-forwarder.key': 0o600 }, procs: [['bash', [`TC_KEY=${FAKE_KEY}`]]] });
+  const r = run('proxy-creds.sh', { CHECK_PROXY_CREDS_REGISTRY: pcRegistry(), ...env, PATH: `${bin}:${process.env.PATH}` });
+  assert.match(r.line, /forwarder key outside its file/, r.line);
+  const seen = readFileSync(log, 'utf8');
+  assert.ok(seen.length > 0, 'the awk wrapper saw nothing');
+  assert.ok(!seen.includes(FAKE_KEY), 'a key reached an awk environment or command line');
+});

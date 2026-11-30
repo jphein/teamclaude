@@ -18,9 +18,14 @@
 # Inputs (tests): HOME, CHECK_PROC_DIR (default /proc), CHECK_PROXY_CREDS_SYSTEMCTL (a systemctl stand-in, or "none").
 set -u
 uid=$(id -u)
-# redact: every current forwarder key in the text replaced by "KEY-REDACTED" (a literal match; the keys reach awk in its
-# environment). Every path and message this probe prints goes through it (xreview round 5: a constructed path can BE a key).
-redact() { if [ -n "${KEYS:-}" ]; then KS=$KEYS awk 'BEGIN { n = split(ENVIRON["KS"], k, "\n") } { s = $0; for (i = 1; i <= n; i++) if (k[i] != "") while ((p = index(s, k[i])) > 0) s = substr(s, 1, p - 1) "KEY-REDACTED" substr(s, p + length(k[i])); print s }'; else cat; fi; }
+# The keys reach awk on a PIPE, never in its environment or on its command line (the lead's round 6 ruling: the CHECK's
+# own rule holds for the probe itself): keyfeed prints them with printf, a shell builtin, then a separator line that
+# starts with \001, which no printable-ASCII key holds, so nothing after it can pose as a key.
+SEP=$(printf '\001TC-KEYS-END\001')
+keyfeed() { printf '%s\n' "${KEYS:-}"; printf '%s\n' "$SEP"; }
+# redact: every current forwarder key in the text replaced by "KEY-REDACTED" (a literal match). Every path and message
+# this probe prints goes through it (xreview round 5: a constructed path can BE a key).
+redact() { if [ -n "${KEYS:-}" ]; then { keyfeed; cat; } | awk -v sep="$SEP" 'p == 0 { if ($0 == sep) { p = 1; next } if ($0 != "") k[++n] = $0; next } { s = $0; for (i = 1; i <= n; i++) while ((q = index(s, k[i])) > 0) s = substr(s, 1, q - 1) "KEY-REDACTED" substr(s, q + length(k[i])); print s }'; else cat; fi; }
 err() { printf 'ERR %s\n' "$*" | redact | LC_ALL=C tr -c 'A-Za-z0-9._,:/ ()\n\303\227-' '?'; }
 rel() { printf '%s\n' "${1#"$HOME"/}" | redact | tr -d '\n'; }
 tally() { sort | uniq -c | awk '{printf "%s%s×%s", (NR>1?",":""), $2, $1}'; }
@@ -35,13 +40,6 @@ cfglist() {   # the config files that exist, one per line (globs that match noth
   done
 }
 
-# --- config files: a match, no match, or could not be read (never a silent pass)
-cfglist | while IFS= read -r f; do
-  if [ ! -r "$f" ]; then err "unreadable $(rel "$f")"; continue; fi
-  grep -qE "$re" "$f" 2>/dev/null; rc=$?
-  if [ "$rc" = 0 ]; then printf 'FILE %s\n' "$(rel "$f")"; elif [ "$rc" != 1 ]; then err "could not read $(rel "$f")"; fi
-done
-[ -e "$HOME/.config/claude-code/teamclaude-remote.env" ] && printf 'REMOTE %s\n' ".config/claude-code/teamclaude-remote.env"
 
 # --- the forwarder's key files, resolved first: the process and user-manager scans below look for its key too.
 # A key file is DECLARED by TC_KEY_FILE in a forwarder unit, any of its drop-ins (systemd quoting: Environment=X=Y,
@@ -165,10 +163,19 @@ done | grep -v '^$')
 # the declaration errors, now that the keys are known (they are redacted from every message)
 printf '%s\n' "$declared" | sed -n 's/^MISSING-ENVFILE //p' | while IFS= read -r ef; do err "forwarder EnvironmentFile missing: $(rel "$ef")"; done
 printf '%s\n' "$declared" | sed -n 's/^UNPARSED-DECL //p' | while IFS= read -r f; do err "forwarder TC_KEY_FILE outside a parsed declaration: $(rel "$f")"; done
-# haskey [FILE]: whether FILE (or stdin) contains any current forwarder key. The keys reach awk in its environment
-# (readable only by this user, like the key file itself), never on a command line and never in a temp file.
+# haskey [FILE]: whether FILE (or stdin) contains any current forwarder key. The keys reach awk on the pipe (keyfeed),
+# ahead of the text; never in an environment, on a command line or in a temp file.
 haskey() { [ -n "$KEYS" ] || return 1
-  KS=$KEYS awk 'BEGIN { n = split(ENVIRON["KS"], k, "\n") } { for (i = 1; i <= n; i++) if (k[i] != "" && index($0, k[i])) { f = 1; exit } } END { exit !f }' ${1:+"$1"} 2>/dev/null; }
+  { keyfeed; if [ -n "${1:-}" ]; then cat "$1" 2>/dev/null; else cat; fi; } | awk -v sep="$SEP" 'p == 0 { if ($0 == sep) { p = 1; next } if ($0 != "") k[++n] = $0; next } { for (i = 1; i <= n; i++) if (index($0, k[i])) { f = 1; exit } } END { exit !f }'; }
+
+# (the config-file scan runs here, after the keys are loaded, so every path it prints is redacted)
+# --- config files: a match, no match, or could not be read (never a silent pass)
+cfglist | while IFS= read -r f; do
+  if [ ! -r "$f" ]; then err "unreadable $(rel "$f")"; continue; fi
+  grep -qE "$re" "$f" 2>/dev/null; rc=$?
+  if [ "$rc" = 0 ]; then printf 'FILE %s\n' "$(rel "$f")"; elif [ "$rc" != 1 ]; then err "could not read $(rel "$f")"; fi
+done
+[ -e "$HOME/.config/claude-code/teamclaude-remote.env" ] && printf 'REMOTE %s\n' ".config/claude-code/teamclaude-remote.env"
 
 # --- process environments: a keyed proxy URL, or a current forwarder key under any name (TC_KEY=…), in any process.
 # Vanished mid-read is skipped. Unreadable is UNREAD (warn) unless the process is a claude/node session (ERR): its

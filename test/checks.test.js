@@ -2191,3 +2191,18 @@ test('proxy-creds r9: a key-bearing CHECK_PROC_DIR is refused, and no child sees
   assert.match(p.stdout, /^ERR CHECK_PROC_DIR carries a forwarder key: refused$/m, p.stdout);
   assert.deepEqual(keyLines(log2), [], 'a child of the probe saw the key');
 });
+
+// ----- round 10 of PR 94 (Sen 23:36 Sun, ruling 7271892285): the systemctl stand-in is a child's EXECUTABLE PATH, so a
+// key-bearing one is refused before it runs. The stand-in logs its own $0, argv and environment; the probe runs alone.
+test('proxy-creds r10: the probe alone refuses a key-bearing systemctl stand-in and never runs it', () => {
+  const { bin, log } = wrapAll(ALL_CMDS);
+  const env = pcHome({ files: { '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 } });
+  const sc = join(fresh(), `sc-${FAKE_KEY}`);
+  writeFileSync(sc, `#!/bin/sh\n{ printf 'CMD systemctl-stand-in\\nARG0 %s\\n' "$0"; for a in "$@"; do printf 'ARG %s\\n' "$a"; done; /usr/bin/env; } >> '${log}' 2>/dev/null\necho PATH=/usr/bin\n`);
+  chmodSync(sc, 0o755);
+  const p = spawnSync('/bin/sh', [join(C, 'proxy-creds-probe.sh')], { env: { ...BASE_ENV, ...env, CHECK_PROXY_CREDS_SYSTEMCTL: sc, PATH: `${bin}:${process.env.PATH}` }, encoding: 'utf8' });
+  assert.match(p.stdout, /^ERR CHECK_PROXY_CREDS_SYSTEMCTL carries a forwarder key: refused$/m, p.stdout);
+  assert.ok(!p.stdout.includes(FAKE_KEY), 'the probe printed the key');
+  assert.ok(!readFileSync(log, 'utf8').includes('CMD systemctl-stand-in'), 'the key-bearing stand-in was run');
+  assert.deepEqual(keyLines(log), [], 'a child of the probe saw the key');
+});

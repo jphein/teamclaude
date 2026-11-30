@@ -241,7 +241,9 @@ sysenv=; have_sysenv=0
 rt=${XDG_RUNTIME_DIR:-/run/user/$uid}   # an ssh `sh -s` may not have it set; systemctl --user needs it
 if [ "$sc" = none ]; then sc=
 elif [ -z "$sc" ] && command -v systemctl >/dev/null 2>&1 && [ -S "$rt/systemd/private" ]; then sc=systemctl; fi
-if [ -n "$sc" ]; then
+# The stand-in is run as a child's executable path (argv[0]), so one that carries a current key is refused, never run.
+if [ -n "$sc" ] && printf '%s\n' "$sc" | haskey; then err "CHECK_PROXY_CREDS_SYSTEMCTL carries a forwarder key: refused"
+elif [ -n "$sc" ]; then
   if raw=$(XDG_RUNTIME_DIR=$rt "$sc" --user show-environment 2>/dev/null); then
     have_sysenv=1
     sysenv=$(printf '%s\n' "$raw" | awk '{

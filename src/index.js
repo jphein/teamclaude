@@ -228,6 +228,10 @@ switch (command) {
     await accountsCommand();
     process.exit(0);
     break;
+  case 'seat':
+    await seatCommand();
+    process.exit(0);
+    break;
   case 'switch':
     await switchCommand();
     process.exit(0);
@@ -2156,6 +2160,66 @@ async function dashboardCommand() {
 // background service. Nothing is written to the config: like the TUI's switch
 // this is a runtime preference that dies with the process, so the server is the
 // only place that can answer or apply it.
+
+/**
+ * `teamclaude seat use <name> [--for <minutes>]` puts every request on one seat (the admin seat included, even when it
+ * is kept out of rotation) for a while, default 60 minutes; `teamclaude seat clear` ends it at once; `teamclaude seat`
+ * shows it. Row 3b5541e3 (JP 2026-11-29 "teamclaude needs a change token button"). Runtime only: a restart clears it.
+ */
+async function seatCommand() {
+  const config = await loadOrCreateConfig();
+  const port = config.proxy.port;
+  const headers = { 'x-api-key': config.proxy.apiKey, 'Content-Type': 'application/json' };
+  let sub = args[1];
+  // 'seat use --clear' is an alias of 'seat clear' (with nothing else after it: a name and --clear together is a mistake)
+  if (sub === 'use' && args.includes('--clear')) {
+    if (args.length !== 3) { console.error('Usage: teamclaude seat use --clear (or: teamclaude seat clear)'); process.exit(2); }
+    sub = 'clear';
+  }
+  const hm = (/** @type {string} */ iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  try {
+    if (sub === 'use') {
+      const name = args[2] && !args[2].startsWith('-') ? args[2] : null;
+      if (!name) { console.error('Usage: teamclaude seat use <name> [--for <minutes>]'); process.exit(2); }
+      const i = args.indexOf('--for');
+      let minutes = 60;
+      if (i > 0) {
+        minutes = Number(args[i + 1]);
+        if (!Number.isInteger(minutes) || minutes < 1 || minutes > 720) { console.error('--for takes whole minutes from 1 to 720'); process.exit(2); }
+      }
+      const res = await fetch(`http://localhost:${port}/teamclaude/seat`, { method: 'POST', headers, body: JSON.stringify({ account: name, minutes }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        console.error(typeof data.error === 'string' ? data.error : `Seat override failed: unexpected reply from localhost:${port} (HTTP ${res.status}); an older server answers this way, so restart it.`);
+        if (data.accounts?.length) { console.error('Known accounts:'); for (const n of data.accounts) console.error(`  ${n}`); }
+        process.exit(1);
+      }
+      console.log(`Every request now goes to "${data.account}" until ${hm(data.until)} (${minutes} min); then rotation resumes. End it early with: teamclaude seat clear`);
+      if (data.inEffect === false) console.error(`Not in effect yet: "${data.account}" is ${data.reason}, so rotation carries requests until it can serve.`);
+      return;
+    }
+    if (sub === 'clear') {
+      const res = await fetch(`http://localhost:${port}/teamclaude/seat`, { method: 'POST', headers, body: JSON.stringify({ clear: true }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { console.error(typeof data.error === 'string' ? data.error : `Clearing failed (HTTP ${res.status}).`); process.exit(1); }
+      console.log(data.cleared ? 'Seat override ended; rotation resumes.' : 'No seat override was in effect.');
+      return;
+    }
+    if (sub !== undefined) { console.error('Usage: teamclaude seat [use <name> [--for <minutes>] | clear]'); process.exit(2); }
+    const res = await fetch(`http://localhost:${port}/teamclaude/status`, { headers });
+    const data = res.ok ? await res.json().catch(() => null) : null;
+    if (!data) { console.error(`Unexpected reply from localhost:${port} (HTTP ${res.status}).`); process.exit(1); }
+    const o = data.seatOverride;
+    if (!o) { console.log('No seat override: rotation picks the seat.'); return; }
+    console.log(`Seat override: "${o.account}" until ${hm(o.until)} (${o.minutesLeft} min left), ${o.inEffect ? 'in effect' : `not in effect now (${o.reason})`}`);
+  } catch (/** @type {any} */ err) {
+    console.error('Cannot connect to proxy at localhost:' + port);
+    console.error('Is the server running? Start with: teamclaude server');
+    if (err?.message) console.error(`Details: ${err.message}`);
+    process.exit(1);
+  }
+}
+
 async function switchCommand() {
   const config = await loadOrCreateConfig();
   const port = config.proxy.port;
@@ -3282,6 +3346,10 @@ Commands:
                       TUI does); with no NAME, list accounts and mark the current
                       --session [ID] moves only that session ($CLAUDE_CODE_SESSION_ID
                       by default); --session --clear drops its pin
+  seat use NAME [--for MIN]  Send EVERY request to one seat (a disabled one, like the
+                      admin seat, included) for MIN minutes (default 60, max 720),
+                      then rotation resumes; 'seat clear' (or 'seat use --clear')
+                      ends it, 'seat' shows it
   remove <name>       Remove an account (by name or email; --org to disambiguate)
   disable <name>      Temporarily exclude an account from rotation
   enable <name>       Re-enable a disabled account (also clears a stuck error)

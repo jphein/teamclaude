@@ -453,6 +453,28 @@ export function switchRequest(name, key) {
   };
 }
 
+// The seat-override button's request (row 3b5541e3): POST /teamclaude/seat, every request on one seat for `minutes`;
+// a null name ends it. Pure, like switchRequest, so the test suite sends exactly this.
+/** @param {string|null} name @param {number} minutes @param {string} key */
+export function seatRequest(name, minutes, key) {
+  return {
+    url: '/teamclaude/seat',
+    init: {
+      method: 'POST',
+      headers: { 'x-api-key': key || '', 'content-type': 'application/json' },
+      body: JSON.stringify(name ? { account: name, minutes: minutes || 60 } : { clear: true }),
+    },
+  };
+}
+
+// The status summary's words for a seat override, or '' when there is none.
+/** @param {{ account: string, minutesLeft: number, inEffect: boolean, reason?: string, until?: string } | null} o */
+export function seatOverrideText(o) {
+  if (!o || !o.account) return '';
+  var t = 'seat override: every request on ' + o.account + ', ' + (o.minutesLeft != null ? o.minutesLeft + ' min left' : 'until ' + o.until);
+  return t + (o.inEffect ? '' : ' (not in effect now: ' + (o.reason || 'cannot serve') + ')');
+}
+
 // A fetch init with the proxy key attached, the way every /ui call is made.
 // The key rides in a header, never the URL (which lands in access logs and
 // browser history), and an empty key sends no header at all, so a loopback
@@ -842,7 +864,7 @@ export const CARD_NOTE_MAX_AGE_MS = 60 * 1000;
 
 const SHARED_HELPERS = [
   scopedWeeklyRows, accountTokens, modelLabel, recentModelLabels, providerLabel, thresholdBadgeText, accountBadges,
-  sessionRows, sessionPinsText, filterSessionRows, sortRows, uniqSorted, switchRequest, switchOutcome,
+  sessionRows, sessionPinsText, filterSessionRows, sortRows, uniqSorted, switchRequest, switchOutcome, seatRequest, seatOverrideText,
   accountControlRequest, accountControlOutcome, thresholdRequest, thresholdPercentText, thresholdOutcome, routeRows,
   problems, usageFor, outsideSpendText, forecastText, showSessionRow, showWeeklyRow, callerCan, callerNotice,
   cardNoteKey, cardNoteFor, backendQuotaRows, withKey, sseFrames, rotationView, orderControls,
@@ -1233,6 +1255,14 @@ ${SHARED_HELPERS}
       btn.addEventListener('click', function () { doSwitch(a.name, cardNoteKey(a), btn); });
       head.appendChild(btn);
     }
+    // The seat override (row 3b5541e3): every request on this seat for an hour, a disabled one included. Drawn only
+    // for a caller the server lets reach /teamclaude/seat (never a client key).
+    if (callerCan(caller, '/teamclaude/seat')) {
+      var seatBtn = el('button', 'act', 'use 1 h');
+      seatBtn.title = 'Send every request to this seat for 60 minutes, then rotation resumes';
+      seatBtn.addEventListener('click', function () { doSeat(a.name, 60, cardNoteKey(a), seatBtn); });
+      head.appendChild(seatBtn);
+    }
     // Account controls, in the order an operator reaches for them: take it out
     // of rotation, or move where rotation reaches it. Only the enable/disable
     // control is shown for a disabled account — the rest would be moving an
@@ -1593,6 +1623,15 @@ ${SHARED_HELPERS}
     sum.appendChild(el('span', '', ' · ' + (sess.active || 0) + ' active / ' + (sess.known || 0) + ' known conversations' + (up ? ' · ' + up : '')));
     var pinsText = sessionPinsText(s.sessionPins);
     if (pinsText) sum.appendChild(el('span', 'pin', ' · ' + pinsText));
+    var ovText = seatOverrideText(s.seatOverride);
+    if (ovText) {
+      sum.appendChild(el('span', 'pin', ' · ' + ovText + ' '));
+      if (callerCan(s.caller, '/teamclaude/seat')) {
+        var endBtn = el('button', 'act', 'end');
+        endBtn.addEventListener('click', function () { doSeat(null, 0, null, endBtn); });
+        sum.appendChild(endBtn);
+      }
+    }
     var probe = s.probe || {};
     var probeBtn = document.getElementById('probe');
     probeBtn.textContent = probe.running ? 'Probe running…' : 'Probe quotas';
@@ -1640,6 +1679,27 @@ ${SHARED_HELPERS}
   // One manual switch. The endpoint is a nudge, not a pin: it sets the current
   // account and normal rotation resumes from there (see the handler's comment
   // in server.js for what "eligible" means).
+  // The seat override: set (name) or end (null). The answer says whether it is in effect now, and why not.
+  function doSeat(name, minutes, noteKey, btn) {
+    btn.disabled = true;
+    var r = seatRequest(name, minutes, localStorage.getItem(KEY));
+    fetch(r.url, r.init)
+      .then(function (res) {
+        if (res.status === 401) { localStorage.removeItem(KEY); showKeybox(); return null; }
+        return res.json().catch(function () { return { ok: false, error: 'status ' + res.status }; });
+      })
+      .then(function (json) {
+        if (!json) return;
+        var text = !json.ok ? ('seat override refused: ' + (json.error || 'error'))
+          : (name ? ('every request on ' + json.account + ' until ' + new Date(json.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+              + (json.inEffect ? '' : ' (not in effect now: ' + json.reason + ')')) : 'seat override ended');
+        if (noteKey) cardNote(noteKey, json.ok ? 'ok' : 'error', text, false);
+        btn.disabled = false;
+        poll();
+      })
+      .catch(function (e) { if (noteKey) cardNote(noteKey, 'error', 'seat override failed: ' + e.message, true); btn.disabled = false; });
+  }
+
   function doSwitch(name, noteKey, btn) {
     btn.disabled = true;
     var r = switchRequest(name, localStorage.getItem(KEY));

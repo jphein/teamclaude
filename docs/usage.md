@@ -96,7 +96,24 @@ teamclaude switch me@example.com --session   # move only the session this runs i
 
 `--session [<id>]` moves one session instead of the fleet; see [Move one running session](routing.md#move-one-running-session).
 
-Both forms need a running server: the choice is runtime state and is never written to the config, so there is nothing to apply on a later restart. The command wraps `POST /teamclaude/switch` with a `{"account": "<name>"}` body, and the account can be given as its display name, its bare email, its `accountUuid`, its `orgUuid`, or the fully qualified `accountUuid/orgUuid` — the last being the only form that tells apart one email that holds accounts in several orgs. The rotation index is deliberately not accepted — it is array position, so a script pinned to `1` would silently follow a different account after a removal.
+**Put every request on one seat for a while** (the "change token" button). `switch` only moves a preference that rotation leaves as soon as another seat ranks better. A seat override holds:
+
+```bash
+teamclaude seat use admin@example.com            # every request goes to that seat for 60 minutes
+teamclaude seat use admin@example.com --for 15   # 1 to 720 minutes
+teamclaude seat                                  # show it: the seat, minutes left, in effect or why not
+teamclaude seat clear                            # end it now; rotation resumes (also: seat use --clear)
+```
+
+- **Reaches a seat out of rotation:** it can put requests on a seat that is `disabled`, such as an admin seat. It never lifts any other bar: a spent window, a hold, a failed login, or a model the seat may not serve. While the seat cannot serve, rotation carries requests and `teamclaude seat` says why.
+- **Pinned by name:** the override holds the seat's name and looks it up at every selection, so removing another seat (which renumbers the pool) never moves it. If the seat itself leaves the pool (removed or renamed), the override ends and the log says so.
+- **Ends on its own:** when its time runs out, rotation resumes. A restart also clears it, since it is never written to the config.
+- **An unknown name** gets a fixed "no such account" error that lists the known seats; what was typed is never echoed back.
+- **Dashboard:** each seat card has a **use 1 h** button, and the summary line shows the override with an **end** button.
+- **Endpoint:** the command wraps `POST /teamclaude/seat` with `{"account": "<name>", "minutes": N}`, or `{"clear": true}` to end it.
+- **Operator only:** a client key is refused, and no scoped key can reach it.
+
+Both `switch` forms need a running server: the choice is runtime state and is never written to the config, so there is nothing to apply on a later restart. The command wraps `POST /teamclaude/switch` with a `{"account": "<name>"}` body, and the account can be given as its display name, its bare email, its `accountUuid`, its `orgUuid`, or the fully qualified `accountUuid/orgUuid` — the last being the only form that tells apart one email that holds accounts in several orgs. The rotation index is deliberately not accepted — it is array position, so a script pinned to `1` would silently follow a different account after a removal.
 
 As in the TUI, the choice is a weak preference rather than a lock, and it is worth knowing both ways it gets dropped. Rotation abandons it once the account becomes unusable (disabled, spent, throttled), and also whenever any available account carries a strictly lower `priority` value, since a higher-priority account preempts a healthy current one. A switch onto an account that cannot take traffic at all is still recorded, exactly as in the TUI, but the command says so instead of reporting a clean success:
 

@@ -608,6 +608,10 @@ export class AccountManager {
     // nothing in selection reads it.
     /** @type {SessionPins} */
     this.sessionPins = new SessionPins();
+    // The operator's seat override (row 3b5541e3; JP 2026-11-29 "teamclaude needs a change token button"): every
+    // request goes to one named seat until `until`, then rotation resumes on its own. Runtime only, never persisted.
+    /** @type {{ name: string, until: number, setAt: number, by: string } | null} -- the seat by NAME, resolved at selection */
+    this.seatOverride = null;
     // 'off' | 'even' | 'adaptive' | 'load'. `distributeSessions` stays a boolean beside
     // it ("is distribution on at all") because the status readout, the TUI
     // header and the remote dashboard all ask only that question.
@@ -1805,6 +1809,14 @@ export class AccountManager {
     // A manual per-route pin biases selection for that route's models (independent
     // of the global currentIndex). Honored only while eligible — otherwise we fall
     // through to normal best-available selection so requests keep flowing.
+    // The operator's seat override wins over every pin and the cursor while it lasts and while that seat can serve this
+    // request. "Can serve" ignores only `disabled` (the override is how the operator reaches a seat kept out of
+    // rotation, the admin seat), never a spent window, a hold, an auth failure or a model the seat may not serve:
+    // then rotation carries the request and the status says why the override is not in effect.
+    // The override names its seat; the name is resolved here, at selection, so a removal that renumbers the pool never
+    // moves it onto another seat (a seat that left the pool ends it, with a log line).
+    const forced = this._activeSeatOverride()?.account;
+    if (forced && !exclude?.has(forced.index) && this._overrideAvailable(forced, model, advisorModel)) return forced;
     const pinned = this._pinnedAccountForModel(model, advisorModel);
     if (pinned && this._isAvailable(pinned, model, advisorModel) && !exclude?.has(pinned.index)) return pinned;
     const current = this.accounts[this.currentIndex];
@@ -4118,6 +4130,62 @@ export class AccountManager {
 
   clearRoutePin(routeName) { this.routePins.delete(routeName); }
 
+  /**
+   * Put every request on one seat for `minutes` (1 to 720; default 60), then let rotation resume on its own. The seat
+   * may be one kept out of rotation (disabled); every other bar still applies. Runtime only: a restart clears it.
+   * The override holds the seat's NAME, resolved at each selection (an index would follow a renumbering onto another
+   * seat); when that name leaves the pool the override ends with a log line.
+   * @param {number} index the seat's position NOW (resolved by the caller); only its name is kept
+   * @param {number} [minutes] @param {string} [by]
+   * @returns {{ ok: true, account: string, until: string } | { ok: false, reason: string }}
+   */
+  setSeatOverride(index, minutes = 60, by = "operator") {
+    const account = this.accounts[index];
+    if (!account) return { ok: false, reason: "no such account" };
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 720) return { ok: false, reason: "minutes must be a whole number from 1 to 720" };
+    const now = Date.now();
+    this.seatOverride = { name: account.name, until: now + minutes * 60_000, setAt: now, by: String(by).slice(0, 40) };
+    return { ok: true, account: account.name, until: new Date(this.seatOverride.until).toISOString() };
+  }
+
+  /** End the seat override now. @returns {boolean} whether one was in effect */
+  clearSeatOverride() { const had = this._activeSeatOverride() != null; this.seatOverride = null; return had; }
+
+  /** The override while it lasts, with its seat resolved by name now: `{ ...override, account }`. An expired one, or one
+   * whose seat has left the pool, is dropped (with one log line) the first time it is looked at. */
+  _activeSeatOverride() {
+    const o = this.seatOverride;
+    if (!o) return null;
+    const account = this.accounts.find((/** @type {any} */ a) => a.name === o.name) ?? null;
+    if (Date.now() < o.until && account) return { ...o, account };
+    this.seatOverride = null;
+    console.log(`[TeamClaude] Seat override on "${o.name}" ended (${account ? "its time ran out" : "that seat left the pool"}); rotation resumes`);
+    return null;
+  }
+
+  /** Whether `account` can serve this request, its `disabled` flag aside (the only bar an override lifts).
+   * @param {any} account @param {any} model @param {any} advisorModel */
+  _overrideAvailable(account, model, advisorModel) {
+    if (!account) return false;
+    if (!account.disabled) return this._isAvailable(account, model, advisorModel);
+    account.disabled = false;   // synchronous: nothing else runs between the flip and the restore
+    try { return this._isAvailable(account, model, advisorModel); } finally { account.disabled = true; }
+  }
+
+  /** The override for status: the seat, until when, and whether it is in effect right now (with the reason if not). */
+  seatOverrideState() {
+    const o = this._activeSeatOverride();
+    if (!o) return null;
+    const account = o.account;
+    let reason = null;
+    if (!this._overrideAvailable(account, null, null)) {
+      if (account.disabled) { account.disabled = false; try { reason = this.unavailableReason(account); } finally { account.disabled = true; } }
+      else reason = this.unavailableReason(account);
+    }
+    return { account: account.name, until: new Date(o.until).toISOString(), setAt: new Date(o.setAt).toISOString(), by: o.by,
+      minutesLeft: Math.max(0, Math.ceil((o.until - Date.now()) / 60_000)), inEffect: reason == null, ...(reason ? { reason } : {}) };
+  }
+
   /** The account a route is pinned to, or null. */
   getRoutePin(routeName) {
     const idx = this.routePins.get(routeName);
@@ -6005,6 +6073,7 @@ export class AccountManager {
       // Operator session pins, so a session held on one account is never a
       // mystery. Session ids are shortened unless sessionDetail is on, as the
       // rest of the session readout withholds them.
+      seatOverride: this.seatOverrideState(),
       sessionPins: this.sessionPins.list({ detail: sessionDetail }),
       // Empty outside adaptive mode, so the renderer needs no mode check of its
       // own and an older client simply sees nothing extra.

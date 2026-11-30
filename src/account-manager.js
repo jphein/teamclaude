@@ -1813,10 +1813,10 @@ export class AccountManager {
     // request. "Can serve" ignores only `disabled` (the override is how the operator reaches a seat kept out of
     // rotation, the admin seat), never a spent window, a hold, an auth failure or a model the seat may not serve:
     // then rotation carries the request and the status says why the override is not in effect.
-    const override = this._activeSeatOverride();
-    if (override && !exclude?.has(override.index) && this._overrideAvailable(this.accounts[override.index], model, advisorModel)) {
-      return this.accounts[override.index];
-    }
+    // The override names its seat; the name is resolved here, at selection, so a removal that renumbers the pool never
+    // moves it onto another seat (a seat that left the pool ends it, with a log line).
+    const forced = this._activeSeatOverride()?.account;
+    if (forced && !exclude?.has(forced.index) && this._overrideAvailable(forced, model, advisorModel)) return forced;
     const pinned = this._pinnedAccountForModel(model, advisorModel);
     if (pinned && this._isAvailable(pinned, model, advisorModel) && !exclude?.has(pinned.index)) return pinned;
     const current = this.accounts[this.currentIndex];
@@ -4133,7 +4133,10 @@ export class AccountManager {
   /**
    * Put every request on one seat for `minutes` (1 to 720; default 60), then let rotation resume on its own. The seat
    * may be one kept out of rotation (disabled); every other bar still applies. Runtime only: a restart clears it.
-   * @param {number} index @param {number} [minutes] @param {string} [by]
+   * The override holds the seat's NAME, resolved at each selection (an index would follow a renumbering onto another
+   * seat); when that name leaves the pool the override ends with a log line.
+   * @param {number} index the seat's position NOW (resolved by the caller); only its name is kept
+   * @param {number} [minutes] @param {string} [by]
    * @returns {{ ok: true, account: string, until: string } | { ok: false, reason: string }}
    */
   setSeatOverride(index, minutes = 60, by = "operator") {
@@ -4141,20 +4144,22 @@ export class AccountManager {
     if (!account) return { ok: false, reason: "no such account" };
     if (!Number.isInteger(minutes) || minutes < 1 || minutes > 720) return { ok: false, reason: "minutes must be a whole number from 1 to 720" };
     const now = Date.now();
-    this.seatOverride = { index, until: now + minutes * 60_000, setAt: now, by: String(by).slice(0, 40) };
+    this.seatOverride = { name: account.name, until: now + minutes * 60_000, setAt: now, by: String(by).slice(0, 40) };
     return { ok: true, account: account.name, until: new Date(this.seatOverride.until).toISOString() };
   }
 
   /** End the seat override now. @returns {boolean} whether one was in effect */
   clearSeatOverride() { const had = this._activeSeatOverride() != null; this.seatOverride = null; return had; }
 
-  /** The override while it lasts; an expired one is dropped (with one log line) the first time it is looked at. */
+  /** The override while it lasts, with its seat resolved by name now: `{ ...override, account }`. An expired one, or one
+   * whose seat has left the pool, is dropped (with one log line) the first time it is looked at. */
   _activeSeatOverride() {
     const o = this.seatOverride;
     if (!o) return null;
-    if (Date.now() < o.until && this.accounts[o.index]) return o;
+    const account = this.accounts.find((a) => a.name === o.name) ?? null;
+    if (Date.now() < o.until && account) return { ...o, account };
     this.seatOverride = null;
-    console.log(`[TeamClaude] Seat override on "${this.accounts[o.index]?.name ?? "?"}" ended (its time ran out); rotation resumes`);
+    console.log(`[TeamClaude] Seat override on "${o.name}" ended (${account ? "its time ran out" : "that seat left the pool"}); rotation resumes`);
     return null;
   }
 
@@ -4170,7 +4175,7 @@ export class AccountManager {
   seatOverrideState() {
     const o = this._activeSeatOverride();
     if (!o) return null;
-    const account = this.accounts[o.index];
+    const account = o.account;
     let reason = null;
     if (!this._overrideAvailable(account, null, null)) {
       if (account.disabled) { account.disabled = false; try { reason = this.unavailableReason(account); } finally { account.disabled = true; } }

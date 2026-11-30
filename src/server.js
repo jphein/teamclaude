@@ -1584,7 +1584,8 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         if (typeof target !== 'string' || !target.trim()) { json(res, 400, { ok: false, error: 'missing "account" (or {"clear": true})', accounts: names() }); return; }
         const minutes = body.minutes === undefined ? 60 : body.minutes;
         const index = resolveAccountPin(accountManager, target);
-        if (index == null) { json(res, 404, { ok: false, error: `no such account "${safeLine(target, 80)}"`, accounts: names() }); return; }
+        // a fixed error: the submitted selector is never reflected (in the reply, the log or the CLI), only the known names
+        if (index == null) { json(res, 404, { ok: false, error: 'no such account', accounts: names() }); return; }
         const set = accountManager.setSeatOverride(index, minutes, req.tcClient ? `client:${req.tcClient}` : (sso ? `sso:${sso}` : 'operator'));
         if (!set.ok) { json(res, 400, { ok: false, error: set.reason }); return; }
         const state = accountManager.seatOverrideState();

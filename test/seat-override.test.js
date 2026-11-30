@@ -65,6 +65,54 @@ test('seat override: a seat that cannot serve (spent, held) is not forced; rotat
   assert.equal(am2.getStatus().seatOverride.inEffect, false);
 });
 
+// round 2 (Sen 18:37): pinned by NAME, resolved at selection. A removal that renumbers the pool never moves it onto
+// another seat; the seat itself leaving the pool ends it, with a log line.
+test('seat override: pinned by name; a renumbering removal keeps it on its seat, the seat leaving ends it with a log line', () => {
+  const am = new AccountManager(seats(), 0.98);
+  am.setSeatOverride(2, 30);
+  am.removeAccount(0);   // admin@x.org slides from index 2 to 1; index 2 no longer exists
+  assert.equal(am.getActiveAccount().name, 'admin@x.org', 'the override followed an index, not the name');
+  assert.equal(am.getStatus().seatOverride.account, 'admin@x.org');
+  const logged = []; const orig = console.log; console.log = (...a) => { logged.push(a.join(' ')); };
+  try {
+    am.removeAccount(am.accounts.findIndex((a) => a.name === 'admin@x.org'));
+    assert.equal(am.getActiveAccount().name, 'b@x.org', 'rotation did not resume when the seat left the pool');
+  } finally { console.log = orig; }
+  assert.equal(am.seatOverride, null);
+  assert.ok(logged.some((l) => /Seat override on "admin@x\.org" ended \(that seat left the pool\); rotation resumes/.test(l)), logged.join(' | '));
+  // a seat removed and another added at its old index: still not the override's seat
+  const am2 = new AccountManager(seats(), 0.98);
+  am2.setSeatOverride(1, 30);
+  am2.removeAccount(1);
+  am2.addAccount({ name: 'c@x.org', type: 'apikey', apiKey: 'kc' });
+  assert.notEqual(am2.getActiveAccount().name, 'c@x.org');
+  assert.equal(am2.seatOverride, null);
+});
+
+// round 2: a pinned seat that is held (an API key's 401 cooldown) or logged out (an OAuth seat in error) is not forced:
+// rotation carries the request, status says why, and the override serves again once the seat can (docs/usage.md).
+test('seat override: a held or logged-out pinned seat falls back to rotation as documented, and resumes when it can serve', () => {
+  const am = new AccountManager(seats(), 0.98);
+  am.setSeatOverride(1, 30);
+  assert.equal(am.getActiveAccount().name, 'b@x.org');
+  am.accounts[1].credentialRejectedUntil = Date.now() + 60_000;   // held
+  assert.equal(am.getActiveAccount().name, 'a@x.org', 'a held seat was forced');
+  let s = am.getStatus().seatOverride;
+  assert.equal(s.inEffect, false); assert.equal(s.reason, 'credential');
+  am.accounts[1].credentialRejectedUntil = null;
+  assert.equal(am.getActiveAccount().name, 'b@x.org', 'the override did not resume once the hold ended');
+  const oauth = [{ name: 'o1@x.org', type: 'oauth', accessToken: 't1', refreshToken: 'r1', expiresAt: Date.now() + 3_600_000 },
+    { name: 'o2@x.org', type: 'oauth', accessToken: 't2', refreshToken: 'r2', expiresAt: Date.now() + 3_600_000 }];
+  const am2 = new AccountManager(oauth, 0.98);
+  am2.setSeatOverride(1, 30);
+  assert.equal(am2.getActiveAccount().name, 'o2@x.org');
+  am2.markCredentialRejected(1, 'test: logged out');   // OAuth: status error, needs teamclaude login
+  assert.equal(am2.accounts[1].status, 'error');
+  assert.equal(am2.getActiveAccount().name, 'o1@x.org', 'a logged-out seat was forced');
+  s = am2.getStatus().seatOverride;
+  assert.equal(s.account, 'o2@x.org'); assert.equal(s.inEffect, false); assert.equal(s.reason, 'error');
+});
+
 test('seat override: minutes must be a whole number from 1 to 720; an unknown seat is refused', () => {
   const am = new AccountManager(seats(), 0.98);
   for (const m of [0, -5, 721, 1.5, NaN]) assert.equal(am.setSeatOverride(0, m).ok, false, `minutes ${m}`);
@@ -96,8 +144,12 @@ test('POST /teamclaude/seat: the operator sets and clears it; a client key is re
     assert.equal(r.body.account, 'admin@x.org');
     assert.equal(r.body.inEffect, true);
     assert.equal(am.getActiveAccount().name, 'admin@x.org');
-    r = await post(port, '/teamclaude/seat', { account: 'nobody' }, { 'x-api-key': 'tc-op' });
+    // round 2: a fixed error listing the known names; the submitted selector is never reflected
+    const probe = 'nobody-<b>REFLECT-ME</b>';
+    r = await post(port, '/teamclaude/seat', { account: probe }, { 'x-api-key': 'tc-op' });
     assert.equal(r.status, 404);
+    assert.deepEqual(r.body, { ok: false, error: 'no such account', accounts: ['a@x.org', 'b@x.org', 'admin@x.org'] });
+    assert.ok(!JSON.stringify(r.body).includes('REFLECT-ME'), 'the selector was reflected');
     r = await post(port, '/teamclaude/seat', { account: 'a@x.org', minutes: 9999 }, { 'x-api-key': 'tc-op' });
     assert.equal(r.status, 400);
     assert.equal(am.getActiveAccount().name, 'admin@x.org', 'a refused request changed the override');
@@ -135,6 +187,22 @@ test('teamclaude seat use NAME --for N, seat, and seat clear drive the running s
     assert.equal(am.seatOverride, null);
     r = await cli(['seat', 'use', 'admin@x.org', '--for', '0']);
     assert.notEqual(r.code, 0, 'a zero-minute override was accepted');
+    // round 2: an unknown name gets the fixed error and the known names, never what was typed
+    r = await cli(['seat', 'use', 'zz-REFLECT-ME']);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /^no such account$/m);
+    assert.match(r.out, /Known accounts:\n {2}a@x\.org\n {2}b@x\.org\n {2}admin@x\.org/);
+    assert.ok(!r.out.includes('REFLECT-ME'), 'the CLI reflected the selector');
+    // round 2: 'seat use --clear' is an alias of 'seat clear'; a name with --clear is a usage error
+    await cli(['seat', 'use', 'b@x.org', '--for', '5']);
+    assert.equal(am.getActiveAccount().name, 'b@x.org');
+    r = await cli(['seat', 'use', 'b@x.org', '--clear']);
+    assert.equal(r.code, 2, r.out);
+    assert.equal(am.getActiveAccount().name, 'b@x.org', 'a mistaken --clear with a name changed the override');
+    r = await cli(['seat', 'use', '--clear']);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /Seat override ended; rotation resumes\./);
+    assert.equal(am.seatOverride, null);
   } finally { proxy.close(); }
 });
 

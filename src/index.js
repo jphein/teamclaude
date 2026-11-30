@@ -2170,7 +2170,12 @@ async function seatCommand() {
   const config = await loadOrCreateConfig();
   const port = config.proxy.port;
   const headers = { 'x-api-key': config.proxy.apiKey, 'Content-Type': 'application/json' };
-  const sub = args[1];
+  let sub = args[1];
+  // 'seat use --clear' is an alias of 'seat clear' (with nothing else after it: a name and --clear together is a mistake)
+  if (sub === 'use' && args.includes('--clear')) {
+    if (args.length !== 3) { console.error('Usage: teamclaude seat use --clear (or: teamclaude seat clear)'); process.exit(2); }
+    sub = 'clear';
+  }
   const hm = (/** @type {string} */ iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   try {
     if (sub === 'use') {
@@ -3343,7 +3348,8 @@ Commands:
                       by default); --session --clear drops its pin
   seat use NAME [--for MIN]  Send EVERY request to one seat (a disabled one, like the
                       admin seat, included) for MIN minutes (default 60, max 720),
-                      then rotation resumes; 'seat clear' ends it, 'seat' shows it
+                      then rotation resumes; 'seat clear' (or 'seat use --clear')
+                      ends it, 'seat' shows it
   remove <name>       Remove an account (by name or email; --org to disambiguate)
   disable <name>      Temporarily exclude an account from rotation
   enable <name>       Re-enable a disabled account (also clears a stuck error)

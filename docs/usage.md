@@ -102,11 +102,13 @@ teamclaude switch me@example.com --session   # move only the session this runs i
 teamclaude seat use admin@example.com            # every request goes to that seat for 60 minutes
 teamclaude seat use admin@example.com --for 15   # 1 to 720 minutes
 teamclaude seat                                  # show it: the seat, minutes left, in effect or why not
-teamclaude seat clear                            # end it now; rotation resumes
+teamclaude seat clear                            # end it now; rotation resumes (also: seat use --clear)
 ```
 
 - **Reaches a seat out of rotation:** it can put requests on a seat that is `disabled`, such as an admin seat. It never lifts any other bar: a spent window, a hold, a failed login, or a model the seat may not serve. While the seat cannot serve, rotation carries requests and `teamclaude seat` says why.
+- **Pinned by name:** the override holds the seat's name and looks it up at every selection, so removing another seat (which renumbers the pool) never moves it. If the seat itself leaves the pool (removed or renamed), the override ends and the log says so.
 - **Ends on its own:** when its time runs out, rotation resumes. A restart also clears it, since it is never written to the config.
+- **An unknown name** gets a fixed "no such account" error that lists the known seats; what was typed is never echoed back.
 - **Dashboard:** each seat card has a **use 1 h** button, and the summary line shows the override with an **end** button.
 - **Endpoint:** the command wraps `POST /teamclaude/seat` with `{"account": "<name>", "minutes": N}`, or `{"clear": true}` to end it.
 - **Operator only:** a client key is refused, and no scoped key can reach it.

@@ -4164,7 +4164,7 @@ export class AccountManager {
   }
 
   /** Whether `account` can serve this request, its `disabled` flag aside (the only bar an override lifts).
-   * @param {any} account @param {string|null|undefined} model @param {string|null|undefined} advisorModel */
+   * @param {any} account @param {any} model @param {any} advisorModel */
   _overrideAvailable(account, model, advisorModel) {
     if (!account) return false;
     if (!account.disabled) return this._isAvailable(account, model, advisorModel);

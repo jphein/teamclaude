@@ -455,6 +455,7 @@ export function switchRequest(name, key) {
 
 // The seat-override button's request (row 3b5541e3): POST /teamclaude/seat, every request on one seat for `minutes`;
 // a null name ends it. Pure, like switchRequest, so the test suite sends exactly this.
+/** @param {string|null} name @param {number} minutes @param {string} key */
 export function seatRequest(name, minutes, key) {
   return {
     url: '/teamclaude/seat',
@@ -467,6 +468,7 @@ export function seatRequest(name, minutes, key) {
 }
 
 // The status summary's words for a seat override, or '' when there is none.
+/** @param {{ account: string, minutesLeft: number, inEffect: boolean, reason?: string } | null} o */
 export function seatOverrideText(o) {
   if (!o || !o.account) return '';
   var t = 'seat override: every request on ' + o.account + ', ' + (o.minutesLeft != null ? o.minutesLeft + ' min left' : 'until ' + o.until);

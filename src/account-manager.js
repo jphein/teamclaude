@@ -4156,14 +4156,15 @@ export class AccountManager {
   _activeSeatOverride() {
     const o = this.seatOverride;
     if (!o) return null;
-    const account = this.accounts.find((a) => a.name === o.name) ?? null;
+    const account = this.accounts.find((/** @type {any} */ a) => a.name === o.name) ?? null;
     if (Date.now() < o.until && account) return { ...o, account };
     this.seatOverride = null;
     console.log(`[TeamClaude] Seat override on "${o.name}" ended (${account ? "its time ran out" : "that seat left the pool"}); rotation resumes`);
     return null;
   }
 
-  /** Whether `account` can serve this request, its `disabled` flag aside (the only bar an override lifts). */
+  /** Whether `account` can serve this request, its `disabled` flag aside (the only bar an override lifts).
+   * @param {any} account @param {string|null|undefined} model @param {string|null|undefined} advisorModel */
   _overrideAvailable(account, model, advisorModel) {
     if (!account) return false;
     if (!account.disabled) return this._isAvailable(account, model, advisorModel);

@@ -468,7 +468,7 @@ export function seatRequest(name, minutes, key) {
 }
 
 // The status summary's words for a seat override, or '' when there is none.
-/** @param {{ account: string, minutesLeft: number, inEffect: boolean, reason?: string } | null} o */
+/** @param {{ account: string, minutesLeft: number, inEffect: boolean, reason?: string, until?: string } | null} o */
 export function seatOverrideText(o) {
   if (!o || !o.account) return '';
   var t = 'seat override: every request on ' + o.account + ', ' + (o.minutesLeft != null ? o.minutesLeft + ' min left' : 'until ' + o.until);

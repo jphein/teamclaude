@@ -20,6 +20,10 @@ set -u
 # --redact: no probe at all; stdin is redacted of this host's current forwarder keys and printed (proxy-creds.sh passes
 # every line it prints or saves through this). Nothing else is printed in that mode.
 REDACT_ONLY=; [ "${1:-}" = --redact ] && REDACT_ONLY=1
+# The test inputs are held in this shell and taken out of the environment before any child runs, so a key-bearing one
+# never reaches a child's environment (a key-bearing CHECK_PROC_DIR is refused below, once the keys are known).
+proc=${CHECK_PROC_DIR:-/proc}; procset=${CHECK_PROC_DIR:+1}; sc=${CHECK_PROXY_CREDS_SYSTEMCTL:-}
+unset CHECK_PROC_DIR CHECK_PROXY_CREDS_SYSTEMCTL
 uid=$(id -u)
 # The keys reach awk on a PIPE, never in its environment or on its command line (the lead's round 6 ruling: the CHECK's
 # own rule holds for the probe itself): keyfeed prints them with printf, a shell builtin, then a separator line that
@@ -187,12 +191,14 @@ done
 # command line cannot be read either cannot be classified, and is an ERR. Each UNREAD entry names the nearest session
 # above it in the parent chain ("ssh(under:claude)"), so a not-dumpable child of a session is visible as one.
 issess() { case $1 in claude|node|nodejs|bun|deno|[0-9]*.[0-9]*.[0-9]*) return 0 ;; esac; return 1; }
-proc=${CHECK_PROC_DIR:-/proc}
-if [ ! -d "$proc" ]; then err "no process table at $proc"; else
+# /proc/PID paths carry no key; a stand-in process table whose path carries one is refused (its paths would reach
+# stat, readlink and awk command lines).
+if [ -n "$procset" ] && printf '%s\n' "$proc" | haskey; then err "CHECK_PROC_DIR carries a forwarder key: refused"
+elif [ ! -d "$proc" ]; then err "no process table at $proc"; else
   hits=$(mktemp); keyhits=$(mktemp); unr=$(mktemp); sess=$(mktemp)
   for p in "$proc"/[0-9]*; do
     [ -e "$p/environ" ] || continue
-    [ -n "${CHECK_PROC_DIR:-}" ] || [ "$(stat -c %u "$p" 2>/dev/null)" = "$uid" ] || continue
+    [ -n "$procset" ] || [ "$(stat -c %u "$p" 2>/dev/null)" = "$uid" ] || continue
     pid=${p##*/}
     c=$(tr -d '\n' < "$p/comm" 2>/dev/null | tr -c 'A-Za-z0-9._-' '?' | cut -c1-20); c=${c:-?}
     # The command line first. Unreadable is unclassifiable: an ERR naming pid and comm, never a skip. READABLE and empty
@@ -201,7 +207,7 @@ if [ ! -d "$proc" ]; then err "no process table at $proc"; else
       [ -e "$p" ] && echo "$c(unclassifiable:pid$pid)" >> "$sess"
       continue
     fi
-    [ -n "$args" ] || [ -n "${CHECK_PROC_DIR:-}" ] || continue
+    [ -n "$args" ] || [ -n "$procset" ] || continue
     if ! envs=$(tr '\0' '\n' < "$p/environ" 2>/dev/null); then
       [ -e "$p" ] || continue
       a0=$(printf '%s\n' "$args" | head -n 1); a0=${a0##*/}
@@ -232,7 +238,6 @@ fi
 # `systemctl --user show-environment` shell-quotes a value that needs it (NAME='v' or NAME=$'v'): the quotes are
 # removed (never evaluated) before matching, so a quoted keyed URL is still seen.
 sysenv=; have_sysenv=0
-sc=${CHECK_PROXY_CREDS_SYSTEMCTL:-}
 rt=${XDG_RUNTIME_DIR:-/run/user/$uid}   # an ssh `sh -s` may not have it set; systemctl --user needs it
 if [ "$sc" = none ]; then sc=
 elif [ -z "$sc" ] && command -v systemctl >/dev/null 2>&1 && [ -S "$rt/systemd/private" ]; then sc=systemctl; fi

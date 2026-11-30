@@ -18,10 +18,17 @@
 # Inputs (tests): CHECK_PROXY_CREDS_REGISTRY (the registry dir; an entry whose ssh is "local" is probed here without
 #                 ssh), HOME, CHECK_PROC_DIR and CHECK_PROXY_CREDS_SYSTEMCTL (passed to a local probe).
 set -uo pipefail
-. "$(dirname "$0")/lib.sh"
+# No key-bearing path or key reaches any child's argv or environment: files go to children by redirection, names are
+# cut with parameter expansions (never dirname/basename), and a registry ssh or via that carries a key is never run.
+# The test inputs are held in this shell and taken out of the environment before any child runs; the local probe is
+# handed its two only after they are checked for a key (below).
+pd=${CHECK_PROC_DIR-}; sctl=${CHECK_PROXY_CREDS_SYSTEMCTL-}
+export -n CHECK_PROXY_CREDS_REGISTRY REALM_FLEETWATCH_DIR CHECK_PROC_DIR CHECK_PROXY_CREDS_SYSTEMCTL
+case $0 in */*) here=${0%/*} ;; *) here=. ;; esac
+. "$here/lib.sh"
 NAME=proxy-creds
 NEXT="next run in 1 h · owner teamclaude lane"
-probe="$(dirname "$0")/proxy-creds-probe.sh"
+probe="$here/proxy-creds-probe.sh"
 reg=${CHECK_PROXY_CREDS_REGISTRY:-${REALM_FLEETWATCH_DIR:-$HOME/.realmwatch/fleetwatch}}
 safe() { printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._,;:()/ ?\n\303\227-' '?'; }
 
@@ -29,20 +36,20 @@ safe() { printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._,;:()/ ?\n\303\227-' '?';
 regerr=(); targets=()
 read_reg() {   # read_reg FILE JQ-PATH REQUIRED
   local f=$1 path=$2 req=$3 rows tag name ssh via
-  if [ ! -e "$f" ]; then [ "$req" = 1 ] && regerr+=("$(basename "$f") missing"); return; fi
+  if [ ! -e "$f" ]; then [ "$req" = 1 ] && regerr+=("${f##*/} missing"); return; fi
   # each entry: OK name ssh via, or BAD name. An entry is an object whose ssh is a string and whose via is a string or
   # absent; anything else (a number, a missing ssh, a via without an ssh) is BAD, never coerced.
   if ! rows=$(jq -r "($path) | if type != \"object\" then error(\"not an object\") else to_entries[]
       | if (.value | type) == \"object\" and (.value.ssh | type) == \"string\"
            and ((.value.via | type) == \"string\" or (.value | has(\"via\") | not))
         then [\"OK\", .key, .value.ssh, (.value.via // \"\")] else [\"BAD\", .key] end
-      | map(tostring | gsub(\"[\\u0000-\\u001f]\"; \"?\")) | join(\"\\u001f\") end" "$f" 2>/dev/null); then
-    regerr+=("$(basename "$f") unreadable or not an object"); return
+      | map(tostring | gsub(\"[\\u0000-\\u001f]\"; \"?\")) | join(\"\\u001f\") end" < "$f" 2>/dev/null); then
+    regerr+=("${f##*/} unreadable or not an object"); return
   fi
   while IFS=$'\x1f' read -r tag name ssh via; do
     [ -n "$tag$name" ] || continue
     if [ "$tag" != OK ] || [[ ! $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || [[ ! $ssh =~ ^[A-Za-z0-9._@-]{1,100}$ ]] || { [ -n "$via" ] && [[ ! $via =~ ^[A-Za-z0-9._@-]{1,100}$ ]]; }; then
-      regerr+=("$(basename "$f") entry $(safe "${name:0:30}") is not a host"); continue
+      regerr+=("${f##*/} entry $(safe "${name:0:30}") is not a host"); continue
     fi
     targets+=("$name"$'\x1f'"$ssh"$'\x1f'"$via")
   done <<<"$rows"
@@ -50,6 +57,20 @@ read_reg() {   # read_reg FILE JQ-PATH REQUIRED
 read_reg "$reg/hostos.json" '.' 1
 # "extra" absent is no hosts; "extra" present must be an object (false, a list or a string is a bad registry)
 read_reg "$reg/agentcreds.json" 'if type == "object" and has("extra") then .extra elif type == "object" then {} else error("x") end' 0
+# An entry's ssh or via goes into ssh's argv, so one that carries a current forwarder key of this host is a registry
+# error and is never reached (the probe's --redact mode reads the keys; they never enter this shell). One redact pass
+# over every hop; per entry only when that pass changed something.
+hops() { local t n s v; for t in "$@"; do IFS=$'\x1f' read -r n s v <<<"$t"; printf '%s\n%s\n' "$s" "$v"; done; }
+if [ ${#targets[@]} -gt 0 ] && [ "$(hops "${targets[@]}" | sh "$probe" --redact)" != "$(hops "${targets[@]}")" ]; then
+  kept=()
+  for t in "${targets[@]}"; do
+    if [ "$(hops "$t" | sh "$probe" --redact)" != "$(hops "$t")" ]; then
+      IFS=$'\x1f' read -r name _ <<<"$t"
+      regerr+=("entry $(safe "$name") carries a forwarder key in its ssh or via (not reached)")
+    else kept+=("$t"); fi
+  done
+  targets=(${kept[@]+"${kept[@]}"})
+fi
 [ ${#targets[@]} -gt 0 ] || [ ${#regerr[@]} -gt 0 ] || regerr+=("no hosts in the registry")
 
 bad=(); errs=(); unread=(); clean=(); partial=()
@@ -57,7 +78,11 @@ me=$(hostname -s 2>/dev/null)
 for t in "${targets[@]}"; do
   IFS=$'\x1f' read -r name ssh via <<<"$t"
   if [ "$ssh" = local ] || [ "$ssh" = localhost ] || [ "$name" = "$me" ]; then
-    out=$(sh "$probe" 2>/dev/null)
+    if [ -n "$pd$sctl" ] && [ "$(printf '%s\n%s\n' "$pd" "$sctl" | sh "$probe" --redact)" != "$(printf '%s\n%s\n' "$pd" "$sctl")" ]; then
+      out=$(printf 'ERR CHECK_PROC_DIR or CHECK_PROXY_CREDS_SYSTEMCTL carries a forwarder key: refused\nEND\n')
+    else
+      out=$(CHECK_PROC_DIR=$pd CHECK_PROXY_CREDS_SYSTEMCTL=$sctl sh "$probe" 2>/dev/null)
+    fi
   else
     # a guest is reached the way fleetwatch reaches it: through its hop, whose own known_hosts decides the second leg
     if [ -n "$via" ]; then

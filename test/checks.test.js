@@ -4,7 +4,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, execFile, spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, mkdirSync, rmSync, utimesSync, copyFileSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, mkdirSync, rmSync, utimesSync, copyFileSync, existsSync, symlinkSync, cpSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, dirname } from 'node:path';
 import { tmpdir, hostname, userInfo } from 'node:os';
@@ -2145,4 +2145,49 @@ test('proxy-creds r8: the check redacts what only it prints (a registry path hol
   const r = run('proxy-creds.sh', { CHECK_PROXY_CREDS_REGISTRY: reg, ...env });
   assert.match(r.line, /^CHECK proxy-creds fail · fleet registry \(.*reg-KEY-REDACTED\): hostos\.json missing/, r.line);
   assert.ok(!r.stdout.includes(FAKE_KEY) && !readFileSync(join(r.state, 'proxy-creds.line'), 'utf8').includes(FAKE_KEY));
+});
+
+// ----- round 9 of PR 94 (Sen 23:19 Sun, ruling 7271586421): the coordinator too. An EXISTING registry at a key-bearing
+// path is read by redirection and its file names cut by parameter expansion; an entry whose ssh or via carries the key
+// is a registry error and never reaches ssh or timeout. Every command the coordinator runs is wrapped.
+function wrapAll(cmds) {
+  const bin = fresh(); const log = join(bin, 'children.log');
+  for (const c of cmds) {
+    const real = spawnSync('sh', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
+    if (!real) continue;
+    writeFileSync(join(bin, c), `#!/bin/sh\n{ printf 'CMD %s\\n' '${c}'; for a in "$@"; do printf 'ARG %s\\n' "$a"; done; /usr/bin/env; } >> '${log}' 2>/dev/null\nexec '${real}' "$@"\n`);
+    chmodSync(join(bin, c), 0o755);
+  }
+  return { bin, log };
+}
+const ALL_CMDS = ['awk', 'grep', 'sed', 'cat', 'stat', 'tr', 'sort', 'uniq', 'head', 'tail', 'cut', 'readlink', 'mktemp', 'wc', 'id', 'paste', 'rm', 'basename', 'dirname', 'jq', 'hostname', 'date', 'sh', 'timeout', 'ssh', 'mkdir', 'mv'];
+const keyLines = (log) => readFileSync(log, 'utf8').split('\n').filter((l) => l.includes(FAKE_KEY)).map((l) => l.replace(FAKE_KEY, '<KEY>'));
+test('proxy-creds r9: a key-bearing registry path and key-bearing ssh/via hops reach no child', () => {
+  const { bin, log } = wrapAll(ALL_CMDS);
+  const env = pcHome({ files: { '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 } });
+  const reg = join(fresh(), `reg-${FAKE_KEY}`); mkdirSync(reg);
+  writeFileSync(join(reg, 'hostos.json'), JSON.stringify({ here: { ssh: 'local' }, far: { ssh: `h${FAKE_KEY}` } }));
+  writeFileSync(join(reg, 'agentcreds.json'), JSON.stringify({ extra: { guest: { ssh: 'g1', via: `v${FAKE_KEY}` }, odd: { ssh: 5 } } }));
+  const r = run('proxy-creds.sh', { CHECK_PROXY_CREDS_REGISTRY: reg, ...env, PATH: `${bin}:${process.env.PATH}` });
+  assert.match(r.line, /^CHECK proxy-creds fail · /, r.line);
+  assert.match(r.line, /entry far carries a forwarder key in its ssh or via \(not reached\)/, r.line);
+  assert.match(r.line, /entry guest carries a forwarder key in its ssh or via \(not reached\)/, r.line);
+  assert.match(r.line, /agentcreds\.json entry odd is not a host/, r.line);
+  assert.ok(!r.stdout.includes(FAKE_KEY) && !readFileSync(join(r.state, 'proxy-creds.line'), 'utf8').includes(FAKE_KEY));
+  assert.ok(/CMD jq/.test(readFileSync(log, 'utf8')), 'the jq wrapper saw nothing');
+  assert.deepEqual(keyLines(log), [], 'a child saw the key');
+});
+test('proxy-creds r9: a key-bearing CHECK_PROC_DIR is refused, and no child sees its path', () => {
+  const { bin, log } = wrapAll(ALL_CMDS);
+  const env = pcHome({ files: { '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 }, procs: [['bash', ['A=1']]] });
+  const kp = join(fresh(), `proc-${FAKE_KEY}`);
+  cpSync(env.CHECK_PROC_DIR, kp, { recursive: true });
+  const r = run('proxy-creds.sh', { CHECK_PROXY_CREDS_REGISTRY: pcRegistry(), ...env, CHECK_PROC_DIR: kp, PATH: `${bin}:${process.env.PATH}` });
+  assert.match(r.line, /^CHECK proxy-creds fail · could not inspect 1 host\(s\): here: CHECK_PROC_DIR or CHECK_PROXY_CREDS_SYSTEMCTL carries a forwarder key: refused/, r.line);
+  assert.deepEqual(keyLines(log), [], 'a child of the check saw the key');
+  // the probe alone (its own layer): it refuses the same input and takes it out of its children's environment
+  const { bin: bin2, log: log2 } = wrapAll(ALL_CMDS);
+  const p = spawnSync('/bin/sh', [join(C, 'proxy-creds-probe.sh')], { env: { ...BASE_ENV, ...env, CHECK_PROC_DIR: kp, PATH: `${bin2}:${process.env.PATH}` }, encoding: 'utf8' });
+  assert.match(p.stdout, /^ERR CHECK_PROC_DIR carries a forwarder key: refused$/m, p.stdout);
+  assert.deepEqual(keyLines(log2), [], 'a child of the probe saw the key');
 });

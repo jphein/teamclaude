@@ -2095,3 +2095,54 @@ test('proxy-creds r7: no awk the probe runs carries the key in its environment o
   assert.ok(seen.length > 0, 'the awk wrapper saw nothing');
   assert.ok(!seen.includes(FAKE_KEY), 'a key reached an awk environment or command line');
 });
+
+// ----- round 7 of PR 94 (Sen 18:35 Sun): no key reaches ANY child of the probe or the check, by argv or environment.
+// Every external command the probe and the check run is wrapped by a logger recording its argv and environment, and the
+// fixture puts the key in FILE NAMES the probe must open (an environment.d file, a declared key file, an
+// EnvironmentFile): contents go to children by redirection, never by pathname. The CHECK line and saved state are
+// redacted too.
+test('proxy-creds r8: no command the probe or the check runs sees the key, with key-bearing file names', () => {
+  const bin = fresh(); const log = join(bin, 'children.log');
+  const cmds = ['awk', 'grep', 'sed', 'cat', 'stat', 'tr', 'sort', 'uniq', 'head', 'tail', 'cut', 'readlink', 'mktemp', 'wc', 'id', 'paste', 'rm', 'basename', 'jq', 'hostname', 'date', 'sh', 'timeout', 'ssh'];
+  for (const c of cmds) {
+    const real = spawnSync('sh', ['-c', `command -v ${c}`], { encoding: 'utf8' }).stdout.trim();
+    if (!real) continue;
+    writeFileSync(join(bin, c), `#!/bin/sh\n{ printf 'CMD %s\\n' '${c}'; for a in "$@"; do printf 'ARG %s\\n' "$a"; done; /usr/bin/env; } >> '${log}' 2>/dev/null\nexec '${real}' "$@"\n`);
+    chmodSync(join(bin, c), 0o755);
+  }
+  const env = pcHome({
+    files: {
+      [`.config/environment.d/${FAKE_KEY}.conf`]: 'HTTPS_PROXY=http://u:p@127.0.0.1:3456\n',
+      [UNIT]: `[Service]\nEnvironment=TC_KEY_FILE=%h/.config/k-${FAKE_KEY}.key\nEnvironmentFile=%h/.config/e-${FAKE_KEY}.env\n`,
+      [`.config/k-${FAKE_KEY}.key`]: FAKE_KEY + '\n',
+      [`.config/e-${FAKE_KEY}.env`]: `TC_KEY=${FAKE_KEY}\n`,
+    },
+    modes: { [`.config/k-${FAKE_KEY}.key`]: 0o644 },
+  });
+  const r = run('proxy-creds.sh', { CHECK_PROXY_CREDS_REGISTRY: pcRegistry(), ...env, PATH: `${bin}:${process.env.PATH}` });
+  assert.match(r.line, /^CHECK proxy-creds fail · /, r.line);
+  assert.match(r.line, /KEY-REDACTED/, 'the fixture did not reach a redacted path');
+  assert.ok(!r.stdout.includes(FAKE_KEY), 'the key is in the CHECK line');
+  assert.ok(!readFileSync(join(r.state, 'proxy-creds.line'), 'utf8').includes(FAKE_KEY), 'the key is in the saved CHECK state');
+  const seen = readFileSync(log, 'utf8');
+  assert.ok(/CMD grep/.test(seen) && /CMD awk/.test(seen), 'the wrappers saw nothing');
+  const hits = seen.split('\n').filter((l) => l.includes(FAKE_KEY)).map((l) => l.replace(FAKE_KEY, '<KEY>'));
+  assert.deepEqual(hits, [], `a child saw the key: ${hits.slice(0, 6).join(' | ')}`);
+});
+
+// Each redaction layer on its own (round 8): the probe redacts what it prints (run alone, no check around it), and the
+// check redacts what only IT adds (here the registry path in its failure line, which no probe ever sees).
+test('proxy-creds r8: the probe alone prints a key-bearing FILE path redacted', () => {
+  const env = pcHome({ files: { [`.config/environment.d/${FAKE_KEY}.conf`]: 'HTTPS_PROXY=http://u:p@127.0.0.1:3456\n',
+    '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 } });
+  const r = spawnSync('sh', [join(C, 'proxy-creds-probe.sh')], { env: { ...BASE_ENV, ...env }, encoding: 'utf8' });
+  assert.match(r.stdout, /^FILE \.config\/environment\.d\/KEY-REDACTED\.conf$/m, r.stdout);
+  assert.ok(!r.stdout.includes(FAKE_KEY));
+});
+test('proxy-creds r8: the check redacts what only it prints (a registry path holding the key)', () => {
+  const env = pcHome({ files: { '.config/teamclaude-forwarder.key': FAKE_KEY + '\n' }, modes: { '.config/teamclaude-forwarder.key': 0o600 } });
+  const reg = join(fresh(), `reg-${FAKE_KEY}`);
+  const r = run('proxy-creds.sh', { CHECK_PROXY_CREDS_REGISTRY: reg, ...env });
+  assert.match(r.line, /^CHECK proxy-creds fail · fleet registry \(.*reg-KEY-REDACTED\): hostos\.json missing/, r.line);
+  assert.ok(!r.stdout.includes(FAKE_KEY) && !readFileSync(join(r.state, 'proxy-creds.line'), 'utf8').includes(FAKE_KEY));
+});

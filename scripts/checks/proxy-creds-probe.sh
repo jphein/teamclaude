@@ -17,6 +17,9 @@
 #   END                               the probe finished (no END = the host could not be read)
 # Inputs (tests): HOME, CHECK_PROC_DIR (default /proc), CHECK_PROXY_CREDS_SYSTEMCTL (a systemctl stand-in, or "none").
 set -u
+# --redact: no probe at all; stdin is redacted of this host's current forwarder keys and printed (proxy-creds.sh passes
+# every line it prints or saves through this). Nothing else is printed in that mode.
+REDACT_ONLY=; [ "${1:-}" = --redact ] && REDACT_ONLY=1
 uid=$(id -u)
 # The keys reach awk on a PIPE, never in its environment or on its command line (the lead's round 6 ruling: the CHECK's
 # own rule holds for the probe itself): keyfeed prints them with printf, a shell builtin, then a separator line that
@@ -26,7 +29,7 @@ keyfeed() { printf '%s\n' "${KEYS:-}"; printf '%s\n' "$SEP"; }
 # redact: every current forwarder key in the text replaced by "KEY-REDACTED" (a literal match). Every path and message
 # this probe prints goes through it (xreview round 5: a constructed path can BE a key).
 redact() { if [ -n "${KEYS:-}" ]; then { keyfeed; cat; } | awk -v sep="$SEP" 'p == 0 { if ($0 == sep) { p = 1; next } if ($0 != "") k[++n] = $0; next } { s = $0; for (i = 1; i <= n; i++) while ((q = index(s, k[i])) > 0) s = substr(s, 1, q - 1) "KEY-REDACTED" substr(s, q + length(k[i])); print s }'; else cat; fi; }
-err() { printf 'ERR %s\n' "$*" | redact | LC_ALL=C tr -c 'A-Za-z0-9._,:/ ()\n\303\227-' '?'; }
+err() { [ -z "$REDACT_ONLY" ] || return 0; printf 'ERR %s\n' "$*" | redact | LC_ALL=C tr -c 'A-Za-z0-9._,:/ ()\n\303\227-' '?'; }
 rel() { printf '%s\n' "${1#"$HOME"/}" | redact | tr -d '\n'; }
 tally() { sort | uniq -c | awk '{printf "%s%s×%s", (NR>1?",":""), $2, $1}'; }
 # a proxy variable set to scheme://<userinfo>@… in shell, JSON or systemd syntax
@@ -104,7 +107,7 @@ sdenv_unit() { awk "$SDAWK"'
     if (line ~ /^[ \t]*[#;]/) next
     if (line !~ /^[ \t]*Environment[ \t]*=/) next
     v = line; sub(/^[ \t]*Environment[ \t]*=/, "", v); n = words(v, a)
-    for (i = 1; i <= n; i++) if (index(a[i], "=") > 1) { gsub(/\n/, " ", a[i]); print a[i] } }' "$1" 2>/dev/null; }
+    for (i = 1; i <= n; i++) if (index(a[i], "=") > 1) { gsub(/\n/, " ", a[i]); print a[i] } }' < "$1" 2>/dev/null; }
 sdenv_file() { awk "$SDAWK"'
   { line = $0
     while (line ~ /\\$/ && (getline nxt) > 0) line = substr(line, 1, length(line) - 1) nxt
@@ -113,7 +116,7 @@ sdenv_file() { awk "$SDAWK"'
     n = index(line, "="); if (n < 2) next
     name = substr(line, 1, n - 1); gsub(/^[ \t]+|[ \t]+$/, "", name)
     if (name !~ /^[A-Za-z_][A-Za-z0-9_]*$/) next
-    print name "=" unq(substr(line, n + 1)) }' "$1" 2>/dev/null; }
+    print name "=" unq(substr(line, n + 1)) }' < "$1" 2>/dev/null; }
 # sdenv FILE: a forwarder file's constructed assignments, by its kind (a unit or drop-in, else shell-style)
 sdenv() { case $1 in *.service|*.conf) case $1 in /etc/conf.d/*) sdenv_file "$1" ;; *) sdenv_unit "$1" ;; esac ;; *) sdenv_file "$1" ;; esac; }
 expand() { case $1 in %h/*) printf '%s\n' "$HOME/${1#%h/}" ;; '~'/*) printf '%s\n' "$HOME/${1#'~'/}" ;; *) printf '%s\n' "$1" ;; esac; }
@@ -122,7 +125,7 @@ expand() { case $1 in %h/*) printf '%s\n' "$HOME/${1#%h/}" ;; '~'/*) printf '%s\
 # systemd lets it be missing); %h/~ expanded. They are read for TC_KEY_FILE and their constructed values are scanned.
 envfiles=$(printf '%s\n' "$fwdfiles" | while IFS= read -r f; do
   [ -n "$f" ] && [ -r "$f" ] || continue
-  grep -v '^[[:space:]]*[#;]' "$f" 2>/dev/null | sed -n 's/^[[:space:]]*EnvironmentFile[[:space:]]*=[[:space:]]*//p' | while IFS= read -r ef; do
+  grep -v '^[[:space:]]*[#;]' < "$f" 2>/dev/null | sed -n 's/^[[:space:]]*EnvironmentFile[[:space:]]*=[[:space:]]*//p' | while IFS= read -r ef; do
     case $ef in \"*\") ef=${ef#\"}; ef=${ef%\"} ;; \'*\') ef=${ef#\'}; ef=${ef%\'} ;; esac
     opt=0; case $ef in -*) opt=1; ef=${ef#-} ;; esac
     [ -n "$ef" ] && printf '%s %s\n' "$opt" "$(expand "$ef")"
@@ -137,7 +140,7 @@ declared=$(
     # Lines are joined at a trailing backslash first, as systemd and the shell join them.
     case $f in *.service|*.conf) case $f in /etc/conf.d/*) decl='^[[:space:]]*(export[[:space:]]+)?TC_KEY_FILE=' ;; *) decl='^[[:space:]]*Environment[[:space:]]*=' ;; esac ;;
                *) decl='^[[:space:]]*(export[[:space:]]+)?TC_KEY_FILE=' ;; esac
-    if awk '{ l = $0; while (l ~ /\\$/ && (getline n) > 0) l = substr(l, 1, length(l) - 1) " " n; print l }' "$f" 2>/dev/null \
+    if awk '{ l = $0; while (l ~ /\\$/ && (getline n) > 0) l = substr(l, 1, length(l) - 1) " " n; print l }' < "$f" 2>/dev/null \
          | grep -v '^[[:space:]]*[#;]' | grep -vE "$decl" | grep -q 'TC_KEY_FILE'; then
       printf 'UNPARSED-DECL %s\n' "$f"
     fi
@@ -160,19 +163,20 @@ KEYS=$(printf '%s\n' "$keyfiles" | while IFS= read -r kf; do
   [ -n "$kf" ] && [ -r "$kf" ] || continue
   tr -d '\n' < "$kf" 2>/dev/null; echo
 done | grep -v '^$')
+if [ -n "$REDACT_ONLY" ]; then redact; exit 0; fi
 # the declaration errors, now that the keys are known (they are redacted from every message)
 printf '%s\n' "$declared" | sed -n 's/^MISSING-ENVFILE //p' | while IFS= read -r ef; do err "forwarder EnvironmentFile missing: $(rel "$ef")"; done
 printf '%s\n' "$declared" | sed -n 's/^UNPARSED-DECL //p' | while IFS= read -r f; do err "forwarder TC_KEY_FILE outside a parsed declaration: $(rel "$f")"; done
-# haskey [FILE]: whether FILE (or stdin) contains any current forwarder key. The keys reach awk on the pipe (keyfeed),
+# haskey: whether stdin contains any current forwarder key (a file is given by redirection, never by name). The keys reach awk on the pipe (keyfeed),
 # ahead of the text; never in an environment, on a command line or in a temp file.
 haskey() { [ -n "$KEYS" ] || return 1
-  { keyfeed; if [ -n "${1:-}" ]; then cat "$1" 2>/dev/null; else cat; fi; } | awk -v sep="$SEP" 'p == 0 { if ($0 == sep) { p = 1; next } if ($0 != "") k[++n] = $0; next } { for (i = 1; i <= n; i++) if (index($0, k[i])) { f = 1; exit } } END { exit !f }'; }
+  { keyfeed; cat; } | awk -v sep="$SEP" 'p == 0 { if ($0 == sep) { p = 1; next } if ($0 != "") k[++n] = $0; next } { for (i = 1; i <= n; i++) if (index($0, k[i])) { f = 1; exit } } END { exit !f }'; }
 
 # (the config-file scan runs here, after the keys are loaded, so every path it prints is redacted)
 # --- config files: a match, no match, or could not be read (never a silent pass)
 cfglist | while IFS= read -r f; do
   if [ ! -r "$f" ]; then err "unreadable $(rel "$f")"; continue; fi
-  grep -qE "$re" "$f" 2>/dev/null; rc=$?
+  grep -qE "$re" < "$f" 2>/dev/null; rc=$?
   if [ "$rc" = 0 ]; then printf 'FILE %s\n' "$(rel "$f")"; elif [ "$rc" != 1 ]; then err "could not read $(rel "$f")"; fi
 done
 [ -e "$HOME/.config/claude-code/teamclaude-remote.env" ] && printf 'REMOTE %s\n' ".config/claude-code/teamclaude-remote.env"
@@ -257,8 +261,8 @@ printf '%s\n' "$keyfiles" | while IFS= read -r kf; do
     continue
   fi
   if [ ! -r "$kf" ]; then err "forwarder key file unreadable: $(rel "$kf")"; continue; fi
-  mode=$(stat -c %a "$kf" 2>/dev/null) || { err "forwarder key file mode unreadable: $(rel "$kf")"; continue; }
-  owner=$(stat -c %u "$kf" 2>/dev/null)
+  mode=$(stat -L -c %a /dev/stdin < "$kf" 2>/dev/null) || { err "forwarder key file mode unreadable: $(rel "$kf")"; continue; }
+  owner=$(stat -L -c %u /dev/stdin < "$kf" 2>/dev/null)
   if { [ "$mode" != 600 ] && [ "$mode" != 400 ]; } || [ "$owner" != "$uid" ]; then printf 'FWDKEY %s %s\n' "$(rel "$kf")" "$mode"; fi
 done
 if [ -n "$KEYS" ]; then
@@ -266,17 +270,22 @@ if [ -n "$KEYS" ]; then
   # the values systemd constructs from it (a key split by quoting or escapes is still the key)
   printf '%s\n' "$fwdfiles" | grep -v '^$' | while IFS= read -r f; do
     [ -r "$f" ] || continue
-    { cat "$f" 2>/dev/null; sdenv "$f"; } | haskey && printf 'FWDLEAK %s\n' "$(rel "$f")"   # raw text, comments included, OR constructed values
+    { cat < "$f" 2>/dev/null; sdenv "$f"; } | haskey && printf 'FWDLEAK %s\n' "$(rel "$f")"   # raw text, comments included, OR constructed values
   done
   # an EnvironmentFile: the values systemd constructs (comments and blank lines are not part of the environment)
   printf '%s\n' "$envfiles" | while read -r opt ef; do
     [ -n "$ef" ] && [ -r "$ef" ] || continue
     # raw text OR constructed values: a key in a comment is still a key on disk; a key split by quoting is still the key
-    { cat "$ef" 2>/dev/null; sdenv_file "$ef"; } | haskey && printf 'FWDLEAK %s\n' "$(rel "$ef")"
+    { cat < "$ef" 2>/dev/null; sdenv_file "$ef"; } | haskey && printf 'FWDLEAK %s\n' "$(rel "$ef")"
   done
   # every other config file, as written
-  cfglist | grep -vxF "$fwdfiles" | while IFS= read -r f; do
-    [ -r "$f" ] && haskey "$f" && printf 'FWDLEAK %s\n' "$(rel "$f")"
+  cfglist | while IFS= read -r f; do
+    case "
+$fwdfiles
+" in *"
+$f
+"*) continue ;; esac   # the forwarder files were scanned above (a shell match: no path in any argv)
+    [ -r "$f" ] && haskey < "$f" && printf 'FWDLEAK %s\n' "$(rel "$f")"
   done
   if [ "$have_sysenv" = 1 ] && printf '%s\n' "$sysenv" | haskey; then echo 'FWDLEAK systemd-user-environment'; fi
 fi

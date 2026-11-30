@@ -85,6 +85,9 @@ for t in "${targets[@]}"; do
 done
 
 j() { local IFS='|'; printf '%s' "$*" | sed 's/|/ | /g'; }
+# Every line this check prints or saves is redacted of this host's current forwarder keys (the probe's --redact mode
+# reads them as the probe does: never into an argv or an environment). safe() cleans characters, not secrets.
+emit() { check_emit "$NAME" "$1" "$(printf '%s\n' "$2" | sh "$probe" --redact)" "$3"; }
 if [ ${#bad[@]} -gt 0 ] || [ ${#errs[@]} -gt 0 ] || [ ${#regerr[@]} -gt 0 ]; then
   fact=
   [ ${#bad[@]} -gt 0 ] && fact="key in a proxy URL or out of its file on ${#bad[@]} host(s): $(j "${bad[@]}")"
@@ -92,12 +95,12 @@ if [ ${#bad[@]} -gt 0 ] || [ ${#errs[@]} -gt 0 ] || [ ${#regerr[@]} -gt 0 ]; the
   [ ${#regerr[@]} -gt 0 ] && fact="${fact:+$fact; }fleet registry ($(safe "$reg")): $(j "${regerr[@]}")"
   [ ${#unread[@]} -gt 0 ] && fact="$fact; unread: ${unread[*]}"
   [ ${#partial[@]} -gt 0 ] && fact="$fact; environments not readable: $(j "${partial[@]}")"
-  check_emit "$NAME" fail "$fact, at $(check_now)" "point the proxy at http://127.0.0.1:3456 (the host's forwarder), chmod 600 the key file, restart those processes, rotate the key if it was printed; fix what could not be read · owner teamclaude lane"
+  emit fail "$fact, at $(check_now)" "point the proxy at http://127.0.0.1:3456 (the host's forwarder), chmod 600 the key file, restart those processes, rotate the key if it was printed; fix what could not be read · owner teamclaude lane"
 elif [ ${#unread[@]} -gt 0 ] || [ ${#partial[@]} -gt 0 ]; then
   w="no key in a proxy URL on ${#clean[@]} host(s) (${clean[*]:-none})"
   [ ${#unread[@]} -gt 0 ] && w="$w; could not read ${unread[*]}"
   [ ${#partial[@]} -gt 0 ] && w="$w; process environments the kernel will not show (not dumpable), never counted clean: $(j "${partial[@]}")"
-  check_emit "$NAME" warn "$w, at $(check_now)" "$NEXT"
+  emit warn "$w, at $(check_now)" "$NEXT"
 else
-  check_emit "$NAME" ok "no key in a proxy URL on ${#clean[@]} hosts (${clean[*]}), at $(check_now)" "$NEXT"
+  emit ok "no key in a proxy URL on ${#clean[@]} hosts (${clean[*]}), at $(check_now)" "$NEXT"
 fi

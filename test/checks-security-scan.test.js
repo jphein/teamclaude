@@ -378,6 +378,8 @@ test('compose-diff: each change is judged for its own reason; only allowlisted s
   assert.equal(diff(sub('x-n: 1', 'x-n: !!omap [{a: 1}]')), 'dep tag outside the plain set');
   assert.equal(diff(sub('    restart: always\n', '    restart: always\n    <<: {image: evil}\n')), 'dep non-string mapping key', 'an inline merge key (<< is merge-tagged)');
   assert.equal(diff(sub('x-n: 1', 'x-n: !custom 1')), 'dep tag outside the plain set');
+  assert.equal(diff(sub('x-n: 1', 'x-n: [a, [b, !!binary aGk=]]')), 'dep tag outside the plain set', 'inside nested sequences');
+  assert.equal(diff(sub('    ports: ["80:80"]', '    ports: [{1: x}]')), 'dep non-string mapping key', 'a mapping inside a sequence');
   assert.equal(diff(sub('x-n: 1', 'x-n: !!str 1')), 'dep top-level x-n changed', 'an explicit plain tag is accepted, and typed');
   writeFileSync(join(d, 'h'), Buffer.from([0xff, 0xfe, 0x00]));
   const bad = spawnSync('python3', ['-I', join(CHECKS, 'compose-diff.py'), join(d, 'b'), join(d, 'h')], { encoding: 'utf8' });

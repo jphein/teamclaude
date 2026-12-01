@@ -833,7 +833,7 @@ test('forge-models: a red accepted until a date warns, naming its code, date and
 });
 
 test('forge-models: an acceptance past 31 days, or without a parseable date and time zone, accepts nothing and fails as a config error', () => {
-  for (const until of ['2026-12-19T04:51:00-08:00', '2026-11-24', 'next week', '2026-13-01T00:00:00Z', 7, null, undefined]) {
+  for (const until of ['2026-12-19T04:51:00-08:00', '2026-11-24', '2026-11-24T12:00:00', 'next week', '2026-13-01T00:00:00Z', 7, null, undefined]) {
     const r = fm(RED(), {}, ACC(until));
     assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: foundry\/gpt-5\.4-pro \(auth\)/, String(until));
     assert.match(r.line, /config: an acceptance needs a date with a time zone, at most 31 days ahead/, String(until));
@@ -881,4 +881,16 @@ test('forge-models collect: with no live seat in the pool, Claude models are not
   r = await fmCollect({ deployments: DEPLOYS, liveSeats: null });   // the pool unreadable: probe as before
   assert.match(r.calls, /^claude -p/m);
   assert.doesNotMatch(r.out, /no live seat|Claude models/);
+});
+
+// A run can last 25 min (2026-12-01 13:15–13:40: Claude probes timing out): the feed is judged at the time it
+// was read, not at the end of the run, or a fresh feed reads stale. With no read time, the run's own time.
+test('forge-models: a host feed is judged by when it was read, not by when the run ended', () => {
+  const late = String(FM_NOW + 30 * 60_000);
+  let r = fm(fmIn({ feedAt: FM_NOW }), { CHECK_FM_NOW_MS: late });
+  assert.doesNotMatch(r.line, /host feed/, 'read a minute after it was written: fresh');
+  r = fm(fmIn(), { CHECK_FM_NOW_MS: late });
+  assert.match(r.line, /not read: host feed katana, host feed familiar-piper-cori/, 'no read time: judged at the run time');
+  r = fm(fmIn({ feedAt: FM_NOW + 20 * 60_000 }), { CHECK_FM_NOW_MS: late });
+  assert.match(r.line, /not read: host feed katana/, 'a feed 21 min old when read is stale');
 });

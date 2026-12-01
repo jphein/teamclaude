@@ -280,6 +280,7 @@ export async function collect() {
   }
   // 3. the host feed
   inp.feed = {};
+  inp.feedAt = Date.now();   // judged at this time, not the run's end (a run can last 25 min)
   for (const stem of Object.keys(CFG.feedStems)) {
     const f = join(PLAN, 'hosts', `${stem}.json`);
     const d = existsSync(f) ? json(readFileSync(f, 'utf8')) : null;
@@ -527,7 +528,7 @@ export function judge(cfg, inp, nowMs) {
   for (const [stem, gw] of Object.entries(cfg.feedStems)) {
     const f = inp.feed?.[stem];
     const t = Date.parse(f?.ts || '');
-    if (!f || !Number.isFinite(t) || nowMs - t > FEED_STALE_MS) { unread.push(`host feed ${stem}`); continue; }
+    if (!f || !Number.isFinite(t) || (Number.isFinite(inp.feedAt) ? inp.feedAt : nowMs) - t > FEED_STALE_MS) { unread.push(`host feed ${stem}`); continue; }
     if (f.state === 'asleep') { asleep.push(stem); if (gw) asleepStems.add(gw); }
     else if (f.state === 'down' && !gw) unreachable.push(`${stem} (down)`);   // an LLM stem is judged by its gateway probe
   }

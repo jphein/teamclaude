@@ -21,6 +21,11 @@
 #             work order). The commits join the baseline only once that row is filed.
 #   PRs       open PRs that change dependencies (teamclaude package*.json; forge-gateway compose/go.mod/go.sum)
 #             or bring upstream commits in, every list paginated; a PR the API cannot list in full counts as one.
+#             A compose.yaml change is exempt only when its base and head parse (PyYAML, strict: no duplicate
+#             key, anchor, alias or second document) and every difference sits under ports expose healthcheck
+#             labels networks depends_on restart or logging of a service in both (compose-diff.py). A missing,
+#             empty or malformed patch, a CR or control character, a read, decode or parse failure, or an API
+#             error counts (Sen 2026-12-01, round 2 ruling on PR 118: compare structures, never classify lines).
 #             warn until it merges; a list that cannot be read: warn.
 #   running   the VM's teamclaude files: the sha256 of every file under src/ and bin/ and package.json, read
 #             on the VM, must equal the tree of the merged commit the VM names (fail: tainted or unmerged); no
@@ -226,21 +231,56 @@ else
 fi
 
 # ---- open PRs that change dependencies or bring upstream code in
-prs() { # owner/repo -> "number<TAB>file" per file of every open PR; "number<TAB>(truncated)"; "ERR" when unreadable
-  local n nums files want
+# Per file, from its patch first: "nopatch" when the patch is missing, empty, not an @@ hunk, carries CR, NEL, LS,
+# PS or another control character (a YAML parser may break lines where a \n split does not), has a line no
+# unified diff has, or changes no line; else "parse". A gated file flagged parse is then read whole at base and
+# head and compared as YAML by compose-diff.py (Sen 2026-12-01, round 2 ruling: compare structures, never classify
+# lines): "nodep" only when every difference sits under an allowlisted key of a service; any read, decode or
+# parse failure is "dep". Only a gated file can be nodep.
+PR_FILE_JQ='.[] | [.filename, (
+    if (.patch | type) != "string" or (.patch | startswith("@@") | not) then "nopatch"
+    elif (.patch | test("[\\r\\x{85}\\x{2028}\\x{2029}\\x00-\\x08\\x0b-\\x1f\\x7f]")) then "nopatch"
+    else [.patch | splits("\n")] as $l
+    | if any($l[]; test("^[^ +@\\\\-]")) then "nopatch"
+      elif ([$l[] | select(test("^[-+]"))] | length) == 0 then "nopatch" else "parse" end end)] | @tsv'
+COMPOSE_DIFF="$(dirname "$0")/compose-diff.py"
+at() { # owner/repo path sha -> the file's bytes; non-zero when it cannot be read
+  local b
+  b=$(gh api "repos/$1/contents/$2?ref=$3" --jq '.content' 2>/dev/null) && [ -n "$b" ] && base64 -d <<<"$b" 2>/dev/null
+}
+yaml_flag() { # owner/repo path base-sha head-sha -> nodep|dep
+  local d r=dep
+  d=$(mktemp -d "$DIR/.$NAME.compose.XXXXXX") || { echo dep; return; }
+  if [ -n "$3" ] && [ -n "$4" ] && at "$1" "$2" "$3" > "$d/base" && at "$1" "$2" "$4" > "$d/head"; then
+    r=$(python3 -I "$COMPOSE_DIFF" "$d/base" "$d/head" 2>/dev/null) || r=dep
+  fi
+  rm -rf "$d"
+  if [ "$r" = nodep ]; then echo nodep; else echo dep; fi
+}
+prs() { # owner/repo gated-regex -> "number<TAB>file<TAB>dep|nodep|nopatch" per file of every open PR; "number<TAB>(truncated)"; "ERR" when unreadable
+  local n nums files meta want hsha bsha f flag
   nums=$(gh api --paginate "repos/$1/pulls?state=open&per_page=100" --jq '.[].number' 2>/dev/null) || { echo ERR; return; }
   for n in $nums; do
-    want=$(gh api "repos/$1/pulls/$n" --jq '.changed_files' 2>/dev/null) || { echo ERR; continue; }
-    files=$(gh api --paginate "repos/$1/pulls/$n/files?per_page=100" --jq '.[].filename' 2>/dev/null) || { echo ERR; continue; }
+    meta=$(gh api "repos/$1/pulls/$n" --jq '[.changed_files, .head.sha, .base.sha] | @tsv' 2>/dev/null) || { echo ERR; continue; }
+    IFS=$'\t' read -r want hsha bsha <<<"$meta"
+    files=$(gh api --paginate "repos/$1/pulls/$n/files?per_page=100" --jq "$PR_FILE_JQ" 2>/dev/null) || { echo ERR; continue; }
     [ "$(grep -c . <<<"$files")" -lt "${want:-0}" ] && printf '%s\t(truncated)\n' "$n"
-    while IFS= read -r f; do [ -n "$f" ] && printf '%s\t%s\n' "$n" "$f"; done <<<"$files"
+    while IFS=$'\t' read -r f flag; do
+      [ -n "$f" ] || continue
+      if [ "$flag" = parse ]; then
+        if [ -n "$2" ] && [[ $f =~ $2 ]]; then flag=$(yaml_flag "$1" "$f" "$bsha" "$hsha"); else flag=dep; fi
+      fi
+      printf '%s\t%s\t%s\n' "$n" "$f" "$flag"
+    done <<<"$files"
   done
 }
-for pair in "teamclaude:jphein/teamclaude:^(package[.]json|package-lock[.]json)$" "forge-gateway:jphein/forge-gateway:^(deploy/compose[.]yaml|go[.]mod|go[.]sum)$"; do
-  repo=${pair%%:*}; rest=${pair#*:}; slug=${rest%%:*}; pat=${rest#*:}
-  out=$(probe "prs-$repo.txt" prs "$slug")
+# repo:slug:files that count:files that count unless compose-diff reads them nodep ("" = none)
+for pair in "teamclaude:jphein/teamclaude:^(package[.]json|package-lock[.]json)$:" "forge-gateway:jphein/forge-gateway:^(deploy/compose[.]yaml|go[.]mod|go[.]sum)$:^deploy/compose[.]yaml$"; do
+  repo=${pair%%:*}; rest=${pair#*:}; slug=${rest%%:*}; rest=${rest#*:}; pat=${rest%:*}; gated=${rest##*:}
+  out=$(probe "prs-$repo.txt" prs "$slug" "$gated")
   grep -qx ERR <<<"$out" && blind warn "prs:$repo" "$repo open PRs unreadable"
-  hits=$(awk -F'\t' -v p="$pat" '$2 ~ p || $2 == "(truncated)" {print $1}' <<<"$out" | grep -E '^[0-9]+$' | sort -un | tr '\n' ' ' | sed 's/ $//')
+  # a gated file counts unless its flag is exactly nodep: a missing or odd flag counts (fail toward a row)
+  hits=$(awk -F'\t' -v p="$pat" -v g="$gated" '($2 ~ p && !(g != "" && $2 ~ g && $3 == "nodep")) || $2 == "(truncated)" {print $1}' <<<"$out" | grep -E '^[0-9]+$' | sort -un | tr '\n' ' ' | sed 's/ $//')
   if [ -n "$hits" ]; then
     bump warn; facts+=("$repo dependency PRs open: $(sed 's/[0-9]\+/#&/g' <<<"$hits")")
     for n in $hits; do find_ "pr:$repo:$n" "security-scan: $slug PR $n changes dependencies (or has more files than the API lists): read the upstream diff of each bump before it merges"; done

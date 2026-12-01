@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawnSync, spawn } from 'node:child_process';
 import { writeFileSync, readFileSync, chmodSync, mkdirSync, rmSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { fresh, BASE_ENV, run, LINE } from '../test-helpers/checks-harness.js';
+import { fresh, BASE_ENV, run, LINE, C as CHECKS } from '../test-helpers/checks-harness.js';
 
 // ---------- security-scan (row f3fb83d4: JP 2026-11-23 "scan teamclaude and litellm all the time")
 // What is real in these tests, by name: "[live VM]" runs the real VM script (sh, against a git clone) and the
@@ -330,6 +330,122 @@ test('security-scan: open PRs that change dependencies, are truncated, bring ups
   assert.match(r.line, /^CHECK security-scan warn · .*teamclaude dependency PRs open: #7 #8; forge-gateway open PRs unreadable; forge-gateway dependency PRs open: #9; teamclaude PR #11 brings upstream commits; /, r.line);
   assert.equal(r.rows.length, 5, r.rows.join('\n'));
   assert.match(scan(scanFixtures({ 'upstream-prs.txt': 'ERR\n' })).line, /^CHECK security-scan warn · .*teamclaude upstream-PR check unreadable/);
+});
+
+test('security-scan: a compose.yaml change counts as a dependency PR only when flagged dep or nopatch, or with no flag; go.mod always counts', () => {
+  const r = scan(scanFixtures({ 'prs-forge-gateway.txt': '41\tdeploy/compose.yaml\tdep\n42\tdeploy/compose.yaml\tnodep\n42\tdeploy/edge/nginx.conf\tnodep\n43\tdeploy/compose.yaml\tnopatch\n44\tdeploy/compose.yaml\n45\tgo.mod\tnodep\n46\tdeploy/compose.yaml\tNODEP\n' }));
+  assert.match(r.line, /forge-gateway dependency PRs open: #41 #43 #44 #45 #46; /, r.line);
+  assert.equal(r.rows.filter((x) => / PR 42 /.test(x)).length, 0, r.rows.join('\n'));
+  const quiet = scan(scanFixtures({ 'prs-forge-gateway.txt': '42\tdeploy/compose.yaml\tnodep\n42\tdeploy/edge/nginx.conf\tnodep\n' }));
+  assert.doesNotMatch(quiet.line, /forge-gateway dependency PRs/, quiet.line);
+});
+
+test('compose-diff: each change is judged for its own reason; only allowlisted service keys are exempt', () => {
+  const d = fresh();
+  const B = 'services:\n  edge:\n    image: nginx@sha256:aa\n    ports: ["80:80"]\n    restart: always\nx-n: 1\n';
+  const diff = (head, base = B) => {
+    writeFileSync(join(d, 'b'), base); writeFileSync(join(d, 'h'), head);
+    const r = spawnSync('python3', ['-I', join(CHECKS, 'compose-diff.py'), join(d, 'b'), join(d, 'h')], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const sub = (a, b) => { assert.ok(B.includes(a), a); return B.replace(a, b); };
+  assert.equal(diff(B), 'nodep');
+  assert.equal(diff(sub('["80:80"]\n    restart: always', '["81:80"]  # c\n    restart: "no"\n    labels: [a=b]\n    healthcheck: {test: [CMD, "true"]}')), 'nodep');
+  assert.match(diff(sub('    ports: ["80:80"]', '    ports: ["80:80"], image: nginx:2')), /^dep parse error/);
+  assert.equal(diff(sub('  edge:\n    image: nginx@sha256:aa\n    ports: ["80:80"]\n    restart: always', '  edge: {ports: ["80:80"], image: "nginx:2", restart: always}')), 'dep service edge key image changed');
+  assert.equal(diff(sub('x-n: 1', 'x-n: &a 1')), 'dep anchor or alias');
+  assert.equal(diff(B, sub('x-n: 1', 'x-n: &a 1')), 'dep anchor or alias', 'an anchor in the base counts too');
+  assert.equal(diff(sub('x-n: 1', 'x-n: true')), 'dep top-level x-n changed', '1 and true differ');
+  assert.equal(diff(sub('x-n: 1', 'x-n: 1.0')), 'dep top-level x-n changed', '1 and 1.0 differ');
+  assert.equal(diff(sub('    restart: always\n', '    restart: always\n    build: {dockerfile_inline: "FROM alpine"}\n')), 'dep service edge key build changed');
+  assert.equal(diff(sub('    restart: always\n', '    restart: always\n    environment: {A: "1"}\n')), 'dep service edge key environment changed');
+  assert.match(diff(sub('    restart: always\n', '    restart: always\n    restart: "no"\n')), /^dep parse error: ConstructorError/, 'a duplicate key');
+  assert.equal(diff(`${B}  other: {image: x}\n`.replace('x-n: 1\n  other', 'x-n: 1\nservices2:\n  other')), 'dep top-level services2 changed');
+  assert.equal(diff(sub('x-n: 1', '  more:\n    image: x\nx-n: 1')), 'dep a service added or removed');
+  assert.equal(diff(`${B}---\nservices: {}\n`), 'dep not one mapping document');
+  assert.equal(diff('- a\n'), 'dep not one mapping document');
+  assert.equal(diff(sub('x-n: 1', 'x-n: !!python/name:os.system ""')), 'dep tag outside the plain set');
+  // round 3 (typed equality): 1, 1.0 and true are one Python key; !!set compares natively. Narrowed at the loader.
+  const K = 'services:\n  edge:\n    image: a\n    1: x\n';
+  assert.equal(diff(K.replace('1: x', 'true: x'), K), 'dep non-string mapping key', 'a service key 1 -> true');
+  assert.equal(diff(K.replace('1: x', '"1": x'), K), 'dep non-string mapping key', 'an int key in the base alone');
+  assert.equal(diff(K.replace('    1: x\n', '    ports: {1.0: x}\n'), B), 'dep non-string mapping key', 'even under an allowlisted key');
+  assert.equal(diff(sub('x-n: 1', 'x-n: !!set {a, b}')), 'dep tag outside the plain set');
+  assert.equal(diff(sub('x-n: 1', 'x-n: !!binary aGVsbG8=')), 'dep tag outside the plain set');
+  assert.equal(diff(sub('x-n: 1', 'x-n: !!timestamp 2026-12-01')), 'dep tag outside the plain set');
+  assert.equal(diff(sub('x-n: 1', 'x-n: 2026-12-01')), 'dep tag outside the plain set', 'an implicit timestamp too');
+  assert.equal(diff(sub('x-n: 1', 'x-n: !!omap [{a: 1}]')), 'dep tag outside the plain set');
+  assert.equal(diff(sub('    restart: always\n', '    restart: always\n    <<: {image: evil}\n')), 'dep non-string mapping key', 'an inline merge key (<< is merge-tagged)');
+  assert.equal(diff(sub('x-n: 1', 'x-n: !custom 1')), 'dep tag outside the plain set');
+  assert.equal(diff(sub('x-n: 1', 'x-n: [a, [b, !!binary aGk=]]')), 'dep tag outside the plain set', 'inside nested sequences');
+  assert.equal(diff(sub('    ports: ["80:80"]', '    ports: [{1: x}]')), 'dep non-string mapping key', 'a mapping inside a sequence');
+  assert.equal(diff(sub('x-n: 1', 'x-n: !!str 1')), 'dep top-level x-n changed', 'an explicit plain tag is accepted, and typed');
+  writeFileSync(join(d, 'h'), Buffer.from([0xff, 0xfe, 0x00]));
+  const bad = spawnSync('python3', ['-I', join(CHECKS, 'compose-diff.py'), join(d, 'b'), join(d, 'h')], { encoding: 'utf8' });
+  assert.equal(bad.stdout.trim(), 'dep unreadable: UnicodeDecodeError');
+  const gone = spawnSync('python3', ['-I', join(CHECKS, 'compose-diff.py'), join(d, 'b'), join(d, 'nope')], { encoding: 'utf8' });
+  assert.equal(gone.stdout.trim(), 'dep unreadable: FileNotFoundError');
+});
+
+test('security-scan [stub gh]: compose is exempt only when base and head parse and differ only under allowlisted service keys; flow-style tricks, anchors, x-*, build, env, duplicates, bad patches and read errors count', () => {
+  const d = fresh(); const api = join(d, 'api'); mkdirSync(api);
+  const put = (url, v) => writeFileSync(join(api, url.replace(/[/?&=]/g, '_')), JSON.stringify(v));
+  const P = '@@ -1 +1 @@\n-a\n+b'; // the patch only has to pass the patch gates; the files decide
+  const BASE = 'services:\n  edge:\n    image: nginx@sha256:aa\n    ports: ["127.0.0.1:8080:80"]\n    restart: always\n  litellm:\n    image: ghcr.io/berriai/litellm-non_root@sha256:aa\n    environment:\n      DISABLE_ADMIN_UI: "True"\nx-note: one\nnetworks:\n  internal: {internal: true}\n';
+  const sub = (a, b) => { assert.ok(BASE.includes(a), a); return BASE.replace(a, b); };
+  const cases = { // number -> [patch, head file] (base is BASE); head null = contents unreadable
+    // exempt: ports and restart changed, labels and a comment added, quoted keys; nginx.conf is not a gated file
+    42: [P, sub('    ports: ["127.0.0.1:8080:80"]\n    restart: always\n', '    "ports" : ["127.0.0.1:8081:80"]  # ssh -L only\n    \'restart\': unless-stopped\n    labels: {admin: "ssh"}\n')],
+    // counts:
+    70: [P, sub('    ports: ["127.0.0.1:8080:80"]\n', '    ports: ["8080:80"], image: nginx:2\n')], // flow-style line: not YAML
+    71: [P, sub('  edge:\n    image: nginx@sha256:aa\n    ports: ["127.0.0.1:8080:80"]\n    restart: always\n', '  edge: {ports: ["8080:80"], image: "nginx:2", restart: always}\n')],
+    72: [P, sub('nginx@sha256:aa', 'nginx@sha256:bb')],
+    73: [P, sub('x-note: one\n', 'x-note: &ref nginx@sha256:aa\n')], // an anchor, even with nothing else changed
+    74: [P, sub('x-note: one', 'x-note: two')],
+    75: [P, sub('    restart: always\n', '    restart: always\n    build:\n      dockerfile_inline: |\n        # syntax=evil/frontend:1\n        FROM alpine\n')],
+    76: [P, sub('"True"', '"False"')],
+    77: [P, sub('    restart: always\n', '    restart: always\n    image: nginx@sha256:bb\n')], // duplicate key
+    78: [P, `${BASE.replace('x-note: one\n', '')}`.replace('networks:', '  extra:\n    image: x:1\nx-note: one\nnetworks:')],
+    79: [P, sub('    image: nginx@sha256:aa', '    "image" : nginx@sha256:bb')],
+    80: [P, `${BASE}---\nservices: {}\n`],
+    81: [P, sub('  internal: {internal: true}', '  internal: {internal: false}')], // top-level networks
+    82: [P, null],
+    83: ['', BASE],
+    84: [`${P}\r    image: evil`, BASE],
+    85: ['-    ports: x\n+    ports: y', BASE], // no @@ hunk
+  };
+  const b64 = (s) => ({ content: Buffer.from(s).toString('base64') });
+  put('repos/jphein/forge-gateway/pulls?state=open&per_page=100', Object.keys(cases).map((n) => ({ number: Number(n) })));
+  for (const [n, [patch, head]] of Object.entries(cases)) {
+    const files = [{ filename: 'deploy/compose.yaml', patch }];
+    if (n === '42') files.push({ filename: 'deploy/edge/nginx.conf', patch: '@@ -1 +1 @@\n-listen 80;\n+listen 81;' });
+    put(`repos/jphein/forge-gateway/pulls/${n}`, { changed_files: files.length, head: { sha: `h${n}` }, base: { sha: `b${n}` } });
+    put(`repos/jphein/forge-gateway/pulls/${n}/files?per_page=100`, files);
+    put(`repos/jphein/forge-gateway/contents/deploy/compose.yaml?ref=b${n}`, b64(BASE));
+    if (head !== null) put(`repos/jphein/forge-gateway/contents/deploy/compose.yaml?ref=h${n}`, b64(head));
+  }
+  put('repos/jphein/teamclaude/pulls?state=open&per_page=100', []);
+  // gh api [--paginate] <url> --jq <expr>: answer from the canned JSON through the caller's own jq expression
+  const gh = `url=; q=; while [ $# -gt 0 ]; do case $1 in repos/*) url=$1 ;; --jq) shift; q=$1 ;; esac; shift; done
+f='${api}'/$(printf '%s' "$url" | tr '/?&=' '____'); [ -e "$f" ] || exit 1; jq -r "$q" "$f"`;
+  const fx = () => scanFixtures({ 'prs-forge-gateway.txt': null, 'prs-teamclaude.txt': null, 'upstream-prs.txt': '' });
+  const state = fresh();
+  let r = scan(fx(), { state, env: { PATH: stubs(d, { gh }) } });
+  const want = Object.keys(cases).filter((n) => n !== '42').map((n) => `#${n}`).join(' ');
+  assert.match(r.line, new RegExp(`forge-gateway dependency PRs open: ${want}; `), r.line);
+  assert.doesNotMatch(r.line, /#42/, r.line);
+  assert.doesNotMatch(r.line, /teamclaude dependency PRs|open PRs unreadable/, r.line);
+  assert.ok(!readdirSync(state).some((x) => x.includes('.compose.')), 'the base/head copies are removed');
+  // the ports+nginx PR alone: no dependency PR at all
+  put('repos/jphein/forge-gateway/pulls?state=open&per_page=100', [{ number: 42 }]);
+  r = scan(fx(), { env: { PATH: stubs(d, { gh }) } });
+  assert.doesNotMatch(r.line, /forge-gateway dependency PRs/, r.line);
+  // an API error on a PR's files: unreadable, a warn with its row
+  put('repos/jphein/forge-gateway/pulls?state=open&per_page=100', [{ number: 42 }, { number: 61 }]);
+  put('repos/jphein/forge-gateway/pulls/61', { changed_files: 1, head: { sha: 'h61' }, base: { sha: 'b61' } });
+  r = scan(fx(), { env: { PATH: stubs(d, { gh }) } });
+  assert.match(r.line, /^CHECK security-scan warn · .*forge-gateway open PRs unreadable/, r.line);
 });
 
 test('security-scan [live VM]: any file that differs from the merged tree fails, dotfiles and modes included, whatever git on the VM says', () => {

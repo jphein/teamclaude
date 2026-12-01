@@ -359,6 +359,7 @@ test('security-scan [stub gh]: the real PR file read exempts compose only when e
     58: [{ filename: 'deploy/compose.yaml' }],
     59: [{ filename: 'deploy/compose.yaml', patch: '@@ -1 +1 @@\n*    ports: x\n+    ports: y' }],
     60: [{ filename: 'deploy/compose.yaml', patch: '@@ -1 +1 @@\n     ports: x' }],
+    62: [{ filename: 'deploy/compose.yaml', patch: '-    ports: x\n+    ports: y' }], // allowlisted lines, but no @@ hunk
   };
   put('repos/jphein/forge-gateway/pulls?state=open&per_page=100', Object.keys(cases).map((n) => ({ number: Number(n) })));
   for (const [n, files] of Object.entries(cases)) { put(`repos/jphein/forge-gateway/pulls/${n}`, { changed_files: files.length }); put(`repos/jphein/forge-gateway/pulls/${n}/files?per_page=100`, files); }
@@ -368,7 +369,7 @@ test('security-scan [stub gh]: the real PR file read exempts compose only when e
 f='${api}'/$(printf '%s' "$url" | tr '/?&=' '____'); [ -e "$f" ] || exit 1; jq -r "$q" "$f"`;
   const fx = () => scanFixtures({ 'prs-forge-gateway.txt': null, 'prs-teamclaude.txt': null, 'upstream-prs.txt': '' });
   let r = scan(fx(), { env: { PATH: stubs(d, { gh }) } });
-  assert.match(r.line, /forge-gateway dependency PRs open: #51 #52 #53 #54 #55 #56 #57 #58 #59 #60; /, r.line);
+  assert.match(r.line, /forge-gateway dependency PRs open: #51 #52 #53 #54 #55 #56 #57 #58 #59 #60 #62; /, r.line);
   assert.doesNotMatch(r.line, /#42/, r.line);
   assert.doesNotMatch(r.line, /teamclaude dependency PRs|open PRs unreadable/, r.line);
   // the ports+nginx PR alone: no dependency PR at all

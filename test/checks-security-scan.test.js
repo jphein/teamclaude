@@ -365,7 +365,20 @@ test('compose-diff: each change is judged for its own reason; only allowlisted s
   assert.equal(diff(sub('x-n: 1', '  more:\n    image: x\nx-n: 1')), 'dep a service added or removed');
   assert.equal(diff(`${B}---\nservices: {}\n`), 'dep not one mapping document');
   assert.equal(diff('- a\n'), 'dep not one mapping document');
-  assert.equal(diff(sub('x-n: 1', 'x-n: !!python/name:os.system ""')), 'dep parse error: ConstructorError');
+  assert.equal(diff(sub('x-n: 1', 'x-n: !!python/name:os.system ""')), 'dep tag outside the plain set');
+  // round 3 (typed equality): 1, 1.0 and true are one Python key; !!set compares natively. Narrowed at the loader.
+  const K = 'services:\n  edge:\n    image: a\n    1: x\n';
+  assert.equal(diff(K.replace('1: x', 'true: x'), K), 'dep non-string mapping key', 'a service key 1 -> true');
+  assert.equal(diff(K.replace('1: x', '"1": x'), K), 'dep non-string mapping key', 'an int key in the base alone');
+  assert.equal(diff(K.replace('    1: x\n', '    ports: {1.0: x}\n'), B), 'dep non-string mapping key', 'even under an allowlisted key');
+  assert.equal(diff(sub('x-n: 1', 'x-n: !!set {a, b}')), 'dep tag outside the plain set');
+  assert.equal(diff(sub('x-n: 1', 'x-n: !!binary aGVsbG8=')), 'dep tag outside the plain set');
+  assert.equal(diff(sub('x-n: 1', 'x-n: !!timestamp 2026-12-01')), 'dep tag outside the plain set');
+  assert.equal(diff(sub('x-n: 1', 'x-n: 2026-12-01')), 'dep tag outside the plain set', 'an implicit timestamp too');
+  assert.equal(diff(sub('x-n: 1', 'x-n: !!omap [{a: 1}]')), 'dep tag outside the plain set');
+  assert.equal(diff(sub('    restart: always\n', '    restart: always\n    <<: {image: evil}\n')), 'dep non-string mapping key', 'an inline merge key (<< is merge-tagged)');
+  assert.equal(diff(sub('x-n: 1', 'x-n: !custom 1')), 'dep tag outside the plain set');
+  assert.equal(diff(sub('x-n: 1', 'x-n: !!str 1')), 'dep top-level x-n changed', 'an explicit plain tag is accepted, and typed');
   writeFileSync(join(d, 'h'), Buffer.from([0xff, 0xfe, 0x00]));
   const bad = spawnSync('python3', ['-I', join(CHECKS, 'compose-diff.py'), join(d, 'b'), join(d, 'h')], { encoding: 'utf8' });
   assert.equal(bad.stdout.trim(), 'dep unreadable: UnicodeDecodeError');

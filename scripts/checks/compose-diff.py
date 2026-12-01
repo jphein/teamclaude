@@ -3,7 +3,8 @@
 
 Prints "nodep" when the two files parse as one YAML mapping each and every difference sits under an
 allowlisted key of a service present in both; otherwise "dep <reason>". Fails closed: an unreadable or
-non-UTF-8 file, a parse error, a duplicate key, an anchor or alias, a tag outside the safe set, more than
+non-UTF-8 file, a parse error, a duplicate key, an anchor or alias, a non-string mapping key, a tag outside
+str/int/float/bool/null/seq/map (no !!set, !!binary, !!timestamp, !!omap, !!pairs, merge or custom), more than
 one document, a top-level change outside services (x-*, networks, volumes, configs ...), an added or removed
 service, or any change to a non-allowlisted service key (image, build, environment, command ...) is dep.
 Values are compared with their types (1, 1.0 and true differ). Used by security-scan.sh (Sen 2026-12-01,
@@ -41,6 +42,28 @@ class Dep(Exception):
     pass
 
 
+# Narrow what is accepted rather than patch equality (Sen, round 3 ruling on PR 118): Python treats 1, 1.0 and
+# True as one mapping key, and !!set and friends compare natively. Every node must carry a plain tag, and every
+# mapping key must be a string.
+PLAIN = frozenset(f'tag:yaml.org,2002:{t}' for t in ('str', 'int', 'float', 'bool', 'null', 'seq', 'map'))
+STR = 'tag:yaml.org,2002:str'
+
+
+def plain_only(root):
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        if n.tag not in PLAIN:
+            raise Dep('tag outside the plain set')
+        if isinstance(n, yaml.MappingNode):
+            for k, v in n.value:
+                if k.tag != STR:
+                    raise Dep('non-string mapping key')
+                stack += [k, v]
+        elif isinstance(n, yaml.SequenceNode):
+            stack += n.value
+
+
 def canon(x):
     """A type-carrying form of a parsed value, so that 1, 1.0, True and '1' never compare equal."""
     if isinstance(x, dict):
@@ -60,6 +83,8 @@ def load(path):
         for ev in yaml.parse(text, Loader=Strict):
             if isinstance(ev, yaml.AliasEvent) or getattr(ev, 'anchor', None):
                 raise Dep('anchor or alias')
+        for root in yaml.compose_all(text, Loader=Strict):
+            plain_only(root)
         docs = list(yaml.load_all(text, Loader=Strict))
     except yaml.YAMLError as e:
         raise Dep(f'parse error: {type(e).__name__}') from e

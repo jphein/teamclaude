@@ -30,11 +30,18 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOME = process.env.CHECK_FM_HOME || homedir();
-const CFG = JSON.parse(readFileSync(process.env.CHECK_FM_CONFIG || join(HERE, 'forge-direct.json'), 'utf8'));
+const CFG_PATH = process.env.CHECK_FM_CONFIG || join(HERE, 'forge-direct.json');
+const CFG = JSON.parse(readFileSync(CFG_PATH, 'utf8'));
 const PLAN = process.env.CHECK_FM_PLAN || join(HOME, 'srv/plan.realm.watch/data/forge');
 const URLS = { foundryApi: null, nebius: 'https://api.tokenfactory.nebius.com/v1/models', tts: null, stt: null, katana: 'http://katana:11434/api/tags',
-  status: 'http://127.0.0.1:3456/teamclaude/status', ...(process.env.CHECK_FM_URLS ? JSON.parse(process.env.CHECK_FM_URLS) : {}) };
+  status: 'http://127.0.0.1:3456/teamclaude/status', quota: 'http://127.0.0.1:3456/teamclaude/quota', ...(process.env.CHECK_FM_URLS ? JSON.parse(process.env.CHECK_FM_URLS) : {}) };
 const PACE = Number(process.env.CHECK_FM_PACE_MS ?? 3500);
+// The forge-probe key allows one request at a time (max_parallel_requests 1): a slow call ahead of a probe holds
+// the slot and the probe is answered 429. On 2026-12-01 one held it about 90 s (ubox0 LiteLLM log 21:10–21:11Z),
+// so a rate_limited answer is waited out: three more tries, RATE_WAIT, 2x and 3x apart (2 min in all by default).
+const RATE_WAIT = Number(process.env.CHECK_FM_RATE_WAIT_MS ?? 20_000);
+// An acceptance (row 1d742c98) runs at most this long, so no red becomes a standing exception nobody revisits.
+const ACCEPT_MAX_MS = 31 * 24 * 3600_000;
 const FEED_STALE_MS = 15 * 60_000;
 const MODEL_UNIT = /(llama|ollama|wyoming|piper|whisper|vllm|sglang|embed|kokoro|parakeet|wakeword|scribe|qwen|donkey|tts|asr)/i;
 const NOT_A_MODEL = /^(teamclaude-|realm-|forge-|palace|mempalace)/;
@@ -42,6 +49,9 @@ const CLAUDE_RE = /claude|anthropic/i;
 // the only words a probe error may carry onto the line or the page
 const GATEWAY_ERRORS = new Set(['auth', 'rate_limited', 'not_found', 'bad_request', 'upstream', 'timeout_or_unreachable', 'probe key missing',
   'gateway registry unreadable', 'not registered', 'gateway host unreachable']);
+// a probe failure worth one retry: the gateway's transient classes, or an answer it did not classify (no JSON,
+// unknown words); every other class it names is a definite answer (auth, not_found, bad_request, budget_exceeded, …)
+const TRANSIENT = (e) => e === 'upstream' || e === 'timeout_or_unreachable' || (!GATEWAY_ERRORS.has(e) && e !== 'budget_exceeded');
 const REGION = /^[a-z]{2,16}[0-9]?$/;
 // A provider-supplied id reaches the line or the page only when it looks like a model id: plain
 // segments, no run of 20+ letters/digits (a key shape), no credential words (xreview #89 r2.3).
@@ -55,11 +65,28 @@ export function safeId(s) {
 // no sanitizer to get wrong: it prints the model id and the code, and anything outside the vocabulary
 // prints "reason not shown" while still accounting for the model. A human note, if wanted, goes in a
 // field this check never reads.
-export const REASON_CODES = Object.freeze(['no-published-price', 'upstream-deprecated', 'cost', 'quality', 'duplicate', 'policy', 'other']);
+// awaiting-key (row 1d742c98): forge-gateway #47 ships a provider off until its vault item exists.
+export const REASON_CODES = Object.freeze(['no-published-price', 'upstream-deprecated', 'cost', 'quality', 'duplicate', 'policy', 'awaiting-key', 'other']);
 const REASON_CODE_SET = new Set(REASON_CODES);
 /** @param {unknown} s @returns {string} the code itself, or "reason not shown" */
 export function reasonCode(s) {
   return typeof s === 'string' && REASON_CODE_SET.has(s) ? s : 'reason not shown';
+}
+
+/**
+ * A date-time with a zone (`YYYY-MM-DDTHH:MM[:SS](Z|±HH:MM)`) as epoch ms, or null. Every calendar field is
+ * checked by round trip, not left to Date.parse, which rolls 2026-11-31 over to December 1 (lead ruling on
+ * #119 round 1). Offsets run to ±14:00, the widest real ones.
+ * @param {unknown} s @returns {number|null}
+ */
+export function strictInstant(s) {
+  const m = typeof s === 'string' && /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(?:Z|([+-])(\d{2}):(\d{2}))$/.exec(s);
+  if (!m) return null;
+  const [y, mo, d, h, mi, se] = m.slice(1, 7).map((v) => Number(v ?? 0)), oh = Number(m[8] ?? 0), om = Number(m[9] ?? 0);
+  if (h > 23 || mi > 59 || se > 59 || oh > 14 || om > 59 || (oh === 14 && om > 0)) return null;
+  const local = new Date(Date.UTC(y, mo - 1, d, h, mi, se));
+  if (local.getUTCFullYear() !== y || local.getUTCMonth() !== mo - 1 || local.getUTCDate() !== d) return null;
+  return local.getTime() - (m[7] === '-' ? -1 : 1) * (oh * 60 + om) * 60_000;
 }
 
 // a vault item name for the line and the page: names are written by people, so only plain ones pass
@@ -199,6 +226,7 @@ function seatCa() {
   } catch { return null; }
 }
 const SEAT_SETUP = new Set(['seat client key missing', 'seat CA missing']);
+const NO_SEAT = 'Claude models (the pool has no live seat)';
 function seatCount() {   // forge-check's request counter at the proxy (null when unreadable)
   const r = run('curl', ['-q', '-s', '-f', '--noproxy', '*', '--max-time', '15', URLS.status], { timeout: 30_000 });
   const n = json(r.stdout)?.clients?.['forge-check']?.requests;
@@ -261,15 +289,28 @@ export async function collect() {
     if (m.provider === 'azure' && !safeAzure.has(m.upstream)) { inp.gatewayProbes[m.name] = { ok: false, error: 'not probed: deployment unverified' }; continue; }
     if (CLAUDE_RE.test(`${m.name} ${m.upstream}`)) { inp.gatewayProbes[m.name] = { ok: false, error: 'not probed: claude' }; continue; }
     let p = null;
-    for (let i = 0; i < 2 && !p?.ok; i++) {   // one retry: a single upstream error is not a dead model
-      if (i) await sleep(PACE * 3);
+    // one retry: a single upstream error is not a dead model; rate_limited gets three, waited out (RATE_WAIT)
+    // Each answer decides the next step (lead ruling on #119 round 1): rate_limited waits and tries again, up to
+    // four attempts; a transient first failure (upstream, a timeout, or no recognisable answer) gets the one
+    // retry; any other answer (auth, not_found, bad_request, budget, ...) is final, and so is any non-429
+    // answer after a 429.
+    for (let i = 0, last = null; i < 4; i++) {
+      if (i) {
+        if (last === 'rate_limited') await sleep(RATE_WAIT * i);
+        else if (i === 1 && TRANSIENT(last)) await sleep(PACE * 3);
+        else break;
+      }
       p = json(run('forge', ['probe', m.name, '--who', 'forge-models', '--json'], { timeout: 90_000 }).stdout);
       await sleep(PACE);   // the forge-probe key allows 20 requests a minute
+      if (p?.ok) break;
+      // a non-429 after a 429 needs no break of its own: from the second attempt on, only rate_limited continues
+      last =p?.error === 'rate_limited' ? 'rate_limited' : String(p?.error ?? 'no answer');
     }
     inp.gatewayProbes[m.name] = { ok: !!p?.ok, error: p?.ok ? null : (GATEWAY_ERRORS.has(p?.error) ? p.error : 'no answer') };
   }
   // 3. the host feed
   inp.feed = {};
+  inp.feedAt = Date.now();   // judged at this time, not the run's end (a run can last 25 min)
   for (const stem of Object.keys(CFG.feedStems)) {
     const f = join(PLAN, 'hosts', `${stem}.json`);
     const d = existsSync(f) ? json(readFileSync(f, 'utf8')) : null;
@@ -282,7 +323,13 @@ export async function collect() {
   inp.claudeCatalog = pick.status === 0 && Array.isArray(pj?.model_selector_config) ? pj.model_selector_config.flatMap((c) => (Array.isArray(c?.models) ? c.models : []).map((m) => String(m?.id))) : null;
   inp.claudeProbes = {};
   const settings = seatSettings(), ca = seatCa();
+  // With no live seat every probe fails, which says nothing about the models (the instrument cannot see).
+  // Only an affirmative 0 skips them; an unreadable pool probes as before.
+  const q = run('curl', ['-q', '-s', '-f', '--noproxy', '*', '--max-time', '15', URLS.quota], { timeout: 30_000 });
+  const live = q.status === 0 ? json(q.stdout)?.live_seats : null;
+  inp.liveSeats = Number.isInteger(live) ? live : null;
   for (const c of CFG.claude) {
+    if (inp.liveSeats === 0) { inp.claudeProbes[c.id] = { ok: false, served: [], seen: false, error: 'no live seat' }; continue; }
     if (!settings || !ca) { inp.claudeProbes[c.id] = { ok: false, served: [], seen: false, error: settings ? 'seat CA missing' : 'seat client key missing' }; continue; }
     let d = null, seen = false;
     for (let i = 0; i < 2 && !(d && !d.is_error); i++) {   // one retry, as for the gateway
@@ -511,7 +558,7 @@ export function judge(cfg, inp, nowMs) {
   for (const [stem, gw] of Object.entries(cfg.feedStems)) {
     const f = inp.feed?.[stem];
     const t = Date.parse(f?.ts || '');
-    if (!f || !Number.isFinite(t) || nowMs - t > FEED_STALE_MS) { unread.push(`host feed ${stem}`); continue; }
+    if (!f || !Number.isFinite(t) || (Number.isFinite(inp.feedAt) ? inp.feedAt : nowMs) - t > FEED_STALE_MS) { unread.push(`host feed ${stem}`); continue; }
     if (f.state === 'asleep') { asleep.push(stem); if (gw) asleepStems.add(gw); }
     else if (f.state === 'down' && !gw) unreachable.push(`${stem} (down)`);   // an LLM stem is judged by its gateway probe
   }
@@ -533,6 +580,7 @@ export function judge(cfg, inp, nowMs) {
   const claudeOk = (id) => { const p = inp.claudeProbes?.[id]; return !!p?.ok && p.served.includes(id) && p.seen === true && (!inp.claudeCatalog || inCatalog(id)); };
   for (const c of cfg.claude) {
     const p = inp.claudeProbes?.[c.id];
+    if (p?.error === 'no live seat') { if (!unread.includes(NO_SEAT)) unread.push(NO_SEAT); continue; }
     if (!p) unreachable.push(`${c.id} (not probed)`);
     else if (!p.ok) unreachable.push(`${c.id} (${SEAT_SETUP.has(p.error) ? p.error : 'error'})`);
     else if (!p.served.includes(c.id)) unreachable.push(`${c.id} (served as ${p.served.map(safeId).join('+') || 'nothing'})`);
@@ -595,13 +643,46 @@ export function judge(cfg, inp, nowMs) {
     unreachable.push(`${safeId(v.id)} (${vendorErr(v)})`);
   }
 
+  // A red accepted until a date (row 1d742c98, Sen 2026-11-30): `accepted: [{id, until, code, row}]` in the config.
+  // The id is the entry's exact id (before " ("); until is an ISO date-time with a zone, at most 31 days ahead;
+  // code is from REASON_CODES (else "reason not shown"), row a Flow id (else omitted). Accepted reds stay on
+  // the line (warn); past `until` they are reds again and the line says the acceptance expired.
+  const acceptedReds = [], expired = [];
+  const acc = new Map();
+  // Every field must be valid or the entry accepts nothing and is a named config error (lead ruling on #119
+  // round 1): an exact id, a real calendar date-time with a zone, a code from REASON_CODES, a Flow row.
+  // Each bad entry is named by its index and id, with the config path, so the operator knows which to fix
+  // (xreview 7328659171, #119 round 2). An id is printed only through safeId.
+  const badAccepts = [];
+  for (const [i, a] of (Array.isArray(cfg.accepted) ? cfg.accepted : []).entries()) {
+    const t = strictInstant(a?.until);
+    if (typeof a?.id !== 'string' || !a.id || t === null || t - nowMs > ACCEPT_MAX_MS
+      || typeof a.code !== 'string' || !REASON_CODE_SET.has(a.code) || typeof a.row !== 'string' || !/^[0-9a-f]{8}$/.test(a.row)) {
+      badAccepts.push(`accepted[${i}] (${typeof a?.id === 'string' && a.id ? `id ${safeId(a.id)}` : 'no id'})`);
+      continue;
+    }
+    acc.set(a.id, { t, day: a.until.slice(0, 10), code: a.code, row: a.row });
+  }
+  for (let k = unreachable.length - 1; k >= 0; k--) {
+    const e = unreachable[k], id = e.slice(0, e.indexOf(' (') < 0 ? e.length : e.indexOf(' (')), a = acc.get(id);
+    if (!a) continue;
+    if (nowMs >= a.t) { expired.unshift(`${safeId(id)} (${a.day})`); continue; }
+    unreachable.splice(k, 1);
+    acceptedReds.unshift(`${e.slice(0, -1)}; ${a.code} until ${a.day}, row ${a.row})`);
+  }
+
   const nGateway = enabled.length, nFeed = Object.values(cfg.feedStems).filter((g) => !g).length;
   const nDirect = cfg.claude.length + cfg.speech.length + cfg.foundryDirect.length + cfg.local.length;
-  const state = unlisted.length || unreachable.length || drift.length ? 'fail' : unread.length || asleep.length || accounted.length ? 'warn' : 'ok';
+  const state = unlisted.length || unreachable.length || drift.length || badAccepts.length ? 'fail' : unread.length || asleep.length || accounted.length || acceptedReds.length ? 'warn' : 'ok';
   const few = (a) => a.slice(0, 6).join(', ') + (a.length > 6 ? ` +${a.length - 6} more` : '');
   let fact = `${nGateway + nFeed + nDirect} listed (${nGateway} gateway, ${nFeed} host-feed voices, ${nDirect} direct)`;
   if (vendors.length) fact += `; ${vendors.length} vendor keys (${vendors.filter((v) => v.probe).length} probed)`;
-  fact += unreachable.length ? `; didn't answer: ${few(unreachable)}` : unread.length || asleep.length ? '; none of the models probed failed' : '; every listed model answered';
+  fact += unreachable.length ? `; didn't answer: ${few(unreachable)}` : acceptedReds.length ? '; no other model failed'
+    : unread.length || asleep.length ? '; none of the models probed failed' : '; every listed model answered';
+  // every one, like "unlisted on purpose": each is a dated decision and must stay in sight
+  if (acceptedReds.length) fact += `; accepted until a date: ${acceptedReds.join(', ')}`;
+  if (expired.length) fact += `; acceptance expired: ${expired.join(', ')}`;
+  if (badAccepts.length) fact += `; config: an acceptance needs an exact id, a real date with a time zone at most 31 days ahead, a reason code and a Flow row, in ${CFG_PATH}: ${badAccepts.join(', ')}`;
   if (unlisted.length) fact += `; reachable but unlisted: ${few(unlisted)}`;
   // Every one, never "+N more": each entry is a standing decision, and its id and reason must stay in
   // sight (xreview #102 round 1).
@@ -615,7 +696,7 @@ export function judge(cfg, inp, nowMs) {
   const at = new Date(nowMs).toISOString();
   const row = (o, ok, error, instrument) => ({ ...o, reachable: !!ok, checked: at, instrument, error: ok ? null : error });
   const claudeErr = (id) => { const p = inp.claudeProbes?.[id];
-    return !p ? 'not probed' : SEAT_SETUP.has(p.error) ? p.error : !p.ok ? 'error' : !p.served.includes(id) ? 'served as another model'
+    return !p ? 'not probed' : SEAT_SETUP.has(p.error) || p.error === 'no live seat' ? p.error : !p.ok ? 'error' : !p.served.includes(id) ? 'served as another model'
       : p.seen !== true ? 'not seen at the seat proxy' : inp.claudeCatalog && !inCatalog(id) ? 'left the seat catalog' : 'error'; };
   const vendorRows = vendors.map((v) => {
     const o = { name: v.id, label: v.label, route: 'vendor', provider: v.provider, kind: v.modality?.[0], modality: v.modality, tier: v.tier, policy: v.policy,

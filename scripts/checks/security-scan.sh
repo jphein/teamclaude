@@ -21,9 +21,11 @@
 #             work order). The commits join the baseline only once that row is filed.
 #   PRs       open PRs that change dependencies (teamclaude package*.json; forge-gateway compose/go.mod/go.sum)
 #             or bring upstream commits in, every list paginated; a PR the API cannot list in full counts as one.
-#             A compose.yaml change counts only when a changed line names an image, a digest or a version (or
-#             the API gives no patch for it); a ports/nginx-only edit does not (Sen 2026-12-01: a standing warn
-#             is noise). warn until it merges; a list that cannot be read: warn.
+#             A compose.yaml change is exempt only when EVERY changed line is blank, a comment, or sets one of
+#             ports expose healthcheck labels networks depends_on restart logging on that line with no anchor
+#             (&); anything else, an empty, malformed or missing patch, or an API error counts (Sen 2026-12-01,
+#             round 1: an allowlist fails closed where a keyword list missed anchors and quoted keys).
+#             warn until it merges; a list that cannot be read: warn.
 #   running   the VM's teamclaude files: the sha256 of every file under src/ and bin/ and package.json, read
 #             on the VM, must equal the tree of the merged commit the VM names (fail: tainted or unmerged); no
 #             such file newer than the running node (warn: what runs is not what is on disk). The forge
@@ -228,11 +230,17 @@ else
 fi
 
 # ---- open PRs that change dependencies or bring upstream code in
-# Per file: "dep" when a changed line (+/-, not the ---/+++ header) names an image, a digest or a version;
-# "nopatch" when the API gives none (too large or binary: it counts); else "nodep". Only gated files read it.
-PR_FILE_JQ='.[] | [.filename, (if (.patch | type) != "string" then "nopatch"
-  elif ([.patch | splits("\n") | select(test("^[-+]") and (test("^(---|[+][+][+])( |$)") | not))
-         | select(test("image:|sha256:|version"; "i"))] | length) > 0 then "dep" else "nodep" end)] | @tsv'
+# Per file: "nodep" only when every changed (+/-) line is allowlisted (changed_ok); "nopatch" when the patch is
+# missing, empty, not an @@ hunk, has a line no unified diff has, or changes no line; else "dep". Only gated
+# files read the flag. \x27 is a single quote (regex escape): a key may be quoted either way.
+PR_FILE_JQ='def changed_ok: .[1:] as $c | ($c | test("^\\s*(#.*)?$"))
+    or (($c | test("&") | not) and ($c | test("^\\s*(-\\s+)?[\"\\x27]?(ports|expose|healthcheck|labels|networks|depends_on|restart|logging)[\"\\x27]?\\s*:")));
+  .[] | [.filename, (
+    if (.patch | type) != "string" or (.patch | startswith("@@") | not) then "nopatch"
+    else [.patch | splits("\n")] as $l
+    | if any($l[]; test("^[^ +@\\\\-]")) then "nopatch"
+      else [$l[] | select(test("^[-+]"))] as $ch
+      | if ($ch | length) == 0 then "nopatch" elif all($ch[]; changed_ok) then "nodep" else "dep" end end end)] | @tsv'
 prs() { # owner/repo -> "number<TAB>file<TAB>dep|nodep|nopatch" per file of every open PR; "number<TAB>(truncated)"; "ERR" when unreadable
   local n nums files want
   nums=$(gh api --paginate "repos/$1/pulls?state=open&per_page=100" --jq '.[].number' 2>/dev/null) || { echo ERR; return; }

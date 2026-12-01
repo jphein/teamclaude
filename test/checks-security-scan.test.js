@@ -340,27 +340,46 @@ test('security-scan: a compose.yaml change counts as a dependency PR only when f
   assert.doesNotMatch(quiet.line, /forge-gateway dependency PRs/, quiet.line);
 });
 
-test('security-scan [stub gh]: the real PR file read flags a compose image/digest/version line dep, a ports-only edit nodep, a missing patch nopatch', () => {
+test('security-scan [stub gh]: the real PR file read exempts compose only when every changed line is an allowlisted key, a comment or blank; anchors, quoted keys, env values and bad patches count', () => {
   const d = fresh(); const api = join(d, 'api'); mkdirSync(api);
   const put = (url, v) => writeFileSync(join(api, url.replace(/[/?&=]/g, '_')), JSON.stringify(v));
-  const PORTS = '@@ -3,2 +3,3 @@ services:\n   edge:\n-    ports: ["127.0.0.1:8080:80"]\n+    ports: ["127.0.0.1:8081:80"]\n+    # admin UI over ssh -L only';
-  const IMAGE = `@@ -1,3 +1,3 @@\n services:\n   litellm:\n-    image: ghcr.io/berriai/litellm-non_root@sha256:${PIN('a')}\n+    image: ghcr.io/berriai/litellm-non_root@sha256:${PIN('c')}`;
-  const VERSION = '@@ -9 +9 @@\n-      LITELLM_VERSION: "1.110.4"\n+      LITELLM_VERSION: "1.111.0"';
-  put('repos/jphein/forge-gateway/pulls?state=open&per_page=100', [{ number: 41 }, { number: 42 }, { number: 43 }, { number: 47 }]);
-  for (const [n, files] of Object.entries({
-    41: [{ filename: 'deploy/compose.yaml', patch: IMAGE }],
-    42: [{ filename: 'deploy/compose.yaml', patch: PORTS }, { filename: 'deploy/edge/nginx.conf', patch: '@@ -1 +1 @@\n-listen 80;\n+listen 81;' }],
-    43: [{ filename: 'deploy/compose.yaml' }],
-    47: [{ filename: 'deploy/compose.yaml', patch: VERSION }],
-  })) { put(`repos/jphein/forge-gateway/pulls/${n}`, { changed_files: files.length }); put(`repos/jphein/forge-gateway/pulls/${n}/files?per_page=100`, files); }
+  const C = (...lines) => `@@ -1,${lines.length} +1,${lines.length} @@ services:\n   edge:\n${lines.join('\n')}`;
+  const cases = {
+    // exempt: ports (quoted and spaced key too), restart, a comment, a blank line, nginx untouched by the rule
+    42: [{ filename: 'deploy/compose.yaml', patch: C('-    ports: ["127.0.0.1:8080:80"]', '+    "ports" : ["127.0.0.1:8081:80"]', '+    # admin UI over ssh -L only', '+', '-    restart: always', '+    \'restart\': unless-stopped') },
+      { filename: 'deploy/edge/nginx.conf', patch: '@@ -1 +1 @@\n-listen 80;\n+listen 81;' }],
+    // counts:
+    51: [{ filename: 'deploy/compose.yaml', patch: C(`-    image: ghcr.io/berriai/litellm-non_root@sha256:${PIN('a')}`, `+    image: ghcr.io/berriai/litellm-non_root@sha256:${PIN('c')}`) }],
+    52: [{ filename: 'deploy/compose.yaml', patch: C('-x-ref: &ref ghcr.io/acme/app:2', '+x-ref: &ref ghcr.io/acme/app:3') }], // image: *ref unchanged
+    53: [{ filename: 'deploy/compose.yaml', patch: C('-    labels: {a: b}', '+    labels: &img ghcr.io/acme/app:3') }], // an anchor on an allowlisted key
+    54: [{ filename: 'deploy/compose.yaml', patch: C('-    "image": "app:1"', '+    \'image\' : "app:2"') }],
+    55: [{ filename: 'deploy/compose.yaml', patch: C('-      DISABLE_ADMIN_UI: "True"', '+      DISABLE_ADMIN_UI: "False"', '+    ports: ["127.0.0.1:4400:4000"]') }],
+    56: [{ filename: 'deploy/compose.yaml', patch: '' }],
+    57: [{ filename: 'deploy/compose.yaml', patch: 'garbage\n+    ports: x' }],
+    58: [{ filename: 'deploy/compose.yaml' }],
+    59: [{ filename: 'deploy/compose.yaml', patch: '@@ -1 +1 @@\n*    ports: x\n+    ports: y' }],
+    60: [{ filename: 'deploy/compose.yaml', patch: '@@ -1 +1 @@\n     ports: x' }],
+  };
+  put('repos/jphein/forge-gateway/pulls?state=open&per_page=100', Object.keys(cases).map((n) => ({ number: Number(n) })));
+  for (const [n, files] of Object.entries(cases)) { put(`repos/jphein/forge-gateway/pulls/${n}`, { changed_files: files.length }); put(`repos/jphein/forge-gateway/pulls/${n}/files?per_page=100`, files); }
   put('repos/jphein/teamclaude/pulls?state=open&per_page=100', []);
   // gh api [--paginate] <url> --jq <expr>: answer from the canned JSON through the caller's own jq expression
   const gh = `url=; q=; while [ $# -gt 0 ]; do case $1 in repos/*) url=$1 ;; --jq) shift; q=$1 ;; esac; shift; done
 f='${api}'/$(printf '%s' "$url" | tr '/?&=' '____'); [ -e "$f" ] || exit 1; jq -r "$q" "$f"`;
-  const r = scan(scanFixtures({ 'prs-forge-gateway.txt': null, 'prs-teamclaude.txt': null, 'upstream-prs.txt': '' }), { env: { PATH: stubs(d, { gh }) } });
-  assert.match(r.line, /forge-gateway dependency PRs open: #41 #43 #47; /, r.line);
+  const fx = () => scanFixtures({ 'prs-forge-gateway.txt': null, 'prs-teamclaude.txt': null, 'upstream-prs.txt': '' });
+  let r = scan(fx(), { env: { PATH: stubs(d, { gh }) } });
+  assert.match(r.line, /forge-gateway dependency PRs open: #51 #52 #53 #54 #55 #56 #57 #58 #59 #60; /, r.line);
   assert.doesNotMatch(r.line, /#42/, r.line);
   assert.doesNotMatch(r.line, /teamclaude dependency PRs|open PRs unreadable/, r.line);
+  // the ports+nginx PR alone: no dependency PR at all
+  put('repos/jphein/forge-gateway/pulls?state=open&per_page=100', [{ number: 42 }]);
+  r = scan(fx(), { env: { PATH: stubs(d, { gh }) } });
+  assert.doesNotMatch(r.line, /forge-gateway dependency PRs/, r.line);
+  // an API error on a PR's files: unreadable, a warn with its row
+  put('repos/jphein/forge-gateway/pulls?state=open&per_page=100', [{ number: 42 }, { number: 61 }]);
+  put('repos/jphein/forge-gateway/pulls/61', { changed_files: 1 });
+  r = scan(fx(), { env: { PATH: stubs(d, { gh }) } });
+  assert.match(r.line, /^CHECK security-scan warn · .*forge-gateway open PRs unreadable/, r.line);
 });
 
 test('security-scan [live VM]: any file that differs from the merged tree fails, dotfiles and modes included, whatever git on the VM says', () => {

@@ -302,8 +302,8 @@ export async function collect() {
       p = json(run('forge', ['probe', m.name, '--who', 'forge-models', '--json'], { timeout: 90_000 }).stdout);
       await sleep(PACE);   // the forge-probe key allows 20 requests a minute
       if (p?.ok) break;
-      if (last === 'rate_limited' && p?.error !== 'rate_limited') break;
-      last = p?.error === 'rate_limited' ? 'rate_limited' : String(p?.error ?? 'no answer');
+      // a non-429 after a 429 needs no break of its own: from the second attempt on, only rate_limited continues
+      last =p?.error === 'rate_limited' ? 'rate_limited' : String(p?.error ?? 'no answer');
     }
     inp.gatewayProbes[m.name] = { ok: !!p?.ok, error: p?.ok ? null : (GATEWAY_ERRORS.has(p?.error) ? p.error : 'no answer') };
   }

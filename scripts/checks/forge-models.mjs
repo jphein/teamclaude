@@ -55,7 +55,8 @@ export function safeId(s) {
 // no sanitizer to get wrong: it prints the model id and the code, and anything outside the vocabulary
 // prints "reason not shown" while still accounting for the model. A human note, if wanted, goes in a
 // field this check never reads.
-export const REASON_CODES = Object.freeze(['no-published-price', 'upstream-deprecated', 'cost', 'quality', 'duplicate', 'policy', 'other']);
+// awaiting-key (row 1d742c98): forge-gateway #47 ships a provider off until its vault item exists.
+export const REASON_CODES = Object.freeze(['no-published-price', 'upstream-deprecated', 'cost', 'quality', 'duplicate', 'policy', 'awaiting-key', 'other']);
 const REASON_CODE_SET = new Set(REASON_CODES);
 /** @param {unknown} s @returns {string} the code itself, or "reason not shown" */
 export function reasonCode(s) {

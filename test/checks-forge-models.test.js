@@ -107,6 +107,20 @@ test('forge-models: a disabled row with no reason (or a blank one) still leaves 
   }
 });
 
+// Row 1d742c98 (Sen 2026-11-30 23:2x): forge-gateway #47 (8491901) ships a provider off with
+// disabled_reason awaiting-key until its vault item exists, and its models inherit the reason. The
+// line quotes that code, not "reason not shown"; near-misses of it stay unshown.
+test('forge-models: a row off with awaiting-key (a provider whose key does not exist yet) warns quoting the code', async () => {
+  const i = fmIn({ nebius: ['zai-org/GLM-5.3', 'x/held'],
+    registry: [...fmIn().registry, { name: 'nebius/held', provider: 'nebius', enabled: false, disabledReason: 'awaiting-key', mode: 'chat', upstream: 'nebius/x/held' }] });
+  const r = fm(i);
+  assert.match(r.line, /^CHECK forge-models warn · .*unlisted on purpose: nebius:x\/held \(awaiting-key\)/);
+  assert.doesNotMatch(r.line, /reason not shown|reachable but unlisted/);
+  const { reasonCode } = await import(join(C, 'forge-models.mjs'));
+  for (const near of ['awaiting key', 'Awaiting-key', 'awaiting-key ', 'awaiting-keys', 'awaiting'])
+    assert.equal(reasonCode(near), 'reason not shown', near);
+});
+
 test('forge-models: a reason outside the vocabulary still accounts for the model and prints "reason not shown", never its text', () => {
   for (const reason of ['key sk-abcdefghijklmnop1234 revoked', 'see https://example.com/pricing', 'password(hunter2)', 'Nebius gives no price for the -fast tier']) {
     const i = fmIn({ nebius: ['zai-org/GLM-5.3', 'x/mq'],
@@ -159,7 +173,7 @@ test('forge-models: the collection boundary reads disabled_reason from the raw r
 
 test('forge-models: reasonCode prints each code in the vocabulary exactly, and "reason not shown" for anything else', async () => {
   const { reasonCode, REASON_CODES } = await import(join(C, 'forge-models.mjs'));
-  assert.deepEqual([...REASON_CODES], ['no-published-price', 'upstream-deprecated', 'cost', 'quality', 'duplicate', 'policy', 'other']);
+  assert.deepEqual([...REASON_CODES], ['no-published-price', 'upstream-deprecated', 'cost', 'quality', 'duplicate', 'policy', 'awaiting-key', 'other']);
   for (const code of REASON_CODES) assert.equal(reasonCode(code), code, code);
   for (const other of [
     'cheap',                                          // an unknown code

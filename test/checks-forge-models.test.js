@@ -383,7 +383,7 @@ test('forge-models: playableWav accepts a real PCM WAV and refuses broken ones (
 });
 
 // ---------- forge-models collect(): fake binaries and a local HTTP server (r1.7)
-async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = true, regions = { tts: 'eastus', stt: 'westus' }, gatewayError = null, foundryStatus = 200, audio = null, image = null, wyomingPort = null, tts = null, ca = true, extraEnv = {}, vendors = null, vaultList = null } = {}) {
+async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = true, regions = { tts: 'eastus', stt: 'westus' }, gatewayError = null, foundryStatus = 200, audio = null, image = null, wyomingPort = null, tts = null, ca = true, extraEnv = {}, vendors = null, vaultList = null, probe = null, liveSeats = 1 } = {}) {
   const d = fresh(); const bin = join(d, 'bin'); const log = join(d, 'calls.log'); const counter = join(d, 'counter');
   chmodSync(d, 0o700); mkdirSync(bin); writeFileSync(log, ''); writeFileSync(counter, '0');
   mkdirSync(join(d, 'forge', 'hosts'), { recursive: true, mode: 0o700 }); chmodSync(join(d, 'forge'), 0o700);
@@ -439,7 +439,7 @@ async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = tr
   const registry = { ok: true, models: [
     { name: 'foundry/gpt-6.1-sol', provider: 'azure', enabled: true, upstream: 'azure/gpt-6.1-sol' },
     { name: 'nebius/glm-5.3', provider: 'nebius', enabled: true, upstream: 'nebius/zai-org/GLM-5.3' } ] };
-  sh('forge', `case "$1" in route) echo '${JSON.stringify(registry)}';; probe) ${gatewayError ? `echo '{"ok":false,"error":"${gatewayError}"}'` : `echo '{"ok":true}'`};; esac`);
+  sh('forge', `case "$1" in route) echo '${JSON.stringify(registry)}';; probe) ${probe ? probe(d) : gatewayError ? `echo '{"ok":false,"error":"${gatewayError}"}'` : `echo '{"ok":true}'`};; esac`);
   sh('az', `echo tokentokentokentokentoken0123`);
   if (vaultList) writeFileSync(join(d, 'vault.json'), JSON.stringify(vaultList));
   sh('bw', `case "$1" in status) echo '{"status":"${bwStatus}"}';; get) echo testkey123;; list) ${vaultList ? `cat '${join(d, 'vault.json')}'` : 'exit 1'};; *) exit 1;; esac`);
@@ -449,7 +449,7 @@ async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = tr
   sh('claude', `${bump}; echo "claude-env ca=\${NODE_EXTRA_CA_CERTS:-none} session=\${CLAUDE_CODE_SESSION_ID:-none} leaked=\${CLAUDE_EFFORT:-}\${NODE_OPTIONS:-}\${NODE_TLS_REJECT_UNAUTHORIZED:-}\${SSL_CERT_FILE:-}\${SSL_CERT_DIR:-}." >> '${log}'
 [ "\$NODE_EXTRA_CA_CERTS" = '${join(d, '.config/teamclaude-ca.pem')}' ] && [ -s "\$NODE_EXTRA_CA_CERTS" ] || { echo '{"is_error":true,"result":"could not connect"}'; exit 1; }
 for a; do case "$prev" in --model) m=$a;; esac; prev=$a; done; echo "{\\"is_error\\":false,\\"modelUsage\\":{\\"$m\\":{}}}"`);
-  sh('curl', `case "$*" in *model_selector*) echo '{"model_selector_config":[{"models":[{"id":"claude-opus-5-5"},{"id":"claude-fable-5-2"}]}]}';; *status*) echo "{\\"clients\\":{\\"forge-check\\":{\\"requests\\":$(cat '${counter}')}}}";; *) exit 22;; esac`);
+  sh('curl', `case "$*" in *model_selector*) echo '{"model_selector_config":[{"models":[{"id":"claude-opus-5-5"},{"id":"claude-fable-5-2"}]}]}';; *quota*) ${liveSeats === null ? 'exit 22' : `echo '{"live_seats":${liveSeats}}'`};; *status*) echo "{\\"clients\\":{\\"forge-check\\":{\\"requests\\":$(cat '${counter}')}}}";; *) exit 22;; esac`);
   sh('systemctl', `echo "wyoming-piper.service loaded active running x"`);
   sh('docker', `echo wyoming-openwakeword`);
   const cfg = { ...FM_CFG, speechRegions: regions, local: [{ ...FM_CFG.local[0], health: `${base}/health` }, { ...FM_CFG.local[1], wyoming: wyomingPort ?? FM_CFG.local[1].wyoming }],
@@ -459,7 +459,7 @@ for a; do case "$prev" in --model) m=$a;; esac; prev=$a; done; echo "{\\"is_erro
   writeFileSync(join(d, 'cfg.json'), JSON.stringify(cfg));
   const urls = { foundryApi: `${base}/foundry/list`, foundryBase: `${base}/foundry`, nebius: `${base}/nebius`, tts: `${base}/tts`, stt: `${base}/stt`, katana: `${base}/katana`, status: 'http://127.0.0.1:3456/teamclaude/status' };
   const env = { PATH: `${bin}:${process.env.PATH}`, HOME: d, CHECK_FM_HOME: d, CHECK_FM_PLAN: join(d, 'forge'), CHECK_FM_CONFIG: join(d, 'cfg.json'),
-    CHECK_FM_URLS: JSON.stringify(urls), CHECK_FM_PACE_MS: '0', CHECK_FM_OUT: join(d, 'forge', 'direct.json'), CHECK_FM_NOW_MS: String(FM_NOW), ...extraEnv };
+    CHECK_FM_URLS: JSON.stringify(urls), CHECK_FM_PACE_MS: '0', CHECK_FM_RATE_WAIT_MS: '0', CHECK_FM_OUT: join(d, 'forge', 'direct.json'), CHECK_FM_NOW_MS: String(FM_NOW), ...extraEnv };
   const out = await new Promise((res) => execFile('node', [join(C, 'forge-models.mjs')], { env, encoding: 'utf8', timeout: 60_000 }, (e, so) => res(so)));
   srv.close(); thief.close();
   return { out, calls: readFileSync(log, 'utf8'), hits, vendorHeaders, stolen, direct: existsSync(join(d, 'forge', 'direct.json')) ? JSON.parse(readFileSync(join(d, 'forge', 'direct.json'), 'utf8')) : null };
@@ -816,3 +816,69 @@ test('forge-models collect: malformed Wyoming wake data is no answer, never a cr
   }
 });
 
+
+// ---------- Row 1d742c98 (Sen 2026-11-30 23:2x): each pre-existing red gets a fix or an accept line with an expiry.
+// A red accepted until a date stays on the line (warn) with its code, the date and its Flow row; past the date it
+// fails again. No acceptance runs longer than 31 days, so none becomes a silent standing exception.
+const RED = () => fmIn({ gatewayProbes: { ...fmIn().gatewayProbes, 'foundry/gpt-5.4-pro': { ok: false, error: 'auth' } } });
+const ACC = (until, over = {}) => ({ ...FM_CFG, accepted: [{ id: 'foundry/gpt-5.4-pro', until, code: 'upstream-deprecated', row: '1d742c98', ...over }] });
+test('forge-models: a red accepted until a date warns, naming its code, date and row; past the date it fails again', () => {
+  let r = fm(RED(), {}, ACC('2026-11-24T12:00:00-08:00'));
+  assert.match(r.line, /^CHECK forge-models warn · .*; accepted until a date: foundry\/gpt-5\.4-pro \(auth; upstream-deprecated until 2026-11-24, row 1d742c98\)/);
+  assert.doesNotMatch(r.line, /didn't answer|every listed model answered/);
+  r = fm(RED(), {}, ACC('2026-11-17T04:00:00-08:00'));   // FM_NOW is 04:50 PST that day
+  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: foundry\/gpt-5\.4-pro \(auth\)/);
+  assert.match(r.line, /; acceptance expired: foundry\/gpt-5\.4-pro \(2026-11-17\)/);
+  assert.doesNotMatch(r.line, /accepted until a date/);
+});
+
+test('forge-models: an acceptance past 31 days, or without a parseable date and time zone, accepts nothing and fails as a config error', () => {
+  for (const until of ['2026-12-19T04:51:00-08:00', '2026-11-24', 'next week', '2026-13-01T00:00:00Z', 7, null, undefined]) {
+    const r = fm(RED(), {}, ACC(until));
+    assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: foundry\/gpt-5\.4-pro \(auth\)/, String(until));
+    assert.match(r.line, /config: an acceptance needs a date with a time zone, at most 31 days ahead/, String(until));
+    assert.doesNotMatch(r.line, /accepted until a date/, String(until));
+  }
+  const ok = fm(RED(), {}, ACC('2026-12-18T04:49:00-08:00'));   // just inside 31 days
+  assert.match(ok.line, /^CHECK forge-models warn · .*accepted until a date: foundry\/gpt-5\.4-pro/);
+});
+
+test('forge-models: an acceptance matches the exact id only; its code is from the vocabulary and its row a Flow id, else neither is printed', () => {
+  let r = fm(RED(), {}, ACC('2026-11-24T12:00:00-08:00', { id: 'foundry/gpt-5.4' }));
+  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: foundry\/gpt-5\.4-pro \(auth\)/, 'a prefix is not the id');
+  r = fm(RED(), {}, ACC('2026-11-24T12:00:00-08:00', { code: 'see sk-abcdefghijklmnop1234', row: 'https://x.example/1' }));
+  assert.match(r.line, /accepted until a date: foundry\/gpt-5\.4-pro \(auth; reason not shown until 2026-11-24\)/);
+  assert.doesNotMatch(r.line, /sk-abc|example/);
+  // an acceptance with nothing red to accept says nothing and changes nothing
+  r = fm(fmIn(), {}, ACC('2026-11-24T12:00:00-08:00'));
+  assert.match(r.line, /^CHECK forge-models ok · /);
+});
+
+// The forge-probe key allows one request at a time: a slow call ahead holds the slot, and the next probes are
+// answered 429 for about 90 s (ubox0 LiteLLM log 2026-12-01 21:10–21:11Z: "Limit type: max_parallel_requests").
+// A rate_limited answer is waited out (up to three more tries, longer each time); any other error keeps one retry.
+const tries = (calls, model) => calls.split('\n').filter((l) => l === `forge probe ${model} --who forge-models --json`).length;
+test('forge-models collect: a probe answered rate_limited is waited out and retried up to three more times', async () => {
+  const flaky = (d) => `f='${d}/n-'$(printf %s "$2" | tr / _); n=$(cat "$f" 2>/dev/null || echo 0); echo $((n+1)) > "$f"; [ "$n" -lt 3 ] && echo '{"ok":false,"error":"rate_limited"}' || echo '{"ok":true}'`;
+  let r = await fmCollect({ deployments: DEPLOYS, probe: flaky });
+  assert.equal(tries(r.calls, 'nebius/glm-5.3'), 4);
+  assert.doesNotMatch(r.out, /rate_limited/);
+  r = await fmCollect({ deployments: DEPLOYS, gatewayError: 'rate_limited' });
+  assert.equal(tries(r.calls, 'nebius/glm-5.3'), 4, 'never more than four');
+  assert.match(r.out, /^fail\t.*nebius\/glm-5\.3 \(rate_limited\)/);
+  r = await fmCollect({ deployments: DEPLOYS, gatewayError: 'auth' });
+  assert.equal(tries(r.calls, 'nebius/glm-5.3'), 2, 'any other error: one retry');
+});
+
+// With no live seat in the pool every Claude probe fails, which says nothing about the models: the instrument
+// cannot see (the 04:50 runs of 2026-11-25, 26, 28 and 29 read every Claude model "error"). Not probed, warn.
+test('forge-models collect: with no live seat in the pool, Claude models are not probed and read as not read, not failed', async () => {
+  let r = await fmCollect({ deployments: DEPLOYS, liveSeats: 0 });
+  assert.doesNotMatch(r.calls, /^claude -p/m);
+  assert.match(r.out, /not read: .*Claude models \(the pool has no live seat\)/);   // the fake has no wake word port: that red is not this test's
+  assert.doesNotMatch(r.out, /claude-(opus|fable)-5-[25] \(/);
+  assert.equal(r.direct.models.find((m) => m.name === 'claude-opus-5-5').error, 'no live seat', 'the page says why too');
+  r = await fmCollect({ deployments: DEPLOYS, liveSeats: null });   // the pool unreadable: probe as before
+  assert.match(r.calls, /^claude -p/m);
+  assert.doesNotMatch(r.out, /no live seat|Claude models/);
+});

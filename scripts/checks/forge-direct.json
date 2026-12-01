@@ -492,8 +492,12 @@
       ],
       "the gateway's own credentials (forge-gateway)": [
         "forge-gateway litellm master key",
+        "forge-gateway litellm ui login",
         "litellm key ha-ember-2",
         "litellm postgres password (ubox0)"
+      ],
+      "the gateway's Anthropic API key (forge-gateway #47: its provider ships off with awaiting-key until this item exists; CHECK forge-claude-credits reads it)": [
+        "forge-gateway anthropic api key"
       ],
       "local server key (b60, listed through the gateway)": [
         "llama-server b60 api key"
@@ -511,6 +515,14 @@
       ]
     }
   },
+  "accepted": [
+    { "id": "foundry/o1", "until": "2026-12-08T12:00:00-08:00", "code": "other", "row": "d0b8aa46" },
+    { "id": "foundry:o1", "until": "2026-12-08T12:00:00-08:00", "code": "other", "row": "d0b8aa46" },
+    { "id": "foundry/o4-mini", "until": "2026-12-08T12:00:00-08:00", "code": "other", "row": "d0b8aa46" },
+    { "id": "foundry:o4-mini", "until": "2026-12-08T12:00:00-08:00", "code": "other", "row": "d0b8aa46" },
+    { "id": "nebius/qwen3-235b-a22b", "until": "2026-12-08T12:00:00-08:00", "code": "upstream-deprecated", "row": "d0b8aa46" },
+    { "id": "nebius/glm-5.3", "until": "2026-12-08T12:00:00-08:00", "code": "upstream-deprecated", "row": "d0b8aa46" }
+  ],
   "vendorsWithoutKey": [
     {
       "vendor": "Deepgram",

@@ -832,23 +832,38 @@ test('forge-models: a red accepted until a date warns, naming its code, date and
   assert.doesNotMatch(r.line, /accepted until a date/);
 });
 
-test('forge-models: an acceptance past 31 days, or without a parseable date and time zone, accepts nothing and fails as a config error', () => {
-  for (const until of ['2026-12-19T04:51:00-08:00', '2026-11-24', '2026-11-24T12:00:00', 'next week', '2026-13-01T00:00:00Z', 7, null, undefined]) {
+test('forge-models: an acceptance past 31 days, or without a real date and time zone, accepts nothing and fails as a config error', () => {
+  for (const until of ['2026-12-19T04:51:00-08:00', '2026-11-24', '2026-11-24T12:00:00', 'next week', '2026-13-01T00:00:00Z', 7, null, undefined,
+    // impossible calendar values Date.parse would roll over (round 1, defect 3): 11-31 read as 12-01
+    '2026-11-31T12:00:00-08:00', '2026-02-29T12:00:00Z', '2026-11-24T24:00:00-08:00', '2026-11-24T12:60:00Z', '2026-11-24T12:00:60Z',
+    '2026-11-24T12:00:00+15:00', '2026-11-24T12:00:00-08:60', '2026-00-10T12:00:00Z', '2026-11-00T12:00:00Z']) {
     const r = fm(RED(), {}, ACC(until));
     assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: foundry\/gpt-5\.4-pro \(auth\)/, String(until));
-    assert.match(r.line, /config: an acceptance needs a date with a time zone, at most 31 days ahead/, String(until));
+    assert.match(r.line, /config: an acceptance needs an exact id, a real date with a time zone at most 31 days ahead, a reason code and a Flow row/, String(until));
     assert.doesNotMatch(r.line, /accepted until a date/, String(until));
   }
   const ok = fm(RED(), {}, ACC('2026-12-18T04:49:00-08:00'));   // just inside 31 days
   assert.match(ok.line, /^CHECK forge-models warn · .*accepted until a date: foundry\/gpt-5\.4-pro/);
+  const noSeconds = fm(RED(), {}, ACC('2026-11-24T12:00Z'));   // seconds are optional
+  assert.match(noSeconds.line, /^CHECK forge-models warn · .*accepted until a date: foundry\/gpt-5\.4-pro \(auth; upstream-deprecated until 2026-11-24/);
+  const edge = fm(RED(), {}, ACC('2026-11-30T23:59:59+14:00'));   // the month's last real day, the widest real offset
+  assert.match(edge.line, /^CHECK forge-models warn · .*accepted until a date: foundry\/gpt-5\.4-pro \(auth; upstream-deprecated until 2026-11-30, row 1d742c98\)/);
 });
 
-test('forge-models: an acceptance matches the exact id only; its code is from the vocabulary and its row a Flow id, else neither is printed', () => {
+test('forge-models: an acceptance matches the exact id only, and needs a code from the vocabulary and a Flow row, else it is a config error', () => {
   let r = fm(RED(), {}, ACC('2026-11-24T12:00:00-08:00', { id: 'foundry/gpt-5.4' }));
   assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: foundry\/gpt-5\.4-pro \(auth\)/, 'a prefix is not the id');
-  r = fm(RED(), {}, ACC('2026-11-24T12:00:00-08:00', { code: 'see sk-abcdefghijklmnop1234', row: 'https://x.example/1' }));
-  assert.match(r.line, /accepted until a date: foundry\/gpt-5\.4-pro \(auth; reason not shown until 2026-11-24\)/);
-  assert.doesNotMatch(r.line, /sk-abc|example/);
+  // round 1, defect 1: a missing or invalid code or row accepts nothing (it used to print "reason not shown" and still accept)
+  for (const over of [{ code: 'see sk-abcdefghijklmnop1234' }, { code: undefined }, { code: 'Cost' }, { code: 7 },
+    { row: 'https://x.example/1' }, { row: undefined }, { row: '1D742C98' }, { row: '1d742c9' }, { row: 0x1d742c98 }, { id: 7 }, { id: '' }]) {
+    r = fm(RED(), {}, ACC('2026-11-24T12:00:00-08:00', over));
+    assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: foundry\/gpt-5\.4-pro \(auth\)/, JSON.stringify(over));
+    assert.match(r.line, /config: an acceptance needs an exact id, a real date/, JSON.stringify(over));
+    assert.doesNotMatch(r.line, /accepted until a date|sk-abc|example/, JSON.stringify(over));
+  }
+  // a bad entry does not spoil a good one beside it: the good one still accepts, and the line fails on the bad one
+  r = fm(RED(), {}, { ...FM_CFG, accepted: [{ id: 'foundry/gpt-5.4-pro', until: '2026-11-24T12:00:00-08:00', code: 'cost', row: '1d742c98' }, { id: 'x', until: 'soon' }] });
+  assert.match(r.line, /^CHECK forge-models fail · .*accepted until a date: foundry\/gpt-5\.4-pro \(auth; cost until 2026-11-24, row 1d742c98\)/);
   // an acceptance with nothing red to accept says nothing and changes nothing
   r = fm(fmIn(), {}, ACC('2026-11-24T12:00:00-08:00'));
   assert.match(r.line, /^CHECK forge-models ok · /);
@@ -856,7 +871,8 @@ test('forge-models: an acceptance matches the exact id only; its code is from th
 
 // The forge-probe key allows one request at a time: a slow call ahead holds the slot, and the next probes are
 // answered 429 for about 90 s (ubox0 LiteLLM log 2026-12-01 21:10–21:11Z: "Limit type: max_parallel_requests").
-// A rate_limited answer is waited out (up to three more tries, longer each time); any other error keeps one retry.
+// A rate_limited answer is waited out (up to four attempts, longer apart each time); a transient first failure gets
+// one retry; a definite answer, or any non-429 after a 429, ends the retries (lead ruling on #119 round 1).
 const tries = (calls, model) => calls.split('\n').filter((l) => l === `forge probe ${model} --who forge-models --json`).length;
 test('forge-models collect: a probe answered rate_limited is waited out and retried up to three more times', async () => {
   const flaky = (d) => `f='${d}/n-'$(printf %s "$2" | tr / _); n=$(cat "$f" 2>/dev/null || echo 0); echo $((n+1)) > "$f"; [ "$n" -lt 3 ] && echo '{"ok":false,"error":"rate_limited"}' || echo '{"ok":true}'`;
@@ -866,8 +882,23 @@ test('forge-models collect: a probe answered rate_limited is waited out and retr
   r = await fmCollect({ deployments: DEPLOYS, gatewayError: 'rate_limited' });
   assert.equal(tries(r.calls, 'nebius/glm-5.3'), 4, 'never more than four');
   assert.match(r.out, /^fail\t.*nebius\/glm-5\.3 \(rate_limited\)/);
-  r = await fmCollect({ deployments: DEPLOYS, gatewayError: 'auth' });
-  assert.equal(tries(r.calls, 'nebius/glm-5.3'), 2, 'any other error: one retry');
+  // round 1, defect 2: a definite answer ends the retries; auth gets one attempt, and a non-429 after a 429 stops
+  for (const definite of ['auth', 'not_found', 'bad_request', 'budget_exceeded']) {
+    r = await fmCollect({ deployments: DEPLOYS, gatewayError: definite });
+    assert.equal(tries(r.calls, 'nebius/glm-5.3'), 1, `${definite}: one attempt`);
+  }
+  const thenAuth = (d) => `f='${d}/n-'$(printf %s "$2" | tr / _); n=$(cat "$f" 2>/dev/null || echo 0); echo $((n+1)) > "$f"; [ "$n" -lt 1 ] && echo '{"ok":false,"error":"rate_limited"}' || echo '{"ok":false,"error":"auth"}'`;
+  r = await fmCollect({ deployments: DEPLOYS, probe: thenAuth });
+  assert.equal(tries(r.calls, 'nebius/glm-5.3'), 2, 'rate_limited, then auth: stop at the auth');
+  assert.match(r.out, /nebius\/glm-5\.3 \(auth\)/);
+  const thenUpstream = (d) => `f='${d}/n-'$(printf %s "$2" | tr / _); n=$(cat "$f" 2>/dev/null || echo 0); echo $((n+1)) > "$f"; [ "$n" -lt 1 ] && echo '{"ok":false,"error":"rate_limited"}' || echo '{"ok":false,"error":"upstream"}'`;
+  r = await fmCollect({ deployments: DEPLOYS, probe: thenUpstream });
+  assert.equal(tries(r.calls, 'nebius/glm-5.3'), 2, 'rate_limited, then any other answer: stop');
+  // a transient first failure keeps the one retry the check always had (a single upstream error is not a dead model)
+  for (const transient of ['upstream', 'timeout_or_unreachable', 'Bearer sk-CANARY99']) {
+    r = await fmCollect({ deployments: DEPLOYS, gatewayError: transient });
+    assert.equal(tries(r.calls, 'nebius/glm-5.3'), 2, `${transient}: one retry`);
+  }
 });
 
 // With no live seat in the pool every Claude probe fails, which says nothing about the models: the instrument

@@ -48,6 +48,9 @@ const CLAUDE_RE = /claude|anthropic/i;
 // the only words a probe error may carry onto the line or the page
 const GATEWAY_ERRORS = new Set(['auth', 'rate_limited', 'not_found', 'bad_request', 'upstream', 'timeout_or_unreachable', 'probe key missing',
   'gateway registry unreadable', 'not registered', 'gateway host unreachable']);
+// a probe failure worth one retry: the gateway's transient classes, or an answer it did not classify (no JSON,
+// unknown words); every other class it names is a definite answer (auth, not_found, bad_request, budget_exceeded, …)
+const TRANSIENT = (e) => e === 'upstream' || e === 'timeout_or_unreachable' || (!GATEWAY_ERRORS.has(e) && e !== 'budget_exceeded');
 const REGION = /^[a-z]{2,16}[0-9]?$/;
 // A provider-supplied id reaches the line or the page only when it looks like a model id: plain
 // segments, no run of 20+ letters/digits (a key shape), no credential words (xreview #89 r2.3).
@@ -67,6 +70,22 @@ const REASON_CODE_SET = new Set(REASON_CODES);
 /** @param {unknown} s @returns {string} the code itself, or "reason not shown" */
 export function reasonCode(s) {
   return typeof s === 'string' && REASON_CODE_SET.has(s) ? s : 'reason not shown';
+}
+
+/**
+ * A date-time with a zone (`YYYY-MM-DDTHH:MM[:SS](Z|±HH:MM)`) as epoch ms, or null. Every calendar field is
+ * checked by round trip, not left to Date.parse, which rolls 2026-11-31 over to December 1 (lead ruling on
+ * #119 round 1). Offsets run to ±14:00, the widest real ones.
+ * @param {unknown} s @returns {number|null}
+ */
+export function strictInstant(s) {
+  const m = typeof s === 'string' && /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(?:Z|([+-])(\d{2}):(\d{2}))$/.exec(s);
+  if (!m) return null;
+  const [y, mo, d, h, mi, se] = m.slice(1, 7).map((v) => Number(v ?? 0)), oh = Number(m[8] ?? 0), om = Number(m[9] ?? 0);
+  if (h > 23 || mi > 59 || se > 59 || oh > 14 || om > 59 || (oh === 14 && om > 0)) return null;
+  const local = new Date(Date.UTC(y, mo - 1, d, h, mi, se));
+  if (local.getUTCFullYear() !== y || local.getUTCMonth() !== mo - 1 || local.getUTCDate() !== d) return null;
+  return local.getTime() - (m[7] === '-' ? -1 : 1) * (oh * 60 + om) * 60_000;
 }
 
 // a vault item name for the line and the page: names are written by people, so only plain ones pass
@@ -270,11 +289,21 @@ export async function collect() {
     if (CLAUDE_RE.test(`${m.name} ${m.upstream}`)) { inp.gatewayProbes[m.name] = { ok: false, error: 'not probed: claude' }; continue; }
     let p = null;
     // one retry: a single upstream error is not a dead model; rate_limited gets three, waited out (RATE_WAIT)
-    for (let i = 0, n = 2; i < n && !p?.ok; i++) {
-      if (i) await sleep(p?.error === 'rate_limited' ? RATE_WAIT * i : PACE * 3);
+    // Each answer decides the next step (lead ruling on #119 round 1): rate_limited waits and tries again, up to
+    // four attempts; a transient first failure (upstream, a timeout, or no recognisable answer) gets the one
+    // retry; any other answer (auth, not_found, bad_request, budget, ...) is final, and so is any non-429
+    // answer after a 429.
+    for (let i = 0, last = null; i < 4; i++) {
+      if (i) {
+        if (last === 'rate_limited') await sleep(RATE_WAIT * i);
+        else if (i === 1 && TRANSIENT(last)) await sleep(PACE * 3);
+        else break;
+      }
       p = json(run('forge', ['probe', m.name, '--who', 'forge-models', '--json'], { timeout: 90_000 }).stdout);
-      if (p?.error === 'rate_limited') n = 4;
       await sleep(PACE);   // the forge-probe key allows 20 requests a minute
+      if (p?.ok) break;
+      if (last === 'rate_limited' && p?.error !== 'rate_limited') break;
+      last = p?.error === 'rate_limited' ? 'rate_limited' : String(p?.error ?? 'no answer');
     }
     inp.gatewayProbes[m.name] = { ok: !!p?.ok, error: p?.ok ? null : (GATEWAY_ERRORS.has(p?.error) ? p.error : 'no answer') };
   }
@@ -620,18 +649,21 @@ export function judge(cfg, inp, nowMs) {
   const acceptedReds = [], expired = [];
   const acc = new Map();
   let badAccept = false;
+  // Every field must be valid or the entry accepts nothing and is a named config error (lead ruling on #119
+  // round 1): an exact id, a real calendar date-time with a zone, a code from REASON_CODES, a Flow row.
   for (const a of Array.isArray(cfg.accepted) ? cfg.accepted : []) {
-    const t = typeof a?.until === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(Z|[+-]\d{2}:\d{2})$/.test(a.until) ? Date.parse(a.until) : NaN;
-    if (typeof a?.id !== 'string' || !Number.isFinite(t) || t - nowMs > ACCEPT_MAX_MS) { badAccept = true; continue; }
-    acc.set(a.id, { t, day: a.until.slice(0, 10), code: reasonCode(a.code), row: typeof a.row === 'string' && /^[0-9a-f]{8}$/.test(a.row) ? a.row : null });
+    const t = strictInstant(a?.until);
+    if (typeof a?.id !== 'string' || !a.id || t === null || t - nowMs > ACCEPT_MAX_MS
+      || typeof a.code !== 'string' || !REASON_CODE_SET.has(a.code) || typeof a.row !== 'string' || !/^[0-9a-f]{8}$/.test(a.row)) { badAccept = true; continue; }
+    acc.set(a.id, { t, day: a.until.slice(0, 10), code: a.code, row: a.row });
   }
-  if (badAccept) unlisted.push('config: an acceptance needs a date with a time zone, at most 31 days ahead');
+  if (badAccept) unlisted.push('config: an acceptance needs an exact id, a real date with a time zone at most 31 days ahead, a reason code and a Flow row');
   for (let k = unreachable.length - 1; k >= 0; k--) {
     const e = unreachable[k], id = e.slice(0, e.indexOf(' (') < 0 ? e.length : e.indexOf(' (')), a = acc.get(id);
     if (!a) continue;
     if (nowMs >= a.t) { expired.unshift(`${safeId(id)} (${a.day})`); continue; }
     unreachable.splice(k, 1);
-    acceptedReds.unshift(`${e.slice(0, -1)}; ${a.code} until ${a.day}${a.row ? `, row ${a.row}` : ''})`);
+    acceptedReds.unshift(`${e.slice(0, -1)}; ${a.code} until ${a.day}, row ${a.row})`);
   }
 
   const nGateway = enabled.length, nFeed = Object.values(cfg.feedStems).filter((g) => !g).length;

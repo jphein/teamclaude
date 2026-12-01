@@ -23,8 +23,10 @@
 #             or bring upstream commits in, every list paginated; a PR the API cannot list in full counts as one.
 #             A compose.yaml change is exempt only when EVERY changed line is blank, a comment, or sets one of
 #             ports expose healthcheck labels networks depends_on restart logging on that line with no anchor
-#             (&); anything else, an empty, malformed or missing patch, or an API error counts (Sen 2026-12-01,
-#             round 1: an allowlist fails closed where a keyword list missed anchors and quoted keys).
+#             (&), its value on the line with balanced brackets; and the file at base and head has no block
+#             scalar, dockerfile_inline or content key. Anything else, an empty, malformed or missing patch, a CR
+#             or other control character, an unreadable file or an API error counts (Sen 2026-12-01, round 1: an
+#             allowlist fails closed where a keyword list missed anchors and quoted keys).
 #             warn until it merges; a list that cannot be read: warn.
 #   running   the VM's teamclaude files: the sha256 of every file under src/ and bin/ and package.json, read
 #             on the VM, must equal the tree of the merged commit the VM names (fail: tainted or unmerged); no
@@ -232,23 +234,44 @@ fi
 # ---- open PRs that change dependencies or bring upstream code in
 # Per file: "nodep" only when every changed (+/-) line is allowlisted (changed_ok); "nopatch" when the patch is
 # missing, empty, not an @@ hunk, has a line no unified diff has, or changes no line; else "dep". Only gated
-# files read the flag. \x27 is a single quote (regex escape): a key may be quoted either way.
+# files read the flag. \x27 is a single quote (regex escape): a key may be quoted either way. An allowlisted key
+# line must carry its value on the line (a bare "labels:" removed would re-parent its children) with balanced
+# brackets (a flow collection left open would swallow the lines below). A patch carrying CR, NEL, LS, PS or another
+# control character is nopatch: a YAML parser may break lines where this split does not.
 PR_FILE_JQ='def changed_ok: .[1:] as $c | ($c | test("^\\s*(#.*)?$"))
-    or (($c | test("&") | not) and ($c | test("^\\s*(-\\s+)?[\"\\x27]?(ports|expose|healthcheck|labels|networks|depends_on|restart|logging)[\"\\x27]?\\s*:")));
+    or (($c | test("&") | not)
+        and ($c | test("^\\s*(-\\s+)?[\"\\x27]?(ports|expose|healthcheck|labels|networks|depends_on|restart|logging)[\"\\x27]?\\s*:\\s*[^\\s#]"))
+        and (($c | [scan("[\\[{]")] | length) == ($c | [scan("[\\]}]")] | length)));
   .[] | [.filename, (
     if (.patch | type) != "string" or (.patch | startswith("@@") | not) then "nopatch"
+    elif (.patch | test("[\\r\\x{85}\\x{2028}\\x{2029}\\x00-\\x08\\x0b-\\x1f\\x7f]")) then "nopatch"
     else [.patch | splits("\n")] as $l
     | if any($l[]; test("^[^ +@\\\\-]")) then "nopatch"
       else [$l[] | select(test("^[-+]"))] as $ch
       | if ($ch | length) == 0 then "nopatch" elif all($ch[]; changed_ok) then "nodep" else "dep" end end end)] | @tsv'
+# A line-local read cannot see a block scalar opened outside the hunk (a "# syntax=" line inside dockerfile_inline
+# changes a build frontend image). So a nodep file is re-read whole at base and head: a block scalar, a
+# dockerfile_inline or a content key in either, or a read that fails, makes it dep.
+BLOCKY='(:|^[[:space:]]*-)[[:space:]]*[|>][-+0-9]*[[:space:]]*(#.*)?$|dockerfile_inline|^[[:space:]]*(-[[:space:]]+)?["'\'']?content["'\'']?[[:space:]]*:'
+whole_ok() { # owner/repo path sha -> 0 when the file at sha reads and has no block scalar
+  local body
+  body=$(gh api "repos/$1/contents/$2?ref=$3" --jq '.content' 2>/dev/null) || return 1
+  body=$(base64 -d <<<"$body" 2>/dev/null) || return 1
+  [ -n "$body" ] && ! grep -qE "$BLOCKY" <<<"$body"
+}
 prs() { # owner/repo -> "number<TAB>file<TAB>dep|nodep|nopatch" per file of every open PR; "number<TAB>(truncated)"; "ERR" when unreadable
-  local n nums files want
+  local n nums files meta want hsha bsha f flag
   nums=$(gh api --paginate "repos/$1/pulls?state=open&per_page=100" --jq '.[].number' 2>/dev/null) || { echo ERR; return; }
   for n in $nums; do
-    want=$(gh api "repos/$1/pulls/$n" --jq '.changed_files' 2>/dev/null) || { echo ERR; continue; }
+    meta=$(gh api "repos/$1/pulls/$n" --jq '[.changed_files, .head.sha, .base.sha] | @tsv' 2>/dev/null) || { echo ERR; continue; }
+    IFS=$'\t' read -r want hsha bsha <<<"$meta"
     files=$(gh api --paginate "repos/$1/pulls/$n/files?per_page=100" --jq "$PR_FILE_JQ" 2>/dev/null) || { echo ERR; continue; }
     [ "$(grep -c . <<<"$files")" -lt "${want:-0}" ] && printf '%s\t(truncated)\n' "$n"
-    while IFS= read -r f; do [ -n "$f" ] && printf '%s\t%s\n' "$n" "$f"; done <<<"$files"
+    while IFS=$'\t' read -r f flag; do
+      [ -n "$f" ] || continue
+      if [ "$flag" = nodep ] && ! { whole_ok "$1" "$f" "$hsha" && whole_ok "$1" "$f" "$bsha"; }; then flag=dep; fi
+      printf '%s\t%s\t%s\n' "$n" "$f" "$flag"
+    done <<<"$files"
   done
 }
 # repo:slug:files that count:files that count only when their patch names an image/digest/version ("" = none)

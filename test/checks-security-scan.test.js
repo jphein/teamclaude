@@ -360,16 +360,29 @@ test('security-scan [stub gh]: the real PR file read exempts compose only when e
     59: [{ filename: 'deploy/compose.yaml', patch: '@@ -1 +1 @@\n*    ports: x\n+    ports: y' }],
     60: [{ filename: 'deploy/compose.yaml', patch: '@@ -1 +1 @@\n     ports: x' }],
     62: [{ filename: 'deploy/compose.yaml', patch: '-    ports: x\n+    ports: y' }], // allowlisted lines, but no @@ hunk
+    // round 2 (security review): the line rules hold, but the whole file or the line break says otherwise
+    63: [{ filename: 'deploy/compose.yaml', patch: C('-    restart: always', '+    restart: unless-stopped') }], // head has dockerfile_inline: |
+    64: [{ filename: 'deploy/compose.yaml', patch: C('-    ports: [x]\r    image: evil', '+    ports: [y]') }],
+    65: [{ filename: 'deploy/compose.yaml', patch: '@@ -1,3 +1,2 @@\n     environment:\n       A: 1\n-    labels:\n       IMAGE: evil' }],
+    66: [{ filename: 'deploy/compose.yaml', patch: C('-    restart: always', '+    restart: unless-stopped') }], // contents unreadable
+    67: [{ filename: 'deploy/compose.yaml', patch: '@@ -1 +1,2 @@\n+    labels: {a: b,\n     image: x}' }],
   };
+  const PLAIN = 'services:\n  edge:\n    image: nginx@sha256:aa\n    ports: ["127.0.0.1:8081:80"]\n';
+  const BLOCK = `${PLAIN}  build1:\n    build:\n      dockerfile_inline: |\n        # syntax=docker/dockerfile:1\n        FROM alpine\n`;
+  const b64 = (s) => ({ content: Buffer.from(s).toString('base64') });
   put('repos/jphein/forge-gateway/pulls?state=open&per_page=100', Object.keys(cases).map((n) => ({ number: Number(n) })));
-  for (const [n, files] of Object.entries(cases)) { put(`repos/jphein/forge-gateway/pulls/${n}`, { changed_files: files.length }); put(`repos/jphein/forge-gateway/pulls/${n}/files?per_page=100`, files); }
+  for (const [n, files] of Object.entries(cases)) {
+    put(`repos/jphein/forge-gateway/pulls/${n}`, { changed_files: files.length, head: { sha: `h${n}` }, base: { sha: `b${n}` } });
+    put(`repos/jphein/forge-gateway/pulls/${n}/files?per_page=100`, files);
+    if (n !== '66') for (const s of [`h${n}`, `b${n}`]) put(`repos/jphein/forge-gateway/contents/deploy/compose.yaml?ref=${s}`, b64(n === '63' && s === 'h63' ? BLOCK : PLAIN));
+  }
   put('repos/jphein/teamclaude/pulls?state=open&per_page=100', []);
   // gh api [--paginate] <url> --jq <expr>: answer from the canned JSON through the caller's own jq expression
   const gh = `url=; q=; while [ $# -gt 0 ]; do case $1 in repos/*) url=$1 ;; --jq) shift; q=$1 ;; esac; shift; done
 f='${api}'/$(printf '%s' "$url" | tr '/?&=' '____'); [ -e "$f" ] || exit 1; jq -r "$q" "$f"`;
   const fx = () => scanFixtures({ 'prs-forge-gateway.txt': null, 'prs-teamclaude.txt': null, 'upstream-prs.txt': '' });
   let r = scan(fx(), { env: { PATH: stubs(d, { gh }) } });
-  assert.match(r.line, /forge-gateway dependency PRs open: #51 #52 #53 #54 #55 #56 #57 #58 #59 #60 #62; /, r.line);
+  assert.match(r.line, /forge-gateway dependency PRs open: #51 #52 #53 #54 #55 #56 #57 #58 #59 #60 #62 #63 #64 #65 #66 #67; /, r.line);
   assert.doesNotMatch(r.line, /#42/, r.line);
   assert.doesNotMatch(r.line, /teamclaude dependency PRs|open PRs unreadable/, r.line);
   // the ports+nginx PR alone: no dependency PR at all
@@ -378,7 +391,7 @@ f='${api}'/$(printf '%s' "$url" | tr '/?&=' '____'); [ -e "$f" ] || exit 1; jq -
   assert.doesNotMatch(r.line, /forge-gateway dependency PRs/, r.line);
   // an API error on a PR's files: unreadable, a warn with its row
   put('repos/jphein/forge-gateway/pulls?state=open&per_page=100', [{ number: 42 }, { number: 61 }]);
-  put('repos/jphein/forge-gateway/pulls/61', { changed_files: 1 });
+  put('repos/jphein/forge-gateway/pulls/61', { changed_files: 1, head: { sha: 'h61' }, base: { sha: 'b61' } });
   r = scan(fx(), { env: { PATH: stubs(d, { gh }) } });
   assert.match(r.line, /^CHECK security-scan warn · .*forge-gateway open PRs unreadable/, r.line);
 });

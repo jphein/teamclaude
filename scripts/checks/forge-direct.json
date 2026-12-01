@@ -490,13 +490,13 @@
       "Foundry resource key; the check reads Foundry with Entra, never this key": [
         "Azure AI Foundry - Claude"
       ],
-      "the gateway's own credentials (forge-gateway)": [
+      "gateway-only: the gateway's own credentials (forge-gateway); never probed directly": [
         "forge-gateway litellm master key",
         "forge-gateway litellm ui login",
         "litellm key ha-ember-2",
         "litellm postgres password (ubox0)"
       ],
-      "the gateway's Anthropic API key (forge-gateway #47: its provider ships off with awaiting-key until this item exists; CHECK forge-claude-credits reads it)": [
+      "gateway-only: the gateway's Anthropic API key; Claude is served through the gateway's keys, never direct (forge-gateway #47 keeps the provider off with awaiting-key until palace turns it on, #50)": [
         "forge-gateway anthropic api key"
       ],
       "local server key (b60, listed through the gateway)": [

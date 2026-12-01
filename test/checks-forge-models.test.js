@@ -931,3 +931,19 @@ test('forge-models: a host feed is judged by when it was read, not by when the r
   r = fm(fmIn({ feedAt: FM_NOW + 20 * 60_000 }), { CHECK_FM_NOW_MS: late });
   assert.match(r.line, /not read: host feed katana/, 'a feed 21 min old when read is stale');
 });
+
+// Sen 2026-12-01 15:2x (row 1d742c98): the gateway's own credentials are gateway-only by design (Claude is served through
+// the gateway's keys, never direct). In the REAL config they sit in a vault name list labelled "gateway-only", no vendor
+// row probes them, and the line never names them as unlisted (palace's run read "vault:forge-gateway anthropic api key").
+test('forge-models: the real config tags the gateway credentials gateway-only: listed by name, never probed, never unlisted', async () => {
+  const { judge } = await import(join(C, 'forge-models.mjs'));
+  const real = JSON.parse(readFileSync(join(C, 'forge-direct.json'), 'utf8'));
+  const names = ['forge-gateway anthropic api key', 'forge-gateway litellm ui login', 'forge-gateway litellm master key'];
+  const groups = Object.entries(real.vendorScan.accountedNames).filter(([label]) => /^gateway-only: /.test(label));
+  for (const n of names) assert.ok(groups.some(([, list]) => list.includes(n)), `${n} is in no gateway-only group`);
+  for (const n of names) assert.ok(!(real.vendors || []).some((v) => v.vault === n), `${n} has a vendor row (a probe path)`);
+  const vault = [{ name: 'forge-gateway anthropic api key', hosts: ['platform.claude.com'] }, { name: 'forge-gateway litellm ui login', hosts: [] },
+    { name: 'forge-gateway litellm master key', hosts: [] }];
+  const v = judge(real, fmIn({ vaultItems: vault }), FM_NOW);
+  assert.ok(!v.unlisted.some((u) => /forge-gateway/.test(u)), `named as unlisted: ${v.unlisted.join(', ')}`);
+});

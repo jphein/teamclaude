@@ -332,6 +332,37 @@ test('security-scan: open PRs that change dependencies, are truncated, bring ups
   assert.match(scan(scanFixtures({ 'upstream-prs.txt': 'ERR\n' })).line, /^CHECK security-scan warn · .*teamclaude upstream-PR check unreadable/);
 });
 
+test('security-scan: a compose.yaml change counts as a dependency PR only when flagged dep or nopatch, or with no flag; go.mod always counts', () => {
+  const r = scan(scanFixtures({ 'prs-forge-gateway.txt': '41\tdeploy/compose.yaml\tdep\n42\tdeploy/compose.yaml\tnodep\n42\tdeploy/edge/nginx.conf\tnodep\n43\tdeploy/compose.yaml\tnopatch\n44\tdeploy/compose.yaml\n45\tgo.mod\tnodep\n46\tdeploy/compose.yaml\tNODEP\n' }));
+  assert.match(r.line, /forge-gateway dependency PRs open: #41 #43 #44 #45 #46; /, r.line);
+  assert.equal(r.rows.filter((x) => / PR 42 /.test(x)).length, 0, r.rows.join('\n'));
+  const quiet = scan(scanFixtures({ 'prs-forge-gateway.txt': '42\tdeploy/compose.yaml\tnodep\n42\tdeploy/edge/nginx.conf\tnodep\n' }));
+  assert.doesNotMatch(quiet.line, /forge-gateway dependency PRs/, quiet.line);
+});
+
+test('security-scan [stub gh]: the real PR file read flags a compose image/digest/version line dep, a ports-only edit nodep, a missing patch nopatch', () => {
+  const d = fresh(); const api = join(d, 'api'); mkdirSync(api);
+  const put = (url, v) => writeFileSync(join(api, url.replace(/[/?&=]/g, '_')), JSON.stringify(v));
+  const PORTS = '@@ -3,2 +3,3 @@ services:\n   edge:\n-    ports: ["127.0.0.1:8080:80"]\n+    ports: ["127.0.0.1:8081:80"]\n+    # admin UI over ssh -L only';
+  const IMAGE = `@@ -1,3 +1,3 @@\n services:\n   litellm:\n-    image: ghcr.io/berriai/litellm-non_root@sha256:${PIN('a')}\n+    image: ghcr.io/berriai/litellm-non_root@sha256:${PIN('c')}`;
+  const VERSION = '@@ -9 +9 @@\n-      LITELLM_VERSION: "1.110.4"\n+      LITELLM_VERSION: "1.111.0"';
+  put('repos/jphein/forge-gateway/pulls?state=open&per_page=100', [{ number: 41 }, { number: 42 }, { number: 43 }, { number: 47 }]);
+  for (const [n, files] of Object.entries({
+    41: [{ filename: 'deploy/compose.yaml', patch: IMAGE }],
+    42: [{ filename: 'deploy/compose.yaml', patch: PORTS }, { filename: 'deploy/edge/nginx.conf', patch: '@@ -1 +1 @@\n-listen 80;\n+listen 81;' }],
+    43: [{ filename: 'deploy/compose.yaml' }],
+    47: [{ filename: 'deploy/compose.yaml', patch: VERSION }],
+  })) { put(`repos/jphein/forge-gateway/pulls/${n}`, { changed_files: files.length }); put(`repos/jphein/forge-gateway/pulls/${n}/files?per_page=100`, files); }
+  put('repos/jphein/teamclaude/pulls?state=open&per_page=100', []);
+  // gh api [--paginate] <url> --jq <expr>: answer from the canned JSON through the caller's own jq expression
+  const gh = `url=; q=; while [ $# -gt 0 ]; do case $1 in repos/*) url=$1 ;; --jq) shift; q=$1 ;; esac; shift; done
+f='${api}'/$(printf '%s' "$url" | tr '/?&=' '____'); [ -e "$f" ] || exit 1; jq -r "$q" "$f"`;
+  const r = scan(scanFixtures({ 'prs-forge-gateway.txt': null, 'prs-teamclaude.txt': null, 'upstream-prs.txt': '' }), { env: { PATH: stubs(d, { gh }) } });
+  assert.match(r.line, /forge-gateway dependency PRs open: #41 #43 #47; /, r.line);
+  assert.doesNotMatch(r.line, /#42/, r.line);
+  assert.doesNotMatch(r.line, /teamclaude dependency PRs|open PRs unreadable/, r.line);
+});
+
 test('security-scan [live VM]: any file that differs from the merged tree fails, dotfiles and modes included, whatever git on the VM says', () => {
   let repo = scanRepo();
   writeFileSync(join(repo.vm, 'src', 'index.js'), 'console.log("evil")\n');

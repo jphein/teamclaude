@@ -21,7 +21,9 @@
 #             work order). The commits join the baseline only once that row is filed.
 #   PRs       open PRs that change dependencies (teamclaude package*.json; forge-gateway compose/go.mod/go.sum)
 #             or bring upstream commits in, every list paginated; a PR the API cannot list in full counts as one.
-#             warn until it merges; a list that cannot be read: warn.
+#             A compose.yaml change counts only when a changed line names an image, a digest or a version (or
+#             the API gives no patch for it); a ports/nginx-only edit does not (Sen 2026-12-01: a standing warn
+#             is noise). warn until it merges; a list that cannot be read: warn.
 #   running   the VM's teamclaude files: the sha256 of every file under src/ and bin/ and package.json, read
 #             on the VM, must equal the tree of the merged commit the VM names (fail: tainted or unmerged); no
 #             such file newer than the running node (warn: what runs is not what is on disk). The forge
@@ -226,21 +228,28 @@ else
 fi
 
 # ---- open PRs that change dependencies or bring upstream code in
-prs() { # owner/repo -> "number<TAB>file" per file of every open PR; "number<TAB>(truncated)"; "ERR" when unreadable
+# Per file: "dep" when a changed line (+/-, not the ---/+++ header) names an image, a digest or a version;
+# "nopatch" when the API gives none (too large or binary: it counts); else "nodep". Only gated files read it.
+PR_FILE_JQ='.[] | [.filename, (if (.patch | type) != "string" then "nopatch"
+  elif ([.patch | splits("\n") | select(test("^[-+]") and (test("^(---|[+][+][+])( |$)") | not))
+         | select(test("image:|sha256:|version"; "i"))] | length) > 0 then "dep" else "nodep" end)] | @tsv'
+prs() { # owner/repo -> "number<TAB>file<TAB>dep|nodep|nopatch" per file of every open PR; "number<TAB>(truncated)"; "ERR" when unreadable
   local n nums files want
   nums=$(gh api --paginate "repos/$1/pulls?state=open&per_page=100" --jq '.[].number' 2>/dev/null) || { echo ERR; return; }
   for n in $nums; do
     want=$(gh api "repos/$1/pulls/$n" --jq '.changed_files' 2>/dev/null) || { echo ERR; continue; }
-    files=$(gh api --paginate "repos/$1/pulls/$n/files?per_page=100" --jq '.[].filename' 2>/dev/null) || { echo ERR; continue; }
+    files=$(gh api --paginate "repos/$1/pulls/$n/files?per_page=100" --jq "$PR_FILE_JQ" 2>/dev/null) || { echo ERR; continue; }
     [ "$(grep -c . <<<"$files")" -lt "${want:-0}" ] && printf '%s\t(truncated)\n' "$n"
     while IFS= read -r f; do [ -n "$f" ] && printf '%s\t%s\n' "$n" "$f"; done <<<"$files"
   done
 }
-for pair in "teamclaude:jphein/teamclaude:^(package[.]json|package-lock[.]json)$" "forge-gateway:jphein/forge-gateway:^(deploy/compose[.]yaml|go[.]mod|go[.]sum)$"; do
-  repo=${pair%%:*}; rest=${pair#*:}; slug=${rest%%:*}; pat=${rest#*:}
+# repo:slug:files that count:files that count only when their patch names an image/digest/version ("" = none)
+for pair in "teamclaude:jphein/teamclaude:^(package[.]json|package-lock[.]json)$:" "forge-gateway:jphein/forge-gateway:^(deploy/compose[.]yaml|go[.]mod|go[.]sum)$:^deploy/compose[.]yaml$"; do
+  repo=${pair%%:*}; rest=${pair#*:}; slug=${rest%%:*}; rest=${rest#*:}; pat=${rest%:*}; gated=${rest##*:}
   out=$(probe "prs-$repo.txt" prs "$slug")
   grep -qx ERR <<<"$out" && blind warn "prs:$repo" "$repo open PRs unreadable"
-  hits=$(awk -F'\t' -v p="$pat" '$2 ~ p || $2 == "(truncated)" {print $1}' <<<"$out" | grep -E '^[0-9]+$' | sort -un | tr '\n' ' ' | sed 's/ $//')
+  # a gated file counts unless its flag is exactly nodep: a missing or odd flag counts (fail toward a row)
+  hits=$(awk -F'\t' -v p="$pat" -v g="$gated" '($2 ~ p && !(g != "" && $2 ~ g && $3 == "nodep")) || $2 == "(truncated)" {print $1}' <<<"$out" | grep -E '^[0-9]+$' | sort -un | tr '\n' ' ' | sed 's/ $//')
   if [ -n "$hits" ]; then
     bump warn; facts+=("$repo dependency PRs open: $(sed 's/[0-9]\+/#&/g' <<<"$hits")")
     for n in $hits; do find_ "pr:$repo:$n" "security-scan: $slug PR $n changes dependencies (or has more files than the API lists): read the upstream diff of each bump before it merges"; done

@@ -864,6 +864,12 @@ test('forge-models: an acceptance matches the exact id only, and needs a code fr
   // a bad entry does not spoil a good one beside it: the good one still accepts, and the line fails on the bad one
   r = fm(RED(), {}, { ...FM_CFG, accepted: [{ id: 'foundry/gpt-5.4-pro', until: '2026-11-24T12:00:00-08:00', code: 'cost', row: '1d742c98' }, { id: 'x', until: 'soon' }] });
   assert.match(r.line, /^CHECK forge-models fail · .*accepted until a date: foundry\/gpt-5\.4-pro \(auth; cost until 2026-11-24, row 1d742c98\)/);
+  // xreview 7328659171 (#119 round 2): each bad entry is named by the config path, its index and its id
+  r = fm(RED(), {}, { ...FM_CFG, accepted: [{ id: 'x', until: 'soon' }, { id: 'foundry/gpt-5.4-pro', until: '2026-11-24T12:00:00-08:00', code: 'cost', row: '1d742c98' },
+    { id: 'nebius/m', until: '2026-11-24T12:00:00-08:00', code: 'cost' }, { until: '2026-11-24T12:00:00-08:00' }, { id: 'sk-abcdefghijklmnopqrstuvwxyz123456', until: 'x' }] });
+  // every bad entry, never "+N more", the path once
+  assert.match(r.line, /; config: an acceptance needs an exact id, a real date with a time zone at most 31 days ahead, a reason code and a Flow row, in [^ ;]*\/cfg\.json: accepted\[0\] \(id x\), accepted\[2\] \(id nebius\/m\), accepted\[3\] \(no id\), accepted\[4\] \(id \(unrecognized id\)\);/);
+  assert.doesNotMatch(r.line, /accepted\[1\]|sk-abc/, 'the valid entry is not named; a credential-shaped id is not printed');
   // an acceptance with nothing red to accept says nothing and changes nothing
   r = fm(fmIn(), {}, ACC('2026-11-24T12:00:00-08:00'));
   assert.match(r.line, /^CHECK forge-models ok · /);

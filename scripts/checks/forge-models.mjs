@@ -30,7 +30,8 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOME = process.env.CHECK_FM_HOME || homedir();
-const CFG = JSON.parse(readFileSync(process.env.CHECK_FM_CONFIG || join(HERE, 'forge-direct.json'), 'utf8'));
+const CFG_PATH = process.env.CHECK_FM_CONFIG || join(HERE, 'forge-direct.json');
+const CFG = JSON.parse(readFileSync(CFG_PATH, 'utf8'));
 const PLAN = process.env.CHECK_FM_PLAN || join(HOME, 'srv/plan.realm.watch/data/forge');
 const URLS = { foundryApi: null, nebius: 'https://api.tokenfactory.nebius.com/v1/models', tts: null, stt: null, katana: 'http://katana:11434/api/tags',
   status: 'http://127.0.0.1:3456/teamclaude/status', quota: 'http://127.0.0.1:3456/teamclaude/quota', ...(process.env.CHECK_FM_URLS ? JSON.parse(process.env.CHECK_FM_URLS) : {}) };
@@ -648,16 +649,20 @@ export function judge(cfg, inp, nowMs) {
   // the line (warn); past `until` they are reds again and the line says the acceptance expired.
   const acceptedReds = [], expired = [];
   const acc = new Map();
-  let badAccept = false;
   // Every field must be valid or the entry accepts nothing and is a named config error (lead ruling on #119
   // round 1): an exact id, a real calendar date-time with a zone, a code from REASON_CODES, a Flow row.
-  for (const a of Array.isArray(cfg.accepted) ? cfg.accepted : []) {
+  // Each bad entry is named by its index and id, with the config path, so the operator knows which to fix
+  // (xreview 7328659171, #119 round 2). An id is printed only through safeId.
+  const badAccepts = [];
+  for (const [i, a] of (Array.isArray(cfg.accepted) ? cfg.accepted : []).entries()) {
     const t = strictInstant(a?.until);
     if (typeof a?.id !== 'string' || !a.id || t === null || t - nowMs > ACCEPT_MAX_MS
-      || typeof a.code !== 'string' || !REASON_CODE_SET.has(a.code) || typeof a.row !== 'string' || !/^[0-9a-f]{8}$/.test(a.row)) { badAccept = true; continue; }
+      || typeof a.code !== 'string' || !REASON_CODE_SET.has(a.code) || typeof a.row !== 'string' || !/^[0-9a-f]{8}$/.test(a.row)) {
+      badAccepts.push(`accepted[${i}] (${typeof a?.id === 'string' && a.id ? `id ${safeId(a.id)}` : 'no id'})`);
+      continue;
+    }
     acc.set(a.id, { t, day: a.until.slice(0, 10), code: a.code, row: a.row });
   }
-  if (badAccept) unlisted.push('config: an acceptance needs an exact id, a real date with a time zone at most 31 days ahead, a reason code and a Flow row');
   for (let k = unreachable.length - 1; k >= 0; k--) {
     const e = unreachable[k], id = e.slice(0, e.indexOf(' (') < 0 ? e.length : e.indexOf(' (')), a = acc.get(id);
     if (!a) continue;
@@ -668,7 +673,7 @@ export function judge(cfg, inp, nowMs) {
 
   const nGateway = enabled.length, nFeed = Object.values(cfg.feedStems).filter((g) => !g).length;
   const nDirect = cfg.claude.length + cfg.speech.length + cfg.foundryDirect.length + cfg.local.length;
-  const state = unlisted.length || unreachable.length || drift.length ? 'fail' : unread.length || asleep.length || accounted.length || acceptedReds.length ? 'warn' : 'ok';
+  const state = unlisted.length || unreachable.length || drift.length || badAccepts.length ? 'fail' : unread.length || asleep.length || accounted.length || acceptedReds.length ? 'warn' : 'ok';
   const few = (a) => a.slice(0, 6).join(', ') + (a.length > 6 ? ` +${a.length - 6} more` : '');
   let fact = `${nGateway + nFeed + nDirect} listed (${nGateway} gateway, ${nFeed} host-feed voices, ${nDirect} direct)`;
   if (vendors.length) fact += `; ${vendors.length} vendor keys (${vendors.filter((v) => v.probe).length} probed)`;
@@ -677,6 +682,7 @@ export function judge(cfg, inp, nowMs) {
   // every one, like "unlisted on purpose": each is a dated decision and must stay in sight
   if (acceptedReds.length) fact += `; accepted until a date: ${acceptedReds.join(', ')}`;
   if (expired.length) fact += `; acceptance expired: ${expired.join(', ')}`;
+  if (badAccepts.length) fact += `; config: an acceptance needs an exact id, a real date with a time zone at most 31 days ahead, a reason code and a Flow row, in ${CFG_PATH}: ${badAccepts.join(', ')}`;
   if (unlisted.length) fact += `; reachable but unlisted: ${few(unlisted)}`;
   // Every one, never "+N more": each entry is a standing decision, and its id and reason must stay in
   // sight (xreview #102 round 1).

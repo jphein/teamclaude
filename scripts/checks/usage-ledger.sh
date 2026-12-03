@@ -18,7 +18,9 @@ dir=${CHECK_LEDGER_DIR:-$HOME/Projects/plan.realm.watch/data/usage-ledger}
 now_ms=${CHECK_NOW_MS:-$(( $(date +%s) * 1000 ))}
 now_s=$(( now_ms / 1000 ))
 today=$(date -d "@$now_s" +%F)
-yesterday=$(date -d "$today 12:00 -1 day" +%F)   # by the calendar, not now - 86400 s: a DST day is 23 or 25 h
+# by the calendar, not now - 86400 s: a DST day is 23 or 25 h. "yesterday", not "-1 day": coreutils 9.4 (serialhub)
+# reads "12:00 -1 day" as noon at UTC-1 plus one day, i.e. tomorrow (9.5+ reads it as meant)
+yesterday=$(date -d "$today 12:00 yesterday" +%F)
 hhmm=$(date -d "@$now_s" +%H%M)
 files=()
 for d in "$yesterday" "$today"; do

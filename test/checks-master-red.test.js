@@ -65,6 +65,7 @@ test('master-red: a green head is ok, read from the head commit and its one page
 test('master-red r1 (1): red fails, owned or not, however young; a row only adds who owns it', () => {
   const red = [cr('node 24', 'failure', NOW - 30 * 60_000), cr('test', 'success', NOW - H)];
   const own = mr(std(red), [row('1234abcd', 'fix the test that went red at ccccccc')]);
+  assert.equal(readFileSync(join(own.d, 'flow.log'), 'utf8'), '--who teamclaude-42 list --open --json\n', 'the open rows as this lane reads them');
   assert.match(own.line, /^CHECK master-red fail · jphein\/teamclaude master is red at ccccccc: workflow "CI" run 4700 \(node 24: failure\), since Wed 17:30 UTC \(0 h\); owned by Flow row\(s\) 1234abcd, at /);
   assert.match(mr(std(red), [row('5678abcd', 'teamclaude master red since 09:00')]).line, /^CHECK master-red fail · .*; owned by Flow row\(s\) 5678abcd/);
   assert.match(mr(std(red), [row('9abcdef0', 'x', 'teamclaude: master is RED on node 24')]).line, /; owned by Flow row\(s\) 9abcdef0/, 'the last line counts, any case');

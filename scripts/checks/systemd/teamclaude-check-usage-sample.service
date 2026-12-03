@@ -1,0 +1,11 @@
+[Unit]
+Description=usage-sample: one sample of the pool's usage into the usage ledger (teamclaude docs/CHECKS.md)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env node %h/.local/libexec/teamclaude-checks/usage-sample.mjs
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+# three local reads and, hourly, one gateway query over ssh (90 s cap)
+TimeoutStartSec=240
+Nice=10

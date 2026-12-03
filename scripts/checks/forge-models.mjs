@@ -19,7 +19,8 @@
 //
 // Inputs (tests): CHECK_FM_INPUTS=<json> replaces collect(); CHECK_FM_URLS=<json> points the HTTP reads at
 // a test server; CHECK_FM_PLAN (the plan data dir), CHECK_FM_OUT, CHECK_FM_NOW_MS, CHECK_FM_CONFIG,
-// CHECK_FM_PACE_MS (probe spacing), CHECK_FM_HOME.
+// CHECK_FM_PACE_MS (probe spacing), CHECK_FM_HOME, CHECK_FM_CREDITS_GONE_AFTER_STAT=1 (the credit line is removed
+// between its stat and its read).
 import { readFileSync, writeFileSync, renameSync, existsSync, lstatSync, statSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { connect } from 'node:net';
@@ -240,6 +241,28 @@ function seatCount() {   // forge-check's request counter at the proxy (null whe
  * (xreview #102 round 1).
  * @param {number|null} status the command's exit status @param {any} reg its parsed stdout
  */
+// The credit check that accounts for the gateway's Claude rows (row 93b5a22b): its status and when it ran.
+// Fail-closed (#121 r1 #1): a missing file is null (no result); any other read failure (no permission, a
+// directory, the file gone between the stat and the read) is status 'unreadable' with the error code, never a throw.
+// Its time is the file's mtime: the line states only "at HH:MM", no date (#121 r1 #2). The timer behind it is
+// /etc/systemd/system/forge-check-claude-credits.timer, OnCalendar=*-*-* 07:10 (daily), so 26 h is one run plus slack.
+export function readCreditsCheck(path) {
+  let st;
+  try { st = statSync(path); } catch (e) {
+    return e?.code === 'ENOENT' ? null : { status: 'unreadable', at: null, error: String(e?.code || 'error') };
+  }
+  // test input: the file is removed between the stat and the read (a deterministic stand-in for that race)
+  if (process.env.CHECK_FM_CREDITS_GONE_AFTER_STAT === '1') rmSync(path, { force: true });
+  try {
+    const lines = readFileSync(path, 'utf8').trim().split('\n');
+    const status = lines.length === 1 ? /^CHECK forge-claude-credits (ok|warn|fail) · /.exec(lines[0])?.[1] : null;
+    return { status: status || 'unreadable', at: st.mtimeMs, ...(status ? {} : { error: 'malformed' }) };
+  } catch (e) {
+    // gone between the stat and the read: no result, as the stat's ENOENT is (#121 r2)
+    return e?.code === 'ENOENT' ? null : { status: 'unreadable', at: null, error: String(e?.code || 'error') };
+  }
+}
+
 export function registryRows(status, reg) {
   if (status !== 0 || !reg?.ok || !Array.isArray(reg.models)) return null;
   // Every row an object with a string name before any property is read; one malformed row makes the
@@ -308,6 +331,7 @@ export async function collect() {
     }
     inp.gatewayProbes[m.name] = { ok: !!p?.ok, error: p?.ok ? null : (GATEWAY_ERRORS.has(p?.error) ? p.error : 'no answer') };
   }
+  inp.creditsCheck = readCreditsCheck(join(HOME, '.local/state/checks/forge-claude-credits.line'));
   // 3. the host feed
   inp.feed = {};
   inp.feedAt = Date.now();   // judged at this time, not the run's end (a run can last 25 min)
@@ -562,10 +586,26 @@ export function judge(cfg, inp, nowMs) {
     if (f.state === 'asleep') { asleep.push(stem); if (gw) asleepStems.add(gw); }
     else if (f.state === 'down' && !gw) unreachable.push(`${stem} (down)`);   // an LLM stem is judged by its gateway probe
   }
+  // Claude rows on the gateway (provider anthropic, row 93b5a22b) are not probed: a probe spends the credit.
+  // CHECK forge-claude-credits watches that credit; while its result is fresh (26 h, it runs daily) and not
+  // failing, they are accounted to it. Any other provider with a Claude name still fails (Marketplace billing).
+  const cc = inp.creditsCheck;
+  const ccAge = cc && Number.isFinite(cc.at) ? nowMs - cc.at : null;
+  // A file time up to one minute ahead of the run is clock skew between writers, not a future result.
+  const ccWhy = !cc ? 'has no result'
+    : !['ok', 'warn', 'fail'].includes(cc.status) || ccAge === null ? `result is unreadable (${safeId(cc.error || 'malformed')})`
+    : cc.status === 'fail' ? 'fails' : ccAge < -60_000 ? 'result is dated in the future'
+      : ccAge > 26 * 3_600_000 ? `result is ${Math.floor(ccAge / 3_600_000)} h old` : null;
+  const creditCovered = [];
   for (const m of enabled) {
     const p = inp.gatewayProbes?.[m.name];
     if (p?.ok) continue;
     if (asleepStems.has(m.name)) continue;   // a desktop asleep: warn above, not unreachable
+    if (m.provider === 'anthropic' && p?.error === 'not probed: claude') {
+      if (ccWhy === null) creditCovered.push(safeId(m.name));
+      else unreachable.push(`${safeId(m.name)} (not probed: claude; CHECK forge-claude-credits ${ccWhy})`);
+      continue;
+    }
     unreachable.push(`${safeId(m.name)} (${p ? (GATEWAY_ERRORS.has(p.error) || /^not probed: /.test(p.error || '') ? p.error : 'no answer') : 'not probed'})`);
   }
   // Claude seats: listed and probed, in the catalog, served as itself, and seen at the proxy
@@ -687,6 +727,7 @@ export function judge(cfg, inp, nowMs) {
   // Every one, never "+N more": each entry is a standing decision, and its id and reason must stay in
   // sight (xreview #102 round 1).
   if (accounted.length) fact += `; unlisted on purpose: ${accounted.join(', ')}`;
+  if (creditCovered.length) fact += `; Claude through the gateway, not probed: ${creditCovered.join(', ')} (credit watched by CHECK forge-claude-credits, ${cc.status}, its file written ${Math.max(0, Math.floor(ccAge / 3_600_000))} h ago)`;
   if (drift.length) fact += `; deployment drift: ${few(drift)}`;
   if (asleep.length) fact += `; asleep: ${asleep.join(', ')}`;
   if (unread.length) fact += `; not read: ${few(unread)}`;

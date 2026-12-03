@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { writeFileSync, readFileSync, chmodSync, mkdirSync, existsSync, symlinkSync } from 'node:fs';
+import { writeFileSync, readFileSync, chmodSync, mkdirSync, existsSync, symlinkSync, utimesSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { userInfo } from 'node:os';
@@ -383,7 +383,7 @@ test('forge-models: playableWav accepts a real PCM WAV and refuses broken ones (
 });
 
 // ---------- forge-models collect(): fake binaries and a local HTTP server (r1.7)
-async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = true, regions = { tts: 'eastus', stt: 'westus' }, gatewayError = null, foundryStatus = 200, audio = null, image = null, wyomingPort = null, tts = null, ca = true, extraEnv = {}, vendors = null, vaultList = null, probe = null, liveSeats = 1 } = {}) {
+async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = true, regions = { tts: 'eastus', stt: 'westus' }, gatewayError = null, foundryStatus = 200, audio = null, image = null, wyomingPort = null, tts = null, ca = true, extraEnv = {}, vendors = null, vaultList = null, probe = null, liveSeats = 1, anthRow = false, credits = null } = {}) {
   const d = fresh(); const bin = join(d, 'bin'); const log = join(d, 'calls.log'); const counter = join(d, 'counter');
   chmodSync(d, 0o700); mkdirSync(bin); writeFileSync(log, ''); writeFileSync(counter, '0');
   mkdirSync(join(d, 'forge', 'hosts'), { recursive: true, mode: 0o700 }); chmodSync(join(d, 'forge'), 0o700);
@@ -438,7 +438,9 @@ async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = tr
   const sh = (name, body) => { writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> '${log}'\n${body}\n`); chmodSync(join(bin, name), 0o755); };
   const registry = { ok: true, models: [
     { name: 'foundry/gpt-6.1-sol', provider: 'azure', enabled: true, upstream: 'azure/gpt-6.1-sol' },
-    { name: 'nebius/glm-5.3', provider: 'nebius', enabled: true, upstream: 'nebius/zai-org/GLM-5.3' } ] };
+    { name: 'nebius/glm-5.3', provider: 'nebius', enabled: true, upstream: 'nebius/zai-org/GLM-5.3' },
+    ...(anthRow ? [{ name: 'anthropic/claude-opus-5-5', provider: 'anthropic', enabled: true, upstream: 'anthropic/claude-opus-5-5' }] : []) ] };
+  if (credits) credits(d);
   sh('forge', `case "$1" in route) echo '${JSON.stringify(registry)}';; probe) ${probe ? probe(d) : gatewayError ? `echo '{"ok":false,"error":"${gatewayError}"}'` : `echo '{"ok":true}'`};; esac`);
   sh('az', `echo tokentokentokentokentoken0123`);
   if (vaultList) writeFileSync(join(d, 'vault.json'), JSON.stringify(vaultList));
@@ -968,7 +970,7 @@ test('forge-models 93b5a22b: gateway Claude rows with a fresh, passing credit ch
     const v = judge(FM_CFG, anth({}, { status, at: FM_NOW - 6 * H }), FM_NOW);
     assert.equal(v.state, 'ok', `${status}: ${v.fact}`);
     assert.ok(!v.unreachable.some((u) => /anthropic\//.test(u)), v.unreachable.join(', '));
-    assert.match(v.fact, new RegExp(`; Claude through the gateway, not probed: anthropic/claude-opus-5-5, anthropic/claude-haiku-5-5 \\(credit watched by CHECK forge-claude-credits, ${status} 6 h ago\\)`));
+    assert.match(v.fact, new RegExp(`; Claude through the gateway, not probed: anthropic/claude-opus-5-5, anthropic/claude-haiku-5-5 \\(credit watched by CHECK forge-claude-credits, ${status}, its file written 6 h ago\\)`));
   }
 });
 
@@ -977,7 +979,9 @@ test('forge-models 93b5a22b: no credit result, a stale one, a failing one or an 
     [null, /anthropic\/claude-opus-5-5 \(not probed: claude; CHECK forge-claude-credits has no result\)/],
     [{ status: 'ok', at: FM_NOW - 27 * H }, /anthropic\/claude-opus-5-5 \(not probed: claude; CHECK forge-claude-credits result is 27 h old\)/],
     [{ status: 'fail', at: FM_NOW - H }, /anthropic\/claude-opus-5-5 \(not probed: claude; CHECK forge-claude-credits fails\)/],
-    [{ status: 'unreadable', at: FM_NOW - H }, /anthropic\/claude-opus-5-5 \(not probed: claude; CHECK forge-claude-credits result is unreadable\)/],
+    [{ status: 'unreadable', at: FM_NOW - H, error: 'malformed' }, /anthropic\/claude-opus-5-5 \(not probed: claude; CHECK forge-claude-credits result is unreadable \(malformed\)\)/],
+    [{ status: 'unreadable', at: null, error: 'EACCES' }, /anthropic\/claude-opus-5-5 \(not probed: claude; CHECK forge-claude-credits result is unreadable \(EACCES\)\)/],
+    [{ status: 'ok', at: FM_NOW + 2 * 60_000 }, /CHECK forge-claude-credits result is dated in the future/],
     [{ status: 'ok', at: FM_NOW + 2 * H }, /anthropic\/claude-opus-5-5 \(not probed: claude; CHECK forge-claude-credits result is dated in the future\)/],
   ];
   for (const [credits, rx] of cases) {
@@ -1003,3 +1007,32 @@ test('forge-models 93b5a22b: an anthropic row that was probed and failed is not 
   assert.equal(v.state, 'fail');
   assert.match(v.fact, /anthropic\/claude-opus-5-5 \(auth\)/);
 });
+
+test('forge-models 93b5a22b r1 #3: a credit file time up to a minute ahead is clock skew (+30 s ok), beyond it is not (+2 min)', () => {
+  assert.equal(judge(FM_CFG, anth({}, { status: 'ok', at: FM_NOW + 30_000 }), FM_NOW).state, 'ok');
+  assert.equal(judge(FM_CFG, anth({}, { status: 'ok', at: FM_NOW + 120_000 }), FM_NOW).state, 'fail');
+});
+
+// r1 #1/#4: through collect(): the credit line missing, unreadable (no permission, a directory) or malformed reports the
+// gateway's Claude row as uncovered with the reason; the run never aborts
+for (const [name, setup, rx] of [
+  ['missing', () => {}, /anthropic\/claude-opus-5-5 \(not probed: claude; CHECK forge-claude-credits has no result\)/],
+  ['no permission', (f) => { writeFileSync(f, 'CHECK forge-claude-credits ok · x · y\n'); chmodSync(f, 0o000); }, /CHECK forge-claude-credits result is unreadable \(EACCES\)/],
+  ['a directory', (f) => mkdirSync(f), /CHECK forge-claude-credits result is unreadable \(EISDIR\)/],
+  ['under a file, not a directory (stat fails, not with ENOENT)', (f) => { const p = join(f, '..'); rmSync(p, { recursive: true }); writeFileSync(p, ''); }, /CHECK forge-claude-credits result is unreadable \(ENOTDIR\)/],
+  ['malformed', (f) => writeFileSync(f, 'CHECK forge-claude-credits maybe · x\n'), /CHECK forge-claude-credits result is unreadable \(malformed\)/],
+  ['fresh and ok', (f) => { writeFileSync(f, 'CHECK forge-claude-credits ok · x · y\n'); utimesSync(f, FM_NOW / 1000 - 60, FM_NOW / 1000 - 60); }, null],
+]) {
+  test(`forge-models 93b5a22b collect: credit line ${name}`, { skip: name === 'no permission' && process.getuid?.() === 0 }, async () => {
+    const r = await fmCollect({ deployments: DEPLOYS, anthRow: true, credits: (d) => {
+      const dir = join(d, '.local/state/checks'); mkdirSync(dir, { recursive: true });
+      setup(join(dir, 'forge-claude-credits.line'));
+    } });
+    assert.match(r.out, /^(ok|warn|fail)\t\d+ listed /, r.out);   // the judged line (status, tab, fact): the run did not abort
+    if (rx) assert.match(r.out, rx, r.out);
+    else {
+      assert.doesNotMatch(r.out, /didn't answer: [^;]*anthropic\//, r.out);
+      assert.match(r.out, /Claude through the gateway, not probed: anthropic\/claude-opus-5-5 \(credit watched by CHECK forge-claude-credits, ok, its file written 0 h ago\)/, r.out);
+    }
+  });
+}

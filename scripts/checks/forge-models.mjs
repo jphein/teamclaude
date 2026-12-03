@@ -240,6 +240,25 @@ function seatCount() {   // forge-check's request counter at the proxy (null whe
  * (xreview #102 round 1).
  * @param {number|null} status the command's exit status @param {any} reg its parsed stdout
  */
+// The credit check that accounts for the gateway's Claude rows (row 93b5a22b): its status and when it ran.
+// Fail-closed (#121 r1 #1): a missing file is null (no result); any other read failure (no permission, a
+// directory, the file gone between the stat and the read) is status 'unreadable' with the error code, never a throw.
+// Its time is the file's mtime: the line states only "at HH:MM", no date (#121 r1 #2). The timer behind it is
+// /etc/systemd/system/forge-check-claude-credits.timer, OnCalendar=*-*-* 07:10 (daily), so 26 h is one run plus slack.
+export function readCreditsCheck(path) {
+  let st;
+  try { st = statSync(path); } catch (e) {
+    return e?.code === 'ENOENT' ? null : { status: 'unreadable', at: null, error: String(e?.code || 'error') };
+  }
+  try {
+    const lines = readFileSync(path, 'utf8').trim().split('\n');
+    const status = lines.length === 1 ? /^CHECK forge-claude-credits (ok|warn|fail) · /.exec(lines[0])?.[1] : null;
+    return { status: status || 'unreadable', at: st.mtimeMs, ...(status ? {} : { error: 'malformed' }) };
+  } catch (e) {
+    return { status: 'unreadable', at: null, error: String(e?.code || 'error') };
+  }
+}
+
 export function registryRows(status, reg) {
   if (status !== 0 || !reg?.ok || !Array.isArray(reg.models)) return null;
   // Every row an object with a string name before any property is read; one malformed row makes the
@@ -308,13 +327,7 @@ export async function collect() {
     }
     inp.gatewayProbes[m.name] = { ok: !!p?.ok, error: p?.ok ? null : (GATEWAY_ERRORS.has(p?.error) ? p.error : 'no answer') };
   }
-  // the credit check that accounts for the gateway's Claude rows (row 93b5a22b): its status and when it ran
-  const ccf = join(HOME, '.local/state/checks/forge-claude-credits.line');
-  if (existsSync(ccf)) {
-    const lines = readFileSync(ccf, 'utf8').trim().split('\n');
-    const st = lines.length === 1 ? /^CHECK forge-claude-credits (ok|warn|fail) · /.exec(lines[0])?.[1] : null;
-    inp.creditsCheck = { status: st || 'unreadable', at: statSync(ccf).mtimeMs };
-  } else inp.creditsCheck = null;
+  inp.creditsCheck = readCreditsCheck(join(HOME, '.local/state/checks/forge-claude-credits.line'));
   // 3. the host feed
   inp.feed = {};
   inp.feedAt = Date.now();   // judged at this time, not the run's end (a run can last 25 min)
@@ -574,7 +587,9 @@ export function judge(cfg, inp, nowMs) {
   // failing, they are accounted to it. Any other provider with a Claude name still fails (Marketplace billing).
   const cc = inp.creditsCheck;
   const ccAge = cc && Number.isFinite(cc.at) ? nowMs - cc.at : null;
-  const ccWhy = !cc ? 'has no result' : !['ok', 'warn', 'fail'].includes(cc.status) || ccAge === null ? 'result is unreadable'
+  // A file time up to one minute ahead of the run is clock skew between writers, not a future result.
+  const ccWhy = !cc ? 'has no result'
+    : !['ok', 'warn', 'fail'].includes(cc.status) || ccAge === null ? `result is unreadable (${safeId(cc.error || 'malformed')})`
     : cc.status === 'fail' ? 'fails' : ccAge < -60_000 ? 'result is dated in the future'
       : ccAge > 26 * 3_600_000 ? `result is ${Math.floor(ccAge / 3_600_000)} h old` : null;
   const creditCovered = [];
@@ -708,7 +723,7 @@ export function judge(cfg, inp, nowMs) {
   // Every one, never "+N more": each entry is a standing decision, and its id and reason must stay in
   // sight (xreview #102 round 1).
   if (accounted.length) fact += `; unlisted on purpose: ${accounted.join(', ')}`;
-  if (creditCovered.length) fact += `; Claude through the gateway, not probed: ${creditCovered.join(', ')} (credit watched by CHECK forge-claude-credits, ${cc.status} ${Math.max(0, Math.floor(ccAge / 3_600_000))} h ago)`;
+  if (creditCovered.length) fact += `; Claude through the gateway, not probed: ${creditCovered.join(', ')} (credit watched by CHECK forge-claude-credits, ${cc.status}, its file written ${Math.max(0, Math.floor(ccAge / 3_600_000))} h ago)`;
   if (drift.length) fact += `; deployment drift: ${few(drift)}`;
   if (asleep.length) fact += `; asleep: ${asleep.join(', ')}`;
   if (unread.length) fact += `; not read: ${few(unread)}`;

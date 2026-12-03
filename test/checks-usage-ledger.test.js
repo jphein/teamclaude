@@ -33,7 +33,7 @@ const status = (items) => ({
 async function withProxy(state, fn) {
   const srv = createServer((req, res) => {
     if (req.headers['sec-fetch-mode']) { res.writeHead(401); return res.end('{}'); }
-    const body = { '/teamclaude/quota': state.quota, '/teamclaude/status': state.status, '/teamclaude/events': { events: state.events } }[req.url];
+    const body = { '/teamclaude/quota': state.quota, '/teamclaude/status': state.status, '/teamclaude/events': state.eventsBody ?? { events: state.events } }[req.url];
     if (!body || state.down) { res.writeHead(state.down ? 503 : 404); return res.end('{}'); }
     res.writeHead(200, { 'content-type': 'application/json' }); res.end(typeof body === 'string' ? body : JSON.stringify(body));
   });
@@ -311,4 +311,64 @@ test('usage-ledger r1 #4: an open wall is named from the last sample, however lo
   assert.match(lc(ledgerDir({ [T]: [wall, ok(NOW - MIN, 0, { open: true, since: iso(NOW - 30 * MIN) }), spend(NOW - MIN)] })).line, /walls started today 1 \(one open since 17:30 UTC\);/);
   const mid = Date.parse('2026-12-03T00:05:00Z');
   assert.match(lc(ledgerDir({ [T]: [ok(mid - 7 * MIN), spend(mid - 30 * MIN)] }), mid).line, /^CHECK usage-ledger ok · last sample 23:58 UTC \(7 min ago\)/);
+});
+
+test('usage-sample r2 (1): an events reply with ok:false is unmeasured, like the other two', async () => {
+  const d = fresh();
+  await withProxy({ quota: quota(), status: status(), eventsBody: { ok: false, events: [] } }, async (p) => {
+    await sample(d, p, NOW, { LEDGER_SPEND_CMD: 'off' });
+    const l = ledger(d)[0];
+    assert.equal(l.ok, false);
+    assert.match(l.error, /absent: events\.ok false$/);
+  });
+});
+
+test('usage-sample r2 (2): an overflow keeps the committed cursors; only the overflow day is noted', async () => {
+  const d = fresh();
+  const e1 = { ts: iso(NOW - MIN), kind: 'switch', text: 'x' };
+  const e2 = { ts: iso(NOW + 4 * MIN), kind: 'switch', text: 'y' };
+  await withProxy({ quota: quota(), status: status(), events: [e1] }, async (p) => {
+    await sample(d, p, NOW, { LEDGER_SPEND_CMD: 'off' });
+  });
+  const before = JSON.parse(readFileSync(join(d, 'state.json'), 'utf8'));
+  assert.equal(before.lastEventTs, e1.ts);
+  const cap = statSync(join(d, 'ledger', `${T}.jsonl`)).size + 10;
+  await withProxy({ quota: quota(0), status: status(), events: [e1, e2] }, async (p) => {
+    const r = await sample(d, p, NOW + 5 * MIN, { LEDGER_MAX_DAY_BYTES: String(cap) });
+    assert.match(r.stdout, /OVERFLOW/);
+  });
+  const after = JSON.parse(readFileSync(join(d, 'state.json'), 'utf8'));
+  assert.deepEqual({ ...after, overflowDay: undefined }, { ...before, overflowDay: undefined }, 'no cursor moved past records never written');
+  assert.equal(after.overflowDay, T);
+  assert.equal(ledger(d).filter((l) => l.t === 'overflow').length, 1);
+});
+
+test('usage-sample r2 (3): a partial tail is cut back before the append, and the CHECK then reads the file whole', async () => {
+  const d = fresh();
+  mkdirSync(join(d, 'ledger'), { recursive: true });
+  const frag = '{"t":"sample","at":"2026-12-02T1';
+  writeFileSync(join(d, 'ledger', `${T}.jsonl`), JSON.stringify(ok(NOW - 5 * MIN)) + '\n' + frag);
+  await withProxy({ quota: quota(), status: status(), events: [] }, async (p) => {
+    const r = await sample(d, p, NOW);
+    assert.equal(r.code, 0, r.stderr);
+  });
+  const text = readFileSync(join(d, 'ledger', `${T}.jsonl`), 'utf8');
+  assert.ok(text.endsWith('\n'));
+  const lines = text.trim().split('\n').map((l) => JSON.parse(l));   // every line parses: the fragment is gone
+  assert.deepEqual(lines.filter((l) => l.t === 'truncated').map((l) => l.bytes), [Buffer.byteLength(frag)]);
+  assert.match(lc(join(d, 'ledger')).line, /^CHECK usage-ledger ok · last sample 18:00 UTC/);
+});
+
+test('usage-ledger r2 (4): a malformed last line that ends in a newline is malformed, not a write cut short', () => {
+  const d = ledgerDir({ [T]: [ok(NOW - MIN), spend(NOW - MIN), '{"t":"sample","at":"2026-12-02T1'] });
+  assert.match(lc(d).line, /^CHECK usage-ledger fail · 2026-12-02\.jsonl in .* holds 1 malformed line\(s\)/);
+});
+
+test('usage-ledger r2 (5): after a failed sample the wall is unknown from the first failure, not the old open wall', () => {
+  const walled = { open: true, since: iso(NOW - 60 * MIN) };
+  const r = lc(ledgerDir({ [T]: [ok(NOW - 30 * MIN, 0, walled), miss(NOW - 25 * MIN), miss(NOW - 20 * MIN), spend(NOW - MIN)] }));
+  assert.match(r.line, /\(the wall unknown since 17:35 UTC: no answered sample since\)/);
+  assert.doesNotMatch(r.line, /one open since/);
+  const back = lc(ledgerDir({ [T]: [miss(NOW - 10 * MIN), ok(NOW - MIN, 0, walled), spend(NOW - MIN)] }));
+  assert.match(back.line, /\(one open since 17:00 UTC\)/);
 });

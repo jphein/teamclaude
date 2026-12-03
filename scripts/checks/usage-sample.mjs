@@ -25,7 +25,7 @@
 // Inputs (tests): LEDGER_DIR, LEDGER_STATE, LEDGER_PROXY (base URL), LEDGER_NOW_MS, LEDGER_SPEND_CMD
 // (a shell command reading SQL on stdin; "off" skips spend), LEDGER_SPEND_EVERY_MS, LEDGER_MAX_BODY,
 // LEDGER_MAX_DAY_BYTES.
-import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -101,6 +101,7 @@ export function absent(quota, status, ev) {
     if (status.ok === false) miss.push('status.ok false');
   }
   if (!obj(ev) || !Array.isArray(ev.events)) miss.push('events.events');
+  if (obj(ev) && ev.ok === false) miss.push('events.ok false');   // #120 r2 (1): every reply, not two of three
   return miss;
 }
 
@@ -229,7 +230,21 @@ function writeState(s) {
   renameSync(STATE + '.tmp', STATE);
 }
 
-// append the lines durably (fsync) before any cursor moves; a day over its cap gets one overflow marker instead
+// the byte length the file keeps: up to and including its last newline (0 when it has none)
+function completeLength(fd, size) {
+  const buf = Buffer.alloc(65536);
+  for (let end = size; end > 0;) {
+    const start = Math.max(0, end - buf.length);
+    const n = readSync(fd, buf, 0, end - start, start);
+    const i = buf.subarray(0, n).lastIndexOf(10);
+    if (i >= 0) return start + i + 1;
+    end = start;
+  }
+  return 0;
+}
+
+// append the lines durably (fsync) before any cursor moves; a day over its cap gets one overflow marker instead.
+// It never moves the state itself: the caller keeps the committed cursors unless { written: true } (#120 r2 (2)).
 export function appendDay(dir, day, lines, state, at) {
   mkdirSync(dir, { recursive: true, mode: 0o750 });
   chmodSync(dir, 0o750);
@@ -237,18 +252,29 @@ export function appendDay(dir, day, lines, state, at) {
   // carries its own ignore rule instead of an untracked entry in that repo
   if (!existsSync(join(dir, '.gitignore'))) writeFileSync(join(dir, '.gitignore'), '*\n', { mode: 0o640 });
   const f = join(dir, `${day}.jsonl`);
-  const fd = openSync(f, 'a', 0o640);
+  const fd = openSync(f, 'a+', 0o640);
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) throw new Error(`${f} is not a regular file`);
     if ((st.mode & 0o777) !== 0o640) chmodSync(f, 0o640);
-    let text = lines.map((l) => JSON.stringify(l)).join('\n') + '\n';
-    if (st.size + Buffer.byteLength(text) > MAX_DAY) {
-      if (state.overflowDay === day) return { written: false };
+    // a write cut short left a fragment with no newline: appended onto, it would merge with the next record into
+    // one malformed line in the middle of the file. Cut it back to the last complete line first, and say so
+    // (#120 r2 (3)).
+    let size = st.size;
+    const keep = size > 0 ? completeLength(fd, size) : 0;
+    const head = [];
+    if (keep < size) {
+      ftruncateSync(fd, keep);
+      head.push({ t: 'truncated', at: new Date(at).toISOString(), bytes: size - keep });
+      size = keep;
+    }
+    let text = [...head, ...lines].map((l) => JSON.stringify(l)).join('\n') + '\n';
+    if (size + Buffer.byteLength(text) > MAX_DAY) {
+      if (head.length) { writeSync(fd, JSON.stringify(head[0]) + '\n'); fsyncSync(fd); }
+      if (state.overflowDay === day) return { written: false, overflowDay: day };
       text = JSON.stringify({ t: 'overflow', at: new Date(at).toISOString(), limit: MAX_DAY }) + '\n';
-      state.overflowDay = day;
       writeSync(fd, text); fsyncSync(fd);
-      return { written: false };
+      return { written: false, overflowDay: day };
     }
     writeSync(fd, text); fsyncSync(fd);
     return { written: true };
@@ -295,10 +321,11 @@ async function main() {
       summary += '; spend MISS';
     }
   }
-  const w = appendDay(DIR, localDay(NOW), lines, next, NOW);
+  const w = appendDay(DIR, localDay(NOW), lines, state, NOW);
   if (!w.written) summary += '; OVERFLOW (the day file is at its cap)';
-  // the cursors advance only after the lines are on disk (#120 r1 #6)
-  writeState(next);
+  // the cursors advance only after the lines are on disk (#120 r1 #6); records that were not written leave the
+  // committed cursors where they were, with only the overflow marker noted (#120 r2 (2))
+  writeState(w.written ? next : { ...state, overflowDay: w.overflowDay });
   console.log(`usage-sample ${summary}`);
 }
 

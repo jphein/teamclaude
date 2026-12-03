@@ -37,9 +37,11 @@ done
 # each file on its own: every line must parse, except a partial last line (a write cut short); the good ones go on
 recs=""
 for f in "${files[@]}"; do
-  out=$(jq -R -s -c 'split("\n") | (if .[-1] == "" then .[:-1] else . end) as $l
+  # only an UNTERMINATED last line is a write cut short; a last line that ends in a newline was written whole, so
+  # malformed there is malformed (#120 r2 (4))
+  out=$(jq -R -s -c 'endswith("\n") as $whole | split("\n") | (if .[-1] == "" then .[:-1] else . end) as $l
     | [range(0; $l | length) as $i | ($l[$i] | try fromjson catch null) as $o | {i: $i, o: $o}] as $p
-    | ([$p[] | select(.o == null or (.o | type) != "object") | select(.i < ($l | length) - 1)] | length) as $bad
+    | ([$p[] | select(.o == null or (.o | type) != "object") | select($whole or .i < ($l | length) - 1)] | length) as $bad
     | if $bad > 0 then "BAD \($bad)" else ($p[] | select(.o != null and (.o | type) == "object") | .o | tojson) end' "$f" 2>/dev/null) \
     || check_emit "$NAME" fail "$(basename "$f") in $dir could not be read whole at $(check_now)" "$NEXT"
   case $out in '"BAD '*) check_emit "$NAME" fail "$(basename "$f") in $dir holds $(sed 's/^"BAD \([0-9]*\)"$/\1/' <<<"$out") malformed line(s) at $(check_now)" "$NEXT" ;; esac
@@ -59,7 +61,11 @@ r=$(jq -r -s --argjson now "$now_s" --arg today "$today" '
       ([$miss[] | select(ts > $now - 3600)] | max_by(ts) | .error // "" | gsub("[^A-Za-z0-9 ._:/,-]"; "?")),
       (if $last then ($last.live_seats // "?" | tostring) else "" end),
       ([$all[] | select(.t == "wall" and .state == "start" and (ts != null) and (ts | strflocaltime("%F")) == $today)] | length | tostring),
-      (if $last and $last.wall.open == true and ($last.wall.since | type) == "string" then ($last.wall.since | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 | hm) else "" end),
+      # the wall as the NEWEST sample knows it: after a failed sample it is unknown from the first failure on, and
+      # the open wall of the last answered sample is obsolete (#120 r2 (5))
+      (([$miss[] | select(($last | not) or ts > ($last | ts))] | min_by(ts)) as $unk
+       | if $unk then "?" + ($unk | ts | hm)
+         elif $last and $last.wall.open == true and ($last.wall.since | type) == "string" then ($last.wall.since | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 | hm) else "" end),
       (if ($spend | length) > 0 then ($spend | max_by(ts) | ts | tostring) else "" end),
       (if ($spend | length) > 0 then ([($spend | max_by(ts)).rows[]? | select(.day == $today) | .spend] | add // 0 | . * 100 | round / 100 | tostring) else "" end),
       ([$all[] | select(.t == "overflow" and (ts != null) and (ts | strflocaltime("%F")) == $today)] | length | tostring)
@@ -74,7 +80,10 @@ age_s=$(( now_s - last ))
 facts="last sample $(hm "$last") ($(( age_s > 0 ? age_s / 60 : 0 )) min ago), $n_ok answered in the last hour"
 [ "$n_miss" -gt 0 ] && facts+=", $n_miss missed (last: $miss_err)"
 facts+=", live_seats $live, walls started today $walls"
-[ -n "$wall_open" ] && facts+=" (one open since $wall_open)"
+case $wall_open in
+  '?'*) facts+=" (the wall unknown since ${wall_open#?}: no answered sample since)" ;;
+  ?*) facts+=" (one open since $wall_open)" ;;
+esac
 [ "$age_s" -gt 900 ] && check_emit "$NAME" fail "no answered sample for $age_s s: $facts, at $(check_now)" "$NEXT"
 status=ok
 if [ -z "$spend_at" ]; then

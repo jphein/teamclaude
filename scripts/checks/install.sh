@@ -106,13 +106,13 @@ cleanup() {
 }
 stage=$(mktemp -d "$lib/.stage.XXXXXX"); trap cleanup EXIT; trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP
 mkdir "$stage/lib" "$stage/units"
-scripts=(lib.sh pool-quota.sh proxy-probe.sh proxy-wrapper.sh forge-keys.sh fable-use.sh resets-banked.sh summary.sh forge-models.sh forge-models.mjs forge-direct.json security-scan.sh proxy-creds.sh proxy-creds-probe.sh compose-diff.py)
+scripts=(lib.sh pool-quota.sh proxy-probe.sh proxy-wrapper.sh forge-keys.sh fable-use.sh resets-banked.sh summary.sh forge-models.sh forge-models.mjs forge-direct.json security-scan.sh proxy-creds.sh proxy-creds-probe.sh compose-diff.py master-red.sh)
 for f in "${scripts[@]}"; do
   git show "$sha:scripts/checks/$f" > "$stage/lib/$f" || { echo "install.sh: $f missing at $sha; nothing installed" >&2; exit 4; }
 done
 git show "$sha:scripts/claude-wrapper.sh" > "$stage/lib/claude-wrapper.sh" || { echo "install.sh: claude-wrapper.sh missing at $sha; nothing installed" >&2; exit 4; }
 # exactly these units (two per check), nothing more: an extra file is refused, not installed or enabled
-checks=(pool-quota proxy-wrapper forge-keys fable-use resets-banked forge-models security-scan proxy-creds)
+checks=(pool-quota proxy-wrapper forge-keys fable-use resets-banked forge-models security-scan proxy-creds master-red)
 want_units=(); timers=()
 for n in "${checks[@]}"; do want_units+=("teamclaude-check-$n.service" "teamclaude-check-$n.timer"); timers+=("teamclaude-check-$n.timer"); done
 have_units=$(git ls-tree --name-only "$sha" scripts/checks/systemd/ | xargs -rn1 basename | sort)

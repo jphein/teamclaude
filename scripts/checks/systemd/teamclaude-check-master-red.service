@@ -1,0 +1,11 @@
+[Unit]
+Description=CHECK master-red: the default branch is green, or its red is on a Flow row (teamclaude docs/CHECKS.md)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/libexec/teamclaude-checks/master-red.sh
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+# up to 11 GitHub reads and one Flow listing
+TimeoutStartSec=300
+Nice=10

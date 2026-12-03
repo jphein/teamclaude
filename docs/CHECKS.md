@@ -29,6 +29,7 @@ How a run exits: always 0, whatever it found. A check reports, it never gates; `
 | `forge-models` | `teamclaude-check-forge-models.timer` | daily 04:50 | Every model the fleet can reach is listed on the plan's Hearth › Forge, and every listed one answers a live probe. Listed = the gateway registry (`forge route show`), the host feed's stems, and `scripts/checks/forge-direct.json` (Claude seats, Azure Speech, Foundry media, other local, AI vendor keys). Every AI-vendor key in the vault must be listed or accounted for. Reachable = each provider's own catalog. Writes the direct rows to the plan's `data/forge/direct.json` | teamclaude lane; gateway owned by palace-nemotron; page owned by the plan lane | On 2026-11-17 at 05:03 JP said "Make sure the forge has comprehensive of all available models I notice some missing". The page listed 14 rows, 2 of them dead, out of 64 reachable models. Nothing compared the page with what the providers serve. |
 | `proxy-creds` | `teamclaude-check-proxy-creds.timer` | hourly at :25 | On every host of the fleet registry, the one fleetwatch reads (`hostos.json` targets plus `agentcreds.json` "extra"; a guest reached through its `via` hop as fleetwatch reaches it). The probe is POSIX sh (`scripts/checks/proxy-creds-probe.sh`, over ssh), so the Alpine VMs are read too. It fails on any of: a proxy variable set to a URL with userinfo in `env.sh`, `~/.claude/settings*.json`, shell rc files, `environment.d` or user units; any of the user's processes whose environment holds one; the systemd user manager's environment holding one (`systemctl --user set-environment`); cc's `teamclaude-remote.env`, which makes `cc teams` write the key into `env.sh`; the forwarder's key file not `0600` and the user's; or the forwarder's key appearing outside that file (its unit, a drop-in, a config file, the user environment). It also fails on whatever must be readable and is not: a config file, the process table, the user manager, or a claude/node session process (dumpable by design). It also fails when the registry is missing, unparseable, or holds an entry that is not a host. Processes the kernel will not show (not dumpable: ssh, sandboxed services) warn by name and count. A registered host it cannot reach warns by name. Neither is ever counted clean. It names the path or process name, never the value, and every line it prints or saves is redacted of the host's current forwarder keys. No key-bearing path or key reaches any argv or environment: the keys reach awk only on a pipe, files reach children by redirection, and a registry `ssh` or `via` (which ssh must take as an argument) or a `CHECK_PROC_DIR` carrying a key is refused, never run. `/proc/PID` paths carry no key. | teamclaude lane | At 21:14 on 2026-11-17 a git error printed katana's client key into a transcript. katana's `env.sh` set `HTTPS_PROXY=https://<key>@VM`, so every process carried the key. It was replaced (Flow 438265ac), and every client host now points at its own loopback forwarder with no userinfo (Flow 0d1ee709). This check keeps it that way. |
 | `security-scan` | `teamclaude-check-security-scan.timer` | daily 06:40 | For teamclaude and the LiteLLM gateway: gitleaks over both repos' main history; npm audit of teamclaude (dev tools only, since it has no runtime deps); OSV advisories for the pinned LiteLLM version; upstream KarpelesLab commits that are new since the last run; open PRs that change dependencies or bring upstream code in; the sha256 of every file the VM runs against the merged commit's tree, and no file newer than the running node; the forge containers' runtime digests against the pins in compose. A probe that can't see is never clean. Each warn or fail finding is filed as a Flow row the same day, once. | teamclaude lane; gateway owned by palace-nemotron | On 2026-11-23 18:3x JP said "make sure we are scanning teamclaude and litellm all the time for any exploits or bad code coming in from upstream or our own tainted processes" (row f3fb83d4). Nothing compared what runs with what was merged, and nothing watched upstream. |
+| `master-red` | `teamclaude-check-master-red.timer` | hourly at :35 | The default branch's last 10 commits and their check runs (GitHub), and the open Flow rows (`flow list --open --json`): whether the newest decided commit is green, and if it is red, since when and whether a row names it | teamclaude lane | The date bomb of #99 kept master red with nobody's row on it (Sen 2026-11-24 06:4x): a red master is a Flow row within the hour (`test/README.md`). |
 
 ### forge-models
 
@@ -163,6 +164,21 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 - **Informational:** seats without a reading are named.
 - **Example:** `CHECK resets-banked ok · banked: weekly-clearing 2 (soonest expiry Dec 10), 5h-only 14 (soonest expiry Mar 9); spent in 7 days: 2, at 07:45 · next run tomorrow 07:45 · owner teamclaude lane`
 
+### master-red
+
+- **Red and green.** A commit is red when any of its check runs concluded `failure`, `timed_out`, `cancelled`, `action_required` or `startup_failure`. It is green when it has runs and every one completed as `success`, `skipped` or `neutral`. Otherwise it is undecided (still running, or no runs), and the walk goes on to the next older commit.
+- **Red since.** The earliest completion of a failing run among the red commits after the last green one.
+- **A row names it** when its text (`what` or `last_line`) carries the head's short sha, or the repo name with "master" (or "main") and "red", in any case.
+- **fail:**
+  - red for over 6 hours with no open row naming it;
+  - the commits or their runs cannot be read or do not parse;
+  - the open rows cannot be read while master is red, since no row can then be shown to name it;
+  - a failing run has no completion time.
+- **warn:** red with a row naming it (the row is quoted), or red for under 6 hours with none yet.
+- **ok:** the newest decided commit is green, or none of the last 10 is decided yet.
+- **Inputs (tests):** `CHECK_MR_COMMITS_FILE`, `CHECK_MR_FLOW_FILE`, `CHECK_MR_REPO`, `CHECK_MR_BRANCH`, `CHECK_NOW_MS`. The inputs reach jq as files, because the live Flow listing (about 300 KB) is over the kernel's 128 KB limit for one argument.
+- **Example:** `CHECK master-red ok · jphein/teamclaude master is green at 8da0c1c, at 20:50 · next run in 1 h · owner teamclaude lane` (the first live run, 2026-12-02).
+
 ### security-scan
 
 **A probe that can't see never reads as clean.** A blind scanner (gitleaks, npm audit, OSV) fails. A failed fetch, or an unreadable VM, ubox0 or PR list, warns. (This is from xreview round 1, Sen 2026-11-23.)
@@ -235,7 +251,7 @@ The script does the following:
 To update, run it again with the newer commit. To roll back:
 
 ```
-systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan}.timer
+systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan,proxy-creds,master-red}.timer
 ```
 
 ## Adding a check

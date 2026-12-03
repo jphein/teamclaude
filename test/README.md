@@ -64,3 +64,20 @@ it goes stale, and the failure lands on whoever happens to run the suite next
 rather than on whoever wrote it. Derive the value from `Date.now()`, or assert
 the parse rather than the ordering. Both forms are in `quota-probe.test.js` and
 `scoped-weekly.test.js` after #260.
+
+## Inject the clock, always
+
+Code that reads the time takes it from an input the test sets: a `now`
+argument, or the check's `*_NOW_MS` variable (`CHECK_NOW_MS`,
+`CHECK_FM_NOW_MS`, `LEDGER_NOW_MS`). The test fixes one instant and derives
+every other time from it, so the result is the same on any day and in any
+zone (`TZ` set too). A test that reads the wall clock passes until the day it
+does not. The date bomb of #99 was that test, and so was the `date -d` that
+read "-1 day" as tomorrow on one coreutils and not another (2026-12-02).
+
+## A red master is a Flow row within the hour
+
+Whoever sees the default branch red files a Flow row naming it (the repo,
+"master" and "red", or the head's short sha) within the hour, even if the red
+is someone else's. CHECK `master-red` (hourly, `docs/CHECKS.md`) warns while
+it is red, and fails once it has been red for 6 hours with no open row naming it.

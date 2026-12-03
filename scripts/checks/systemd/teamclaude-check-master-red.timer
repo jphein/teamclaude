@@ -1,0 +1,10 @@
+[Unit]
+Description=CHECK master-red timer (hourly at :35)
+
+[Timer]
+OnCalendar=*:35
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

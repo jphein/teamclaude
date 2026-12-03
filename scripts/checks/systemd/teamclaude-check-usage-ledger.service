@@ -1,0 +1,9 @@
+[Unit]
+Description=CHECK usage-ledger: the usage ledger has an answered sample in the last 15 minutes (teamclaude docs/CHECKS.md)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/libexec/teamclaude-checks/usage-ledger.sh
+TimeoutStartSec=120
+Nice=10

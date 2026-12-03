@@ -29,6 +29,8 @@ How a run exits: always 0, whatever it found. A check reports, it never gates; `
 | `forge-models` | `teamclaude-check-forge-models.timer` | daily 04:50 | Every model the fleet can reach is listed on the plan's Hearth › Forge, and every listed one answers a live probe. Listed = the gateway registry (`forge route show`), the host feed's stems, and `scripts/checks/forge-direct.json` (Claude seats, Azure Speech, Foundry media, other local, AI vendor keys). Every AI-vendor key in the vault must be listed or accounted for. Reachable = each provider's own catalog. Writes the direct rows to the plan's `data/forge/direct.json` | teamclaude lane; gateway owned by palace-nemotron; page owned by the plan lane | On 2026-11-17 at 05:03 JP said "Make sure the forge has comprehensive of all available models I notice some missing". The page listed 14 rows, 2 of them dead, out of 64 reachable models. Nothing compared the page with what the providers serve. |
 | `proxy-creds` | `teamclaude-check-proxy-creds.timer` | hourly at :25 | On every host of the fleet registry, the one fleetwatch reads (`hostos.json` targets plus `agentcreds.json` "extra"; a guest reached through its `via` hop as fleetwatch reaches it). The probe is POSIX sh (`scripts/checks/proxy-creds-probe.sh`, over ssh), so the Alpine VMs are read too. It fails on any of: a proxy variable set to a URL with userinfo in `env.sh`, `~/.claude/settings*.json`, shell rc files, `environment.d` or user units; any of the user's processes whose environment holds one; the systemd user manager's environment holding one (`systemctl --user set-environment`); cc's `teamclaude-remote.env`, which makes `cc teams` write the key into `env.sh`; the forwarder's key file not `0600` and the user's; or the forwarder's key appearing outside that file (its unit, a drop-in, a config file, the user environment). It also fails on whatever must be readable and is not: a config file, the process table, the user manager, or a claude/node session process (dumpable by design). It also fails when the registry is missing, unparseable, or holds an entry that is not a host. Processes the kernel will not show (not dumpable: ssh, sandboxed services) warn by name and count. A registered host it cannot reach warns by name. Neither is ever counted clean. It names the path or process name, never the value, and every line it prints or saves is redacted of the host's current forwarder keys. No key-bearing path or key reaches any argv or environment: the keys reach awk only on a pipe, files reach children by redirection, and a registry `ssh` or `via` (which ssh must take as an argument) or a `CHECK_PROC_DIR` carrying a key is refused, never run. `/proc/PID` paths carry no key. | teamclaude lane | At 21:14 on 2026-11-17 a git error printed katana's client key into a transcript. katana's `env.sh` set `HTTPS_PROXY=https://<key>@VM`, so every process carried the key. It was replaced (Flow 438265ac), and every client host now points at its own loopback forwarder with no userinfo (Flow 0d1ee709). This check keeps it that way. |
 | `security-scan` | `teamclaude-check-security-scan.timer` | daily 06:40 | For teamclaude and the LiteLLM gateway: gitleaks over both repos' main history; npm audit of teamclaude (dev tools only, since it has no runtime deps); OSV advisories for the pinned LiteLLM version; upstream KarpelesLab commits that are new since the last run; open PRs that change dependencies or bring upstream code in; the sha256 of every file the VM runs against the merged commit's tree, and no file newer than the running node; the forge containers' runtime digests against the pins in compose. A probe that can't see is never clean. Each warn or fail finding is filed as a Flow row the same day, once. | teamclaude lane; gateway owned by palace-nemotron | On 2026-11-23 18:3x JP said "make sure we are scanning teamclaude and litellm all the time for any exploits or bad code coming in from upstream or our own tainted processes" (row f3fb83d4). Nothing compared what runs with what was merged, and nothing watched upstream. |
+| `usage-sample` | `teamclaude-check-usage-sample.timer` | every 5 min (:00/:05/…) | Not a check: the usage ledger's sampler (`usage-sample.mjs`). Each run appends to `~/Projects/plan.realm.watch/data/usage-ledger/<local day>.jsonl`: `GET /teamclaude/quota`, `/status` and `/events` (live_seats, the pool buckets, per seat its 5h/7d buckets and cumulative tokens, per client host its tokens, session totals, per session tokens when the proxy runs with `proxy.sessionDetail`, each new proxy event, wall start and end), and hourly the forge gateway's spend per key alias, model and day | teamclaude lane | JP 2026-12-02 16:5x: "we should be logging all tokens at all times … to answer questions about if our efforts are working and where". The proxy kept its counters in memory and the quota history was logged nowhere (Sen, the same day). |
+| `usage-ledger` | `teamclaude-check-usage-ledger.timer` | every 15 min (:02/:17/:32/:47) | The usage ledger itself: an answered sample in the last 15 minutes, and the gateway spend read in the last 2 hours | teamclaude lane | The sampler cannot vouch for itself: a stopped sampler writes nothing (Sen 2026-12-02: "fail when a sample is missed for 15 min"). |
 
 ### forge-models
 
@@ -163,6 +165,35 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 - **Informational:** seats without a reading are named.
 - **Example:** `CHECK resets-banked ok · banked: weekly-clearing 2 (soonest expiry Dec 10), 5h-only 14 (soonest expiry Mar 9); spent in 7 days: 2, at 07:45 · next run tomorrow 07:45 · owner teamclaude lane`
 
+### usage-ledger (and the sampler, usage-sample)
+
+- **The ledger.** One JSONL file per local day under `~/Projects/plan.realm.watch/data/usage-ledger/` (plan data, not scratch). The directory is 0750 and its files 0640, and the folder carries its own `.gitignore`. Every line has `t`:
+  - `sample` (every 5 min, `v` 2):
+    - `ok:true` only when every collection it stands on is present (quota `live_seats`, `accounts`, `aggregate`; status `accounts`, `server`, `sessions`, `clients`; events `events`) and no reply carries `ok:false`. Otherwise it is `ok:false` with `error` naming what failed or was absent: unmeasured, never zero.
+    - `live_seats`.
+    - `agg`, the pool's `fiveHour`, `weeklyShared`, `weeklySonnet` and `weeklyFable` buckets (`u` used, `rem` left, `resetAt`).
+    - `seats[]`, by the local part of the address: each seat's `b` buckets as above, `tok` cumulative tokens (`in`, `out`, `cr` cache read, `cc` cache creation, `req`), `inFlight`, `sessions`, `unavailable`.
+    - `clients[]`, per client host: `req`, `in`, `out`.
+    - `sessions`: `known`, `active` and `tok` (with `ctx`, the live cached context).
+    - `items`: per session, the harness session id and flat token sums only (`session`, `active`, `req`, `in`, `out`, `cr`, `cc`). It is filled only when the proxy itemises sessions (`proxy.sessionDetail`), which stays off (Sen 2026-12-02 20:14); otherwise `null`.
+    - `wall`, the wall as this sample saw it: `open` (`null` on a failed sample) and `since`, when the open wall started.
+    - `proxy`: its `version`, `label`, `startedAt` and `pid`.
+  - `event`: each proxy event once (`quota-429`, `near-limit`, `switch`, `exhausted`, `window-start`, …), with its time, kind and the seat it names. Never its text.
+  - `wall`: `start` where `live_seats` reaches 0 and `end` where it leaves 0. `unknown` where a sample failed: the state is not known from there. After an `unknown`, the next answered sample states it again as `clear` or `start`, with `after_unknown` naming when the gap began. A wall shorter than the 5-minute poll is not seen; the request-completion log (Flow ea2a3877) is the durable path.
+  - `spend` (hourly): the gateway's (LiteLLM) spend log per key alias, model and local day, today and yesterday: `calls`, `ok`, `spend` (USD as LiteLLM prices it), `in`, `out`. Aliases only, never a key. A failed read is `ok:false` and is retried at the next sample.
+  - `overflow`: once a day, when the day's file reached its size cap (64 MB; a day is about 1.5 MB today). Later lines that day are not written.
+- **Writing.** A reply over 4 MB is a missed sample. The sampler holds an exclusive flock on the day file while it cuts a partial last line back (a `truncated` record names the bytes) and appends; the CHECK reads each file under a shared one. Every byte is written (a short write fails the run) and fsynced before the event and spend cursors advance; a failed write leaves the state file as it was. Once a day has overflowed nothing more is written to it, whatever the size of a later batch.
+- **Reading it.** Token counters are cumulative since the proxy started: take differences between consecutive samples, and start again where `proxy.startedAt` changes (a restart zeroes them). Requests between the last sample and a restart are not counted; Flow ea2a3877 is the request-completion log that closes that gap.
+- **fail:**
+  - no answered sample in the last 900 s, measured in seconds;
+  - the newest answered sample is dated more than 60 s ahead;
+  - today's file is missing after 00:20 local;
+  - a file of today or yesterday is not a regular readable file, or holds a malformed line other than a partial last line (a write cut short), or stays locked by the sampler for over 30 s.
+  - Yesterday is found by the calendar, so a 23 or 25 h day changes nothing.
+- **warn:** the gateway spend has not been read for over 2 hours, or not at all in these two days; or today's file reached its cap.
+- **An open wall** is named from the last sample's `wall.since`, however long ago it started.
+- **Example:** `CHECK usage-ledger ok · last sample 20:25 PST (4 min ago), 12 answered in the last hour, live_seats 1, walls started today 1; gateway spend read 19:55 PST, today $186.92, at 20:29 · next run in 15 min · owner teamclaude lane` (2026-12-02, against the interim ledger).
+
 ### security-scan
 
 **A probe that can't see never reads as clean.** A blind scanner (gitleaks, npm audit, OSV) fails. A failed fetch, or an unreadable VM, ubox0 or PR list, warns. (This is from xreview round 1, Sen 2026-11-23.)
@@ -235,7 +266,7 @@ The script does the following:
 To update, run it again with the newer commit. To roll back:
 
 ```
-systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan}.timer
+systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan,proxy-creds,usage-sample,usage-ledger}.timer
 ```
 
 ## Adding a check

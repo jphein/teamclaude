@@ -106,13 +106,13 @@ cleanup() {
 }
 stage=$(mktemp -d "$lib/.stage.XXXXXX"); trap cleanup EXIT; trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP
 mkdir "$stage/lib" "$stage/units"
-scripts=(lib.sh pool-quota.sh proxy-probe.sh proxy-wrapper.sh forge-keys.sh fable-use.sh resets-banked.sh summary.sh forge-models.sh forge-models.mjs forge-direct.json security-scan.sh proxy-creds.sh proxy-creds-probe.sh compose-diff.py)
+scripts=(lib.sh pool-quota.sh proxy-probe.sh proxy-wrapper.sh forge-keys.sh fable-use.sh resets-banked.sh summary.sh forge-models.sh forge-models.mjs forge-direct.json security-scan.sh proxy-creds.sh proxy-creds-probe.sh compose-diff.py usage-sample.mjs usage-ledger.sh)
 for f in "${scripts[@]}"; do
   git show "$sha:scripts/checks/$f" > "$stage/lib/$f" || { echo "install.sh: $f missing at $sha; nothing installed" >&2; exit 4; }
 done
 git show "$sha:scripts/claude-wrapper.sh" > "$stage/lib/claude-wrapper.sh" || { echo "install.sh: claude-wrapper.sh missing at $sha; nothing installed" >&2; exit 4; }
 # exactly these units (two per check), nothing more: an extra file is refused, not installed or enabled
-checks=(pool-quota proxy-wrapper forge-keys fable-use resets-banked forge-models security-scan proxy-creds)
+checks=(pool-quota proxy-wrapper forge-keys fable-use resets-banked forge-models security-scan proxy-creds usage-sample usage-ledger)
 want_units=(); timers=()
 for n in "${checks[@]}"; do want_units+=("teamclaude-check-$n.service" "teamclaude-check-$n.timer"); timers+=("teamclaude-check-$n.timer"); done
 have_units=$(git ls-tree --name-only "$sha" scripts/checks/systemd/ | xargs -rn1 basename | sort)
@@ -128,6 +128,7 @@ for f in "$stage"/lib/*.sh; do bash -n "$f" || { echo "install.sh: $(basename "$
 [ -f "$HOME/.config/teamclaude-client/forge-check.settings.json" ] \
   || echo "install.sh: note: ~/.config/teamclaude-client/forge-check.settings.json is missing; forge-models will fail its Claude rows until it exists (vault item 'teamclaude client key forge-check')" >&2
 node --check "$stage/lib/forge-models.mjs" 2>/dev/null || { echo "install.sh: forge-models.mjs does not parse; nothing installed" >&2; exit 4; }
+node --check "$stage/lib/usage-sample.mjs" 2>/dev/null || { echo "install.sh: usage-sample.mjs does not parse; nothing installed" >&2; exit 4; }
 node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$stage/lib/forge-direct.json" 2>/dev/null \
   || { echo "install.sh: forge-direct.json is not JSON; nothing installed" >&2; exit 4; }
 # quiesce: stop the timers and wait for a running check to finish, so no check runs while its files

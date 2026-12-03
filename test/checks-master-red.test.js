@@ -15,10 +15,10 @@ const SHA = 'c'.repeat(40);
 const R = 'repos/jphein/teamclaude';
 const job = (wfRun, jobId) => `https://github.com/jphein/teamclaude/actions/runs/${wfRun}/job/${jobId}`;
 let ids = 100;
-const cr = (name, conclusion, at, { status = 'completed', wfRun = 4700, app = 'github-actions', url } = {}) => {
+const cr = (name, conclusion, at, { status = 'completed', wfRun = 4700, app = 'github-actions', url, headSha = 'c'.repeat(40) } = {}) => {
   const id = ids++;
   const u = url ?? (app === 'github-actions' ? job(wfRun, id) : `https://example.test/checks/${id}`);
-  return { id, name, status, conclusion, completed_at: at == null ? null : iso(at), html_url: u, details_url: u, app: { slug: app } };
+  return { id, name, head_sha: headSha, status, conclusion, completed_at: at == null ? null : iso(at), html_url: u, details_url: u, app: { slug: app } };
 };
 const runs = (list) => ({ total_count: list.length, check_runs: list });
 const row = (id, what, last = '') => ({ id, lane: 'x', state: 'in-progress', what, last_line: last });
@@ -83,7 +83,7 @@ test('master-red r1 (2): a head still running, or with no runs, is UNMEASURED: n
   const p = mr(std([cr('test', null, null, { status: 'in_progress' }), cr('lint', null, null, { status: 'queued' }), cr('x', 'success', NOW)]));
   assert.match(p.line, /^CHECK master-red warn · UNMEASURED: jphein\/teamclaude master ccccccc undecided: 1 in_progress, 1 queued of 3 check runs, at /);
   assert.equal(p.gh.length, 2, 'no older commit is read');
-  assert.match(mr(std([])).line, /^CHECK master-red warn · UNMEASURED: jphein\/teamclaude master ccccccc has no check runs yet/);
+  assert.match(mr(std([])).line, /^CHECK master-red warn · UNMEASURED: jphein\/teamclaude master ccccccc has no check runs yet \(0 check runs read\)/);
 });
 
 test('master-red r1 (3): a malformed reply, a run of another conclusion, or more than one page is UNMEASURED', () => {
@@ -123,8 +123,13 @@ test('master-red r1 (4): the line names each failing workflow and its run id, an
   assert.match(r.line, /red at ccccccc: workflow "CI" run 4700 \(node 24: failure, node 20: failure\); workflow "Nix" run 4800 \(nix package: failure\); app some-app check run \d+ \(codeql: failure\), since /);
   assert.ok(r.line.includes(`check run ${codeqlId} `));
   assert.ok(r.gh.includes(`api ${R}/actions/runs/4700`) && r.gh.includes(`api ${R}/actions/runs/4800`), r.gh.join(' | '));
+  // r2 point 2: the workflow lookup is a read like any other: a non-zero exit or a reply that is not that run is UNMEASURED
   const lost = mr({ ...std([cr('test', 'failure', NOW - H)]), [`${R}/actions/runs/4700`]: { out: '', err: 'gh: Server Error (HTTP 502)\n', rc: 1 } });
-  assert.match(lost.line, /^CHECK master-red fail · .*workflow "\? \(the run could not be read: gh: Server Error \(HTTP 502\)\)" run 4700 \(test: failure\)/, 'still red, still the run id');
+  assert.match(lost.line, /^CHECK master-red warn · UNMEASURED: gh api repos\/jphein\/teamclaude\/actions\/runs\/4700 exited 1: gh: Server Error \(HTTP 502\)/);
+  for (const body of [{}, { id: 4701, name: 'CI' }, { id: 4700 }, 'not json']) {
+    const bad = mr({ ...std([cr('test', 'failure', NOW - H)]), [`${R}/actions/runs/4700`]: body });
+    assert.match(bad.line, /^CHECK master-red warn · UNMEASURED: jphein\/teamclaude master ccccccc is red, but the reply for Actions run 4700 did not parse/, JSON.stringify(body));
+  }
 });
 
 test('master-red r1 (7): a failing run with no completion time is named, never masked by another\'s timestamp', () => {
@@ -149,4 +154,44 @@ test('master-red: an open-row listing over the kernel\'s 128 KB argument limit i
   rows.push(row('feedbeef', 'teamclaude master red'));
   assert.ok(JSON.stringify(rows).length > 200_000);
   assert.match(mr(std([cr('test', 'failure', NOW - H)]), rows).line, /; owned by Flow row\(s\) feedbeef/);
+});
+
+// #122 r2 (xreview 7389319784, Sen's ruling 7389337190): the adversarial fixtures; each is UNMEASURED or names every run
+const RUNS = `${R}/commits/${SHA}/check-runs?per_page=100`;
+const unmeasured = (r, re, what) => { assert.match(r.line, /^CHECK master-red warn · UNMEASURED: /, what); assert.match(r.line, re, what); };
+
+test('master-red r2 (5): a non-zero exit carrying a green body is UNMEASURED, never read as green', () => {
+  const green = JSON.stringify(runs([cr('test', 'success', NOW - H)]));
+  unmeasured(mr({ ...std([]), [RUNS]: { out: green, err: 'gh: Bad Gateway (HTTP 502)\n', rc: 1 } }), /check-runs\?per_page=100 exited 1: gh: Bad Gateway \(HTTP 502\)/, 'runs');
+  unmeasured(mr({ ...std([]), [`${R}/commits/master`]: { out: JSON.stringify(head()), err: 'gh: Bad Gateway (HTTP 502)\n', rc: 4 } }), /commits\/master exited 4: gh: Bad Gateway/, 'head');
+});
+
+test('master-red r2 (5): an empty body, for the head or its check runs, is UNMEASURED', () => {
+  unmeasured(mr({ ...std([]), [RUNS]: '' }), /the check runs of jphein\/teamclaude master ccccccc did not parse/, 'runs');
+  unmeasured(mr({ ...std([]), [`${R}/commits/master`]: '' }), /the head of jphein\/teamclaude master did not parse/, 'head');
+});
+
+test('master-red r2 (5): a run completed with a null conclusion is UNMEASURED', () => {
+  unmeasured(mr(std([cr('test', 'success', NOW - H), cr('node 22', null, NOW - H)])), /ccccccc: check runs completed as null, success/);
+});
+
+test('master-red r2 (3): a check run for an older commit, or a total_count that is not the runs in the reply, is UNMEASURED', () => {
+  unmeasured(mr(std([cr('test', 'success', NOW - H), cr('node 22', 'success', NOW - H, { headSha: 'a'.repeat(40) })])), /ccccccc: check runs for another commit \(aaaaaaa\)/, 'older sha');
+  const noSha = cr('test', 'success', NOW - H); delete noSha.head_sha;
+  unmeasured(mr(std([noSha])), /check runs for another commit \(none\)/, 'no head_sha');
+  unmeasured(mr({ ...std([]), [RUNS]: { total_count: 0, check_runs: [cr('test', 'success', NOW - H)] } }), /ccccccc: total_count 0 but 1 check runs in the reply/, 'count');
+});
+
+test('master-red r2 (1): zero check runs, or only checks from other apps, is UNMEASURED; green says how many were read', () => {
+  unmeasured(mr(std([])), /has no check runs yet \(0 check runs read\)/, 'zero');
+  unmeasured(mr(std([cr('codeql', 'success', NOW - H, { app: 'some-app' }), cr('dco', 'neutral', NOW - H, { app: 'dco' })])), /ccccccc: 2 check runs read, none from GitHub Actions/, 'other apps');
+  assert.match(mr(std([cr('codeql', 'success', NOW - H, { app: 'some-app' }), cr('test', 'success', NOW - H)])).line, /^CHECK master-red ok · .*green at ccccccc \(2 check runs, all passed\)/);
+});
+
+test('master-red r2 (4): four failing workflows: every run id is named, the workflow read for the first 3 only', () => {
+  const list = [4700, 4701, 4702, 4703].map((w) => cr(`job ${w}`, 'failure', NOW - H, { wfRun: w }));
+  const fx = std(list, Object.fromEntries([4700, 4701, 4702].map((w) => [`${R}/actions/runs/${w}`, wf(w, `wf ${w}`)])));
+  const r = mr(fx, [row('1234abcd', 'teamclaude master red')]);
+  assert.match(r.line, /^CHECK master-red fail · .*red at ccccccc: workflow "wf 4700" run 4700 \(job 4700: failure\); workflow "wf 4701" run 4701 \(job 4701: failure\); workflow "wf 4702" run 4702 \(job 4702: failure\); \+1 more \(workflow not looked up\): run 4703 \(job 4703: failure\), since /);
+  assert.deepEqual(r.gh.filter((l) => l.includes('/actions/runs/')), [4700, 4701, 4702].map((w) => `api ${R}/actions/runs/${w}`), 'lookups bounded to 3');
 });

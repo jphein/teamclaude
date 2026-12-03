@@ -199,16 +199,17 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 
 **Master red means this check is red** (Sen 2026-12-02, the #122 r1 ruling). It reads the newest commit of the branch and that commit's check runs, never an older commit.
 - **fail:** a check run on the head concluded `failure`, `timed_out`, `cancelled`, `action_required` or `startup_failure`, even while other runs still go. The line names:
-  - each failing workflow with its Actions run id and the failing jobs (`gh api repos/<repo>/actions/runs/<id>`, at most 3), or for another app, the app and the check-run id;
+  - every failing Actions run id with its failing jobs. The workflow name is read for the first 3 (`gh api repos/<repo>/actions/runs/<id>`); the rest are listed as "+N more (workflow not looked up)" with their ids. A check from another app is named by its app and check-run id;
   - since when: the earliest completion among the failing runs. A failing run with no completion time is named ("possibly earlier"), never dropped;
   - who owns it: the open Flow rows that name the red, or "no open Flow row names it: file one". A row whose text (`what` or `last_line`) carries the head's short sha, or the repo name with "master" (or "main") and "red", in any case, names it. Ownership never turns fail into warn.
 - **warn, UNMEASURED (never ok):**
-  - the head's runs are queued or in progress, or it has none;
-  - gh exited non-zero (a rate limit included), quoted with its error;
-  - a reply is not the shape asked for (no `check_runs` array or `total_count`, a run without its id, name or status);
-  - a run completed with another conclusion (such as `stale`);
+  - the head's runs are queued or in progress; it has none ("0 check runs read"); or none of them is from GitHub Actions;
+  - any gh call exited non-zero (a rate limit included), quoted with its error, the workflow lookup included, whatever body came with it;
+  - a reply is not the shape asked for: an empty body, no `check_runs` array or `total_count`, a run without its id, name or status, or a workflow lookup that is not that run with a name;
+  - `total_count` is not the number of runs in the reply, or a run's `head_sha` is not the head that was asked for;
+  - a run completed with another conclusion (such as `stale`, or none);
   - there are more runs than the one page of 100 holds.
-- **ok:** the head has check runs and every one completed as `success`, `skipped` or `neutral`.
+- **ok:** the head has check runs, at least one from GitHub Actions, and every one completed as `success`, `skipped` or `neutral`. The line says how many were read.
 - **The unit** carries the fleet's user-unit hardening (`NoNewPrivileges`, `LockPersonality`, `RestrictRealtime`, `SystemCallArchitectures=native`, `RestrictAddressFamilies`, `UMask=0077`, `LimitCORE=0`), copied from `techempower-check-registry.service`. On familiar a user unit's namespace options (`ProtectSystem`, `ProtectHome`, `PrivateTmp`) are silently skipped (measured 2026-12-03), so they are not listed.
 - **Inputs (tests):** `CHECK_MR_REPO`, `CHECK_MR_BRANCH`, `CHECK_NOW_MS`. The tests put a fake `gh` and a fake `flow` first on PATH that answer from fixtures by endpoint and log what they were asked, so the acquisition the tests drive is the production one. The Flow listing reaches jq as a file, because the live one (about 300 KB) is over the kernel's 128 KB limit for one argument.
 - **Example:** `CHECK master-red ok · jphein/teamclaude master is green at 8da0c1c (5 check runs, all passed), at 08:27 · next run in 1 h · owner teamclaude lane` (2026-12-03; under the unit's hardening as well).

@@ -167,15 +167,32 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 
 ### usage-ledger (and the sampler, usage-sample)
 
-- **The ledger.** One JSONL file per local day under `~/Projects/plan.realm.watch/data/usage-ledger/` (plan data, not scratch; the folder carries its own `.gitignore`). Every line has `t`:
-  - `sample` (every 5 min): `live_seats`; `agg`, the pool's `fiveHour`, `weeklyShared`, `weeklySonnet` and `weeklyFable` (`u` used, `rem` left, `resetAt`); `seats[]`, each seat's `b` buckets as above, `tok` cumulative tokens (`in`, `out`, `cr` cache read, `cc` cache creation, `req`), `inFlight`, `sessions`, `unavailable`; `clients[]`, per client host `req`, `in`, `out`; `sessions`, `known`, `active` and `tok` (with `ctx`, the live cached context); `items`, per session when the proxy runs with `proxy.sessionDetail`, else `null`; `proxy`, its `version`, `label`, `startedAt` and `pid`. A proxy that does not answer is `ok:false` with `error`, so a gap is on the ledger, not silent.
-  - `event`: each proxy event (`quota-429`, `near-limit`, `switch`, `exhausted`, `window-start`, …) once, as the proxy stated it.
-  - `wall`: `state` `start` where `live_seats` reaches 0, `end` where it leaves 0.
+- **The ledger.** One JSONL file per local day under `~/Projects/plan.realm.watch/data/usage-ledger/` (plan data, not scratch). The directory is 0750 and its files 0640, and the folder carries its own `.gitignore`. Every line has `t`:
+  - `sample` (every 5 min, `v` 2):
+    - `ok:true` only when every collection it stands on is present (quota `live_seats`, `accounts`, `aggregate`; status `accounts`, `server`, `sessions`, `clients`; events `events`) and no reply carries `ok:false`. Otherwise it is `ok:false` with `error` naming what failed or was absent: unmeasured, never zero.
+    - `live_seats`.
+    - `agg`, the pool's `fiveHour`, `weeklyShared`, `weeklySonnet` and `weeklyFable` buckets (`u` used, `rem` left, `resetAt`).
+    - `seats[]`, by the local part of the address: each seat's `b` buckets as above, `tok` cumulative tokens (`in`, `out`, `cr` cache read, `cc` cache creation, `req`), `inFlight`, `sessions`, `unavailable`.
+    - `clients[]`, per client host: `req`, `in`, `out`.
+    - `sessions`: `known`, `active` and `tok` (with `ctx`, the live cached context).
+    - `items`: per session, the harness session id and flat token sums only (`session`, `active`, `req`, `in`, `out`, `cr`, `cc`). It is filled only when the proxy itemises sessions (`proxy.sessionDetail`), which stays off (Sen 2026-12-02 20:14); otherwise `null`.
+    - `wall`, the wall as this sample saw it: `open` (`null` on a failed sample) and `since`, when the open wall started.
+    - `proxy`: its `version`, `label`, `startedAt` and `pid`.
+  - `event`: each proxy event once (`quota-429`, `near-limit`, `switch`, `exhausted`, `window-start`, …), with its time, kind and the seat it names. Never its text.
+  - `wall`: `start` where `live_seats` reaches 0 and `end` where it leaves 0. `unknown` where a sample failed: the state is not known from there. After an `unknown`, the next answered sample states it again as `clear` or `start`, with `after_unknown` naming when the gap began. A wall shorter than the 5-minute poll is not seen; the request-completion log (Flow ea2a3877) is the durable path.
   - `spend` (hourly): the gateway's (LiteLLM) spend log per key alias, model and local day, today and yesterday: `calls`, `ok`, `spend` (USD as LiteLLM prices it), `in`, `out`. Aliases only, never a key. A failed read is `ok:false` and is retried at the next sample.
-- **Reading it.** Token counters are cumulative since the proxy started: take differences between consecutive samples, and start again where `proxy.startedAt` changes (a restart zeroes them).
-- **fail:** no answered sample in the last 15 minutes (the sampler stopped, or the proxy did not answer it); no ledger file for today or yesterday; the newest lines do not parse.
-- **warn:** the gateway spend has not been read for over 2 hours, or not at all in these two days.
-- **Example:** `CHECK usage-ledger ok · last sample 16:55 PST (0 min ago), 2 answered in the last hour, live_seats 1, walls today 0; gateway spend read 16:54 PST, today $168.8, at 16:55 · next run in 15 min · owner teamclaude lane` (the first live run, 2026-12-02).
+  - `overflow`: once a day, when the day's file reached its size cap (64 MB; a day is about 1.5 MB today). Later lines that day are not written.
+- **Writing.** A reply over 4 MB is a missed sample. Lines are appended and fsynced before the event and spend cursors advance.
+- **Reading it.** Token counters are cumulative since the proxy started: take differences between consecutive samples, and start again where `proxy.startedAt` changes (a restart zeroes them). Requests between the last sample and a restart are not counted; Flow ea2a3877 is the request-completion log that closes that gap.
+- **fail:**
+  - no answered sample in the last 900 s, measured in seconds;
+  - the newest answered sample is dated more than 60 s ahead;
+  - today's file is missing after 00:20 local;
+  - a file of today or yesterday is not a regular readable file, or holds a malformed line other than a partial last line (a write cut short).
+  - Yesterday is found by the calendar, so a 23 or 25 h day changes nothing.
+- **warn:** the gateway spend has not been read for over 2 hours, or not at all in these two days; or today's file reached its cap.
+- **An open wall** is named from the last sample's `wall.since`, however long ago it started.
+- **Example:** `CHECK usage-ledger ok · last sample 20:25 PST (4 min ago), 12 answered in the last hour, live_seats 1, walls started today 1; gateway spend read 19:55 PST, today $186.92, at 20:29 · next run in 15 min · owner teamclaude lane` (2026-12-02, against the interim ledger).
 
 ### security-scan
 

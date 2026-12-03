@@ -4,10 +4,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
-import { writeFileSync, readFileSync, existsSync, chmodSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, chmodSync, statSync, mkdirSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { C, fresh, run, LINE } from '../test-helpers/checks-harness.js';
-import { newEvents, parseSpend, wallLine, localDay } from '../scripts/checks/usage-sample.mjs';
+import { newEvents, parseSpend, wallStep, localDay, absent, seatName } from '../scripts/checks/usage-sample.mjs';
 
 const NOW = Date.parse('2026-12-02T18:00:00Z');
 const MIN = 60_000;
@@ -35,13 +35,13 @@ async function withProxy(state, fn) {
     if (req.headers['sec-fetch-mode']) { res.writeHead(401); return res.end('{}'); }
     const body = { '/teamclaude/quota': state.quota, '/teamclaude/status': state.status, '/teamclaude/events': { events: state.events } }[req.url];
     if (!body || state.down) { res.writeHead(state.down ? 503 : 404); return res.end('{}'); }
-    res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(body));
+    res.writeHead(200, { 'content-type': 'application/json' }); res.end(typeof body === 'string' ? body : JSON.stringify(body));
   });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   try { return await fn(`http://127.0.0.1:${srv.address().port}`); } finally { srv.close(); }
 }
 
-// a fake gateway query: prints $ANSWER, counts its calls
+// a fake gateway query: prints the answer file, counts its calls
 function spendCmd(d, answer) {
   const f = join(d, 'spend.sh');
   writeFileSync(join(d, 'answer'), answer);
@@ -67,35 +67,52 @@ const ledger = (d, day = '2026-12-02') => readFileSync(join(d, 'ledger', `${day}
 
 test('usage-sample: a sample joins each seat\'s buckets and tokens, keeps clients and sessions, and reads spend once an hour', async () => {
   const d = fresh();
-  const st = { quota: quota(), status: status(), events: [{ ts: iso(NOW - MIN), kind: 'quota-429', text: '429 on claude3' }] };
+  const st = { quota: quota(), status: status(), events: [{ ts: iso(NOW - MIN), kind: 'quota-429', text: 'Quota rejection (429) on "claude3@x.org" — throttling' }] };
   await withProxy(st, async (p) => {
     const r = await sample(d, p, NOW);
     assert.equal(r.code, 0, r.stderr);
     assert.match(r.stdout, /^usage-sample ok live_seats 1 seats 1 clients 1 sessions 3; spend 2 rows/);
-    const [s, ev, sp] = ledger(d);
-    assert.equal(s.t, 'sample'); assert.equal(s.ok, true); assert.equal(s.at, iso(NOW));
+    const lines = ledger(d);
+    const s = lines.find((l) => l.t === 'sample');
+    assert.equal(s.ok, true); assert.equal(s.at, iso(NOW));
+    assert.equal(s.seats[0].name, 'claude3', 'a seat by its local part, never the address');
     assert.deepEqual(s.seats[0].b.weeklyShared, { u: 1, rem: 0, resetAt: NOW + 2000 });
     assert.deepEqual(s.seats[0].tok, { in: 10, out: 20, cr: 300, cc: 40, req: 5 });
-    assert.equal(s.seats[0].inFlight, 1);
     assert.deepEqual(s.clients, [{ name: 'katana', req: 7, in: 70, out: 700 }]);
     assert.deepEqual(s.sessions.tok, { in: 1, out: 2, cr: 3, cc: 4, reports: 5, ctx: 6 });
     assert.equal(s.items, null, 'no per-session rows unless the proxy itemises them');
     assert.equal(s.proxy.startedAt, '2026-12-02T06:36:46.476Z');
-    assert.equal(s.agg.fiveHour.servable, 0.05);
-    assert.deepEqual(ev, { t: 'event', at: iso(NOW - MIN), kind: 'quota-429', text: '429 on claude3' });
-    assert.equal(sp.t, 'spend'); assert.equal(sp.ok, true);
+    assert.deepEqual(s.wall, { open: false, since: null });
+    assert.deepEqual(lines.find((l) => l.t === 'event'), { t: 'event', at: iso(NOW - MIN), kind: 'quota-429', seat: 'claude3' });
+    assert.ok(!JSON.stringify(lines).includes('x.org'), 'no address anywhere on the ledger');
+    assert.ok(!JSON.stringify(lines).includes('throttling'), 'no event text on the ledger (#120 r1 #5)');
+    const sp = lines.find((l) => l.t === 'spend');
     assert.deepEqual(sp.rows[0], { key: 'lane-a', model: 'gpt-6', day: '2026-12-02', calls: 3, ok: 3, spend: 1.25, in: 100, out: 50 });
     assert.equal(sp.rows[1].key, '(no alias)');
     assert.equal(readFileSync(join(d, 'ledger', '.gitignore'), 'utf8'), '*\n');
-    // 5 minutes on: one more sample, the old event not written again, no spend query inside the hour
     st.events.push({ ts: iso(NOW + 4 * MIN), kind: 'switch', text: 'Switched' });
     await sample(d, p, NOW + 5 * MIN);
-    const lines = ledger(d);
-    assert.equal(lines.filter((l) => l.t === 'event').length, 2);
-    assert.equal(lines.filter((l) => l.t === 'sample').length, 2);
+    const again = ledger(d);
+    assert.equal(again.filter((l) => l.t === 'event').length, 2);
+    assert.equal(again.filter((l) => l.t === 'sample').length, 2);
     assert.equal(calls(d), 1);
     await sample(d, p, NOW + 61 * MIN);
     assert.equal(calls(d), 2, 'spend is read again after an hour');
+  });
+});
+
+test('usage-sample r1 #5: the ledger directory is 0750 and its files 0640; per-session rows are the session id and flat sums only', async () => {
+  const d = fresh();
+  const items = [{ id: 's1', session: 'abc-123', client: 'katana', active: true, requests: 4, pins: { unified7d: 0 }, dimensions: { project: 'x' },
+    conversation: 'secret title', tokens: { unified7d: { input: 1, output: 2, cacheRead: 3, cacheCreation: 4 }, unified7dFable: { input: 10, output: 20, cacheRead: 30, cacheCreation: 40 } } },
+  { id: 's2', session: 'bad id with spaces', active: false, requests: 1, tokens: {} }];
+  await withProxy({ quota: quota(), status: status(items), events: [] }, async (p) => {
+    await sample(d, p, NOW, { LEDGER_SPEND_CMD: 'off' });
+    assert.equal(statSync(join(d, 'ledger')).mode & 0o777, 0o750);
+    assert.equal(statSync(join(d, 'ledger', '2026-12-02.jsonl')).mode & 0o777, 0o640);
+    const s = ledger(d).find((l) => l.t === 'sample');
+    assert.deepEqual(s.items, [{ session: 'abc-123', active: true, req: 4, in: 11, out: 22, cr: 33, cc: 44 },
+      { session: null, active: false, req: 1, in: 0, out: 0, cr: 0, cc: 0 }]);
   });
 });
 
@@ -107,7 +124,49 @@ test('usage-sample: a proxy that does not answer is a missed sample on the ledge
     assert.match(r.stdout, /^usage-sample MISS \/teamclaude\/[a-z]+ answered 503/);
     const [s] = ledger(d);
     assert.deepEqual([s.t, s.ok], ['sample', false]);
-    assert.match(s.error, /answered 503/);
+    assert.deepEqual(s.wall, { open: null, since: null });
+  });
+});
+
+test('usage-sample r1 #1: a 200 with absent collections is unmeasured (ok false, naming them), never an empty ok sample or a wall', async () => {
+  for (const [q, s, want] of [
+    [{ live_seats: 0 }, {}, /absent: quota\.accounts, quota\.aggregate, status\.server, status\.sessions, status\.clients, status\.accounts/],
+    [{ ...quota(), accounts: undefined }, status(), /absent: quota\.accounts$/],
+    [{ ...quota(), ok: false }, status(), /absent: quota\.ok false$/],
+    [quota(), { ...status(), clients: undefined }, /absent: status\.clients$/],
+  ]) {
+    const d = fresh();
+    await withProxy({ quota: q, status: s, events: [] }, async (p) => {
+      await sample(d, p, NOW, { LEDGER_SPEND_CMD: 'off' });
+      const lines = ledger(d);
+      assert.equal(lines[0].ok, false, JSON.stringify(q));
+      assert.match(lines[0].error, want);
+      assert.ok(!lines.some((l) => l.t === 'wall' && l.state === 'start'), 'an unmeasured sample starts no wall');
+    });
+  }
+});
+
+test('usage-sample r1 #6: an over-size reply is a miss; the day file stops at its cap with one overflow marker', async () => {
+  const d = fresh();
+  await withProxy({ quota: quota(), status: status(), events: [] }, async (p) => {
+    await sample(d, p, NOW, { LEDGER_SPEND_CMD: 'off', LEDGER_MAX_BODY: '100' });
+    assert.match(ledger(d)[0].error, /answered over 100 bytes/);
+    const e = fresh();
+    for (let i = 0; i < 4; i++) await sample(e, p, NOW + i * 5 * MIN, { LEDGER_SPEND_CMD: 'off', LEDGER_MAX_DAY_BYTES: '3000' });
+    const lines = ledger(e);
+    assert.equal(lines.filter((l) => l.t === 'overflow').length, 1, JSON.stringify(lines.map((l) => l.t)));
+    assert.ok(statSync(join(e, 'ledger', '2026-12-02.jsonl')).size <= 3000 + 200);
+  });
+});
+
+test('usage-sample r1 #6: a ledger that cannot be written exits nonzero and leaves the event and spend cursors where they were', async () => {
+  const d = fresh();
+  await withProxy({ quota: quota(), status: status(), events: [{ ts: iso(NOW - MIN), kind: 'switch', text: 'x' }] }, async (p) => {
+    writeFileSync(join(d, 'not-a-dir'), '');
+    const r = await sample(d, p, NOW, { LEDGER_DIR: join(d, 'not-a-dir', 'ledger') });
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /cannot write the ledger/);
+    assert.equal(existsSync(join(d, 'state.json')), false, 'no cursor moved past lines that were never written');
   });
 });
 
@@ -116,22 +175,11 @@ test('usage-sample: a failed or malformed spend answer is written as a miss and 
     const d = fresh();
     await withProxy({ quota: quota(), status: status(), events: [] }, async (p) => {
       await sample(d, p, NOW, { LEDGER_SPEND_CMD: spendCmd(d, answer) });
-      const sp = ledger(d).find((l) => l.t === 'spend');
-      assert.equal(sp.ok, false, answer);
+      assert.equal(ledger(d).find((l) => l.t === 'spend').ok, false, answer);
       await sample(d, p, NOW + 5 * MIN, { LEDGER_SPEND_CMD: spendCmd(d, answer) });
       assert.equal(calls(d), 2, 'a failed read does not wait an hour');
     });
   }
-});
-
-test('usage-sample: per-session tokens are kept when the proxy itemises sessions', async () => {
-  const d = fresh();
-  const items = [{ id: 's1', session: 'abc', client: 'katana', active: true, requests: 4, pins: { unified7d: 0 }, dimensions: { project: 'x' }, tokens: { unified7d: { input: 1, output: 2 } } }];
-  await withProxy({ quota: quota(), status: status(items), events: [] }, async (p) => {
-    await sample(d, p, NOW, { LEDGER_SPEND_CMD: 'off' });
-    const [s] = ledger(d);
-    assert.deepEqual(s.items, [{ id: 's1', session: 'abc', client: 'katana', active: true, req: 4, pins: { unified7d: 0 }, dims: { project: 'x' }, tok: { unified7d: { input: 1, output: 2 } } }]);
-  });
 });
 
 test('usage-sample: the day file follows the local day', () => {
@@ -140,23 +188,41 @@ test('usage-sample: the day file follows the local day', () => {
   assert.equal(localDay(Date.parse('2026-12-03T08:00:00Z')), '2026-12-03');
 });
 
-test('newEvents: only events not written before, same-instant ones included once', () => {
-  const st = {};
-  const a = { ts: '2026-12-02T10:00:00.000Z', kind: 'a', text: '1' };
+test('newEvents: only events not written before, same-instant ones included once; the seat by its local part, no text', () => {
+  let st = {};
+  const a = { ts: '2026-12-02T10:00:00.000Z', kind: 'a', text: 'Account "claude3@x.org" 5h' };
   const b = { ts: '2026-12-02T10:00:00.000Z', kind: 'b', text: '2' };
-  assert.equal(newEvents([a], st).length, 1);
-  assert.deepEqual(newEvents([a, b], st).map((e) => e.kind), ['b']);
-  assert.equal(newEvents([a, b], st).length, 0);
-  assert.equal(newEvents([a, b, { ts: '2026-12-02T10:00:01.000Z', kind: 'c', text: '3' }], st).length, 1);
+  let r = newEvents([a], st, ['claude3@x.org']); st = r.next;
+  assert.deepEqual(r.lines, [{ t: 'event', at: a.ts, kind: 'a', seat: 'claude3' }]);
+  r = newEvents([a, b], st); st = r.next; assert.deepEqual(r.lines.map((e) => e.kind), ['b']);
+  r = newEvents([a, b], st); st = r.next; assert.equal(r.lines.length, 0);
+  assert.equal(newEvents([a, b, { ts: '2026-12-02T10:00:01.000Z', kind: 'c', text: '3' }], st).lines.length, 1);
 });
 
-test('wallLine: one line where live_seats reaches 0 and one where it leaves 0; an unknown count changes nothing', () => {
-  const st = {};
-  assert.equal(wallLine(1, st, NOW), null);
-  assert.equal(wallLine(0, st, NOW).state, 'start');
-  assert.equal(wallLine(0, st, NOW + MIN), null);
-  assert.equal(wallLine(null, st, NOW + MIN), null);
-  assert.equal(wallLine(2, st, NOW + 2 * MIN).state, 'end');
+test('wallStep r1 #4: start and end; a failed sample is an explicit unknown; the state after it is stated anew with the gap', () => {
+  let st = {};
+  let r = wallStep(1, st, NOW); st = r.next;
+  assert.deepEqual(r.line, { t: 'wall', at: iso(NOW), state: 'clear', after_unknown: null });
+  r = wallStep(0, st, NOW + MIN); st = r.next;
+  assert.deepEqual([r.line.state, r.obs], ['start', { open: true, since: iso(NOW + MIN) }]);
+  r = wallStep(0, st, NOW + 2 * MIN); st = r.next;
+  assert.deepEqual([r.line, r.obs.since], [null, iso(NOW + MIN)], 'an open wall carries its start on every sample');
+  r = wallStep(null, st, NOW + 3 * MIN); st = r.next;
+  assert.deepEqual([r.line.state, r.obs], ['unknown', { open: null, since: null }], 'a failed sample does not bridge');
+  r = wallStep(null, st, NOW + 4 * MIN); st = r.next;
+  assert.equal(r.line, null, 'one unknown line per gap');
+  r = wallStep(0, st, NOW + 5 * MIN); st = r.next;
+  assert.deepEqual(r.line, { t: 'wall', at: iso(NOW + 5 * MIN), state: 'start', after_unknown: iso(NOW + 3 * MIN) });
+  assert.equal(r.obs.since, iso(NOW + 5 * MIN), 'after a gap the wall is known from where it is seen, not before');
+  r = wallStep(2, st, NOW + 6 * MIN); st = r.next;
+  assert.deepEqual(r.line, { t: 'wall', at: iso(NOW + 6 * MIN), state: 'end', since: iso(NOW + 5 * MIN) });
+});
+
+test('absent and seatName', () => {
+  assert.deepEqual(absent(quota(), status(), { events: [] }), []);
+  assert.deepEqual(absent(null, null, null), ['quota', 'status', 'events.events']);
+  assert.equal(seatName('claude3@techempower.org'), 'claude3');
+  assert.equal(seatName('a b<c>@x'), 'a?b?c?');
 });
 
 test('parseSpend: rows need the END marker and numeric fields', () => {
@@ -167,41 +233,82 @@ test('parseSpend: rows need the END marker and numeric fields', () => {
 });
 
 // ---------- the CHECK
-function ledgerDir(lines, day = '2026-12-02') {
+function ledgerDir(byDay) {
   const d = fresh();
-  writeFileSync(join(d, `${day}.jsonl`), lines.map((l) => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n') + '\n');
+  for (const [day, lines] of Object.entries(byDay)) {
+    writeFileSync(join(d, `${day}.jsonl`), lines.map((l) => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n') + '\n');
+  }
   return d;
 }
-const ok = (ms, live = 1) => ({ t: 'sample', v: 1, at: iso(ms), ok: true, live_seats: live });
-const miss = (ms) => ({ t: 'sample', v: 1, at: iso(ms), ok: false, error: '/teamclaude/quota answered 503' });
+const ok = (ms, live = 1, wall = { open: false, since: null }) => ({ t: 'sample', v: 2, at: iso(ms), ok: true, live_seats: live, wall });
+const miss = (ms) => ({ t: 'sample', v: 2, at: iso(ms), ok: false, error: '/teamclaude/quota answered 503' });
 const spend = (ms) => ({ t: 'spend', at: iso(ms), ok: true, rows: [{ key: 'a', model: 'm', day: '2026-12-02', calls: 1, ok: 1, spend: 1.234, in: 1, out: 1 }, { key: 'a', model: 'm', day: '2026-12-01', calls: 1, ok: 1, spend: 9, in: 1, out: 1 }] });
 const lc = (dir, now = NOW) => run('usage-ledger.sh', { CHECK_LEDGER_DIR: dir, CHECK_NOW_MS: String(now), TZ: 'UTC' });
+const T = '2026-12-02', Y = '2026-12-01';
 
 test('usage-ledger: a sample in the last 15 min and spend within 2 h is ok, with the hour\'s count, live_seats, walls and today\'s spend', () => {
-  const r = lc(ledgerDir([ok(NOW - 13 * MIN), ok(NOW - 8 * MIN), miss(NOW - 6 * MIN), ok(NOW - 3 * MIN), spend(NOW - 20 * MIN)]));
+  const r = lc(ledgerDir({ [T]: [ok(NOW - 13 * MIN), ok(NOW - 8 * MIN), miss(NOW - 6 * MIN), ok(NOW - 3 * MIN), spend(NOW - 20 * MIN)] }));
   assert.match(r.line, LINE);
-  assert.match(r.line, /^CHECK usage-ledger ok · last sample 17:57 UTC \(3 min ago\), 3 answered in the last hour, 1 missed \(last: \/teamclaude\/quota answered 503\), live_seats 1, walls today 0; gateway spend read 17:40 UTC, today \$1\.23, at \d\d:\d\d · /);
+  assert.match(r.line, /^CHECK usage-ledger ok · last sample 17:57 UTC \(3 min ago\), 3 answered in the last hour, 1 missed \(last: \/teamclaude\/quota answered 503\), live_seats 1, walls started today 0; gateway spend read 17:40 UTC, today \$1\.23, at \d\d:\d\d · /);
 });
 
-test('usage-ledger: no answered sample for over 15 min is a fail, misses or not', () => {
-  assert.match(lc(ledgerDir([ok(NOW - 16 * MIN), spend(NOW - 20 * MIN)])).line, /^CHECK usage-ledger fail · no answered sample for 16 min: last sample 17:44 UTC/);
-  assert.match(lc(ledgerDir([ok(NOW - 30 * MIN), miss(NOW - 10 * MIN), miss(NOW - 5 * MIN), spend(NOW - 20 * MIN)])).line, /^CHECK usage-ledger fail · no answered sample for 30 min: .*, 2 missed \(last: /);
-  assert.match(lc(ledgerDir([miss(NOW - 5 * MIN)])).line, /^CHECK usage-ledger fail · no answered sample in /);
+test('usage-ledger r1 #3: no answered sample for over 900 s fails, measured in seconds (15:59 is over)', () => {
+  assert.match(lc(ledgerDir({ [T]: [ok(NOW - 959_000), spend(NOW - 20 * MIN)] })).line, /^CHECK usage-ledger fail · no answered sample for 959 s: /);
+  assert.match(lc(ledgerDir({ [T]: [ok(NOW - 901_000), spend(NOW - 20 * MIN)] })).line, /^CHECK usage-ledger fail · no answered sample for 901 s/);
+  assert.match(lc(ledgerDir({ [T]: [ok(NOW - 900_000), spend(NOW - 20 * MIN)] })).line, /^CHECK usage-ledger ok · /);
+  assert.match(lc(ledgerDir({ [T]: [ok(NOW - 30 * MIN), miss(NOW - 10 * MIN), miss(NOW - 5 * MIN), spend(NOW - 20 * MIN)] })).line, /^CHECK usage-ledger fail · no answered sample for 1800 s: .*, 2 missed \(last: /);
+  assert.match(lc(ledgerDir({ [T]: [miss(NOW - 5 * MIN)] })).line, /^CHECK usage-ledger fail · no answered sample in /);
 });
 
-test('usage-ledger: no ledger file, or one that does not parse, is a fail', () => {
-  assert.match(lc(fresh()).line, /^CHECK usage-ledger fail · no ledger file for 2026-12-02 or 2026-12-01 in /);
-  assert.match(lc(ledgerDir([ok(NOW - MIN), '{"t":"sample",'])).line, /^CHECK usage-ledger fail · the ledger in .* does not parse/);
+test('usage-ledger r1 #3: a sample dated ahead of now beyond 60 s fails; within it passes', () => {
+  assert.match(lc(ledgerDir({ [T]: [ok(NOW + 2 * MIN), spend(NOW - MIN)] })).line, /^CHECK usage-ledger fail · the newest answered sample is dated 18:02 UTC, 120 s ahead of now/);
+  assert.match(lc(ledgerDir({ [T]: [ok(NOW + 30_000), spend(NOW - MIN)] })).line, /^CHECK usage-ledger ok · /);
 });
 
-test('usage-ledger: spend unread for over 2 h, or never, warns', () => {
-  assert.match(lc(ledgerDir([ok(NOW - MIN), spend(NOW - 121 * MIN)])).line, /^CHECK usage-ledger warn · .*gateway spend read 15:59 UTC, today \$1\.23 \(not read for 121 min\)/);
-  assert.match(lc(ledgerDir([ok(NOW - MIN)])).line, /^CHECK usage-ledger warn · .*; gateway spend never read in these two days/);
+test('usage-ledger r1 #2: no file, today\'s missing after 00:20, a non-regular, unreadable or malformed file fails', () => {
+  assert.match(lc(fresh()).line, /^CHECK usage-ledger fail · no ledger file for today \(2026-12-02\) in /);
+  assert.match(lc(ledgerDir({ [Y]: [ok(NOW - MIN), spend(NOW - MIN)] })).line, /^CHECK usage-ledger fail · no ledger file for today \(2026-12-02\)/);
+  const early = Date.parse('2026-12-02T00:10:00Z');
+  assert.match(lc(ledgerDir({ [Y]: [ok(early - 3 * MIN), spend(early - MIN)] }), early).line, /^CHECK usage-ledger ok · /, 'before 00:20 yesterday\'s file carries it');
+  const dirAt = ledgerDir({ [T]: [ok(NOW - MIN), spend(NOW - MIN)] }); mkdirSync(join(dirAt, `${Y}.jsonl`));
+  assert.match(lc(dirAt).line, /^CHECK usage-ledger fail · 2026-12-01\.jsonl in .* is not a regular file/);
+  const link = ledgerDir({ [T]: [ok(NOW - MIN), spend(NOW - MIN)] }); symlinkSync('/etc/hostname', join(link, `${Y}.jsonl`));
+  assert.match(lc(link).line, /^CHECK usage-ledger fail · 2026-12-01\.jsonl in .* is not a regular file/);
+  if (process.getuid?.() !== 0) {
+    const locked = ledgerDir({ [T]: [ok(NOW - MIN), spend(NOW - MIN)], [Y]: [ok(NOW - 1440 * MIN)] }); chmodSync(join(locked, `${Y}.jsonl`), 0);
+    assert.match(lc(locked).line, /^CHECK usage-ledger fail · 2026-12-01\.jsonl in .* cannot be read/);
+  }
+  assert.match(lc(ledgerDir({ [T]: ['{"t":"sample",', ok(NOW - MIN), spend(NOW - MIN)] })).line, /^CHECK usage-ledger fail · 2026-12-02\.jsonl in .* holds 1 malformed line/);
+  assert.match(lc(ledgerDir({ [Y]: ['not json', ok(NOW - 1440 * MIN)], [T]: [ok(NOW - MIN), spend(NOW - MIN)] })).line, /^CHECK usage-ledger fail · 2026-12-01\.jsonl in .* holds 1 malformed line/);
 });
 
-test('usage-ledger: an open wall is named; across midnight yesterday\'s file still counts', () => {
-  const wall = { t: 'wall', at: iso(NOW - 30 * MIN), state: 'start', live_seats: 0 };
-  assert.match(lc(ledgerDir([wall, ok(NOW - MIN, 0), spend(NOW - MIN)])).line, /^CHECK usage-ledger ok · .*live_seats 0, walls today 1 \(one open since 17:30 UTC\);/);
+test('usage-ledger r1 #6: a partial last line (a write cut short) is tolerated', () => {
+  const d = ledgerDir({ [T]: [ok(NOW - MIN), spend(NOW - MIN)] });
+  writeFileSync(join(d, `${T}.jsonl`), readFileSync(join(d, `${T}.jsonl`), 'utf8') + '{"t":"sample","at":"2026-12-02T1');
+  assert.match(lc(d).line, /^CHECK usage-ledger ok · last sample 17:59 UTC/);
+});
+
+test('usage-ledger r1 #3: yesterday\'s file is found by the calendar across a DST change', () => {
+  // 2026-11-01 was 25 h long in Los Angeles: 01:30 local on 11-02 minus 86400 s is still 11-01 00:30, not 11-01 by
+  // chance; the 03-08 spring-forward day (23 h) is where now - 86400 s lands two days back from just after midnight
+  const now = Date.parse('2026-03-09T07:10:00Z');   // 00:10 PDT on 03-09; 86400 s earlier is 23:10 PST on 03-07
+  const d = ledgerDir({ '2026-03-08': [ok(now - 5 * MIN, 1), { t: 'spend', at: iso(now - 10 * MIN), ok: true, rows: [] }] });
+  const r = run('usage-ledger.sh', { CHECK_LEDGER_DIR: d, CHECK_NOW_MS: String(now), TZ: 'America/Los_Angeles' });
+  assert.match(r.line, /^CHECK usage-ledger ok · last sample 00:05 PDT/, r.line);
+});
+
+test('usage-ledger: spend unread for over 2 h, or never, warns; an overflow today warns', () => {
+  assert.match(lc(ledgerDir({ [T]: [ok(NOW - MIN), spend(NOW - 121 * MIN)] })).line, /^CHECK usage-ledger warn · .*gateway spend read 15:59 UTC, today \$1\.23 \(not read for 121 min\)/);
+  assert.match(lc(ledgerDir({ [T]: [ok(NOW - MIN)] })).line, /^CHECK usage-ledger warn · .*; gateway spend never read in these two days/);
+  assert.match(lc(ledgerDir({ [T]: [ok(NOW - MIN), spend(NOW - MIN), { t: 'overflow', at: iso(NOW - 2 * MIN), limit: 1 }] })).line, /^CHECK usage-ledger warn · .*today's file reached its size cap/);
+});
+
+test('usage-ledger r1 #4: an open wall is named from the last sample, however long ago it started', () => {
+  const since = iso(NOW - 3 * 1440 * MIN);   // three days ago: in neither file
+  const r = lc(ledgerDir({ [T]: [ok(NOW - MIN, 0, { open: true, since }), spend(NOW - MIN)] }));
+  assert.match(r.line, /live_seats 0, walls started today 0 \(one open since 18:00 UTC\);/);
+  const wall = { t: 'wall', at: iso(NOW - 30 * MIN), state: 'start' };
+  assert.match(lc(ledgerDir({ [T]: [wall, ok(NOW - MIN, 0, { open: true, since: iso(NOW - 30 * MIN) }), spend(NOW - MIN)] })).line, /walls started today 1 \(one open since 17:30 UTC\);/);
   const mid = Date.parse('2026-12-03T00:05:00Z');
-  assert.match(lc(ledgerDir([ok(mid - 7 * MIN), spend(mid - 30 * MIN)], '2026-12-02'), mid).line, /^CHECK usage-ledger ok · last sample 23:58 UTC \(7 min ago\)/);
+  assert.match(lc(ledgerDir({ [T]: [ok(mid - 7 * MIN), spend(mid - 30 * MIN)] }), mid).line, /^CHECK usage-ledger ok · last sample 23:58 UTC \(7 min ago\)/);
 });

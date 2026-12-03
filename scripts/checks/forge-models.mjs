@@ -308,6 +308,13 @@ export async function collect() {
     }
     inp.gatewayProbes[m.name] = { ok: !!p?.ok, error: p?.ok ? null : (GATEWAY_ERRORS.has(p?.error) ? p.error : 'no answer') };
   }
+  // the credit check that accounts for the gateway's Claude rows (row 93b5a22b): its status and when it ran
+  const ccf = join(HOME, '.local/state/checks/forge-claude-credits.line');
+  if (existsSync(ccf)) {
+    const lines = readFileSync(ccf, 'utf8').trim().split('\n');
+    const st = lines.length === 1 ? /^CHECK forge-claude-credits (ok|warn|fail) · /.exec(lines[0])?.[1] : null;
+    inp.creditsCheck = { status: st || 'unreadable', at: statSync(ccf).mtimeMs };
+  } else inp.creditsCheck = null;
   // 3. the host feed
   inp.feed = {};
   inp.feedAt = Date.now();   // judged at this time, not the run's end (a run can last 25 min)
@@ -562,10 +569,24 @@ export function judge(cfg, inp, nowMs) {
     if (f.state === 'asleep') { asleep.push(stem); if (gw) asleepStems.add(gw); }
     else if (f.state === 'down' && !gw) unreachable.push(`${stem} (down)`);   // an LLM stem is judged by its gateway probe
   }
+  // Claude rows on the gateway (provider anthropic, row 93b5a22b) are not probed: a probe spends the credit.
+  // CHECK forge-claude-credits watches that credit; while its result is fresh (26 h, it runs daily) and not
+  // failing, they are accounted to it. Any other provider with a Claude name still fails (Marketplace billing).
+  const cc = inp.creditsCheck;
+  const ccAge = cc && Number.isFinite(cc.at) ? nowMs - cc.at : null;
+  const ccWhy = !cc ? 'has no result' : !['ok', 'warn', 'fail'].includes(cc.status) || ccAge === null ? 'result is unreadable'
+    : cc.status === 'fail' ? 'fails' : ccAge < -60_000 ? 'result is dated in the future'
+      : ccAge > 26 * 3_600_000 ? `result is ${Math.floor(ccAge / 3_600_000)} h old` : null;
+  const creditCovered = [];
   for (const m of enabled) {
     const p = inp.gatewayProbes?.[m.name];
     if (p?.ok) continue;
     if (asleepStems.has(m.name)) continue;   // a desktop asleep: warn above, not unreachable
+    if (m.provider === 'anthropic' && p?.error === 'not probed: claude') {
+      if (ccWhy === null) creditCovered.push(safeId(m.name));
+      else unreachable.push(`${safeId(m.name)} (not probed: claude; CHECK forge-claude-credits ${ccWhy})`);
+      continue;
+    }
     unreachable.push(`${safeId(m.name)} (${p ? (GATEWAY_ERRORS.has(p.error) || /^not probed: /.test(p.error || '') ? p.error : 'no answer') : 'not probed'})`);
   }
   // Claude seats: listed and probed, in the catalog, served as itself, and seen at the proxy
@@ -687,6 +708,7 @@ export function judge(cfg, inp, nowMs) {
   // Every one, never "+N more": each entry is a standing decision, and its id and reason must stay in
   // sight (xreview #102 round 1).
   if (accounted.length) fact += `; unlisted on purpose: ${accounted.join(', ')}`;
+  if (creditCovered.length) fact += `; Claude through the gateway, not probed: ${creditCovered.join(', ')} (credit watched by CHECK forge-claude-credits, ${cc.status} ${Math.max(0, Math.floor(ccAge / 3_600_000))} h ago)`;
   if (drift.length) fact += `; deployment drift: ${few(drift)}`;
   if (asleep.length) fact += `; asleep: ${asleep.join(', ')}`;
   if (unread.length) fact += `; not read: ${few(unread)}`;

@@ -947,3 +947,59 @@ test('forge-models: the real config tags the gateway credentials gateway-only: l
   const v = judge(real, fmIn({ vaultItems: vault }), FM_NOW);
   assert.ok(!v.unlisted.some((u) => /forge-gateway/.test(u)), `named as unlisted: ${v.unlisted.join(', ')}`);
 });
+
+// ---------- Row 93b5a22b (Sen 2026-12-01): Claude rows on the gateway (provider anthropic, palace #50) are not
+// probed (a probe spends the credit); they are accounted to CHECK forge-claude-credits while its result is fresh
+// and not failing, and fail as before otherwise. Any other provider with a Claude name still fails (Marketplace).
+const H = 3_600_000;
+const { judge } = await import(join(C, 'forge-models.mjs'));
+const anth = (over = {}, credits = { status: 'ok', at: FM_NOW - 6 * H }) => {
+  const base = fmIn();
+  return fmIn({
+    registry: [...base.registry,
+      { name: 'anthropic/claude-opus-5-5', provider: 'anthropic', enabled: true, mode: 'chat', upstream: 'anthropic/claude-opus-5-5' },
+      { name: 'anthropic/claude-haiku-5-5', provider: 'anthropic', enabled: true, mode: 'chat', upstream: 'anthropic/claude-haiku-5-5' }],
+    gatewayProbes: { ...base.gatewayProbes, 'anthropic/claude-opus-5-5': { ok: false, error: 'not probed: claude' }, 'anthropic/claude-haiku-5-5': { ok: false, error: 'not probed: claude' } },
+    creditsCheck: credits, ...over });
+};
+
+test('forge-models 93b5a22b: gateway Claude rows with a fresh, passing credit check are accounted, not failed', () => {
+  for (const status of ['ok', 'warn']) {
+    const v = judge(FM_CFG, anth({}, { status, at: FM_NOW - 6 * H }), FM_NOW);
+    assert.equal(v.state, 'ok', `${status}: ${v.fact}`);
+    assert.ok(!v.unreachable.some((u) => /anthropic\//.test(u)), v.unreachable.join(', '));
+    assert.match(v.fact, new RegExp(`; Claude through the gateway, not probed: anthropic/claude-opus-5-5, anthropic/claude-haiku-5-5 \\(credit watched by CHECK forge-claude-credits, ${status} 6 h ago\\)`));
+  }
+});
+
+test('forge-models 93b5a22b: no credit result, a stale one, a failing one or an unreadable one leaves them failed, saying why', () => {
+  const cases = [
+    [null, /anthropic\/claude-opus-5-5 \(not probed: claude; CHECK forge-claude-credits has no result\)/],
+    [{ status: 'ok', at: FM_NOW - 27 * H }, /anthropic\/claude-opus-5-5 \(not probed: claude; CHECK forge-claude-credits result is 27 h old\)/],
+    [{ status: 'fail', at: FM_NOW - H }, /anthropic\/claude-opus-5-5 \(not probed: claude; CHECK forge-claude-credits fails\)/],
+    [{ status: 'unreadable', at: FM_NOW - H }, /anthropic\/claude-opus-5-5 \(not probed: claude; CHECK forge-claude-credits result is unreadable\)/],
+    [{ status: 'ok', at: FM_NOW + 2 * H }, /anthropic\/claude-opus-5-5 \(not probed: claude; CHECK forge-claude-credits result is dated in the future\)/],
+  ];
+  for (const [credits, rx] of cases) {
+    const v = judge(FM_CFG, anth({}, credits), FM_NOW);
+    assert.equal(v.state, 'fail', JSON.stringify(credits));
+    assert.match(v.fact, rx, v.fact);
+    assert.doesNotMatch(v.fact, /Claude through the gateway, not probed/);
+  }
+});
+
+test('forge-models 93b5a22b: a Claude name on any other provider still fails, fresh credits or not', () => {
+  const base = anth();
+  const v = judge(FM_CFG, { ...base,
+    registry: [...base.registry, { name: 'bedrock/claude-opus-5-5', provider: 'bedrock', enabled: true, mode: 'chat', upstream: 'bedrock/anthropic.claude-opus-5-5' }],
+    gatewayProbes: { ...base.gatewayProbes, 'bedrock/claude-opus-5-5': { ok: false, error: 'not probed: claude' } } }, FM_NOW);
+  assert.equal(v.state, 'fail');
+  assert.match(v.fact, /didn't answer: [^;]*bedrock\/claude-opus-5-5 \(not probed: claude\)/);
+});
+
+test('forge-models 93b5a22b: an anthropic row that was probed and failed is not hidden by the credit check', () => {
+  const base = anth();
+  const v = judge(FM_CFG, { ...base, gatewayProbes: { ...base.gatewayProbes, 'anthropic/claude-opus-5-5': { ok: false, error: 'auth' } } }, FM_NOW);
+  assert.equal(v.state, 'fail');
+  assert.match(v.fact, /anthropic\/claude-opus-5-5 \(auth\)/);
+});

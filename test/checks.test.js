@@ -627,12 +627,12 @@ function summary(files, now = Math.floor(Date.now() / 1000)) {
 }
 
 test('summary: silent when every check is ok and fresh', () => {
-  const r = summary({ 'pool-quota': ['CHECK pool-quota ok · x · y', 5], 'proxy-wrapper': ['CHECK proxy-wrapper ok · x · y', 5], 'forge-keys': ['CHECK forge-keys ok · x · y', 600], 'fable-use': ['CHECK fable-use ok · x · y', 600], 'resets-banked': ['CHECK resets-banked ok · x · y', 600], 'security-scan': ['CHECK security-scan ok · x · y', 600] });
+  const r = summary({ 'pool-quota': ['CHECK pool-quota ok · x · y', 5], 'proxy-wrapper': ['CHECK proxy-wrapper ok · x · y', 5], 'forge-keys': ['CHECK forge-keys ok · x · y', 600], 'fable-use': ['CHECK fable-use ok · x · y', 600], 'resets-banked': ['CHECK resets-banked ok · x · y', 600], 'security-scan': ['CHECK security-scan ok · x · y', 600], 'usage-ledger': ['CHECK usage-ledger ok · x · y', 20] });
   assert.equal(r.status, 0); assert.equal(r.stdout, '');
 });
 
 test('summary: a malformed or multi-line result is a warn, never silence', () => {
-  const r = summary({ 'pool-quota': ['CHECK pool-quota ok garbage', 5], 'proxy-wrapper': ['CHECK proxy-wrapper ok · x · y\nCHECK proxy-wrapper fail · z · y', 5], 'forge-keys': ['CHECK forge-keys ok · x · y', 5], 'fable-use': ['CHECK fable-use ok · x · y', 5], 'resets-banked': ['CHECK resets-banked ok · x · y', 5], 'security-scan': ['CHECK security-scan ok · x · y', 5] });
+  const r = summary({ 'pool-quota': ['CHECK pool-quota ok garbage', 5], 'proxy-wrapper': ['CHECK proxy-wrapper ok · x · y\nCHECK proxy-wrapper fail · z · y', 5], 'forge-keys': ['CHECK forge-keys ok · x · y', 5], 'fable-use': ['CHECK fable-use ok · x · y', 5], 'resets-banked': ['CHECK resets-banked ok · x · y', 5], 'security-scan': ['CHECK security-scan ok · x · y', 5], 'usage-ledger': ['CHECK usage-ledger ok · x · y', 5] });
   const lines = r.stdout.trim().split('\n');
   assert.equal(lines.length, 2);
   assert.match(lines[0], /^CHECK pool-quota warn · last result is malformed/);
@@ -647,6 +647,13 @@ test('summary: repeats warn/fail lines, flags a stale result and a missing one',
   assert.match(lines[2], /^CHECK forge-keys warn · no result yet/);
   assert.match(lines[3], /^CHECK fable-use warn · no result yet/);
   assert.match(lines[4], /^CHECK resets-banked warn · no result yet/);
+  assert.match(lines[6], /^CHECK usage-ledger warn · no result yet/);
+});
+
+test('summary: a usage-ledger result older than 30 min (two runs) is flagged stale', () => {
+  const ok = (n) => [`CHECK ${n} ok · x · y`, 5];
+  const r = summary({ 'pool-quota': ok('pool-quota'), 'proxy-wrapper': ok('proxy-wrapper'), 'forge-keys': ok('forge-keys'), 'fable-use': ok('fable-use'), 'resets-banked': ok('resets-banked'), 'security-scan': ok('security-scan'), 'usage-ledger': ['CHECK usage-ledger ok · x · y', 31] });
+  assert.match(r.stdout.trim(), /^CHECK usage-ledger warn · last result is 31 min old \(max 30\): timer stopped\?/);
 });
 
 // ---------- lib
@@ -661,11 +668,14 @@ test('lib: an unknown status becomes fail (still exit 0); the line file is writt
 });
 
 test('units: every check has a service and a timer; services run the installed copy', () => {
-  for (const name of ['pool-quota', 'proxy-wrapper', 'forge-keys', 'fable-use', 'resets-banked', 'forge-models', 'security-scan', 'proxy-creds']) {
+  for (const name of ['pool-quota', 'proxy-wrapper', 'forge-keys', 'fable-use', 'resets-banked', 'forge-models', 'security-scan', 'proxy-creds', 'usage-ledger']) {
     const svc = readFileSync(join(C, 'systemd', `teamclaude-check-${name}.service`), 'utf8');
     assert.match(svc, new RegExp(`^ExecStart=%h/\\.local/libexec/teamclaude-checks/${name}\\.sh$`, 'm'));
     assert.match(readFileSync(join(C, 'systemd', `teamclaude-check-${name}.timer`), 'utf8'), /^Persistent=true$/m);
   }
+  // the ledger's sampler is node, every 5 minutes
+  assert.match(readFileSync(join(C, 'systemd', 'teamclaude-check-usage-sample.service'), 'utf8'), /^ExecStart=\/usr\/bin\/env node %h\/\.local\/libexec\/teamclaude-checks\/usage-sample\.mjs$/m);
+  assert.match(readFileSync(join(C, 'systemd', 'teamclaude-check-usage-sample.timer'), 'utf8'), /^OnCalendar=\*:00\/5$/m);
 });
 
 // ---------- proxy-creds (Flow 0d1ee709: no client key in a proxy URL, nor the forwarder key out of its file, on any fleet host)

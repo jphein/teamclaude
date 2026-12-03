@@ -4,10 +4,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
-import { writeFileSync, readFileSync, existsSync, chmodSync, statSync, mkdirSync, symlinkSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, chmodSync, statSync, mkdirSync, symlinkSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { C, fresh, run, LINE } from '../test-helpers/checks-harness.js';
-import { newEvents, parseSpend, wallStep, localDay, absent, seatName } from '../scripts/checks/usage-sample.mjs';
+import { newEvents, parseSpend, wallStep, localDay, absent, seatName, appendDay, writeAll } from '../scripts/checks/usage-sample.mjs';
 
 const NOW = Date.parse('2026-12-02T18:00:00Z');
 const MIN = 60_000;
@@ -371,4 +371,99 @@ test('usage-ledger r2 (5): after a failed sample the wall is unknown from the fi
   assert.doesNotMatch(r.line, /one open since/);
   const back = lc(ledgerDir({ [T]: [miss(NOW - 10 * MIN), ok(NOW - MIN, 0, walled), spend(NOW - MIN)] }));
   assert.match(back.line, /\(one open since 17:00 UTC\)/);
+});
+
+// a process holding a flock on f while it runs `script` (sh, $1 = f); resolves once it holds the lock, with
+// { finished } (wrapped: a promise resolved with a promise would wait for it)
+function holdLock(mode, f, script) {
+  const d = fresh();
+  const ready = join(d, 'ready');
+  let done;
+  const finished = new Promise((r) => { done = r; });
+  execFile('flock', [mode, f, 'sh', '-c', `touch '${ready}'; ${script}`, 'sh', f], { timeout: 30_000 }, (err) => done(err));
+  return new Promise((resolve, reject) => {
+    const t0 = Date.now();
+    const poll = () => (existsSync(ready) ? resolve({ finished }) : Date.now() - t0 > 10_000 ? reject(new Error('lock not taken')) : setTimeout(poll, 20));
+    poll();
+  });
+}
+
+test('usage-sample r3 (1): the cut-and-append waits for a CHECK reading under its shared lock; the read sees one state throughout', async () => {
+  const d = fresh();
+  mkdirSync(join(d, 'ledger'), { recursive: true });
+  const f = join(d, 'ledger', `${T}.jsonl`);
+  writeFileSync(f, JSON.stringify(ok(NOW - 5 * MIN)) + '\n' + '{"t":"sample","at":"2026-12-02T1');
+  const r1 = join(d, 'r1'), r2 = join(d, 'r2');
+  // a stub CHECK read: the file once, a pause the sampler starts in, the file again, all under one shared lock
+  const reader = await holdLock('-s', f, `cat "$1" > '${r1}'; sleep 1.5; cat "$1" > '${r2}'`);
+  await withProxy({ quota: quota(), status: status(), events: [] }, async (p) => {
+    const r = await sample(d, p, NOW, { LEDGER_SPEND_CMD: 'off' });
+    assert.equal(r.code, 0, r.stderr);
+  });
+  assert.equal(await reader.finished, null);
+  assert.equal(readFileSync(r2, 'utf8'), readFileSync(r1, 'utf8'), 'nothing was cut or appended while the read held its lock');
+  const lines = readFileSync(f, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(lines.map((l) => l.t).slice(0, 3), ['sample', 'truncated', 'sample'], 'the sampler wrote once the read was done');
+});
+
+test('usage-ledger r3 (1): the CHECK reads under a shared lock: a file held for writing past the wait fails, never a half-written read', async () => {
+  const d = ledgerDir({ [T]: [ok(NOW - MIN), spend(NOW - MIN)] });
+  const writer = await holdLock('-x', join(d, `${T}.jsonl`), 'sleep 3');
+  const r = lc2(d, { CHECK_LEDGER_LOCK_WAIT_S: '1' });
+  assert.match(r.line, /^CHECK usage-ledger fail · 2026-12-02\.jsonl in .* stayed locked for writing over 1 s at .*: the sampler is stuck mid-write/);
+  await writer.finished;
+  assert.match(lc2(d, { CHECK_LEDGER_LOCK_WAIT_S: '1' }).line, /^CHECK usage-ledger ok · /, 'free again, it reads');
+});
+const lc2 = (dir, extra) => run('usage-ledger.sh', { CHECK_LEDGER_DIR: dir, CHECK_NOW_MS: String(NOW), TZ: 'UTC', ...extra });
+
+test('usage-sample r3 (2): once the day has overflowed, a later batch that would fit is not written either', async () => {
+  const d = fresh();
+  await withProxy({ quota: quota(), status: status(), events: [] }, async (p) => {
+    await sample(d, p, NOW, { LEDGER_SPEND_CMD: 'off' });
+  });
+  const f = join(d, 'ledger', `${T}.jsonl`);
+  const size1 = statSync(f).size;
+  assert.ok(size1 > 600, `an answered sample (${size1} bytes) is over the 600 bytes of room left`);
+  const cap = String(size1 + 600);
+  await withProxy({ quota: quota(), status: status(), events: [] }, async (p) => {
+    assert.match((await sample(d, p, NOW + 5 * MIN, { LEDGER_SPEND_CMD: 'off', LEDGER_MAX_DAY_BYTES: cap })).stdout, /OVERFLOW/);
+  });
+  const committed = readFileSync(join(d, 'state.json'), 'utf8');
+  const marked = readFileSync(f, 'utf8');
+  // a missed sample is about 200 bytes: it would fit in the room the marker left
+  await withProxy({ down: true }, async (p) => {
+    const r = await sample(d, p, NOW + 10 * MIN, { LEDGER_SPEND_CMD: 'off', LEDGER_MAX_DAY_BYTES: cap });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /^usage-sample MISS .*OVERFLOW/);
+  });
+  assert.equal(readFileSync(f, 'utf8'), marked, 'nothing after the overflow marker');
+  assert.equal(readFileSync(join(d, 'state.json'), 'utf8'), committed, 'the committed cursors stay');
+  assert.equal(ledger(d).at(-1).t, 'overflow');
+});
+
+test('usage-sample r3 (3): every byte is written or the append fails; a short write never reads as written', () => {
+  const d = fresh();
+  const dir = join(d, 'ledger');
+  const line = { t: 'sample', v: 2, at: iso(NOW), ok: true, live_seats: 1, pad: 'x'.repeat(100) };
+  // a writer that takes at most 7 bytes a call: the loop finishes the record
+  const trickle = (fd, b, off, len) => writeSync(fd, b, off, Math.min(len, 7));
+  assert.deepEqual(appendDay(dir, T, [line], {}, NOW, { write: trickle }), { written: true });
+  assert.deepEqual(readFileSync(join(dir, `${T}.jsonl`), 'utf8'), JSON.stringify(line) + '\n');
+  // a writer that stops after 10 bytes (the disk is full): the append throws, so the caller writes no state
+  let left = 10;
+  const full = (fd, b, off, len) => { const n = Math.min(len, left); left -= n; return n ? writeSync(fd, b, off, n) : 0; };
+  assert.throws(() => appendDay(dir, T, [line], {}, NOW + MIN, { write: full }), /short write: 10 of \d+ bytes/);
+  // the next run cuts the 10-byte fragment back and writes whole lines
+  assert.deepEqual(appendDay(dir, T, [line], {}, NOW + 2 * MIN), { written: true });
+  const after = ledger(d);
+  assert.deepEqual(after.map((l) => l.t), ['sample', 'truncated', 'sample']);
+  assert.equal(after[1].bytes, 10);
+  // the overflow marker goes through the same loop: a short marker throws and no overflowDay is returned
+  left = 5;
+  assert.throws(() => appendDay(dir, T, [line], {}, NOW + 3 * MIN, { write: full, maxDay: 10 }), /short write: 5 of/);
+  left = 1e9;
+  assert.deepEqual(appendDay(dir, T, [line], {}, NOW + 4 * MIN, { write: trickle, maxDay: 10 }), { written: false, overflowDay: T });
+  assert.equal(ledger(d).at(-1).t, 'overflow');
+  // writeAll on its own: a writer that returns 0 at once
+  assert.throws(() => writeAll(1, 'abc', () => 0), /short write: 0 of 3 bytes/);
 });

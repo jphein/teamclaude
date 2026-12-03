@@ -182,13 +182,13 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
   - `wall`: `start` where `live_seats` reaches 0 and `end` where it leaves 0. `unknown` where a sample failed: the state is not known from there. After an `unknown`, the next answered sample states it again as `clear` or `start`, with `after_unknown` naming when the gap began. A wall shorter than the 5-minute poll is not seen; the request-completion log (Flow ea2a3877) is the durable path.
   - `spend` (hourly): the gateway's (LiteLLM) spend log per key alias, model and local day, today and yesterday: `calls`, `ok`, `spend` (USD as LiteLLM prices it), `in`, `out`. Aliases only, never a key. A failed read is `ok:false` and is retried at the next sample.
   - `overflow`: once a day, when the day's file reached its size cap (64 MB; a day is about 1.5 MB today). Later lines that day are not written.
-- **Writing.** A reply over 4 MB is a missed sample. Lines are appended and fsynced before the event and spend cursors advance.
+- **Writing.** A reply over 4 MB is a missed sample. The sampler holds an exclusive flock on the day file while it cuts a partial last line back (a `truncated` record names the bytes) and appends; the CHECK reads each file under a shared one. Every byte is written (a short write fails the run) and fsynced before the event and spend cursors advance; a failed write leaves the state file as it was. Once a day has overflowed nothing more is written to it, whatever the size of a later batch.
 - **Reading it.** Token counters are cumulative since the proxy started: take differences between consecutive samples, and start again where `proxy.startedAt` changes (a restart zeroes them). Requests between the last sample and a restart are not counted; Flow ea2a3877 is the request-completion log that closes that gap.
 - **fail:**
   - no answered sample in the last 900 s, measured in seconds;
   - the newest answered sample is dated more than 60 s ahead;
   - today's file is missing after 00:20 local;
-  - a file of today or yesterday is not a regular readable file, or holds a malformed line other than a partial last line (a write cut short).
+  - a file of today or yesterday is not a regular readable file, or holds a malformed line other than a partial last line (a write cut short), or stays locked by the sampler for over 30 s.
   - Yesterday is found by the calendar, so a 23 or 25 h day changes nothing.
 - **warn:** the gateway spend has not been read for over 2 hours, or not at all in these two days; or today's file reached its cap.
 - **An open wall** is named from the last sample's `wall.since`, however long ago it started.

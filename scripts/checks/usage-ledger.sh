@@ -4,18 +4,20 @@
 #         not answer it, or answered without its collections: unmeasured, never zero); the newest answered sample is
 #         dated more than 60 s ahead of now; today's file is missing after 00:20 local; a ledger file of today or
 #         yesterday is not a regular readable file, or holds a malformed line other than a partial last line (a
-#         write cut short)
+#         write cut short), or stays locked by the sampler for over 30 s
+#   Each file is read under a shared flock, the sampler's exclusive one keeping its cut-and-append whole.
 #   warn: the gateway spend has not been read for over 2 hours, or not in these two days; the day's file hit its cap
 #   ok:   otherwise; the line gives the newest sample, how many answered in the last hour, live_seats, walls started
 #         today and an open wall's start (carried on every sample, so it is found however old it is)
 # This reads the ledger, not the proxy: the sampler (usage-sample.mjs, every 5 minutes) cannot vouch for itself.
-# Inputs (tests): CHECK_LEDGER_DIR, CHECK_NOW_MS.
+# Inputs (tests): CHECK_LEDGER_DIR, CHECK_NOW_MS, CHECK_LEDGER_LOCK_WAIT_S.
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 NAME=usage-ledger
 NEXT="next run in 15 min · owner teamclaude lane"
 dir=${CHECK_LEDGER_DIR:-$HOME/Projects/plan.realm.watch/data/usage-ledger}
 now_ms=${CHECK_NOW_MS:-$(( $(date +%s) * 1000 ))}
+lock_wait=${CHECK_LEDGER_LOCK_WAIT_S:-30}
 now_s=$(( now_ms / 1000 ))
 today=$(date -d "@$now_s" +%F)
 # by the calendar, not now - 86400 s: a DST day is 23 or 25 h. "yesterday", not "-1 day": coreutils 9.4 (serialhub)
@@ -39,11 +41,15 @@ recs=""
 for f in "${files[@]}"; do
   # only an UNTERMINATED last line is a write cut short; a last line that ends in a newline was written whole, so
   # malformed there is malformed (#120 r2 (4))
-  out=$(jq -R -s -c 'endswith("\n") as $whole | split("\n") | (if .[-1] == "" then .[:-1] else . end) as $l
+  # under a shared flock on the file: the sampler takes it exclusive to cut a fragment and append, so this read
+  # never sees the cut without the records that replace it (#120 r3 (1)); 75 is the lock's own timeout
+  out=$(flock -s -w "$lock_wait" -E 75 "$f" jq -R -s -c 'endswith("\n") as $whole | split("\n") | (if .[-1] == "" then .[:-1] else . end) as $l
     | [range(0; $l | length) as $i | ($l[$i] | try fromjson catch null) as $o | {i: $i, o: $o}] as $p
     | ([$p[] | select(.o == null or (.o | type) != "object") | select($whole or .i < ($l | length) - 1)] | length) as $bad
-    | if $bad > 0 then "BAD \($bad)" else ($p[] | select(.o != null and (.o | type) == "object") | .o | tojson) end' "$f" 2>/dev/null) \
-    || check_emit "$NAME" fail "$(basename "$f") in $dir could not be read whole at $(check_now)" "$NEXT"
+    | if $bad > 0 then "BAD \($bad)" else ($p[] | select(.o != null and (.o | type) == "object") | .o | tojson) end' "$f" 2>/dev/null)
+  rc=$?
+  [ "$rc" = 75 ] && check_emit "$NAME" fail "$(basename "$f") in $dir stayed locked for writing over $lock_wait s at $(check_now): the sampler is stuck mid-write" "$NEXT"
+  [ "$rc" = 0 ] || check_emit "$NAME" fail "$(basename "$f") in $dir could not be read whole (exit $rc) at $(check_now)" "$NEXT"
   case $out in '"BAD '*) check_emit "$NAME" fail "$(basename "$f") in $dir holds $(sed 's/^"BAD \([0-9]*\)"$/\1/' <<<"$out") malformed line(s) at $(check_now)" "$NEXT" ;; esac
   recs+="$out"$'\n'
 done

@@ -24,7 +24,7 @@
 //
 // Inputs (tests): LEDGER_DIR, LEDGER_STATE, LEDGER_PROXY (base URL), LEDGER_NOW_MS, LEDGER_SPEND_CMD
 // (a shell command reading SQL on stdin; "off" skips spend), LEDGER_SPEND_EVERY_MS, LEDGER_MAX_BODY,
-// LEDGER_MAX_DAY_BYTES.
+// LEDGER_MAX_DAY_BYTES, LEDGER_LOCK_WAIT_S.
 import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
@@ -39,6 +39,7 @@ const NOW = Number(process.env.LEDGER_NOW_MS || Date.now());
 const SPEND_EVERY = Number(process.env.LEDGER_SPEND_EVERY_MS || 3600000);
 const MAX_BODY = Number(process.env.LEDGER_MAX_BODY || 4 * 1024 * 1024);          // the replies are 20-60 KB today
 const MAX_DAY = Number(process.env.LEDGER_MAX_DAY_BYTES || 64 * 1024 * 1024);      // a day is about 1.5 MB today
+const LOCK_WAIT_S = Number(process.env.LEDGER_LOCK_WAIT_S || 30);                   // the CHECK holds its read lock for ms
 const SPEND_CMD = process.env.LEDGER_SPEND_CMD
   || `timeout 90 ssh -o BatchMode=yes -o ConnectTimeout=8 ubox0 "docker exec -i forge-db-1 sh -c 'psql -X -q -v ON_ERROR_STOP=1 -U \\"\\$POSTGRES_USER\\" -d \\"\\\${POSTGRES_DB:-\\$POSTGRES_USER}\\" -At -F \\"|\\"'"`;
 
@@ -226,7 +227,7 @@ function readState() {
 function writeState(s) {
   mkdirSync(dirname(STATE), { recursive: true, mode: 0o700 });
   const fd = openSync(STATE + '.tmp', 'w', 0o600);
-  try { writeSync(fd, JSON.stringify(s)); fsyncSync(fd); } finally { closeSync(fd); }
+  try { writeAll(fd, JSON.stringify(s)); fsyncSync(fd); } finally { closeSync(fd); }
   renameSync(STATE + '.tmp', STATE);
 }
 
@@ -243,9 +244,30 @@ function completeLength(fd, size) {
   return 0;
 }
 
+// all of the text or an error: writeSync may write fewer bytes than asked (storage exhaustion), and a short count
+// read as success would let the cursors move past a record that is not on disk (#120 r3 (3))
+export function writeAll(fd, text, write = writeSync) {
+  const b = Buffer.from(text);
+  for (let off = 0; off < b.length;) {
+    const n = write(fd, b, off, b.length - off);
+    if (!(n > 0)) throw new Error(`short write: ${off} of ${b.length} bytes`);
+    off += n;
+  }
+}
+
+// one flock on the day file (#120 r3 (1)): the sampler holds it exclusive over the repair and the append, the CHECK
+// shared over its read, so a read never spans a cut and the records that replace the fragment. Node has no flock(2):
+// flock(1) is handed our descriptor as its fd 3, and a flock lock belongs to the open file description, which it
+// shares with us, so the lock outlives flock(1) and is released when we close the file.
+function lockExclusive(fd, f) {
+  const r = spawnSync('flock', ['-x', '-w', String(LOCK_WAIT_S), '3'], { stdio: ['ignore', 'ignore', 'pipe', fd], encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(`cannot lock ${f}: ${r.error?.message || (r.stderr || '').trim() || `flock exited ${r.status}`}`);
+}
+
 // append the lines durably (fsync) before any cursor moves; a day over its cap gets one overflow marker instead.
 // It never moves the state itself: the caller keeps the committed cursors unless { written: true } (#120 r2 (2)).
-export function appendDay(dir, day, lines, state, at) {
+// A failed write throws, and the caller then writes no state at all (#120 r3 (3)).
+export function appendDay(dir, day, lines, state, at, { write = writeSync, maxDay = MAX_DAY } = {}) {
   mkdirSync(dir, { recursive: true, mode: 0o750 });
   chmodSync(dir, 0o750);
   // the ledger is data, not source: the plan repo ignores its data files one by one, so the folder
@@ -254,9 +276,12 @@ export function appendDay(dir, day, lines, state, at) {
   const f = join(dir, `${day}.jsonl`);
   const fd = openSync(f, 'a+', 0o640);
   try {
+    lockExclusive(fd, f);
     const st = fstatSync(fd);
     if (!st.isFile()) throw new Error(`${f} is not a regular file`);
     if ((st.mode & 0o777) !== 0o640) chmodSync(f, 0o640);
+    // once a day has overflowed nothing more is written to it, whatever the size of this batch (#120 r3 (2))
+    if (state.overflowDay === day) return { written: false, overflowDay: day };
     // a write cut short left a fragment with no newline: appended onto, it would merge with the next record into
     // one malformed line in the middle of the file. Cut it back to the last complete line first, and say so
     // (#120 r2 (3)).
@@ -268,15 +293,13 @@ export function appendDay(dir, day, lines, state, at) {
       head.push({ t: 'truncated', at: new Date(at).toISOString(), bytes: size - keep });
       size = keep;
     }
-    let text = [...head, ...lines].map((l) => JSON.stringify(l)).join('\n') + '\n';
-    if (size + Buffer.byteLength(text) > MAX_DAY) {
-      if (head.length) { writeSync(fd, JSON.stringify(head[0]) + '\n'); fsyncSync(fd); }
-      if (state.overflowDay === day) return { written: false, overflowDay: day };
-      text = JSON.stringify({ t: 'overflow', at: new Date(at).toISOString(), limit: MAX_DAY }) + '\n';
-      writeSync(fd, text); fsyncSync(fd);
+    const text = [...head, ...lines].map((l) => JSON.stringify(l)).join('\n') + '\n';
+    if (size + Buffer.byteLength(text) > maxDay) {
+      const marker = [...head, { t: 'overflow', at: new Date(at).toISOString(), limit: maxDay }];
+      writeAll(fd, marker.map((l) => JSON.stringify(l)).join('\n') + '\n', write); fsyncSync(fd);
       return { written: false, overflowDay: day };
     }
-    writeSync(fd, text); fsyncSync(fd);
+    writeAll(fd, text, write); fsyncSync(fd);
     return { written: true };
   } finally { closeSync(fd); }
 }

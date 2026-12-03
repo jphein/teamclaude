@@ -1,76 +1,151 @@
-// scripts/checks/master-red.sh (row cf950a3c, Sen 2026-11-24: a red master is a Flow row within the hour): the
-// default branch's commits and check runs, and the open Flow rows, as fixtures.
+// scripts/checks/master-red.sh (row cf950a3c; Sen 2026-11-24: a red master is a Flow row within the hour; Sen
+// 2026-12-02 21:07, #122 r1 ruling: a red master fails, full stop). The check runs its own acquisition against a
+// fake gh and a fake flow on PATH: each answers from fixtures by endpoint and logs what it was asked, so the
+// endpoints, the exits and the raw replies are the production ones (r1 point 6).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, readFileSync, chmodSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { fresh, run, LINE } from '../test-helpers/checks-harness.js';
+import { C, fresh, run, LINE } from '../test-helpers/checks-harness.js';
 
 const NOW = Date.parse('2026-12-02T18:00:00Z');
 const H = 3_600_000;
 const iso = (ms) => new Date(ms).toISOString();
-const sha = (c) => c.repeat(40);
-const run_ = (name, conclusion, at, status = 'completed') => ({ name, status, conclusion, completed_at: at == null ? null : iso(at) });
-const green = (c, at) => ({ sha: sha(c), date: iso(at), runs: [run_('test', 'success', at), run_('node 22', 'success', at), run_('lint', 'skipped', at)] });
-const red = (c, at, failing = 'test') => ({ sha: sha(c), date: iso(at), runs: [run_(failing, 'failure', at), run_('node 22', 'success', at)] });
-const running = (c, at) => ({ sha: sha(c), date: iso(at), runs: [run_('test', null, null, 'in_progress')] });
+const SHA = 'c'.repeat(40);
+const R = 'repos/jphein/teamclaude';
+const job = (wfRun, jobId) => `https://github.com/jphein/teamclaude/actions/runs/${wfRun}/job/${jobId}`;
+let ids = 100;
+const cr = (name, conclusion, at, { status = 'completed', wfRun = 4700, app = 'github-actions', url } = {}) => {
+  const id = ids++;
+  const u = url ?? (app === 'github-actions' ? job(wfRun, id) : `https://example.test/checks/${id}`);
+  return { id, name, status, conclusion, completed_at: at == null ? null : iso(at), html_url: u, details_url: u, app: { slug: app } };
+};
+const runs = (list) => ({ total_count: list.length, check_runs: list });
 const row = (id, what, last = '') => ({ id, lane: 'x', state: 'in-progress', what, last_line: last });
 
-function mr(commits, rows = [], extra = {}) {
-  const d = fresh();
-  writeFileSync(join(d, 'c.json'), typeof commits === 'string' ? commits : JSON.stringify(commits));
-  writeFileSync(join(d, 'f.json'), typeof rows === 'string' ? rows : JSON.stringify(rows));
-  return run('master-red.sh', { CHECK_MR_COMMITS_FILE: join(d, 'c.json'), CHECK_MR_FLOW_FILE: join(d, 'f.json'), CHECK_NOW_MS: String(NOW), TZ: 'UTC', ...extra });
+// fixtures: { '<endpoint>': reply | { out, err, rc } }; an endpoint with no fixture is gh's 404
+function fakes(d, fx, flowRows = [], flowRc = 0) {
+  const bin = join(d, 'bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(d, 'fx.json'), JSON.stringify(fx));
+  writeFileSync(join(d, 'rows.json'), typeof flowRows === 'string' ? flowRows : JSON.stringify(flowRows));
+  writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
+const fs = require('fs');
+fs.appendFileSync(${JSON.stringify(join(d, 'gh.log'))}, process.argv.slice(2).join(' ') + '\\n');
+const fx = JSON.parse(fs.readFileSync(${JSON.stringify(join(d, 'fx.json'))}, 'utf8'));
+const [verb, path] = process.argv.slice(2);
+const f = verb === 'api' ? fx[path] : undefined;
+if (f === undefined) { process.stdout.write('{"message":"Not Found","status":"404"}'); process.stderr.write('gh: Not Found (HTTP 404)\\n'); process.exit(1); }
+const r = (f && typeof f === 'object' && 'rc' in f) ? f : { out: typeof f === 'string' ? f : JSON.stringify(f), err: '', rc: 0 };
+process.stdout.write(r.out ?? ''); process.stderr.write(r.err ?? ''); process.exit(r.rc);
+`);
+  writeFileSync(join(bin, 'flow'), `#!/bin/bash\necho "$*" >> '${d}/flow.log'\n[ ${flowRc} = 0 ] || exit ${flowRc}\ncat '${d}/rows.json'\n`);
+  chmodSync(join(bin, 'gh'), 0o755); chmodSync(join(bin, 'flow'), 0o755);
+  return bin;
 }
+const head = (sha = SHA) => ({ sha, commit: { committer: { date: iso(NOW - 2 * H) } } });
+const wf = (id, name = 'CI') => ({ id, name, path: '.github/workflows/ci.yml', html_url: `https://github.com/jphein/teamclaude/actions/runs/${id}` });
 
-test('master-red: a green head is ok', () => {
-  const r = mr([green('a', NOW - H), red('b', NOW - 2 * H)]);
+function mr(fx, flowRows = [], flowRc = 0) {
+  const d = fresh();
+  const bin = fakes(d, fx, flowRows, flowRc);
+  const r = run('master-red.sh', { PATH: `${bin}:${process.env.PATH}`, CHECK_NOW_MS: String(NOW), TZ: 'UTC' });
+  const log = existsSync(join(d, 'gh.log')) ? readFileSync(join(d, 'gh.log'), 'utf8').trim().split('\n') : [];
+  return { ...r, gh: log, d };
+}
+const std = (list, extra = {}) => ({ [`${R}/commits/master`]: head(), [`${R}/commits/${SHA}/check-runs?per_page=100`]: runs(list), [`${R}/actions/runs/4700`]: wf(4700), ...extra });
+
+test('master-red: a green head is ok, read from the head commit and its one page of check runs, nothing older', () => {
+  const r = mr(std([cr('test', 'success', NOW - H), cr('node 22', 'success', NOW - H), cr('lint', 'skipped', NOW - H), cr('x', 'neutral', NOW - H)]));
   assert.match(r.line, LINE);
-  assert.match(r.line, /^CHECK master-red ok · jphein\/teamclaude master is green at aaaaaaa, at /);
+  assert.match(r.line, /^CHECK master-red ok · jphein\/teamclaude master is green at ccccccc \(4 check runs, all passed\), at /);
+  assert.deepEqual(r.gh, [`api ${R}/commits/master`, `api ${R}/commits/${SHA}/check-runs?per_page=100`]);
 });
 
-test('master-red: a running head is passed over for the newest decided commit', () => {
-  assert.match(mr([running('c', NOW), green('a', NOW - H)]).line, /^CHECK master-red ok · .* is green at aaaaaaa/);
-  assert.match(mr([running('c', NOW), red('b', NOW - 7 * H)]).line, /^CHECK master-red fail · .* is red at bbbbbbb/);
-  assert.match(mr([running('c', NOW)]).line, /^CHECK master-red ok · .*no decided commit among the last 10 \(newest ccccccc still running\)/);
-});
-
-test('master-red: red over 6 h with no open row naming it fails, counted from the first failing run after the last green', () => {
-  const r = mr([red('c', NOW - 2 * H, 'node 24'), red('b', NOW - 7 * H), green('a', NOW - 8 * H)]);
-  assert.match(r.line, /^CHECK master-red fail · jphein\/teamclaude master is red at ccccccc \(node 24\), 2 red commit\(s\) since Wed 11:00 UTC \(7 h\) and no open Flow row names it: file one/);
-});
-
-test('master-red: red under 6 h warns that a row is due within the hour', () => {
-  assert.match(mr([red('c', NOW - 2 * H), green('a', NOW - 3 * H)]).line, /^CHECK master-red warn · .*red at ccccccc \(test\), 1 red commit\(s\) since Wed 16:00 UTC \(2 h\); no Flow row names it yet: file one within the hour/);
-});
-
-test('master-red: an open row naming the red (its short sha, or the repo with master and red) warns and quotes the row', () => {
-  const commits = [red('c', NOW - 9 * H), green('a', NOW - 10 * H)];
-  assert.match(mr(commits, [row('1234abcd', 'fix the test that went red at ccccccc')]).line, /^CHECK master-red warn · .*; on Flow row\(s\) 1234abcd, at /);
-  assert.match(mr(commits, [row('5678abcd', 'teamclaude master red since 09:00: date bomb in quota.test.js')]).line, /; on Flow row\(s\) 5678abcd/);
-  assert.match(mr(commits, [row('9abcdef0', 'x', 'teamclaude: master is RED on node 24')]).line, /; on Flow row\(s\) 9abcdef0/, 'the last line counts too, any case');
-  assert.match(mr(commits, [row('1111aaaa', 'ubox0 main red'), row('2222bbbb', 'teamclaude docs wave')]).line, /^CHECK master-red fail · /, 'another repo, or no red, names nothing');
-});
-
-test('master-red: a cancelled, timed-out or startup-failed run is red; skipped and neutral are green', () => {
+test('master-red r1 (1): red fails, owned or not, however young; a row only adds who owns it', () => {
+  const red = [cr('node 24', 'failure', NOW - 30 * 60_000), cr('test', 'success', NOW - H)];
+  const own = mr(std(red), [row('1234abcd', 'fix the test that went red at ccccccc')]);
+  assert.match(own.line, /^CHECK master-red fail · jphein\/teamclaude master is red at ccccccc: workflow "CI" run 4700 \(node 24: failure\), since Wed 17:30 UTC \(0 h\); owned by Flow row\(s\) 1234abcd, at /);
+  assert.match(mr(std(red), [row('5678abcd', 'teamclaude master red since 09:00')]).line, /^CHECK master-red fail · .*; owned by Flow row\(s\) 5678abcd/);
+  assert.match(mr(std(red), [row('9abcdef0', 'x', 'teamclaude: master is RED on node 24')]).line, /; owned by Flow row\(s\) 9abcdef0/, 'the last line counts, any case');
+  assert.match(mr(std(red), [row('1111aaaa', 'ubox0 main red'), row('2222bbbb', 'teamclaude docs wave')]).line,
+    /^CHECK master-red fail · .*; no open Flow row names it: file one \(test\/README\.md: a red master is a row within the hour\)/);
+  assert.match(mr(std(red), 'not json').line, /^CHECK master-red fail · .*; the open Flow rows could not be read, so no owner can be shown/);
+  assert.match(mr(std(red), [], 3).line, /^CHECK master-red fail · .*; the open Flow rows could not be read/);
   for (const k of ['cancelled', 'timed_out', 'startup_failure', 'action_required']) {
-    assert.match(mr([{ sha: sha('c'), date: iso(NOW - H), runs: [run_('test', k, NOW - H)] }, green('a', NOW - 2 * H)]).line, /^CHECK master-red warn · .*red at ccccccc/, k);
+    assert.match(mr(std([cr('test', k, NOW - H)])).line, new RegExp(`^CHECK master-red fail · .*red at ccccccc: workflow "CI" run 4700 \\(test: ${k}\\)`), k);
   }
-  assert.match(mr([{ sha: sha('c'), date: iso(NOW - H), runs: [run_('a', 'neutral', NOW - H), run_('b', 'skipped', NOW - H)] }]).line, /^CHECK master-red ok · .*green at ccccccc/);
-  assert.match(mr([{ sha: sha('c'), date: iso(NOW - H), runs: [] }, green('a', NOW - 2 * H)]).line, /^CHECK master-red ok · .*green at aaaaaaa/, 'no runs at all is undecided, not green');
+  assert.match(mr(std([cr('test', 'failure', NOW - H), cr('node 20', null, null, { status: 'in_progress' })])).line, /^CHECK master-red fail · /, 'a concluded failure is measured red while others still run');
 });
 
-test('master-red: unreadable inputs fail closed', () => {
-  assert.match(mr('not json').line, /^CHECK master-red fail · the commits or check runs .* did not parse/);
-  assert.match(mr([]).line, /^CHECK master-red fail · the commits or check runs .* did not parse/);
-  assert.match(mr([red('c', NOW - 9 * H)], 'not json').line, /^CHECK master-red fail · .*the open Flow rows could not be read/);
-  assert.match(mr([red('c', NOW - 9 * H)], [], { CHECK_MR_COMMITS_FILE: '/nonexistent' }).line, /^CHECK master-red fail · cannot read \/nonexistent/);
-  assert.match(mr([{ sha: sha('c'), date: iso(NOW), runs: [run_('test', 'failure', null)] }]).line, /^CHECK master-red fail · .*red at ccccccc \(test\) with no completion time/);
+test('master-red r1 (2): a head still running, or with no runs, is UNMEASURED: never an older green, never ok', () => {
+  const p = mr(std([cr('test', null, null, { status: 'in_progress' }), cr('lint', null, null, { status: 'queued' }), cr('x', 'success', NOW)]));
+  assert.match(p.line, /^CHECK master-red warn · UNMEASURED: jphein\/teamclaude master ccccccc undecided: 1 in_progress, 1 queued of 3 check runs, at /);
+  assert.equal(p.gh.length, 2, 'no older commit is read');
+  assert.match(mr(std([])).line, /^CHECK master-red warn · UNMEASURED: jphein\/teamclaude master ccccccc has no check runs yet/);
+});
+
+test('master-red r1 (3): a malformed reply, a run of another conclusion, or more than one page is UNMEASURED', () => {
+  const runsAt = `${R}/commits/${SHA}/check-runs?per_page=100`;
+  const cases = [
+    [{ [runsAt]: { total_count: 1 } }, /no check_runs array or total_count/],
+    [{ [runsAt]: { total_count: 1, check_runs: 'x' } }, /no check_runs array or total_count/],
+    [{ [runsAt]: [] }, /no check_runs array or total_count/],
+    [{ [runsAt]: 'not json' }, /the check runs of .* did not parse/],
+    [{ [runsAt]: runs([{ name: 'test', status: 'completed', conclusion: 'success' }]) }, /a check run without its id, name or status/],
+    [{ [runsAt]: { total_count: 150, check_runs: [cr('test', 'success', NOW)] } }, /150 check runs, more than the 1 one page holds/],
+    [{ [runsAt]: runs([cr('test', 'stale', NOW)]) }, /check runs completed as stale/],
+    [{ [`${R}/commits/master`]: { sha: 'zz' } }, /the head of jphein\/teamclaude master did not parse/],
+    [{ [`${R}/commits/master`]: 'garbage' }, /the head of jphein\/teamclaude master did not parse/],
+  ];
+  for (const [fx, re] of cases) {
+    const r = mr({ ...std([cr('test', 'success', NOW)]), ...fx });
+    assert.match(r.line, /^CHECK master-red warn · UNMEASURED: /, JSON.stringify(fx));
+    assert.match(r.line, re, JSON.stringify(fx));
+  }
+});
+
+test('master-red r1 (3): a non-zero gh exit, a rate limit included, is UNMEASURED with gh\'s error text', () => {
+  const rl = { out: '{"message":"API rate limit exceeded for user ID 1."}', err: 'gh: API rate limit exceeded for user ID 1. (HTTP 403)\n', rc: 1 };
+  const a = mr({ ...std([]), [`${R}/commits/master`]: rl });
+  assert.match(a.line, /^CHECK master-red warn · UNMEASURED: gh api repos\/jphein\/teamclaude\/commits\/master exited 1: gh: API rate limit exceeded for user ID 1\. \(HTTP 403\)/);
+  const b = mr({ ...std([]), [`${R}/commits/${SHA}/check-runs?per_page=100`]: rl });
+  assert.match(b.line, /^CHECK master-red warn · UNMEASURED: gh api repos\/jphein\/teamclaude\/commits\/c{40}\/check-runs\?per_page=100 exited 1: gh: API rate limit exceeded/);
+  assert.match(mr({}).line, /^CHECK master-red warn · UNMEASURED: .*exited 1: gh: Not Found \(HTTP 404\)/);
+});
+
+test('master-red r1 (4): the line names each failing workflow and its run id, and another app by its check-run id', () => {
+  const list = [cr('node 24', 'failure', NOW - H, { wfRun: 4700 }), cr('node 20', 'failure', NOW - H, { wfRun: 4700 }),
+    cr('nix package', 'failure', NOW - H, { wfRun: 4800 }), cr('codeql', 'failure', NOW - H, { app: 'some-app' })];
+  const codeqlId = list[3].id;
+  const r = mr(std(list, { [`${R}/actions/runs/4800`]: wf(4800, 'Nix') }), [row('1234abcd', 'teamclaude master red')]);
+  assert.match(r.line, /red at ccccccc: workflow "CI" run 4700 \(node 24: failure, node 20: failure\); workflow "Nix" run 4800 \(nix package: failure\); app some-app check run \d+ \(codeql: failure\), since /);
+  assert.ok(r.line.includes(`check run ${codeqlId} `));
+  assert.ok(r.gh.includes(`api ${R}/actions/runs/4700`) && r.gh.includes(`api ${R}/actions/runs/4800`), r.gh.join(' | '));
+  const lost = mr({ ...std([cr('test', 'failure', NOW - H)]), [`${R}/actions/runs/4700`]: { out: '', err: 'gh: Server Error (HTTP 502)\n', rc: 1 } });
+  assert.match(lost.line, /^CHECK master-red fail · .*workflow "\? \(the run could not be read: gh: Server Error \(HTTP 502\)\)" run 4700 \(test: failure\)/, 'still red, still the run id');
+});
+
+test('master-red r1 (7): a failing run with no completion time is named, never masked by another\'s timestamp', () => {
+  const r = mr(std([cr('node 22', 'failure', NOW - H), cr('node 24', 'failure', NOW - 3 * H), cr('node 20', 'failure', null)]));
+  assert.match(r.line, /since Wed 15:00 UTC \(3 h\); failing with no completion time, so possibly earlier: node 20; /);
+  const none = mr(std([cr('node 20', 'failure', null)]));
+  assert.match(none.line, /^CHECK master-red fail · .*since unknown: no failing run has a completion time \(node 20\)/);
+});
+
+test('master-red r1 (5): the unit carries the user-unit hardening set, and its ExecStart is the installed script', () => {
+  const u = readFileSync(join(C, 'systemd', 'teamclaude-check-master-red.service'), 'utf8');
+  for (const l of ['NoNewPrivileges=yes', 'LockPersonality=yes', 'RestrictRealtime=yes', 'SystemCallArchitectures=native',
+    'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX', 'UMask=0077', 'LimitCORE=0']) {
+    assert.ok(u.split('\n').includes(l), l);
+  }
+  assert.ok(!/^(ProtectSystem|ProtectHome|PrivateTmp)=/m.test(u), 'no namespace option that a user unit skips silently');
+  assert.match(u, /^ExecStart=%h\/\.local\/libexec\/teamclaude-checks\/master-red\.sh$/m);
 });
 
 test('master-red: an open-row listing over the kernel\'s 128 KB argument limit is read (2026-12-02: 292 KB live)', () => {
   const rows = Array.from({ length: 3000 }, (_, i) => row(String(i).padStart(8, '0'), `row ${i} `.padEnd(100, 'x')));
   rows.push(row('feedbeef', 'teamclaude master red'));
   assert.ok(JSON.stringify(rows).length > 200_000);
-  assert.match(mr([red('c', NOW - 9 * H), green('a', NOW - 10 * H)], rows).line, /; on Flow row\(s\) feedbeef/);
+  assert.match(mr(std([cr('test', 'failure', NOW - H)]), rows).line, /; owned by Flow row\(s\) feedbeef/);
 });

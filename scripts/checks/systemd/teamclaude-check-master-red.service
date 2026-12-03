@@ -1,11 +1,23 @@
 [Unit]
-Description=CHECK master-red: the default branch is green, or its red is on a Flow row (teamclaude docs/CHECKS.md)
+Description=CHECK master-red: the default branch is red, this check is red (teamclaude docs/CHECKS.md)
 After=network-online.target
 
 [Service]
 Type=oneshot
 ExecStart=%h/.local/libexec/teamclaude-checks/master-red.sh
 Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
-# up to 11 GitHub reads and one Flow listing
+# up to 5 GitHub reads and one Flow listing
 TimeoutStartSec=300
 Nice=10
+# Hardening (#122 r1 point 5). The sibling teamclaude-check-* units carry none; these lines are the fleet's user-unit
+# set, copied from techempower-check-registry.service. Each was measured binding on familiar (2026-12-03), with gh
+# and flow still working under them. A user unit's namespace options (ProtectSystem, ProtectHome, PrivateTmp) are
+# silently skipped there (apparmor_restrict_unprivileged_userns=1: measured, /tmp and $HOME stayed writable), so they
+# are not listed: nothing here pretends.
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+LimitCORE=0

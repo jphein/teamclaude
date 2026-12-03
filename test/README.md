@@ -79,5 +79,5 @@ read "-1 day" as tomorrow on one coreutils and not another (2026-12-02).
 
 Whoever sees the default branch red files a Flow row naming it (the repo,
 "master" and "red", or the head's short sha) within the hour, even if the red
-is someone else's. CHECK `master-red` (hourly, `docs/CHECKS.md`) warns while
-it is red, and fails once it has been red for 6 hours with no open row naming it.
+is someone else's. CHECK `master-red` (hourly, `docs/CHECKS.md`) fails while
+the head is red, and its line says which open row owns the red, or that none does.

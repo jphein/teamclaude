@@ -1021,12 +1021,15 @@ for (const [name, setup, rx] of [
   ['a directory', (f) => mkdirSync(f), /CHECK forge-claude-credits result is unreadable \(EISDIR\)/],
   ['under a file, not a directory (stat fails, not with ENOENT)', (f) => { const p = join(f, '..'); rmSync(p, { recursive: true }); writeFileSync(p, ''); }, /CHECK forge-claude-credits result is unreadable \(ENOTDIR\)/],
   ['malformed', (f) => writeFileSync(f, 'CHECK forge-claude-credits maybe · x\n'), /CHECK forge-claude-credits result is unreadable \(malformed\)/],
+  ['gone between the stat and the read (#121 r2)', (f, env) => { writeFileSync(f, 'CHECK forge-claude-credits ok · x · y\n'); env.CHECK_FM_CREDITS_GONE_AFTER_STAT = '1'; },
+    /anthropic\/claude-opus-5-5 \(not probed: claude; CHECK forge-claude-credits has no result\)/],
   ['fresh and ok', (f) => { writeFileSync(f, 'CHECK forge-claude-credits ok · x · y\n'); utimesSync(f, FM_NOW / 1000 - 60, FM_NOW / 1000 - 60); }, null],
 ]) {
   test(`forge-models 93b5a22b collect: credit line ${name}`, { skip: name === 'no permission' && process.getuid?.() === 0 }, async () => {
-    const r = await fmCollect({ deployments: DEPLOYS, anthRow: true, credits: (d) => {
+    const extraEnv = {};
+    const r = await fmCollect({ deployments: DEPLOYS, anthRow: true, extraEnv, credits: (d) => {
       const dir = join(d, '.local/state/checks'); mkdirSync(dir, { recursive: true });
-      setup(join(dir, 'forge-claude-credits.line'));
+      setup(join(dir, 'forge-claude-credits.line'), extraEnv);
     } });
     assert.match(r.out, /^(ok|warn|fail)\t\d+ listed /, r.out);   // the judged line (status, tab, fact): the run did not abort
     if (rx) assert.match(r.out, rx, r.out);

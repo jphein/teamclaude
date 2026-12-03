@@ -19,7 +19,8 @@
 //
 // Inputs (tests): CHECK_FM_INPUTS=<json> replaces collect(); CHECK_FM_URLS=<json> points the HTTP reads at
 // a test server; CHECK_FM_PLAN (the plan data dir), CHECK_FM_OUT, CHECK_FM_NOW_MS, CHECK_FM_CONFIG,
-// CHECK_FM_PACE_MS (probe spacing), CHECK_FM_HOME.
+// CHECK_FM_PACE_MS (probe spacing), CHECK_FM_HOME, CHECK_FM_CREDITS_GONE_AFTER_STAT=1 (the credit line is removed
+// between its stat and its read).
 import { readFileSync, writeFileSync, renameSync, existsSync, lstatSync, statSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { connect } from 'node:net';
@@ -250,12 +251,15 @@ export function readCreditsCheck(path) {
   try { st = statSync(path); } catch (e) {
     return e?.code === 'ENOENT' ? null : { status: 'unreadable', at: null, error: String(e?.code || 'error') };
   }
+  // test input: the file is removed between the stat and the read (a deterministic stand-in for that race)
+  if (process.env.CHECK_FM_CREDITS_GONE_AFTER_STAT === '1') rmSync(path, { force: true });
   try {
     const lines = readFileSync(path, 'utf8').trim().split('\n');
     const status = lines.length === 1 ? /^CHECK forge-claude-credits (ok|warn|fail) · /.exec(lines[0])?.[1] : null;
     return { status: status || 'unreadable', at: st.mtimeMs, ...(status ? {} : { error: 'malformed' }) };
   } catch (e) {
-    return { status: 'unreadable', at: null, error: String(e?.code || 'error') };
+    // gone between the stat and the read: no result, as the stat's ENOENT is (#121 r2)
+    return e?.code === 'ENOENT' ? null : { status: 'unreadable', at: null, error: String(e?.code || 'error') };
   }
 }
 

@@ -31,6 +31,7 @@ How a run exits: always 0, whatever it found. A check reports, it never gates; `
 | `security-scan` | `teamclaude-check-security-scan.timer` | daily 06:40 | For teamclaude and the LiteLLM gateway: gitleaks over both repos' main history; npm audit of teamclaude (dev tools only, since it has no runtime deps); OSV advisories for the pinned LiteLLM version; upstream KarpelesLab commits that are new since the last run; open PRs that change dependencies or bring upstream code in; the sha256 of every file the VM runs against the merged commit's tree, and no file newer than the running node; the forge containers' runtime digests against the pins in compose. A probe that can't see is never clean. Each warn or fail finding is filed as a Flow row the same day, once. | teamclaude lane; gateway owned by palace-nemotron | On 2026-11-23 18:3x JP said "make sure we are scanning teamclaude and litellm all the time for any exploits or bad code coming in from upstream or our own tainted processes" (row f3fb83d4). Nothing compared what runs with what was merged, and nothing watched upstream. |
 | `usage-sample` | `teamclaude-check-usage-sample.timer` | every 5 min (:00/:05/…) | Not a check: the usage ledger's sampler (`usage-sample.mjs`). Each run appends to `~/Projects/plan.realm.watch/data/usage-ledger/<local day>.jsonl`: `GET /teamclaude/quota`, `/status` and `/events` (live_seats, the pool buckets, per seat its 5h/7d buckets and cumulative tokens, per client host its tokens, session totals, per session tokens when the proxy runs with `proxy.sessionDetail`, each new proxy event, wall start and end), and hourly the forge gateway's spend per key alias, model and day | teamclaude lane | JP 2026-12-02 16:5x: "we should be logging all tokens at all times … to answer questions about if our efforts are working and where". The proxy kept its counters in memory and the quota history was logged nowhere (Sen, the same day). |
 | `usage-ledger` | `teamclaude-check-usage-ledger.timer` | every 15 min (:02/:17/:32/:47) | The usage ledger itself: an answered sample in the last 15 minutes, and the gateway spend read in the last 2 hours | teamclaude lane | The sampler cannot vouch for itself: a stopped sampler writes nothing (Sen 2026-12-02: "fail when a sample is missed for 15 min"). |
+| `master-red` | `teamclaude-check-master-red.timer` | hourly at :35 | The default branch's newest commit and its check runs (GitHub), and the open Flow rows (`flow list --open --json`): green, red (which workflow and run, since when, which row owns it) or unmeasured | teamclaude lane | The date bomb of #99 kept master red with nobody's row on it (Sen 2026-11-24 06:4x): a red master is a Flow row within the hour (`test/README.md`). |
 
 ### forge-models
 
@@ -194,6 +195,25 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 - **An open wall** is named from the last sample's `wall.since`, however long ago it started.
 - **Example:** `CHECK usage-ledger ok · last sample 20:25 PST (4 min ago), 12 answered in the last hour, live_seats 1, walls started today 1; gateway spend read 19:55 PST, today $186.92, at 20:29 · next run in 15 min · owner teamclaude lane` (2026-12-02, against the interim ledger).
 
+### master-red
+
+**Master red means this check is red** (Sen 2026-12-02, the #122 r1 ruling). It reads the newest commit of the branch and that commit's check runs, never an older commit.
+- **fail:** a check run on the head concluded `failure`, `timed_out`, `cancelled`, `action_required` or `startup_failure`, even while other runs still go. The line names:
+  - every failing Actions run id with its failing jobs. The workflow name is read for the first 3 (`gh api repos/<repo>/actions/runs/<id>`); the rest are listed as "+N more (workflow not looked up)" with their ids. A check from another app is named by its app and check-run id;
+  - since when: the earliest completion among the failing runs. A failing run with no completion time is named ("possibly earlier"), never dropped;
+  - who owns it: the open Flow rows that name the red, or "no open Flow row names it: file one". A row whose text (`what` or `last_line`) carries the head's short sha, or the repo name with "master" (or "main") and "red", in any case, names it. Ownership never turns fail into warn.
+- **warn, UNMEASURED (never ok):**
+  - the head's runs are queued or in progress; it has none ("0 check runs read"); or none of them is from GitHub Actions;
+  - any gh call exited non-zero (a rate limit included), quoted with its error, the workflow lookup included, whatever body came with it;
+  - a reply is not the shape asked for: an empty body, no `check_runs` array or `total_count`, a run without its id, name or status, or a workflow lookup that is not that run with a name;
+  - `total_count` is not the number of runs in the reply, or a run's `head_sha` is not the head that was asked for;
+  - a run completed with another conclusion (such as `stale`, or none);
+  - there are more runs than the one page of 100 holds.
+- **ok:** the head has check runs, at least one from GitHub Actions, and every one completed as `success`, `skipped` or `neutral`. The line says how many were read.
+- **The unit** carries the fleet's user-unit hardening (`NoNewPrivileges`, `LockPersonality`, `RestrictRealtime`, `SystemCallArchitectures=native`, `RestrictAddressFamilies`, `UMask=0077`, `LimitCORE=0`), copied from `techempower-check-registry.service`. On familiar a user unit's namespace options (`ProtectSystem`, `ProtectHome`, `PrivateTmp`) are silently skipped (measured 2026-12-03), so they are not listed.
+- **Inputs (tests):** `CHECK_MR_REPO`, `CHECK_MR_BRANCH`, `CHECK_NOW_MS`. The tests put a fake `gh` and a fake `flow` first on PATH that answer from fixtures by endpoint and log what they were asked, so the acquisition the tests drive is the production one. The Flow listing reaches jq as a file, because the live one (about 300 KB) is over the kernel's 128 KB limit for one argument.
+- **Example:** `CHECK master-red ok · jphein/teamclaude master is green at 8da0c1c (5 check runs, all passed), at 08:27 · next run in 1 h · owner teamclaude lane` (2026-12-03; under the unit's hardening as well).
+
 ### security-scan
 
 **A probe that can't see never reads as clean.** A blind scanner (gitleaks, npm audit, OSV) fails. A failed fetch, or an unreadable VM, ubox0 or PR list, warns. (This is from xreview round 1, Sen 2026-11-23.)
@@ -266,7 +286,7 @@ The script does the following:
 To update, run it again with the newer commit. To roll back:
 
 ```
-systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan,proxy-creds,usage-sample,usage-ledger}.timer
+systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan,proxy-creds,usage-sample,usage-ledger,master-red}.timer
 ```
 
 ## Adding a check

@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, spawn } from 'node:child_process';
-import { writeFileSync, readFileSync, chmodSync, mkdirSync, rmSync, existsSync, symlinkSync } from 'node:fs';
+import { writeFileSync, readFileSync, chmodSync, mkdirSync, rmSync, existsSync, symlinkSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { C, fresh, run } from '../test-helpers/checks-harness.js';
 import { SELF, pw, OK, withServer, home, probe, NEW_WRAPPER } from '../test-helpers/checks-probe.js';
@@ -34,6 +34,13 @@ test('install: a complete merged commit is published and its timers enabled', ()
   assert.equal(r.status, 0, r.stderr);
   assert.equal(readFileSync(join(h, '.local/libexec/teamclaude-checks/claude-wrapper.sh'), 'utf8'), NEW_WRAPPER);
   assert.ok(existsSync(join(h, '.config/systemd/user/teamclaude-check-forge-keys.timer')));
+  // every installed service runs a file the install published (a unit with no script would fail every run)
+  const units = join(h, '.config/systemd/user');
+  for (const f of readdirSync(units).filter((n) => n.endsWith('.service'))) {
+    const exec = /^ExecStart=(?:\/usr\/bin\/env node )?(\S+)$/m.exec(readFileSync(join(units, f), 'utf8'))?.[1];
+    assert.ok(exec, f);
+    assert.ok(existsSync(exec.replace('%h', h)), `${f}: ${exec} was not installed`);
+  }
   assert.match(readFileSync(join(h, 'systemctl.log'), 'utf8'), /^--user enable --now teamclaude-check-pool-quota\.timer teamclaude-check-proxy-wrapper\.timer teamclaude-check-forge-keys\.timer teamclaude-check-fable-use\.timer teamclaude-check-resets-banked\.timer teamclaude-check-forge-models\.timer teamclaude-check-security-scan\.timer teamclaude-check-proxy-creds\.timer teamclaude-check-master-red\.timer$/m);
 });
 

@@ -4,8 +4,11 @@
 # litellm all the time for any exploits or bad code coming in from upstream or our own tainted processes").
 # A probe that cannot see is never a clean result: a blind scanner (gitleaks, npm audit, OSV) fails; a failed
 # fetch, an unreadable VM, ubox0 or PR list warns. (xreview round 1, Sen 2026-11-23 18:59.)
-#   fetch     teamclaude origin + upstream, forge-gateway origin. Any failure: warn (the compares below then use
-#             the last fetched refs, and the line says so).
+#   fetch     teamclaude origin + upstream, forge-gateway origin. A remote that fails is fetched once more after
+#             CHECK_SCAN_FETCH_RETRY_S (default 60 s); still failing: warn, naming each remote's exit status and
+#             git's last error line (quoted URLs and userinfo removed), and the compares below use the last
+#             fetched refs, which the line says (row 29bba0ff: the 12-04 boot run lost all three and said only
+#             "fetch failed").
 #   leaks     gitleaks over teamclaude origin/master and forge-gateway origin/main history, minus each repo's
 #             committed .gitleaksignore (fingerprints, no values). Any finding: fail; gitleaks errored: fail.
 #   audit     npm audit of teamclaude's dev tools (no runtime deps): master's committed package-lock.json, read
@@ -35,7 +38,8 @@
 # Every warn/fail finding becomes a Flow row the same day, once per finding (state: security-scan.filed).
 # Inputs (tests): CHECK_SCAN_FIXTURES (a dir; a probe whose file is there is read from it, any other runs live),
 #   CHECK_SCAN_FLOW (files a row), CHECK_SCAN_TC_REPO, CHECK_SCAN_FG_REPO, CHECK_SCAN_VM_RUN and
-#   CHECK_SCAN_DOCKER_RUN (commands that run a script read on stdin; default ssh), CHECK_SCAN_VM_DIR.
+#   CHECK_SCAN_DOCKER_RUN (commands that run a script read on stdin; default ssh), CHECK_SCAN_VM_DIR,
+#   CHECK_SCAN_FETCH_RETRY_S (the wait before a failed fetch is tried again; tests set 0).
 # Settings: CHECK_SCAN_AUDIT_FAIL, CHECK_SCAN_AUDIT_WARN (npm audit severities; see audit above).
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
@@ -78,19 +82,47 @@ blind() { # warn|fail probe-key fact
 }
 
 # ---- fetch
-do_fetch() {
-  local spec
+FETCH_RETRY_S=${CHECK_SCAN_FETCH_RETRY_S:-60}
+fetch_one() { # name dir remote -> "name 0", or "name <exit status> <git's last error line>"
+  local rc
+  noproxy timeout 120 git -C "$2" fetch -q "$3" >/dev/null 2>"$tmp/fetch.err"; rc=$?
+  [ "$rc" = 0 ] && { echo "$1 0"; return; }
+  # the reason is git's first fatal/error line (else its last line), never an address: quoted spans (git quotes
+  # the URL or path it could not reach) and any scheme://... word (which may carry userinfo) are dropped before clean()
+  echo "$1 $rc $({ grep -m1 -E '^(fatal|error):' "$tmp/fetch.err" || tail -n 1 "$tmp/fetch.err"; } \
+    | sed -E "s/'[^']*'//g; s#[A-Za-z][A-Za-z0-9+.-]*://[^ ]*##g" | clean | tr -s ' ' | cut -c1-100)"
+}
+do_fetch() { # each remote once; the ones that failed once more after FETCH_RETRY_S (a boot-time miss is not a day blind)
+  local spec line failed=()
   for spec in "teamclaude $TC origin" "upstream $TC upstream" "forge-gateway $FG origin"; do
     # shellcheck disable=SC2086
     set -- $spec
-    noproxy timeout 120 git -C "$2" fetch -q "$3" >/dev/null 2>&1; echo "$1 $?"
+    line=$(fetch_one "$@")
+    if [ "$line" = "$1 0" ]; then echo "$line"; else failed+=("$spec"); fi
+  done
+  [ ${#failed[@]} = 0 ] && return
+  sleep "$FETCH_RETRY_S"
+  for spec in "${failed[@]}"; do
+    # shellcheck disable=SC2086
+    set -- $spec
+    fetch_one "$@"
   done
 }
 out=$(probe fetch.txt do_fetch)
-stale=""
-for r in teamclaude upstream forge-gateway; do grep -qx "$r 0" <<<"$out" || stale+="$r "; done
-stale=${stale% }
-[ -n "$stale" ] && blind warn fetch "fetch failed: $stale (compared against the last fetched refs)"
+stale=""; why=""
+for r in teamclaude upstream forge-gateway; do
+  l=$(grep -m1 "^$r " <<<"$out")
+  [ "$l" = "$r 0" ] && continue
+  stale+="$r "
+  rest=${l#"$r "}; rc=${rest%% *}; reason=""; [ "$rest" = "$rc" ] || reason=$(clean <<<"${rest#* }")
+  case $rc in
+    '') why+=" | $r no result" ;;
+    124) why+=" | $r timed out (120 s)" ;;
+    *) why+=" | $r exit $(clean <<<"$rc")${reason:+: $reason}" ;;
+  esac
+done
+stale=${stale% }; why=${why# | }   # " | " parts remotes: clean() turns any | in a reason into ?, and ; would split the line
+[ -n "$stale" ] && blind warn fetch "fetch failed: $stale, tried twice $(clean <<<"$FETCH_RETRY_S") s apart ($why), compared against the last fetched refs"
 
 # ---- leaks
 leaks() { # repo ref -> the redacted gitleaks JSON report, then "#RC n"

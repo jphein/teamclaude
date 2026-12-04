@@ -256,7 +256,7 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
   - has more files or commits than the API lists;
   - or brings upstream commits in;
 - a VM file newer than the running node, meaning what runs is not what is on disk;
-- a failed fetch;
+- a failed fetch. A remote that fails is fetched once more after `CHECK_SCAN_FETCH_RETRY_S` (default 60 s), so a boot-time miss does not leave the day blind. One that still fails is named with its exit status (124 is the 120 s timeout) and git's first `fatal:`/`error:` line, with any quoted path, URL and userinfo removed. Example: `fetch failed: upstream, tried twice 60 s apart (upstream exit 128: fatal: unable to access : Could not resolve host: github.com), compared against the last fetched refs`. Row 29bba0ff: the 12-04 boot run lost all three remotes and said only "fetch failed";
 - an unreadable VM, ubox0, PR list or upstream list;
 - a row that couldn't be filed.
 

@@ -513,3 +513,28 @@ test('install: a second signal during the rollback does not cut it short', () =>
   assert.equal(readFileSync(b, 'utf8'), beforeB, 'the rollback stopped after the second signal');
 });
 
+
+// Sen 2026-12-02 20:43 (ruling on #121, a non-blocking note for the next CHECK PR): a test seam set in a unit would
+// run the live check against fixtures, a fake clock or a fake proxy, and its line would still read ok. So no unit's
+// environment names one: each Environment= may set PATH and the documented operator settings only, and no unit takes
+// variables from a file or from the manager (EnvironmentFile=, PassEnvironment=), where a seam could not be read.
+test('install: no check unit sets a test seam (CHECK_FM_*, CHECK_SCAN_*, LEDGER_*, ...) in its environment', () => {
+  const SETTINGS = new Set(['PATH', 'CHECK_SCAN_AUDIT_FAIL', 'CHECK_SCAN_AUDIT_WARN']);   // operator settings, named on the line
+  const dir = join(C, 'systemd');
+  const units = readdirSync(dir).filter((f) => f.endsWith('.service'));
+  assert.ok(units.includes('teamclaude-check-forge-models.service') && units.length >= 11, `units read: ${units.join(' ')}`);
+  for (const u of units) {
+    const lines = readFileSync(join(dir, u), 'utf8').split('\n').map((l) => l.trim());
+    assert.deepEqual(lines.filter((l) => /^(EnvironmentFile|PassEnvironment)\s*=/.test(l)), [], `${u} takes variables from outside the unit`);
+    for (const l of lines.filter((x) => /^Environment\s*=/.test(x))) {
+      // Environment=A=1 "B=2 3": each assignment is a word, quoted words whole
+      const words = l.replace(/^Environment\s*=\s*/, '').match(/"[^"]*"|'[^']*'|\S+/g) || [];
+      for (const w of words) {
+        const name = w.replace(/^["']/, '').split('=')[0];
+        assert.ok(SETTINGS.has(name), `${u} sets ${name}, which is not an operator setting (a test seam would make the live line lie)`);
+      }
+    }
+  }
+  const fm = readFileSync(join(dir, 'teamclaude-check-forge-models.service'), 'utf8');
+  assert.doesNotMatch(fm, /CHECK_FM_/, 'the forge-models unit names a CHECK_FM_* seam');
+});

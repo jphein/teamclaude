@@ -80,7 +80,7 @@ function scan(fx, { repo = scanRepo(), state = fresh(), flowFails = false, env =
   writeFileSync(flow, flowFails ? '#!/bin/sh\nexit 1\n' : `#!/bin/sh\nprintf '%s\\n' "$1" >> '${rows}'\n`);
   chmodSync(flow, 0o755);
   const r = run('security-scan.sh', { CHECK_STATE_DIR: state, CHECK_SCAN_FIXTURES: fx, CHECK_SCAN_FLOW: flow, CHECK_SCAN_TC_REPO: repo.tc,
-    CHECK_SCAN_FG_REPO: repo.tc, CHECK_SCAN_VM_RUN: 'sh -s --', CHECK_SCAN_VM_DIR: repo.vm, CHECK_SCAN_VM_PROC: PROC_PATTERN, ...env });
+    CHECK_SCAN_FG_REPO: repo.tc, CHECK_SCAN_VM_RUN: 'sh -s --', CHECK_SCAN_VM_DIR: repo.vm, CHECK_SCAN_VM_PROC: PROC_PATTERN, CHECK_SCAN_FETCH_RETRY_S: '0', ...env });
   return { ...r, repo, rows: existsSync(rows) ? readFileSync(rows, 'utf8').trim().split('\n').filter(Boolean) : [] };
 }
 
@@ -97,9 +97,63 @@ test('security-scan [live git]: a failed fetch warns, names the stale refs, and 
   git(repo.tc, 'remote', 'add', 'origin', join(repo.d, 'gone'));
   git(repo.tc, 'remote', 'add', 'upstream', join(repo.d, 'gone'));
   const r = scan(scanFixtures({ 'fetch.txt': null }), { repo });
-  assert.match(r.line, /^CHECK security-scan warn · fetch failed: teamclaude upstream forge-gateway \(compared against the last fetched refs\); /, r.line);
+  // each remote names its exit status and git's own reason (row 29bba0ff: the 12-04 boot run said only "failed")
+  assert.match(r.line, /^CHECK security-scan warn · fetch failed: teamclaude upstream forge-gateway, tried twice 0 s apart \(teamclaude exit 128: fatal: does not appear to be a git repository \| upstream exit 128: fatal: does not appear to be a git repository \| forge-gateway exit 128: fatal: does not appear to be a git repository\), compared against the last fetched refs; /, r.line);
   assert.match(r.rows[0], /^security-scan could not see: fetch failed: teamclaude upstream forge-gateway/);
   assert.match(r.line, /upstream baseline not recorded: the run was incomplete/, 'a blind run never writes the first baseline');
+});
+
+const REAL_GIT = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+// a git whose fetch of each remote fails the first N times (then runs the real git), logging every fetch it saw
+function flakyGit(dir, { fails = 1, err = 'fatal: unable to access : Could not resolve host: github.com', rc = 128 } = {}) {
+  const log = join(dir, 'fetches.log');
+  const PATH = stubs(dir, { git: `case "$*" in *" fetch "*) eval "r=\\"\\$2 \\$\${#}\\""; echo "$r" >> '${log}'
+  n=$(grep -cx "$r" '${log}'); if [ "$n" -le ${fails} ]; then printf '%s\\n' "${err}" >&2; exit ${rc}; fi ;; esac
+exec '${REAL_GIT}' "$@"` });
+  return { PATH, fetches: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []) };
+}
+
+test('security-scan [stub git]: a fetch that fails once and passes on the retry is clean: no warn, no row, each failed remote tried twice', () => {
+  const repo = scanRepo();
+  const fx = fresh(); git(fx, 'init', '-q', '--bare', 'r.git');
+  const bare = join(fx, 'r.git');
+  git(repo.tc, 'push', '-q', bare, 'HEAD:refs/heads/master');
+  git(repo.tc, 'remote', 'add', 'origin', bare); git(repo.tc, 'remote', 'add', 'upstream', bare);
+  const fg = join(fx, 'fg'); git(fx, 'clone', '-q', bare, fg);   // forge-gateway: its own checkout of the same remote
+  const g = flakyGit(fresh());
+  const r = scan(scanFixtures({ 'fetch.txt': null }), { repo, env: { PATH: g.PATH, CHECK_SCAN_FG_REPO: fg } });
+  assert.doesNotMatch(r.line, /fetch failed/, r.line);
+  assert.deepEqual(r.rows, []);
+  const seen = g.fetches();
+  assert.deepEqual([...new Set(seen)].sort(), [`${fg} origin`, `${repo.tc} origin`, `${repo.tc} upstream`].sort());
+  for (const k of new Set(seen)) assert.equal(seen.filter((x) => x === k).length, 2, `${k}: fetched, failed, fetched again`);
+});
+
+test('security-scan [stub git]: a reason never carries an address; a timeout says so; a missing result is named', () => {
+  const repo = scanRepo();
+  let g = flakyGit(fresh(), { fails: 9, err: "fatal: unable to access 'https://user:hunter2@github.com/x.git/': Could not resolve host: github.com" });
+  let r = scan(scanFixtures({ 'fetch.txt': null }), { repo, env: { PATH: g.PATH } });
+  assert.match(r.line, /teamclaude exit 128: fatal: unable to access : Could not resolve host: github\.com/, r.line);
+  assert.doesNotMatch(r.line + r.rows.join('\n'), /hunter2|user:|https:/, 'no URL or userinfo reaches the line or the row');
+  g = flakyGit(fresh(), { fails: 9, err: 'error: https://tok3n@example.invalid/y.git failed' });
+  r = scan(scanFixtures({ 'fetch.txt': null }), { repo, env: { PATH: g.PATH } });
+  assert.match(r.line, /teamclaude exit 128: error: failed/, r.line);
+  assert.doesNotMatch(r.line, /tok3n|example\.invalid/);
+  g = flakyGit(fresh(), { fails: 9, err: '', rc: 124 });
+  r = scan(scanFixtures({ 'fetch.txt': null }), { repo, env: { PATH: g.PATH } });
+  assert.match(r.line, /\(teamclaude timed out \(120 s\) \| upstream timed out \(120 s\) \| forge-gateway timed out \(120 s\)\), compared/, r.line);
+  r = scan(scanFixtures({ 'fetch.txt': 'teamclaude 0\nupstream 0\n' }), { repo });
+  assert.match(r.line, /fetch failed: forge-gateway, tried twice 0 s apart \(forge-gateway no result\), compared/, r.line);
+});
+
+test('security-scan [stub git]: the retry waits CHECK_SCAN_FETCH_RETRY_S before the second try', () => {
+  const repo = scanRepo();
+  const g = flakyGit(fresh(), { fails: 9 });
+  const t0 = Date.now();
+  const r = scan(scanFixtures({ 'fetch.txt': null }), { repo, env: { PATH: g.PATH, CHECK_SCAN_FETCH_RETRY_S: '2' } });
+  assert.ok(Date.now() - t0 >= 2000, 'the retry did not wait');
+  assert.match(r.line, /tried twice 2 s apart/, r.line);
+  assert.equal(g.fetches().length, 6, 'three remotes, each tried twice, one wait for all of them');
 });
 
 test('security-scan: a blind probe files one row while it stays blind, and a new one after it has seen again', () => {

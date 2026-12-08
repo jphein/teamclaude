@@ -455,42 +455,58 @@ test('proxy-probe: a forwarder that errors or is down reports its code', async (
 });
 
 // ---------- fable-use
-const fseat = (name, util, resetIn, extra = {}) => ({
+// Fable is a cap inside the shared week: a seat serves Fable only while both have room (JP 2026-12-06)
+const bk = (u, resetIn, source) => (u == null ? undefined : { utilization: u, remaining: 1 - u, resetAt: NOW + resetIn, source });
+const fseat = (name, util, resetIn, extra = {}, shared = [0, 3 * 24 * 3_600_000]) => ({
   name, type: 'oauth', disabled: false, status: 'active',
-  buckets: { weeklyFable: util == null ? undefined : { utilization: util, remaining: 1 - util, resetAt: NOW + resetIn, source: 'unified7dFable' } },
+  buckets: { weeklyFable: bk(util, resetIn, 'unified7dFable'), weeklyShared: shared == null ? undefined : bk(shared[0], shared[1], 'unified7d') },
   ...extra,
 });
 function fu(body) {
   const f = join(fresh(), 'q.json');
   writeFileSync(f, typeof body === 'string' ? body : JSON.stringify(body));
-  return run('fable-use.sh', { CHECK_QUOTA_FILE: f, CHECK_NOW_MS: String(NOW) });
+  return run('fable-use.sh', { CHECK_QUOTA_FILE: f, CHECK_NOW_MS: String(NOW), TZ: 'UTC' });
 }
 const H = 3_600_000;
 
-test('fable-use: Fable used, or weeks far from their end, is ok and lists every seat by local part', () => {
-  const r = fu({ accounts: [fseat('claude3@x.org', 0.4, 2 * H), fseat('b@x.org', 0, 3 * 24 * H)] });
+test('fable-use: each seat reads its Fable cap with its shared week, and the seats that can serve Fable are named', () => {
+  const r = fu({ accounts: [fseat('claude3@x.org', 0.4, 2 * H), fseat('b@x.org', 0, 3 * 24 * H, {}, [0.5, H])] });
   assert.equal(r.status, 0);
   assert.match(r.line, LINE);
-  assert.match(r.line, /^CHECK fable-use ok · Fable week used: pool avg 20% \(claude3 40%, b 0%\), at \d\d:\d\d · next run tomorrow 07:40 · /);
+  assert.match(r.line, /^CHECK fable-use ok · Fable cap used \(shared week\): claude3 40% \(0%\), b 0% \(50%\); Fable servable on 2 of 2: claude3 b, at \d\d:\d\d · next run tomorrow 07:40 · /);
   assert.equal(readFileSync(join(r.state, 'fable-use.line'), 'utf8').trim(), r.line);
 });
 
-test('fable-use: a seat whose Fable week ends within 24 h under 1% used warns, naming it', () => {
-  const r = fu({ accounts: [fseat('a@x.org', 0, 23 * H), fseat('b@x.org', 0.009, 1 * H), fseat('c@x.org', 0.01, 1 * H), fseat('d@x.org', 0, 25 * H), fseat('e@x.org', 0, -H)] });
-  assert.match(r.line, /^CHECK fable-use warn · .*; ending unused within 24 h: a b, at /);
-  assert.match(fu({ accounts: [fseat('a@x.org', 0, 24 * H)] }).line, /^CHECK fable-use warn · .*ending unused within 24 h: a,/, 'exactly 24 h counts');
+test('fable-use: an unused Fable cap about to reset is no longer a warn (the retired "expiring unused" premise)', () => {
+  const r = fu({ accounts: [fseat('a@x.org', 0, 23 * H), fseat('b@x.org', 0.009, 1 * H)] });
+  assert.match(r.line, /^CHECK fable-use ok · .*Fable servable on 2 of 2: a b, at /);
+  assert.doesNotMatch(r.line, /unused/);
 });
 
-test('fable-use: disabled seats are ignored; a seat without a Fable bucket is named but does not warn', () => {
-  const r = fu({ accounts: [fseat('a@x.org', 0.5, 2 * H), fseat('off@x.org', 0, H, { disabled: true }), fseat('nob@x.org', null, 0)] });
-  assert.match(r.line, /^CHECK fable-use ok · Fable week used: pool avg 50% \(a 50%\), no Fable bucket: nob, at /);
-  assert.match(fu({ accounts: [fseat('nob@x.org', null, 0)] }).line, /^CHECK fable-use ok · no seat reports a Fable bucket, no Fable bucket: nob, at /);
+test('fable-use: a seat whose shared week is spent cannot serve Fable, whatever its Fable cap reads', () => {
+  const r = fu({ accounts: [fseat('a@x.org', 0.3, 2 * H, {}, [1, 5 * H]), fseat('b@x.org', 0.99, 2 * H, {}, [0.99, H])] });
+  assert.match(r.line, /^CHECK fable-use ok · Fable cap used \(shared week\): a 30% \(100%\), b 99% \(99%\); Fable servable on 1 of 2: b, at /);
+});
+
+test('fable-use: no seat able to serve Fable warns with the soonest seat back', () => {
+  // a: Fable cap spent, back at its Fable reset (3 h); b: both spent, back at the later reset (2 h vs 4 h -> 4 h);
+  // c: shared spent, back at its shared reset (5 h). Soonest: a at 3 h.
+  const r = fu({ accounts: [fseat('a@x.org', 1, 3 * H), fseat('b@x.org', 1, 2 * H, {}, [1, 4 * H]), fseat('c@x.org', 0, H, {}, [1, 5 * H])] });
+  assert.match(r.line, new RegExp(`^CHECK fable-use warn · .*; Fable servable on 0 of 3, soonest back ${hm(NOW + 3 * H)}, at `));
+  // resets already past are not a time ahead
+  assert.match(fu({ accounts: [fseat('a@x.org', 1, -H)] }).line, /^CHECK fable-use warn · .*Fable servable on 0 of 1, no reset ahead is known, at /);
+});
+
+test('fable-use: disabled seats are ignored; a seat without a Fable or shared bucket is named and never servable', () => {
+  const r = fu({ accounts: [fseat('a@x.org', 0.5, 2 * H), fseat('off@x.org', 0, H, { disabled: true }), fseat('nob@x.org', null, 0), fseat('nos@x.org', 0, H, {}, null)] });
+  assert.match(r.line, /^CHECK fable-use ok · Fable cap used \(shared week\): a 50% \(0%\); Fable servable on 1 of 1: a, no Fable bucket: nob, no shared bucket: nos, at /);
+  assert.match(fu({ accounts: [fseat('nob@x.org', null, 0)] }).line, /^CHECK fable-use ok · no seat reports both a Fable and a shared bucket, no Fable bucket: nob, at /);
 });
 
 test('fable-use: seat names cannot carry control characters into the line', () => {
   const r = fu({ accounts: [fseat('ev\nil\u001f\u001bx@x.org', 0, H)] });
   assert.equal(r.stdout.split('\n').filter(Boolean).length, 1);
-  assert.match(r.line, /ending unused within 24 h: ev\?il\?\?x,/);
+  assert.match(r.line, /servable on 1 of 1: ev\?il\?\?x,/);
 });
 
 test('fable-use: no accounts list, bad JSON or no endpoint is a fail line (exit 0)', () => {
@@ -499,13 +515,16 @@ test('fable-use: no accounts list, bad JSON or no endpoint is a fail line (exit 
     assert.equal(r.status, 0, body);
     assert.match(r.line, /^CHECK fable-use fail · quota endpoint answered without a valid accounts list/, body);
   }
-  // xreview round 1: a present but malformed bucket, or a non-object entry, is a fail, never ok
+  // xreview round 1: a present but malformed bucket, or a non-object entry, is a fail, never ok; the shared bucket too
   const bad = (b) => ({ accounts: [fseat('a@x.org', 0.5, H), { name: 'z@x.org', buckets: { weeklyFable: b } }] });
-  for (const body of [{ accounts: [null] }, { accounts: [7] }, bad({ utilization: 'broken', resetAt: NOW + H }), bad({ utilization: 0 }),
-    bad({ utilization: 0, resetAt: 'broken' }), bad({ utilization: 2, resetAt: NOW + H }), bad({ utilization: -0.1, resetAt: NOW + H }),
-    bad({ utilization: 0, resetAt: 0 }), bad('x'), bad([]), bad(false), bad(0)]) {
-    const r = fu(body);
-    assert.match(r.line, /^CHECK fable-use fail · quota endpoint answered without a valid accounts list/, JSON.stringify(body));
+  const badShared = (b) => ({ accounts: [fseat('a@x.org', 0.5, H), { name: 'z@x.org', buckets: { weeklyFable: bk(0, H), weeklyShared: b } }] });
+  for (const mk of [bad, badShared]) {
+    for (const body of [{ accounts: [null] }, { accounts: [7] }, mk({ utilization: 'broken', resetAt: NOW + H }), mk({ utilization: 0 }),
+      mk({ utilization: 0, resetAt: 'broken' }), mk({ utilization: 2, resetAt: NOW + H }), mk({ utilization: -0.1, resetAt: NOW + H }),
+      mk({ utilization: 0, resetAt: 0 }), mk('x'), mk([]), mk(false), mk(0)]) {
+      const r = fu(body);
+      assert.match(r.line, /^CHECK fable-use fail · quota endpoint answered without a valid accounts list/, JSON.stringify(body));
+    }
   }
   const r = run('fable-use.sh', { CHECK_QUOTA_URL: 'http://127.0.0.1:1/teamclaude/quota' });
   assert.equal(r.status, 0);

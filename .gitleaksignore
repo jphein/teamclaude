@@ -2,3 +2,14 @@
 #   test/upgrade-attribution.test.js WS_KEY is RFC 6455's published sample nonce; src/oauth.js OAUTH_CLIENT_ID is Claude Code's public OAuth client id
 93ed029aca24b86fc7850a8649bee418b7c2b4e4:test/upgrade-attribution.test.js:generic-api-key:19
 fa9e97776272a4f01443860a32db98aab2b29794:src/oauth.js:generic-api-key:64
+# Read on 2026-12-09 by teamclaude-42 (rows 03a8ad3f, 1d8342ee):
+#   test/fixtures/pre-ski-listener*/leaf.TEST-ONLY-key.pem are throwaway keys generated for the SKI/AKI reissue test
+#   (test/fixtures/README.md); CN=localhost under a fixture CA; public key differs from the live :3443 leaf (checked 2026-12-09).
+#   6ca50ec is the branch commit of f5e65cf (#19).
+f5e65cffe5855929ee7777ecdc6cbbd74614b28a:test/fixtures/pre-ski-listener/leaf.TEST-ONLY-key.pem:private-key:1
+f5e65cffe5855929ee7777ecdc6cbbd74614b28a:test/fixtures/pre-ski-listener-named/leaf.TEST-ONLY-key.pem:private-key:1
+6ca50ec9b030bcbe3caf0a4486ac611e175e16fe:test/fixtures/pre-ski-listener/leaf.TEST-ONLY-key.pem:private-key:1
+6ca50ec9b030bcbe3caf0a4486ac611e175e16fe:test/fixtures/pre-ski-listener-named/leaf.TEST-ONLY-key.pem:private-key:1
+#   Sec-WebSocket-Key in these two tests is RFC 6455's published sample nonce, as in upgrade-attribution above.
+905fa4fa244994fdb8dbbb709f2951943c7e3c5e:test/upstream-credential-hygiene.test.js:generic-api-key:219
+16ff4cd0e6ddba21132ea4e1e2c777cd2662e37e:test/cliproxy-api.test.js:generic-api-key:351

@@ -591,12 +591,12 @@ function fk(out, { rc = 0 } = {}) {
   writeFileSync(p, `#!/bin/sh\ncat >/dev/null\ncat '${join(d, 'out')}'\nexit ${rc}\n`); chmodSync(p, 0o755);
   return run('forge-keys.sh', { CHECK_FORGE_PSQL: p });
 }
-const END = 'UNKNOWN|0|0\nREFUSED|0|0\nEND\n';
+const END = 'UNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nEND\n';
 
 test('forge-keys: a clean gateway is ok and reports refused calls by inactive keys', () => {
-  const r = fk('KEYS|12\nUNKNOWN|0|0\nREFUSED|11|4\nEND\n');
+  const r = fk('KEYS|12\nUNKNOWN|0|0\nREFUSED|11|4\nPROBE|2010\nEND\n');
   assert.equal(r.status, 0);
-  assert.match(r.line, /^CHECK forge-keys ok · 12 active keys, none outside its allowlist, none idle 30 days, no unknown spenders, refused calls by inactive keys in 7 days: 11 \(4 by deleted keys\), at /);
+  assert.match(r.line, /^CHECK forge-keys ok · 12 active keys, none outside its allowlist, none idle 30 days, no unknown spenders, refused calls by inactive keys in 7 days: 11 \(4 by deleted keys\), plus 2010 by the status page's wrong-token probe \(expected\), at /);
 });
 
 test('forge-keys: spend outside an allowlist, an idle key or an unknown spender warns, naming aliases', () => {
@@ -608,7 +608,7 @@ test('forge-keys: spend outside an allowlist, an idle key or an unknown spender 
   assert.match(r.line, /^CHECK forge-keys warn · .*spend outside allowlist: \(no alias\)→ember ×1/);
   r = fk(`KEYS|3\nIDLE|mail-sort\nIDLE|star-route\n${END}`);
   assert.match(r.line, /unused 30 days \(prune candidates\): mail-sort star-route/);
-  r = fk('KEYS|3\nUNKNOWN|7|3\nREFUSED|0|0\nEND\n');
+  r = fk('KEYS|3\nUNKNOWN|7|3\nREFUSED|0|0\nPROBE|0\nEND\n');
   assert.match(r.line, /^CHECK forge-keys warn · .*unknown keys spent: 7 calls from 3 keys in 7 days/);
   assert.equal(r.status, 0);
 });
@@ -623,10 +623,35 @@ test('forge-keys: aliases and model names reach the row protocol only through re
   assert.doesNotMatch(q, /SELECT 'OUT', coalesce\(t\.key_alias/);
 });
 
+function fkSql() {
+  const d = fresh(); const p = join(d, 'psql'); const sql = join(d, 'sql');
+  writeFileSync(p, `#!/bin/sh\ncat > '${sql}'\nprintf 'KEYS|1\\nUNKNOWN|0|0\\nREFUSED|0|0\\nPROBE|0\\nEND\\n'\n`); chmodSync(p, 0o755);
+  run('forge-keys.sh', { CHECK_FORGE_PSQL: p });
+  return readFileSync(sql, 'utf8');
+}
+
+test('forge-keys (Flow 5ca54580): the status page wrong-token probe is counted apart from refused calls, by sha256 in SQL', () => {
+  const q = fkSql();
+  const refused = q.split("SELECT 'REFUSED'")[1].split("SELECT 'PROBE'")[0];
+  const probe = q.split("SELECT 'PROBE'")[1].split("SELECT 'END'")[0];
+  assert.match(refused, /AND s\.api_key <> encode\(sha256\(convert_to\('wrong', 'UTF8'\)\), 'hex'\)/);
+  assert.match(probe, /AND s\.api_key = encode\(sha256\(convert_to\('wrong', 'UTF8'\)\), 'hex'\)/);
+  assert.match(probe, /s\.status <> 'success'/, 'only refused probe calls count as the probe');
+  assert.doesNotMatch(q, /8810ad58/, 'no hash constant: the token itself is named, the hash is computed');
+});
+
+test('forge-keys (Flow 5ca54580): a fallback excuses a call only when the router fell back from an allowed alias', () => {
+  const out = fkSql().split("SELECT 'IDLE'")[0];
+  assert.match(out, /AND NOT \(coalesce\(s\.metadata::jsonb ->> 'attempted_fallbacks', ''\) ~ '\^\[1-9\]\[0-9\]\*\$'\s+AND coalesce\(s\.metadata::jsonb ->> 'original_model_group', ''\) = ANY\(coalesce\(t\.models, '\{\}'\)\)\)/);
+  assert.match(out, /AND NOT \(s\.model_group = ANY\(coalesce\(t\.models, '\{\}'\)\)\)/, 'the served model is still checked first');
+});
+
 test('forge-keys: an unreadable or cut-off database answer fails, never reads as clean', () => {
   let r = fk('', { rc: 1 });
   assert.equal(r.status, 0); assert.match(r.line, /^CHECK forge-keys fail · cannot read the gateway database/);
   r = fk('KEYS|12\nUNKNOWN|0|0\n');
+  assert.equal(r.status, 0); assert.match(r.line, /^CHECK forge-keys fail · gateway database answered incompletely/);
+  r = fk('KEYS|12\nUNKNOWN|0|0\nREFUSED|0|0\nEND\n');   // no PROBE row: an older query or a cut answer
   assert.equal(r.status, 0); assert.match(r.line, /^CHECK forge-keys fail · gateway database answered incompletely/);
   for (const bad of ['UNKNOWN|0|0\nREFUSED|0|0\nEND\n', 'KEYS|1\nEND\n', 'KEYS|1\nUNKNOWN|garbled|1\nREFUSED|0|0\nEND\n',
     'KEYS|1\nUNKNOWN|0|0\nUNKNOWN|5|1\nREFUSED|0|0\nEND\n', 'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nWHAT|x\nEND\n', 'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nOUT|a|b|many\nEND\n']) {

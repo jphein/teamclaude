@@ -596,7 +596,7 @@ const END = 'UNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nEND\n';
 test('forge-keys: a clean gateway is ok and reports refused calls by inactive keys', () => {
   const r = fk('KEYS|12\nUNKNOWN|0|0\nREFUSED|11|4\nPROBE|2010\nEND\n');
   assert.equal(r.status, 0);
-  assert.match(r.line, /^CHECK forge-keys ok · 12 active keys, none outside its allowlist, none idle 30 days, no unknown spenders, refused calls by inactive keys in 7 days: 11 \(4 by deleted keys\), plus 2010 by the status page's wrong-token probe \(expected\), at /);
+  assert.match(r.line, /^CHECK forge-keys ok · 12 active keys, none outside its allowlist, none idle 30 days, no unknown spenders, refused calls by inactive keys in 7 days: 11 \(4 by deleted keys\), plus 2010 using the known wrong token \(the status page probe sends it\), at /);
 });
 
 test('forge-keys: spend outside an allowlist, an idle key or an unknown spender warns, naming aliases', () => {
@@ -642,8 +642,27 @@ test('forge-keys (Flow 5ca54580): the status page wrong-token probe is counted a
 
 test('forge-keys (Flow 5ca54580): a fallback excuses a call only when the router fell back from an allowed alias', () => {
   const out = fkSql().split("SELECT 'IDLE'")[0];
-  assert.match(out, /AND NOT \(coalesce\(s\.metadata::jsonb ->> 'attempted_fallbacks', ''\) ~ '\^\[1-9\]\[0-9\]\*\$'\s+AND coalesce\(s\.metadata::jsonb ->> 'original_model_group', ''\) = ANY\(coalesce\(t\.models, '\{\}'\)\)\)/);
-  assert.match(out, /AND NOT \(s\.model_group = ANY\(coalesce\(t\.models, '\{\}'\)\)\)/, 'the served model is still checked first');
+  const o = out.split("SELECT 'FALLBACK'")[0];
+  assert.match(o, /AND NOT \(coalesce\(s\.metadata::jsonb ->> 'attempted_fallbacks', ''\) ~ '\^\[1-9\]\[0-9\]\*\$'\s+AND coalesce\(s\.metadata::jsonb ->> 'original_model_group', ''\) = ANY\(array_remove\(coalesce\(t\.models, '\{\}'\), NULL\)\)\)/);
+  assert.match(o, /AND NOT \(s\.model_group = ANY\(array_remove\(coalesce\(t\.models, '\{\}'\), NULL\)\)\)/, 'the served model is still checked first');
+});
+
+test('forge-keys (xreview r1 of PR 129): an allowlist holding NULL cannot hide a call (x = ANY of a list with NULL is NULL)', () => {
+  const out = fkSql().split("SELECT 'IDLE'")[0];
+  assert.doesNotMatch(out, /= ANY\(coalesce\(t\.models, '\{\}'\)\)/, 'every membership test drops NULL elements');
+  assert.equal((out.match(/= ANY\(array_remove\(coalesce\(t\.models, '\{\}'\), NULL\)\)/g) || []).length, 6);
+});
+
+test('forge-keys (xreview r1 of PR 129): an excused fallback is still printed, never dropped', () => {
+  const r = fk('KEYS|17\nFALLBACK|dreamteam|brief-summary|local/b60-qwen36-coder|3\nUNKNOWN|0|0\nREFUSED|6|0\nPROBE|2010\nEND\n');
+  assert.match(r.line, /^CHECK forge-keys ok · 17 active keys, none outside its allowlist, .*, served by fallback in 30 days: dreamteam asked brief-summary, served local\/b60-qwen36-coder ×3, refused calls by inactive keys in 7 days: 6 /);
+  const q = fkSql().split("SELECT 'FALLBACK'")[1].split("SELECT 'IDLE'")[0];
+  assert.match(q, /AND coalesce\(s\.metadata::jsonb ->> 'attempted_fallbacks', ''\) ~ '\^\[1-9\]\[0-9\]\*\$'/, 'FALLBACK lists exactly what OUT excuses');
+});
+
+test('forge-keys (xreview r1 of PR 129): the known wrong token far above the probe rate warns', () => {
+  assert.match(fk('KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|2800\nEND\n').line, /^CHECK forge-keys ok · /);
+  assert.match(fk('KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|2801\nEND\n').line, /^CHECK forge-keys warn · .*the known wrong token was refused 2801 times in 7 days, over the 2800 the status page probe accounts for/);
 });
 
 test('forge-keys: an unreadable or cut-off database answer fails, never reads as clean', () => {
@@ -653,8 +672,14 @@ test('forge-keys: an unreadable or cut-off database answer fails, never reads as
   assert.equal(r.status, 0); assert.match(r.line, /^CHECK forge-keys fail · gateway database answered incompletely/);
   r = fk('KEYS|12\nUNKNOWN|0|0\nREFUSED|0|0\nEND\n');   // no PROBE row: an older query or a cut answer
   assert.equal(r.status, 0); assert.match(r.line, /^CHECK forge-keys fail · gateway database answered incompletely/);
-  for (const bad of ['UNKNOWN|0|0\nREFUSED|0|0\nEND\n', 'KEYS|1\nEND\n', 'KEYS|1\nUNKNOWN|garbled|1\nREFUSED|0|0\nEND\n',
-    'KEYS|1\nUNKNOWN|0|0\nUNKNOWN|5|1\nREFUSED|0|0\nEND\n', 'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nWHAT|x\nEND\n', 'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nOUT|a|b|many\nEND\n']) {
+  // each fixture is a valid answer but for its one fault (xreview r1 of PR 129: they carry PROBE|0, so a missing
+  // PROBE row is not what makes them fail)
+  assert.match(fk('KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nEND\n').line, /^CHECK forge-keys ok · /, 'the base answer is valid');
+  for (const bad of ['UNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nEND\n', 'KEYS|1\nEND\n', 'KEYS|1\nUNKNOWN|garbled|1\nREFUSED|0|0\nPROBE|0\nEND\n',
+    'KEYS|1\nUNKNOWN|0|0\nUNKNOWN|5|1\nREFUSED|0|0\nPROBE|0\nEND\n', 'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nWHAT|x\nEND\n',
+    'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nOUT|a|b|many\nEND\n',
+    'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nEND\nEND\n', 'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nEND\nOUT|a|b|1\n',
+    'KEYS|1\nUNKNOWN|9223372036854775808|1\nREFUSED|0|0\nPROBE|0\nEND\n', 'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nFALLBACK|a|b|c|x\nEND\n']) {
     r = fk(bad);
     assert.equal(r.status, 0, bad); assert.match(r.line, /answered incompletely or malformed/, bad);
   }

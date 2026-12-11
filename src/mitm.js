@@ -901,10 +901,11 @@ const CAP_HEADROOM = 32;
  * @param {Object|null} [opts.egress]
  * @param {Object|null} [opts.clientUsage]
  * @param {Object|null} [opts.dimensionUsage]
+ * @param {import('./request-ledger.js').RequestLedger|null} [opts.requestLedger] handed to the terminating listener
  * @param {import('./tunnel-stats.js').TunnelStats|null} [opts.tunnelStats]  counts blind tunnels per client
  * @param {Function} [opts.dialLookup]  the DNS lookup a blind tunnel dials with (tests delay it)
  */
-export function createConnectHandler({ config, accountManager, ensureLeaf, logDir = null, hooks = {}, log = () => {}, sx = null, egress = null, clientUsage = null, dimensionUsage = null, tunnelStats: givenStats = null, dialLookup = cachedLookup }) {
+export function createConnectHandler({ config, accountManager, ensureLeaf, logDir = null, hooks = {}, log = () => {}, sx = null, egress = null, clientUsage = null, dimensionUsage = null, tunnelStats: givenStats = null, dialLookup = cachedLookup, requestLedger = null }) {
   // The cap is enforced from these counts, so a handler built without shared
   // stats still keeps its own (one listener's worth) rather than none.
   const tunnelStats = givenStats || new TunnelStats();
@@ -975,7 +976,7 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
     // Node 24.6 adds this buffer when an HTTP/1 response finishes, but its
     // HTTP/2 server leaves it undefined; timeout + undefined would be NaN.
     /** @type {any} */ (srv).keepAliveTimeoutBuffer ??= 1_000;
-    srv.on('request', createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, forcedPin: pin || null, egress, clientUsage, forcedClient: client, dimensionUsage }));
+    srv.on('request', createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, forcedPin: pin || null, egress, clientUsage, forcedClient: client, dimensionUsage, requestLedger }));
     // Remote Control's real-time channel is a WebSocket (Upgrade handshake),
     // which never fires 'request' — only 'upgrade', with a raw socket instead
     // of a response object (h1-only; falls back to blind h2 passthrough is not

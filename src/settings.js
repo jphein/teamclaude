@@ -252,6 +252,15 @@ export const FIELDS = [
     help: 'Largest body kept per direction in a request log. 0 = no cap.' },
   { key: 'logRetentionHours', group: 'Logging', label: 'Log retention (h)', type: 'number', apply: 'restart', def: 72, min: 0,
     help: 'Delete request logs older than this. 0 = keep forever.' },
+  { key: 'requestLedger', group: 'Logging', label: 'Request ledger', type: 'json', apply: 'restart', def: {},
+    help: 'One token record per finished request (seat, client, session, model, status, tokens) in <config>-requests/. false = off; { "dir": "/abs/path", "keepDays": 30 } moves or shortens it.',
+    check: (v) => {
+      if (v === false || v === undefined || v === null) return null;
+      if (typeof v !== 'object' || Array.isArray(v)) return 'must be false or an object';
+      if (v.dir !== undefined && (typeof v.dir !== 'string' || !v.dir.startsWith('/'))) return 'dir must be an absolute path';
+      if (v.keepDays !== undefined && !(Number.isInteger(v.keepDays) && v.keepDays >= 1 && v.keepDays <= 3650)) return 'keepDays must be a whole number from 1 to 3650';
+      return null;
+    } },
   { key: 'sessionTitles', group: 'Logging', label: 'Session titles (TUI)', type: 'json', apply: 'hot', def: { enabled: false, width: 18 },
     help: 'Name TUI activity rows after the Claude Code session. Interactive TUI only.',
     check: (v) => (v == null || isObj(v) ? null : 'must be an object { enabled, width, projectsDir }') },

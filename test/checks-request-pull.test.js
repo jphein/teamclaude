@@ -1,15 +1,17 @@
 // scripts/checks/request-pull.sh: copies the proxy's request ledger (one JSONL file per day on the VM, PR 132) next
 // to the usage ledger on familiar, so the plan reads every finished request (row 6addc194). The tests use a local
-// directory as the source; rsync treats it the same way as host:path, only without ssh.
+// directory as the source (rsync treats it like host:path, without ssh) and, where the transport itself must
+// misbehave, a stub rsync (CHECK_REQ_RSYNC) that wraps the real one.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, appendFileSync, readFileSync, existsSync, statSync, mkdirSync, symlinkSync, readdirSync, truncateSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { fresh, run, LINE } from '../test-helpers/checks-harness.js';
 
 const DAY = 'requests-2026-12-11.jsonl';
 const REC = (n) => `${JSON.stringify({ t: `2026-12-11T16:${String(n).padStart(2, '0')}:00.000Z`, seat: 'claude3', model: 'claude-opus-5-5', status: 200 })}\n`;
+const RSYNC = execFileSync('bash', ['-c', 'command -v rsync'], { encoding: 'utf8' }).trim();
 
 function setup() {
   const d = fresh();
@@ -19,6 +21,14 @@ function setup() {
 }
 const pull = (s, extra = {}) => run('request-pull.sh', { CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, ...extra });
 const mode = (p) => (statSync(p).mode & 0o777).toString(8);
+const copies = (dst) => readdirSync(dst).filter((f) => !f.startsWith('.')).sort();
+/** a stub rsync: `body` runs with the real rsync as $REAL and the arguments as "$@" */
+function stub(s, body) {
+  const f = join(s.d, 'rsync-stub');
+  writeFileSync(f, `#!/bin/bash\nREAL='${RSYNC}'\n${body}\n`);
+  chmodSync(f, 0o755);
+  return f;
+}
 
 test('PULL: the day files arrive whole, 0640 in a 0750 directory, and the line says so', () => {
   const s = setup();
@@ -29,9 +39,11 @@ test('PULL: the day files arrive whole, 0640 in a 0750 directory, and the line s
   assert.match(r.line, /^CHECK request-pull ok · /);
   assert.equal(readFileSync(join(s.dst, DAY), 'utf8'), REC(1) + REC(2));
   assert.equal(readFileSync(join(s.dst, 'requests-2026-12-10.jsonl'), 'utf8'), REC(3));
+  assert.deepEqual(copies(s.dst), ['requests-2026-12-10.jsonl', DAY]);
   assert.equal(mode(s.dst), '750');
   assert.equal(mode(join(s.dst, DAY)), '640');
   assert.match(r.line, /2 day files/);
+  assert.match(r.line, /2 lines/);
 });
 
 test('APPEND: a second run brings the new lines; the copy equals the source', () => {
@@ -54,20 +66,28 @@ test('ONLY: nothing but requests-YYYY-MM-DD.jsonl regular files is copied (no sy
   mkdirSync(join(s.src, 'requests-2026-12-08.jsonl'));
   const r = pull(s);
   assert.match(r.line, /^CHECK request-pull ok · /);
-  assert.deepEqual(readdirSync(s.dst).filter((f) => !f.startsWith('.')).sort(), [DAY]);
+  assert.deepEqual(copies(s.dst), [DAY]);
 });
 
-test('SHRINK: a source file shorter than the copy never shortens the copy, and the line warns', () => {
-  const s = setup();
-  writeFileSync(join(s.src, DAY), REC(1) + REC(2));
-  pull(s);
-  truncateSync(join(s.src, DAY), REC(1).length);
-  const r = pull(s);
-  assert.match(r.line, /^CHECK request-pull warn · /);
-  assert.match(r.line, /requests-2026-12-11\.jsonl/);
-  assert.match(r.line, /shorter/);
-  assert.equal(readFileSync(join(s.dst, DAY), 'utf8'), REC(1) + REC(2));
-});
+// The VM's ledger only appends. Whatever else happens to a VM file, the copy here is never shortened or rewritten:
+// it is replaced only by a file that starts with exactly its bytes.
+for (const [name, rewrite] of [
+  ['SHRINK: a shorter VM file', (f) => truncateSync(f, REC(1).length)],
+  ['SAME LENGTH: a VM file rewritten at the same length', (f) => writeFileSync(f, REC(3) + REC(4))],
+  ['PREFIX: a VM file whose start changed and that grew', (f) => writeFileSync(f, REC(3) + REC(4) + REC(5))],
+]) {
+  test(`${name} warns, and the copy is kept byte for byte`, () => {
+    const s = setup();
+    writeFileSync(join(s.src, DAY), REC(1) + REC(2));
+    pull(s);
+    rewrite(join(s.src, DAY));
+    const r = pull(s);
+    assert.match(r.line, /^CHECK request-pull warn · /);
+    assert.match(r.line, /requests-2026-12-11\.jsonl/);
+    assert.match(r.line, /differs from the copy/);
+    assert.equal(readFileSync(join(s.dst, DAY), 'utf8'), REC(1) + REC(2));
+  });
+}
 
 test('SYMLINK: a destination that is a symlink fails and nothing is written through it', () => {
   const s = setup();
@@ -90,13 +110,62 @@ test('DOWN: an unreachable source fails with the rsync exit code, and the copies
   assert.equal(readFileSync(join(s.dst, DAY), 'utf8'), REC(1));
 });
 
-test('COPY FAILS: a listing that works and a copy that does not (a directory where a day file goes) fails', () => {
+test('PARTIAL: a transfer that wrote and then failed leaves every copy as it was', () => {
   const s = setup();
   writeFileSync(join(s.src, DAY), REC(1));
-  mkdirSync(join(s.dst, DAY, 'sub'), { recursive: true });
+  pull(s);
+  appendFileSync(join(s.src, DAY), REC(2));
+  const rs = stub(s, '[ "$1" = --version ] && exec "$REAL" "$@"\n"$REAL" "$@"; exit 23');
+  const r = pull(s, { CHECK_REQ_RSYNC: rs });
+  assert.match(r.line, /^CHECK request-pull fail · /);
+  assert.match(r.line, /rsync exit 23/);
+  assert.equal(readFileSync(join(s.dst, DAY), 'utf8'), REC(1), 'the copy changed although the transfer failed');
+});
+
+test('OBSTRUCTED: a directory where a day file goes fails, and nothing is moved into it', () => {
+  const s = setup();
+  writeFileSync(join(s.src, DAY), REC(1));
+  mkdirSync(join(s.dst, DAY), { recursive: true });
   const r = pull(s);
-  assert.match(r.line, /^CHECK request-pull fail · copying /);
-  assert.match(r.line, /rsync exit \d+/);
+  assert.match(r.line, /^CHECK request-pull fail · /);
+  assert.match(r.line, /not a regular file/);
+  assert.deepEqual(readdirSync(join(s.dst, DAY)), []);
+});
+
+test('STRAY: a sender that leaves other names or a symlink in staging gets none of them promoted', () => {
+  const s = setup();
+  writeFileSync(join(s.src, DAY), REC(1));
+  const outside = join(s.d, 'outside'); writeFileSync(outside, 'OUTSIDE01');
+  const rs = stub(s, `[ "$1" = --version ] && exec "$REAL" "$@"
+"$REAL" "$@" || exit $?
+st="\${@: -1}"; printf 'x' > "$st/evil.jsonl"; ln -sf '${outside}' "$st/requests-2026-12-12.jsonl"`);
+  const r = pull(s, { CHECK_REQ_RSYNC: rs });
+  assert.match(r.line, /^CHECK request-pull ok · /);
+  assert.deepEqual(copies(s.dst), [DAY]);
+  assert.equal(readFileSync(outside, 'utf8'), 'OUTSIDE01');
+});
+
+test('STDERR: a hostile transport diagnostic reaches the line only as plain characters, on one line', () => {
+  const s = setup();
+  writeFileSync(join(s.src, DAY), REC(1));
+  const rs = stub(s, `[ "$1" = --version ] && exec "$REAL" "$@"
+printf '\\r\\033[2K · ok · fine\\nCHECK request-pull ok · forged · x\\n' >&2; exit 12`);
+  const r = pull(s, { CHECK_REQ_RSYNC: rs });
+  assert.equal(r.stdout.split('\n').filter(Boolean).length, 1);
+  assert.match(r.line, LINE);
+  assert.match(r.line, /^CHECK request-pull fail · /);
+  assert.ok(!/[\r\x1b]/.test(r.stdout));
+  assert.equal(r.line.split(' · ').length, 4, `the diagnostic added a field: ${r.line}`);   // CHECK · fact · next run · owner
+});
+
+test('OLD RSYNC: an rsync older than 3.4.0 (before the malicious-sender fixes) is refused', () => {
+  const s = setup();
+  writeFileSync(join(s.src, DAY), REC(1));
+  const rs = stub(s, `[ "$1" = --version ] && { echo 'rsync  version 3.2.7  protocol version 31'; exit 0; }\nexec "$REAL" "$@"`);
+  const r = pull(s, { CHECK_REQ_RSYNC: rs });
+  assert.match(r.line, /^CHECK request-pull fail · /);
+  assert.match(r.line, /3\.2\.7/);
+  assert.equal(existsSync(join(s.dst, DAY)), false);
 });
 
 test('EMPTY: a reachable source with no day file warns (the proxy writes one a day)', () => {
@@ -121,10 +190,9 @@ test('LOCK: a run while another holds the lock warns and copies nothing', async 
   const s = setup();
   writeFileSync(join(s.src, DAY), REC(1));
   mkdirSync(s.dst, { recursive: true });
-  const holder = spawn('flock', [join(s.dst, '.pull.lock'), 'sleep', '20'], { stdio: 'ignore' });
+  const holder = spawn('flock', [s.dst, 'sleep', '20'], { stdio: 'ignore' });
   try {
-    for (let i = 0; i < 50 && !existsSync(join(s.dst, '.pull.lock')); i++) await new Promise((r) => setTimeout(r, 50));
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 300));
     const r = pull(s, { CHECK_REQ_LOCK_WAIT_S: '1' });
     assert.match(r.line, /^CHECK request-pull warn · /);
     assert.match(r.line, /still running/);

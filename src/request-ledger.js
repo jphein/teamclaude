@@ -113,14 +113,22 @@ export function createRequestLedger({ dir, keepDays = 30, maxDayBytes = 64 * 102
     if (typeof process.getuid === 'function' && d.uid !== process.getuid()) throw new Error(`${dir} is not owned by this user`);
     if ((d.mode & 0o777) !== 0o700) fs.chmodSync(dir, 0o700);
     const name = path.join(dir, `requests-${today}.jsonl`);
-    // O_NOFOLLOW: a dated name that is a symlink is refused, never followed out of the directory.
-    const f = fs.openSync(name, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0), 0o600);
+    // O_NOFOLLOW: a dated name that is a symlink is refused, never followed out of the directory. O_NONBLOCK: a dated
+    // name that is a FIFO fails at once (ENXIO) instead of blocking the event loop until a reader comes (xreview r2).
+    // O_RDWR: the tail is read below.
+    const f = fs.openSync(name, fs.constants.O_RDWR | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0), 0o600);
     try {
       const st = fs.fstatSync(f);
       if (!st.isFile()) throw new Error(`${name} is not a regular file`);
       if ((st.mode & 0o777) !== 0o600) fs.fchmodSync(f, 0o600);
       ino = st.ino;
       dayBytes = st.size;
+      // A write that landed part of a line and then failed (ENOSPC, EIO) leaves a fragment with no newline; end it
+      // here so the next record starts a line of its own (the fragment is one unreadable line; nothing else is).
+      if (st.size > 0) {
+        const last = Buffer.alloc(1);
+        if (fs.readSync(f, last, 0, 1, st.size - 1) === 1 && last[0] !== 0x0a) { fs.writeSync(f, '\n'); dayBytes += 1; }
+      }
     } catch (err) {
       fs.closeSync(f);
       throw err;
@@ -167,7 +175,11 @@ export function createRequestLedger({ dir, keepDays = 30, maxDayBytes = 64 * 102
       }
       // A short write is finished, never left as half a line for the next record to run into.
       let off = 0;
-      while (off < buf.length) off += fs.writeSync(/** @type {number} */ (fd), buf, off, buf.length - off);
+      while (off < buf.length) {
+        const n = fs.writeSync(/** @type {number} */ (fd), buf, off, buf.length - off);
+        if (!(n > 0)) throw new Error('write made no progress');
+        off += n;
+      }
       dayBytes += buf.length;
       written++;
       if (failing) { failing = false; say(`[TeamClaude] Request ledger: writing again (${dir})`); }

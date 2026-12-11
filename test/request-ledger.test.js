@@ -4,6 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { createRequestLedger, requestLedgerFrom } from '../src/request-ledger.js';
@@ -209,6 +210,35 @@ test('R1: hostile strings (newlines, quotes, a closing brace) stay inside one JS
   const raw = fs.readFileSync(path.join(dir, 'requests-2026-12-11.jsonl'), 'utf8');
   assert.equal(raw.split('\n').filter(Boolean).length, 1);
   assert.equal(JSON.parse(raw).session, 'a"\n}{"seat":"evil');
+});
+
+// ── round 2 ────────────────────────────────────────────────────────────────────────────────────────────────────
+test('R2: a dated name that is a FIFO is refused at once, never blocks (run in a child with a timeout: a hang cannot stall the runner)', () => {
+  const dir = tmpdir();
+  const fifo = path.join(dir, 'requests-2026-12-11.jsonl');
+  const mk = spawnSync('mkfifo', [fifo]);
+  if (mk.status !== 0) return;   // no mkfifo on this host: nothing to prove here
+  const mod = new URL('../src/request-ledger.js', import.meta.url).href;
+  const code = `import { createRequestLedger } from ${JSON.stringify(mod)};
+    const l = createRequestLedger({ dir: ${JSON.stringify(dir)}, now: () => new Date('2026-12-11T07:30:00.000Z'), log: () => {} });
+    l.record({ seat: 'a' }); console.log(JSON.stringify(l.stats()));`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { timeout: 5000, encoding: 'utf8' });
+  assert.equal(r.error?.code, undefined, 'the ledger blocked on the FIFO (the child was killed by the timeout)');
+  const st = JSON.parse(r.stdout.trim());
+  assert.deepEqual([st.written, st.errors], [0, 1]);
+});
+
+test('R2: a fragment left by a failed partial write is ended on reopen; the next record is a whole line of its own', () => {
+  const dir = tmpdir();
+  const file = path.join(dir, 'requests-2026-12-11.jsonl');
+  fs.writeFileSync(file, '{"t":"2026-12-11T07:00:00.000Z","seat":"a"}\n{"t":"2026-12-11T07:01:00.000Z","se', { mode: 0o600 });
+  const l = createRequestLedger({ dir, now: at('2026-12-11T07:30:00.000Z') });
+  l.record({ ...REC, session: 'after-fragment' });
+  l.close();
+  const raw = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+  assert.equal(raw.length, 3);
+  assert.equal(JSON.parse(raw[2]).session, 'after-fragment', 'the record was glued onto the fragment');
+  assert.throws(() => JSON.parse(raw[1]), 'the fragment stays one unreadable line, alone');
 });
 
 // ── the proxy writes it ────────────────────────────────────────────────────────────────────────────────────────────

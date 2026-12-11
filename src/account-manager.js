@@ -6219,7 +6219,12 @@ export class AccountManager {
     if (!this._spendCapReached(account)) return false;
     const q = account.quota;
     /** @param {number|null|undefined} v @param {number|null|undefined} reset @param {boolean|undefined} stated */
-    const proves = (v, reset, stated) => (v == null ? stated === false : (reset == null || reset > at) && underOne(v));
+    // Judged on the state at `at`: a reading that resets by then is cleared, and a cleared reading proves the
+    // seat free only where the window is stated absent; the flag outlives the clear (xreview r10).
+    const proves = (v, reset, stated) => {
+      const survives = v != null && (reset == null || reset > at);
+      return survives ? underOne(v) : stated === false;
+    };
     return !(proves(q.unified5h, q.unified5hReset, q.sessionWindowStated) && proves(q.unified7d, q.unified7dReset, q.weeklyWindowStated));
   }
 

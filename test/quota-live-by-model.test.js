@@ -373,3 +373,26 @@ test('a zero/zero standard quota is no bar, as the gate compares it (r9 #2)', ()
   const s = am.getQuotaSummary();
   assert.equal(s.live_by_model.fable.next_reset, new Date(now + H).toISOString(), 'the bench end, not the token reset');
 });
+
+// ---- xreview r10 at 2aac3fa (gpt-6.1-sol).
+
+test('past its money cap, a reading that resets to stated-absent proves the seat free (r10)', () => {
+  const realNow = Date.now;
+  let t = realNow();
+  Date.now = () => t;
+  try {
+    const usd = (usedMinor) => ({ enabled: true, usedMinor, limitMinor: 1_000_000, currency: 'USD', exponent: 2 });
+    const am = new AccountManager([oauth('a', { maxSpend: 10 })], { default: 0.93, unified5h: 1, unified7d: 0.93 });
+    const a = am.accounts[0];
+    Object.assign(a.quota, { unified5h: 0.1, unified5hReset: t + 10 * H, unified7d: 0.95, unified7dReset: t + H,
+      weeklyWindowStated: false, spend: usd(2000) });
+    const s = am.getQuotaSummary();
+    assert.equal(s.live_seats, 0);
+    assert.equal(s.next_reset, new Date(t + H).toISOString());
+    assert.equal(s.live_by_model.opus.next_reset, new Date(t + H).toISOString());
+    t += H;
+    assert.equal(am.unavailableReason(a, 'claude-opus'), null, 'it serves at the time named');
+  } finally {
+    Date.now = realNow;
+  }
+});

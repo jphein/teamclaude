@@ -6223,6 +6223,16 @@ export class AccountManager {
     for (const until of [account.entitlementDeniedUntil, account.routingFailedUntil, account.credentialRejectedUntil]) {
       if (until > now) ends.push(until);
     }
+    // Upstream's `rejected` holds until _clearExpiredQuotas drops it: when it goes
+    // stale, or when the 5h or weekly window it describes resets, whichever is
+    // first (xreview r4). Its end is therefore always known.
+    if (q.unifiedStatus === 'rejected') {
+      const clears = [(q.unifiedStatusSeenAt || now) + this.statusStaleMs];
+      if (q.unified5h != null && q.unified5hReset) clears.push(q.unified5hReset);
+      if (q.unified7d != null && q.unified7dReset) clears.push(q.unified7dReset);
+      const until = Math.min(...clears);
+      if (until > now) ends.push(until);
+    }
     /** @param {number|null|undefined} used @param {number|null|undefined} reset @param {number|null|undefined} limit */
     const bar = (used, reset, limit) => {
       if (used == null || limit == null || used < limit) return;

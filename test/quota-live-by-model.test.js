@@ -217,3 +217,21 @@ test('a bench end never stands in for a bar with no known end (r3 #1)', () => {
   assert.equal(s.live_by_model.fable.live_seats, 0);
   assert.equal(s.live_by_model.fable.next_reset, null, 'no seat can promise the bench end while another bar has no end');
 });
+
+// ---- xreview r4 at cc9b839 (gpt-6.1-sol).
+
+test('an upstream rejection is a bar until it goes stale or its window resets (r4)', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a')], thresholds);
+  const a = am.accounts[0];
+  Object.assign(a.quota, { unified5h: 0.1, unified5hReset: now + 3 * H, unified7d: 0.3, unified7dReset: now + 90 * H,
+    unifiedStatus: 'rejected', unifiedStatusSeenAt: now });
+  a.status = 'throttled'; a.rateLimitedUntil = now + 60_000; a.throttledAt = now;
+  a.usage.recentModels = { 'claude-fable-5-2': now - 1000 };
+  a.modelDenied = { 'claude-fable-5-2': now + 30_000 };
+  const until = Math.min(now + am.statusStaleMs, now + 3 * H);
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_seats, 0);
+  assert.equal(s.next_reset, new Date(Math.max(until, now + 60_000)).toISOString(), 'not the throttle end: the rejection outlasts it');
+  assert.equal(s.live_by_model.fable.next_reset, new Date(Math.max(until, now + 60_000)).toISOString(), 'nor the bench end');
+});

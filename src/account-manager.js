@@ -6255,7 +6255,8 @@ export class AccountManager {
     }
     /** @param {number|null|undefined} used @param {number|null|undefined} reset @param {number|null|undefined} limit */
     const bar = (used, reset, limit) => {
-      if (used == null || limit == null || used < limit) return;
+      // The gate's own positive test: a NaN reading (a 0/0 standard quota) bars nothing there either (xreview r9).
+      if (used == null || limit == null || !(used >= limit)) return;
       // A window whose reset has passed is stale and cleared on the next read; one with no reset bars on no clock.
       if (reset == null) unknown = true;
       else if (reset > now) ends.push(reset);
@@ -6393,7 +6394,8 @@ export class AccountManager {
         const first = verdict.get(account) ?? null;
         // Still marked throttled after the default ask: a cap answered before the throttle check (xreview r2), so
         // a second ask could flip it. Every family's gate includes the shared caps, so the default verdict holds.
-        const keep = first != null && (MODEL_INDEPENDENT_REASONS.has(first) || account.status === 'throttled');
+        // Only a throttle the gate reads: status and an end (unavailableReason's own condition, xreview r9).
+        const keep = first != null && (MODEL_INDEPENDENT_REASONS.has(first) || (account.status === 'throttled' && !!account.rateLimitedUntil));
         const reason = keep ? first : this.unavailableReason(account, model);
         if (reason == null) { live++; continue; }
         barred[reason] = (barred[reason] || 0) + 1;

@@ -347,3 +347,29 @@ test('past its money cap, a spent scoped window of a dedicated family is a bar u
     Date.now = realNow;
   }
 });
+
+// ---- xreview r9 at ad9c72c (gpt-6.1-sol).
+
+test('a seat marked throttled with no end is asked per family, as the gate reads it (r9 #1)', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a')], { default: 0.93, unified5h: 1, unified7d: 0.5, unified7dFable: 1 });
+  const a = am.accounts[0];
+  Object.assign(a.quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 0.6, unified7dReset: now + 60 * H,
+    unified7dFable: 0.2, unified7dFableReset: now + 20 * H });
+  a.status = 'throttled'; a.rateLimitedUntil = null;
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_seats, 0);
+  assert.equal(s.live_by_model.fable.live_seats, 1, 'the gate reads no throttle without an end, and fable is under its own threshold');
+});
+
+test('a zero/zero standard quota is no bar, as the gate compares it (r9 #2)', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a')], thresholds);
+  const a = am.accounts[0];
+  Object.assign(a.quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 0.3, unified7dReset: now + 90 * H,
+    tokensLimit: 0, tokensRemaining: 0, resetsAt: new Date(now + 10 * H).toISOString() });
+  a.usage.recentModels = { 'claude-fable-5-2': now - 1000 };
+  a.modelDenied = { 'claude-fable-5-2': now + H };
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_by_model.fable.next_reset, new Date(now + H).toISOString(), 'the bench end, not the token reset');
+});

@@ -2404,6 +2404,20 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // Refused before any path-prefix classification below, so each of those
       // sees the path upstream will see (see hasDotSegment). Logged like the
       // unknown-pin 404: an operator should see a client probing the boundary.
+      // Only the origin form (`/path`) reaches an upstream. Every upstream URL
+      // below is the upstream origin with req.url appended, so a target such as
+      // `*@evil.example/v1/messages` (which Node's parser accepts) would make
+      // the account's credential travel to evil.example (security scan F1).
+      if (!isOriginForm(req.url)) {
+        const reqId = ++counter;
+        const sessionId = req.headers['x-claude-code-session-id'] || null;
+        hooks.onRequestEnd?.(reqId, { method: req.method, path: safeLine(req.url), account: '(refused: request target is not a path)', status: 400, model: null, sessionId, pinned: false });
+        console.error(`[TeamClaude] refused a request target that is not a path: ${JSON.stringify(safeLine(req.url, 128))}`);
+        res.writeHead(400, { 'Content-Type': 'application/json', 'x-should-retry': 'false' });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Request target must be a path beginning with a single /' } }));
+        recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
+        return;
+      }
       if (hasDotSegment(req.url)) {
         const reqId = ++counter;
         const sessionId = req.headers['x-claude-code-session-id'] || null;
@@ -3068,8 +3082,9 @@ function sxAgent(sx, targetHost) {
  * buffering, no timeout, no reconstruction — just pipe bytes both ways as they
  * arrive, exactly like a transparent proxy would.
  */
-function relayStream(req, res, upstream, sx, stripOverage = false) {
-  const target = new URL(`${upstream}${req.url}`);
+export function relayStream(req, res, upstream, sx, stripOverage = false) {
+  const target = upgradeTarget(upstream, req.url);
+  if (!target) { refuseOffOrigin(req, res); return; }
   /** @type {import('node:http').OutgoingHttpHeaders} */
   const headers = {};
   for (const [key, value] of Object.entries(req.headers)) {
@@ -3199,10 +3214,16 @@ export function resolveUpgradeAuth(req, socket, proxyConfig, boundHost = null) {
  * may carry a path prefix of its own (`https://gateway.example/anthropic`)
  * that resolution would discard.
  */
-export function upgradeTarget(upstream, url) {
+export function isOriginForm(url) {
   // Origin form: a single leading slash. `//host` is scheme-relative, and the
   // URL parser reads a backslash as a slash for http(s), so `/\host` is too.
-  if (typeof url !== 'string' || !/^\/(?![\/\\])/.test(url)) return null;
+  return typeof url === 'string' && /^\/(?![\/\\])/.test(url);
+}
+
+// Also the check every relay and forwardRequest make before sending: the URL
+// they send to must keep the upstream's origin (security scan F1).
+export function upgradeTarget(upstream, url) {
+  if (!isOriginForm(url)) return null;
   let base, target;
   try {
     base = new URL(upstream);
@@ -3316,6 +3337,14 @@ export function relayUpgrade(req, socket, head, upstream, sx, { client = null, c
  * cannot hold the handler open waiting for a 'finish' that never comes.
  * Mid-stream (headers already out) there is no status left to send.
  */
+/** A 400 for a request whose upstream URL would leave the upstream's origin (security scan F1). */
+function refuseOffOrigin(req, res) {
+  console.error(`[TeamClaude] refused: request target ${JSON.stringify(safeLine(req.url, 128))} does not stay on the upstream`);
+  if (res.headersSent) { res.destroy(); return; }
+  res.writeHead(400, { 'Content-Type': 'application/json', 'x-should-retry': 'false' });
+  res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Request target must be a path on the upstream' } }));
+}
+
 async function refuseOversizedBody(req, res) {
   if (!res.headersSent) {
     res.writeHead(413, { 'Content-Type': 'application/json' });
@@ -3338,7 +3367,8 @@ async function refuseOversizedBody(req, res) {
  * connection, content-encoding, content-length) are dropped, and so is the
  * per-org billing family when `stripOverage` is set (see isOverageHeader).
  */
-async function relayRaw(req, res, upstream, sx, maxBodyBytes = DEFAULT_MAX_BODY_BYTES, stripOverage = false) {
+export async function relayRaw(req, res, upstream, sx, maxBodyBytes = DEFAULT_MAX_BODY_BYTES, stripOverage = false) {
+  if (!upgradeTarget(upstream, req.url)) { refuseOffOrigin(req, res); return; }
   const bodyChunks = [];
   let bodyBytes = 0;
   for await (const chunk of req) {
@@ -4730,9 +4760,20 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // Credential presentation is provider-specific: Anthropic OAuth and Codex
   // both use a bearer token, Anthropic API keys use x-api-key, and Codex also
   // needs ChatGPT-Account-Id to scope the token to one account.
-  applyAuthHeaders(headers, account);
-
+  // The URL is checked before the credential is attached: it must keep the
+  // account upstream's origin, or the credential would go to another host
+  // (security scan F1). The listener already refuses such targets; this holds
+  // for any other caller too. The concatenated string is still what is sent,
+  // so a path prefix on the upstream keeps working.
   const upstreamUrl = `${upstreamFor(account, upstream)}${req.url}`;
+  if (!upgradeTarget(upstreamFor(account, upstream), req.url)) {
+    ctx.status = 400;
+    ctx.delivered = true;
+    refuseOffOrigin(req, res);
+    return;
+  }
+
+  applyAuthHeaders(headers, account);
   const method = req.method;
 
   // An upstream that keeps no thread state would receive only this turn's delta

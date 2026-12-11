@@ -6,11 +6,14 @@
 // own disk:
 //
 //   {"t":"…Z","seat":"claude3","client":"katana","session":"…","model":"claude-opus-5-5","method":"POST",
-//    "path":"/v1/messages","status":200,"ms":1234,"in":12,"out":500,"cache_read":4000,"cache_creation":300}
+//    "route":"/v1/messages","status":200,"ms":1234,"in":12,"out":500,"cache_read":4000,"cache_creation":300}
 //
-// - `path` is the CLASSIFICATION path (classificationPath: one decode, no query string, no fragment), so a request
-//   that is not a completion (a token count, a profile read: no model, no tokens) is told apart from a turn
-//   (row 6addc194). The query string never reaches the ledger: it can carry anything.
+// - `route` is a LABEL made from the classification path, never the path's text (xreview #133 r1): each segment
+//   that is one of a fixed list of API words (ROUTE_WORDS: v1, messages, count_tokens, oauth, usage, …) stays, and
+//   every other segment becomes `:x`, so a token, a key, an address or anything percent-encoded into a segment (an
+//   encoded `?`, a line break) never reaches the ledger. Up to 12 segments, then `/…`. It tells a request that is
+//   not a completion (a token count, a profile read: no model, no tokens) apart from a turn (row 6addc194).
+//   `method` is one of GET POST PUT PATCH DELETE HEAD OPTIONS, else OTHER.
 //
 // - One file per UTC day, `requests-YYYY-MM-DD.jsonl`, in a directory of its own. Session ids and client names are
 //   not for every local user, so the modes are ENFORCED, not just asked of mkdir/open: the directory must be a real
@@ -33,6 +36,37 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+
+// The words a route label keeps (the API paths the proxy serves or relays, src/*.js); every other segment is :x.
+const ROUTE_WORDS = new Set(['v1', 'api', 'messages', 'count_tokens', 'batches', 'results', 'cancel', 'models',
+  'complete', 'files', 'content', 'oauth', 'token', 'usage', 'profile', 'hello', 'version', 'sessions',
+  'session_ingress', 'ws', 'users', 'me', 'balance', 'mcp_servers', 'environments', 'code', 'event_logging', 'batch',
+  'subscription', 'monitor', 'quota', 'limit', 'frame', 'artifacts', 'organizations', 'claude_cli', 'roles',
+  'metrics', 'claude_code', 'teamclaude', 'status', 'events', 'failover', 'resets', 'ui']);
+const ROUTE_MAX_SEGMENTS = 12;
+const METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
+
+/**
+ * The route label of a classification path: known API words kept, every other segment `:x` (no path text ever).
+ * @param {unknown} p
+ * @returns {string|null}
+ */
+export function ledgerRoute(p) {
+  if (typeof p !== 'string') return null;
+  if (!p.startsWith('/')) return ':x';
+  const segs = p.slice(1).split('/');
+  const out = segs.slice(0, ROUTE_MAX_SEGMENTS).map((g) => (g === '' || ROUTE_WORDS.has(g) ? g : ':x'));
+  return '/' + out.join('/') + (segs.length > ROUTE_MAX_SEGMENTS ? '/…' : '');
+}
+
+/**
+ * @param {unknown} m
+ * @returns {string|null}
+ */
+export function ledgerMethod(m) {
+  if (typeof m !== 'string') return null;
+  return METHODS.has(m) ? m : 'OTHER';
+}
 
 const MAX_STR = 200;
 const DAY_FILE = /^requests-(\d{4}-\d\d-\d\d)\.jsonl$/;
@@ -178,7 +212,7 @@ export function createRequestLedger({ dir, keepDays = 30, maxDayBytes = 64 * 102
       const u = rec.usage || {};
       const buf = Buffer.from(JSON.stringify({
         t, seat: str(rec.seat), client: str(rec.client), session: str(rec.session), model: str(rec.model),
-        method: str(rec.method), path: str(rec.path),
+        method: ledgerMethod(rec.method), route: ledgerRoute(rec.path),
         status: Number.isInteger(rec.status) ? rec.status : null, ms: whole(rec.ms),
         in: count(u.input_tokens), out: count(u.output_tokens),
         cache_read: count(u.cache_read_input_tokens), cache_creation: count(u.cache_creation_input_tokens),

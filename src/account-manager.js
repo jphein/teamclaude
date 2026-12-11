@@ -6211,8 +6211,8 @@ export class AccountManager {
    * under 1.0 (_spendCapBinds), and a reset clears a reading to unknown. So the
    * cap still binds at `at` unless each reading the account meters survives to
    * then (its reset is later, or it has none) and is under 1.0 (xreview r6, r7).
-   * A family reading is left out: cleared, it no longer binds. A rejection is
-   * already among the bars whose end `at` covers.
+   * The family readings are bars of their own in _backWhen while past the cap
+   * (xreview r8), and a rejection is one too, so `at` already covers them.
    * @param {Record<string, any>} account @param {number} at
    */
   _spendBarsAt(account, at) {
@@ -6286,6 +6286,13 @@ export class AccountManager {
     bar(q.unified5h, q.unified5hReset, this.capFor('unified5h', account));
     bar(q.unified7d, q.unified7dReset, this.capFor('unified7d', account));
     if (bucket !== 'unified7d') bar(q[bucket], familyEnd, this.capFor(bucket, account));
+    // Past the money cap a family is barred while its own bucket or its scoped window reads 1.0 or more
+    // (_familySpendCapBinds), the scoped one even for a family with a dedicated bucket (xreview r8).
+    if (this._spendCapReached(account)) {
+      if (bucket !== 'unified7d') bar(q[bucket], familyEnd, 1);
+      const scoped = this._scopedWeekly(account, model);
+      if (scoped) bar(scoped.utilization, scoped.resetAt, 1);
+    }
     return { end: ends.length ? Math.max(...ends) : null, unknown };
   }
 

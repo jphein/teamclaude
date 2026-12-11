@@ -320,3 +320,30 @@ test('past its money cap, a seat whose readings outlast a bench or hold names th
     Date.now = realNow;
   }
 });
+
+// ---- xreview r8 at a1e9132 (gpt-6.1-sol).
+
+test('past its money cap, a spent scoped window of a dedicated family is a bar until its reset (r8)', () => {
+  const realNow = Date.now;
+  let t = realNow();
+  Date.now = () => t;
+  try {
+    const usd = (usedMinor) => ({ enabled: true, usedMinor, limitMinor: 1_000_000, currency: 'USD', exponent: 2 });
+    const am = new AccountManager([oauth('a', { maxSpend: 10 })], thresholds);
+    const a = am.accounts[0];
+    Object.assign(a.quota, { unified5h: 0.1, unified5hReset: t + 10 * H, unified7d: 0.3, unified7dReset: t + 90 * H,
+      unified7dFable: 0.2, unified7dFableReset: t + 80 * H, spend: usd(2000),
+      scopedWeekly: { fable: { utilization: 1, resetAt: t + 3 * H } } });
+    a.usage.recentModels = { 'claude-fable-5-2': t - 1000 };
+    let s = am.getQuotaSummary();
+    assert.deepEqual(s.live_by_model.fable.barred, { 'spend-capped': 1 });
+    assert.equal(s.live_by_model.fable.next_reset, new Date(t + 3 * H).toISOString(), 'without a bench: the scoped reset');
+    a.modelDenied = { 'claude-fable-5-2': t + H };
+    s = am.getQuotaSummary();
+    assert.equal(s.live_by_model.fable.next_reset, new Date(t + 3 * H).toISOString(), 'with a shorter bench: still the scoped reset');
+    t += 3 * H;
+    assert.equal(am.unavailableReason(a, 'claude-fable-5-2'), null, 'it serves at the time named');
+  } finally {
+    Date.now = realNow;
+  }
+});

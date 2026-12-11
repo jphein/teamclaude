@@ -6257,7 +6257,8 @@ export class AccountManager {
     // The gate: _nearQuotaTrip's 5h check, then _governingWeekly's windows.
     bar(q.unified5h, q.unified5hReset, this.thresholdFor('unified5h', account));
     bar(q.unified7d, q.unified7dReset, gate);
-    if (bucket !== 'unified7d') bar(q[bucket], q[`${bucket}Reset`], gate);
+    const familyEnd = bucket !== 'unified7d' ? this._familyClearsAt(account, bucket, now) : null;
+    if (bucket !== 'unified7d') bar(q[bucket], familyEnd, gate);
     else {
       const scoped = this._scopedWeekly(account, model);
       if (scoped) bar(scoped.utilization, scoped.resetAt, gate);
@@ -6265,8 +6266,33 @@ export class AccountManager {
     // The caps: capExceeded's shared 5h and week, each under its own cap, and the family bucket under the family's.
     bar(q.unified5h, q.unified5hReset, this.capFor('unified5h', account));
     bar(q.unified7d, q.unified7dReset, this.capFor('unified7d', account));
-    if (bucket !== 'unified7d') bar(q[bucket], q[`${bucket}Reset`], this.capFor(bucket, account));
+    if (bucket !== 'unified7d') bar(q[bucket], familyEnd, this.capFor(bucket, account));
     return { end: ends.length ? Math.max(...ends) : null, unknown };
+  }
+
+  /**
+   * When a dedicated family reading (`unified7dFable`, `unified7dSonnet`) stops
+   * gating, by _clearExpiredQuotas' rules, or null when nothing clears it on a
+   * known clock (xreview r5). A reading under the family's switch threshold
+   * clears only at its reset. A spent one is trusted only while fresh, so it
+   * clears at its reset or when it goes stale, whichever is first; one at the
+   * operator's cap is not revalidated by staleness, so it clears at its reset,
+   * or with none after the later of the staleness floor and one weekly hold.
+   * An unstamped reading's clock starts now, as _clearExpiredQuotas starts it.
+   * @param {Record<string, any>} account @param {string} key @param {number} now
+   * @returns {number|null}
+   */
+  _familyClearsAt(account, key, now) {
+    const q = account.quota;
+    const value = q[key];
+    const reset = q[`${key}Reset`] || null;
+    if (value == null) return null;
+    if (value < this.thresholdFor(key, account)) return reset;
+    const seen = q[`${key}SeenAt`] || now;
+    const stale = seen + this.familyStaleMs;
+    const cap = this.capFor(key, account);
+    if (cap != null && value >= cap) return reset ?? Math.max(stale, seen + CAPPED_FAMILY_HOLD_MS);
+    return reset != null ? Math.min(reset, stale) : stale;
   }
 
   /**

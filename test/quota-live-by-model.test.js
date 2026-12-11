@@ -29,7 +29,8 @@ test('live_by_model names every family with live_seats and next_reset', () => {
 
 test('a spent Fable bucket bars only fable, and names when it comes back', () => {
   const now = Date.now();
-  const am = new AccountManager([oauth('a'), oauth('b')], thresholds);
+  // A staleness floor past both resets, so the resets are what clear the readings (r5 covers staleness).
+  const am = new AccountManager([oauth('a'), oauth('b')], thresholds, { familyStaleMs: 100 * H });
   const [a, b] = am.accounts;
   Object.assign(a.quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 0.4, unified7dReset: now + 90 * H,
     unified7dFable: 1, unified7dFableReset: now + 40 * H });
@@ -234,4 +235,41 @@ test('an upstream rejection is a bar until it goes stale or its window resets (r
   assert.equal(s.live_seats, 0);
   assert.equal(s.next_reset, new Date(Math.max(until, now + 60_000)).toISOString(), 'not the throttle end: the rejection outlasts it');
   assert.equal(s.live_by_model.fable.next_reset, new Date(Math.max(until, now + 60_000)).toISOString(), 'nor the bench end');
+});
+
+// ---- xreview r5 at e625d8c (gpt-6.1-sol): a spent family reading also clears when it goes stale.
+
+test('a spent family reading names its staleness deadline, with no reset or a distant one (r5 #1)', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('none'), oauth('far')], thresholds);
+  const [none, far] = am.accounts;
+  const base = { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 0.3, unified7dReset: now + 400 * H };
+  Object.assign(none.quota, base, { unified7dFable: 1, unified7dFableReset: null, unified7dFableSeenAt: now });
+  Object.assign(far.quota, base, { unified7dFable: 1, unified7dFableReset: now + am.familyStaleMs + 50 * H, unified7dFableSeenAt: now });
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_by_model.fable.live_seats, 0);
+  assert.equal(s.live_by_model.fable.next_reset, new Date(now + am.familyStaleMs).toISOString());
+  // A bench outlasting the staleness deadline is the later bar.
+  for (const a of [none, far]) { a.usage.recentModels = { 'claude-fable-5-2': now - 1000 }; a.modelDenied = { 'claude-fable-5-2': now + am.familyStaleMs + H }; }
+  assert.equal(am.getQuotaSummary().live_by_model.fable.next_reset, new Date(now + am.familyStaleMs + H).toISOString());
+});
+
+test('a capped family reading with no reset names the end of its hold, and the seat serves then (r5 #2)', () => {
+  const realNow = Date.now;
+  let t = realNow();
+  Date.now = () => t;
+  try {
+    const am = new AccountManager([oauth('a', { maxUsage: { unified7dFable: 0.5 } })], thresholds);
+    const a = am.accounts[0];
+    Object.assign(a.quota, { unified5h: 0.1, unified5hReset: t + 2 * H, unified7d: 0.3, unified7dReset: t + 40 * 24 * H,
+      unified7dFable: 1, unified7dFableReset: null, unified7dFableSeenAt: t });
+    const s = am.getQuotaSummary();
+    assert.equal(s.live_by_model.fable.live_seats, 0);
+    const named = Date.parse(s.live_by_model.fable.next_reset);
+    assert.ok(Number.isFinite(named), 'a known release, not null');
+    t = named;
+    assert.equal(am.unavailableReason(a, s.live_by_model.fable.model), null, 'it serves fable at the time named');
+  } finally {
+    Date.now = realNow;
+  }
 });

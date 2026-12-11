@@ -124,15 +124,15 @@ test('idle check: a malformed config exits 2 and prints nothing', async () => {
 
 // ---------- JP's sittings (Sen 2026-11-16 11:4x: a drained restart still cut a live Squire sitting into a
 // retryable 503). The whole script runs with a fake `ssh` first on PATH that records whether it was called.
-async function gateRun(/** @type {{ flagAgeS?: number|null, args?: string[], ok?: boolean, onWait?: string, waitRc?: number, onRestart?: string, restartRcFirst?: number, setup?: (d: string, flag: string) => void }} */ o) {
+async function gateRun(/** @type {{ flagAgeS?: number|null, args?: string[], ok?: boolean, onWait?: string, waitRc?: number, onRestart?: string, restartRcFirst?: number, drainRc?: number, setup?: (d: string, flag: string) => void }} */ o) {
   const d = mkdtempSync(join(tmpdir(), 'tc-sitting-'));
   mkdirSync(join(d, 'bin'));
   mkdirSync(join(d, 'state'));
   const flag = join(d, 'state', 'sitting.active');
   // the fake ssh logs each phase it is asked to run; during PHASE=wait it may run a fixture edit and exit waitRc
   writeFileSync(join(d, 'bin', 'ssh'), [
-    '#!/bin/sh', 'cat >/dev/null', 'for a; do last=$a; done', `echo "$last" >> ${d}/ssh.args`,
-    `case $last in *PHASE=wait*) echo wait >> ${d}/ssh.log; ${o.onWait ?? ':'}; exit ${o.waitRc ?? 0} ;; esac`,
+    '#!/bin/sh', 'cat >/dev/null', 'for a; do last=$a; done', `echo "$*" >> ${d}/ssh.args`,
+    `case $last in *PHASE=wait*) echo wait >> ${d}/ssh.log; ${o.onWait ?? ':'}; exit ${o.waitRc ?? 0} ;; *PHASE=drain*) echo drain >> ${d}/ssh.log; exit ${o.drainRc ?? 0} ;; esac`,
     `echo restart >> ${d}/ssh.log`, `n=$(grep -c restart ${d}/ssh.log)`,
     `if [ "$n" = 1 ]; then ${o.onRestart ?? ':'}; exit ${o.restartRcFirst ?? 0}; fi`, 'exit 0', ''].join('\n'), { mode: 0o755 });
   if (o.flagAgeS != null) {
@@ -285,4 +285,24 @@ test('--sitting reports the state for the restart notice and never restarts', as
   assert.equal(free.code, 0);
   assert.match(free.out, /^no JP sitting/);
   assert.equal(free.sshCalled, false);
+});
+
+test('--drain: one drain phase, no idle wait', async () => {
+  const r = await gateRun({ flagAgeS: null, args: ['--drain'] });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(r.phases, ['drain']);
+  assert.match(r.sshArgs, /jp@10\.0\.6\.145/, 'the default host');
+});
+
+test('--drain still honours a JP sitting → exit 75, the VM never contacted', async () => {
+  const r = await gateRun({ flagAgeS: 60, args: ['--drain'] });
+  assert.equal(r.code, 75);
+  assert.equal(r.sshCalled, false);
+});
+
+test('--drain passes the drain phase exit code through (3 = restarted but not verified)', async () => {
+  const r = await gateRun({ flagAgeS: null, args: ['--drain', 'jp@vm'], drainRc: 3 });
+  assert.equal(r.code, 3);
+  assert.deepEqual(r.phases, ['drain']);
+  assert.match(r.sshArgs, /jp@vm/);
 });

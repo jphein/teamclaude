@@ -72,3 +72,19 @@ test('the child record never changes (restart did nothing) → exit 3', async ()
   assert.equal(r.code, 3);
   assert.match(r.err, /old child 4242:100 is STILL ALIVE.*the child did not change/);
 });
+
+// ---------- Drain mode (Sen 2026-12-10 18:34: nine live lanes leave no 0-in-flight moment in the evening).
+// PHASE=drain restarts without the idle wait: the proxy's own SIGTERM drain (src/drain.js, drainSeconds 90
+// under OpenRC TERM/100) lets open streams finish and turns new requests away with a retryable 503.
+
+test('drain: a busy pool is restarted anyway, and the same proof is required → exit 0, says "after a drain"', async () => {
+  const r = await restartRun({ phase: 'drain', idle: 'false', verifyWait: WIDE, restart: 'OLDGONE; NEWCHILD(5151,200); LISTENER(5151)' });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /restarted after a drain: old child 4242:100 gone, new child 5151:200 alone on :3456 and serving/);
+});
+
+test('drain: an unproved restart is still exit 3 (the orphan case)', async () => {
+  const r = await restartRun({ phase: 'drain', idle: 'false', restart: 'NEWCHILD(5151,200)' });
+  assert.equal(r.code, 3);
+  assert.match(r.err, /old child 4242:100 is STILL ALIVE/);
+});

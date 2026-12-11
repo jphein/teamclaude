@@ -25,7 +25,13 @@
 # `--sitting` prints the flag's state and exits 0 (no sitting) or 75, restarting nothing (for the notice).
 # TC_SITTING_OK=1 overrides, for an outage that the restart itself fixes; the override is printed.
 #
-# Usage: scripts/vm-restart-idle.sh [--sitting] [ssh-host] [max-wait-seconds]
+# `--drain` restarts without waiting for an idle moment (Sen 2026-12-10 18:34: with nine live lanes the
+# evening has none). The proxy drains on SIGTERM itself (src/drain.js): it stops listening, lets every open
+# stream finish up to drainSeconds (90 on the VM, under OpenRC's TERM/100/KILL/5), answers new requests with
+# a retryable 503, then exits. The sitting gate and the restart proof are the same; the proof's window is
+# VERIFY_WAIT 130 s there (the drain plus the KILL and the start).
+#
+# Usage: scripts/vm-restart-idle.sh [--sitting] [--drain] [ssh-host] [max-wait-seconds]
 set -eu
 SITTING_FLAG=${TC_SITTING_FLAG:-$HOME/.local/state/squire/sitting.active}
 SITTING_MAX=7200
@@ -69,6 +75,8 @@ gate() {
     fi
   fi
 }
+DRAIN=no
+if [ "${1:-}" = --drain ]; then DRAIN=yes; shift; fi
 gate
 HOST=${1:-jp@10.0.6.145}
 WAIT=${2:-300}
@@ -88,6 +96,8 @@ CHILD_FILE=${TC_CHILD_FILE:-/run/openrc/options/teamclaude/child_pid}
 PROC=${TC_PROC:-/proc}
 QUOTA_URL=${TC_QUOTA_URL:-http://127.0.0.1:3456/teamclaude/quota}
 VERIFY_WAIT=${TC_VERIFY_WAIT:-30}
+HOW="at 0 in-flight"
+if [ "$PHASE" = drain ]; then VERIFY_WAIT=${TC_VERIFY_WAIT:-130}; HOW="after a drain"; fi
 STEP=${TC_STEP:-1}
 stat_of() { sed 's/^.*) //' "$PROC/$1/stat" 2>/dev/null; } # fields from 3 on: state is $1, start time $20
 # "<pid>:<start time>" of the supervised node child (OpenRC's record + /proc), only while it is a live
@@ -178,7 +188,7 @@ verify() {
         answered=yes
         [ "$(left 3)" -gt 0 ] || break
         if [ "$(child)" = "$new" ] && l2=$(left 3) && [ "$l2" -ge 1 ] && own2=$(owners "$l2") && [ "$own2" = "${new%%:*}" ] && [ "$(date +%s)" -le "$end" ]; then
-          echo "restarted at 0 in-flight: old child ${old:-none on record} gone, new child $new alone on :3456 and serving"
+          echo "restarted $HOW: old child ${old:-none on record} gone, new child $new alone on :3456 and serving"
           return 0
         fi
       else answered=no; fi
@@ -233,24 +243,28 @@ try {
 }
 JS
 }
+# Restart, then prove it (verify). Refuses when the current child cannot be identified.
+restart_and_verify() {
+  before=$(before_child)
+  if [ "$before" = unknown ]; then
+    echo "cannot identify the current child (unreadable $CHILD_FILE or /proc entry); not restarted, since the result could not be proved" >&2
+    exit 3
+  fi
+  if [ -n "${TC_RESTART_CMD:-}" ]; then sh -c "$TC_RESTART_CMD" >/dev/null || true
+  else sudo rc-service teamclaude restart >/dev/null 2>&1 || true; fi
+  rc=0; verify "$before" || rc=$?
+  exit "$rc"
+}
+# Drain mode: no idle wait; the proxy's SIGTERM drain finishes what is open.
+if [ "$PHASE" = drain ]; then restart_and_verify; fi
 # A wall-clock deadline, not a loop count: one check can take up to 5 s.
 deadline=$(( $(date +%s) + WAIT ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  # Two zero readings a second apart, restart right after the second. This
-  # narrows the check-then-act window; it cannot close it, because shutdown
-  # closes connections rather than draining them (follow-up issue: drain on
-  # SIGTERM). A request that lands in that gap is cut, as on any restart.
+  # Two zero readings a second apart, restart right after the second. The proxy also drains on SIGTERM
+  # (src/drain.js), so a request that lands in the gap gets a retryable 503 rather than a cut stream.
   if idle && sleep 1 && idle && [ "$(date +%s)" -lt "$deadline" ]; then
     if [ "$PHASE" = wait ]; then echo "idle"; exit 0; fi
-    before=$(before_child)
-    if [ "$before" = unknown ]; then
-      echo "cannot identify the current child (unreadable $CHILD_FILE or /proc entry); not restarted, since the result could not be proved" >&2
-      exit 3
-    fi
-    if [ -n "${TC_RESTART_CMD:-}" ]; then sh -c "$TC_RESTART_CMD" >/dev/null || true
-    else sudo rc-service teamclaude restart >/dev/null 2>&1 || true; fi
-    rc=0; verify "$before" || rc=$?
-    exit "$rc"
+    restart_and_verify
   fi
   if [ "$PHASE" = restart ]; then echo "busy again at the restart moment; nothing done" >&2; exit 10; fi
   sleep 1
@@ -259,6 +273,10 @@ echo "never at 0 in-flight within ${WAIT}s; not restarted" >&2
 exit 1
 REMOTE
 }
+if [ "$DRAIN" = yes ]; then
+  rc=0; remote_body | ssh -o ConnectTimeout=5 "$HOST" "WAIT=1 PHASE=drain sh -s" || rc=$?
+  exit "$rc"
+fi
 end=$(( $(date +%s) + WAIT ))
 while :; do
   left=$(( end - $(date +%s) ))

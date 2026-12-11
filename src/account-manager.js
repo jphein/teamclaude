@@ -6185,18 +6185,21 @@ export class AccountManager {
     /** @type {number[]} */
     const ends = [];
     if (account.status === 'throttled' && account.rateLimitedUntil > now) ends.push(account.rateLimitedUntil);
-    /** @param {string} bucket @param {number|null|undefined} used @param {number|null|undefined} reset */
-    const bar = (bucket, used, reset) => {
+    // The gate's threshold and the cap are named apart: a family request meets
+    // the shared week under the FAMILY's threshold (_nearQuotaTrip) and under the
+    // shared week's OWN cap (capExceeded), so the two come from different buckets.
+    /** @param {string} gate @param {string} capped @param {number|null|undefined} used @param {number|null|undefined} reset */
+    const bar = (gate, capped, used, reset) => {
       if (used == null || reset == null || reset <= now) return;
-      const cap = this.capFor(bucket, account);
-      const limit = Math.min(this.thresholdFor(bucket, account), cap ?? Infinity);
+      const cap = this.capFor(capped, account);
+      const limit = Math.min(this.thresholdFor(gate, account), cap ?? Infinity);
       if (used >= limit) ends.push(reset);
     };
-    bar('unified5h', q.unified5h, q.unified5hReset);
+    bar('unified5h', 'unified5h', q.unified5h, q.unified5hReset);
     const bucket = this._weeklyBucketFor(model);
     const weekly = this._governingWindow(account, model);
-    bar(bucket, weekly.utilization, weekly.resetAt);
-    if (bucket !== 'unified7d') bar(bucket, q.unified7d, q.unified7dReset);
+    bar(bucket, bucket, weekly.utilization, weekly.resetAt);
+    if (bucket !== 'unified7d') bar(bucket, 'unified7d', q.unified7d, q.unified7dReset);
     return ends.length ? Math.max(...ends) : null;
   }
 
@@ -6207,10 +6210,21 @@ export class AccountManager {
    * bucket from a logout (row 5392d858). Each family is asked through the same
    * unavailableReason the selector uses, with the model id `claude-<family>`; a
    * route whose globs need a fuller id (`claude-fable-5*`) is not matched by it.
+   *
+   * ONE DEFAULT VERDICT PER SEAT (Sen's ruling on #97). A seat the default
+   * verdict bars keeps that verdict for every family: no family's gate is looser
+   * than the default request's (the same shared buckets and caps, plus its own),
+   * so asking again could only differ by a throttle expiring between the two
+   * asks, which is the drift the ruling forbids. Only seats the default verdict
+   * calls live are asked per family, and a live seat has no throttle left to
+   * flip, so these asks change no state. Each family's live_seats is therefore
+   * never above the top-level live_seats.
+   * @param {Map<any, string|null>} [defaultReason] each seat's default verdict, as getQuotaSummary took it
    * @returns {{live_by_model: Record<string, {live_seats: number, next_reset: string|null, barred: Record<string, number>}>}}
    */
-  liveByModel() {
+  liveByModel(defaultReason) {
     const now = Date.now();
+    const verdict = defaultReason ?? new Map(this.accounts.map((a) => [a, this.unavailableReason(a)]));
     /** @type {Record<string, {live_seats: number, next_reset: string|null, barred: Record<string, number>}>} */
     const out = {};
     for (const family of LIVE_BY_MODEL_FAMILIES) {
@@ -6220,7 +6234,7 @@ export class AccountManager {
       /** @type {Record<string, number>} */
       const barred = {};
       for (const account of this.accounts) {
-        const reason = this.unavailableReason(account, model);
+        const reason = verdict.get(account) ?? this.unavailableReason(account, model);
         if (reason == null) { live++; continue; }
         barred[reason] = (barred[reason] || 0) + 1;
         const back = this._backAt(account, now, model);
@@ -6300,8 +6314,11 @@ export class AccountManager {
     // servableRemaining is advisory and one-directional: > 0 implies live_seats > 0, never the reverse, since a
     // live seat with unknown headroom (no 5h reading, unknown tier) adds 0 (Sen's ruling on #97, 2026-11-21).
     /** @type {Map<any, boolean>} */
-    const servesNow = new Map(this.accounts.map((a) => [a, this.unavailableReason(a) == null]));
+    /** @type {Map<any, string|null>} */
+    const reasonNow = new Map(this.accounts.map((a) => [a, this.unavailableReason(a)]));
+    /** @type {Map<any, boolean>} */
+    const servesNow = new Map(this.accounts.map((a) => [a, reasonNow.get(a) == null]));
     const canServe = (/** @type {any} */ account) => servesNow.get(account) === true;
-    return { ...this.liveSeats(servesNow), ...this.liveByModel(), ...this.nextRefresh(), ...buildQuotaSummary(this.accounts, { canServe }) };
+    return { ...this.liveSeats(servesNow), ...this.liveByModel(reasonNow), ...this.nextRefresh(), ...buildQuotaSummary(this.accounts, { canServe }) };
   }
 }

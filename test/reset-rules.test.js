@@ -380,10 +380,17 @@ test('the counterexample is correct: live seats with unknown headroom give live_
 test('getQuotaSummary asks the routing predicate once per seat and shares the verdict', () => {
   const am = quotaPool(['a', 0.1, 0.25], ['t', 0.2, 0.46, { status: 'throttled', rateLimitedUntil: Date.now() + H }], ['w', 0, 1]);
   const asked = new Map();
+  const perModel = new Set();
   const real = am.unavailableReason.bind(am);
-  am.unavailableReason = (acct, ...rest) => { asked.set(acct.name, (asked.get(acct.name) || 0) + 1); return real(acct, ...rest); };
+  am.unavailableReason = (acct, model, ...rest) => {
+    if (model == null) asked.set(acct.name, (asked.get(acct.name) || 0) + 1);
+    else perModel.add(acct.name);
+    return real(acct, model, ...rest);
+  };
   const s = am.getQuotaSummary();
   assert.deepEqual(Object.fromEntries(asked), { a: 1, t: 1, w: 1 }, 'one verdict per seat for both live_seats and servableRemaining');
+  // live_by_model (row 5392d858) asks per family only where that verdict said live, so it never re-asks a held seat.
+  assert.deepEqual([...perModel], ['a'], 'per-family asks only on the seat the default verdict calls live');
   assert.equal(s.live_seats, 1);
   assert.equal(s.aggregate.fiveHour.servableRemaining, 0.3, "only a's room: 0.9 * 5 / 15");
 });

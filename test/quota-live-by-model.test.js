@@ -64,3 +64,15 @@ test('a model-scoped refusal is not read as a wall for the other models', () => 
   assert.deepEqual(s.live_by_model.haiku.barred, { disabled: 1 }, 'the reason travels, so a lane can tell a wall from a logout');
   assert.equal(s.live_by_model.haiku.next_reset, null, 'a disabled seat comes back on no clock');
 });
+
+test("the shared week's own cap bars a family too, and its reset is the one named", () => {
+  const now = Date.now();
+  // A 50% cap on the shared week: capExceeded applies it to every request, Fable included.
+  const am = new AccountManager([oauth('a', { maxUsage: { unified7d: 0.5 } })], thresholds);
+  Object.assign(am.accounts[0].quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 0.6, unified7dReset: now + 60 * H,
+    unified7dFable: 0.2, unified7dFableReset: now + 20 * H });
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_by_model.fable.live_seats, 0);
+  assert.deepEqual(s.live_by_model.fable.barred, { capped: 1 });
+  assert.equal(s.live_by_model.fable.next_reset, new Date(now + 60 * H).toISOString());
+});

@@ -32,6 +32,7 @@ How a run exits: always 0, whatever it found. A check reports, it never gates; `
 | `usage-sample` | `teamclaude-check-usage-sample.timer` | every 5 min (:00/:05/…) | Not a check: the usage ledger's sampler (`usage-sample.mjs`). Each run appends to `~/Projects/plan.realm.watch/data/usage-ledger/<local day>.jsonl`: `GET /teamclaude/quota`, `/status` and `/events` (live_seats, the pool buckets, per seat its 5h/7d buckets and cumulative tokens, per client host its tokens, session totals, per session tokens when the proxy runs with `proxy.sessionDetail`, each new proxy event, wall start and end), and hourly the forge gateway's spend per key alias, model and day | teamclaude lane | JP 2026-12-02 16:5x: "we should be logging all tokens at all times … to answer questions about if our efforts are working and where". The proxy kept its counters in memory and the quota history was logged nowhere (Sen, the same day). |
 | `usage-ledger` | `teamclaude-check-usage-ledger.timer` | every 15 min (:02/:17/:32/:47) | The usage ledger itself: an answered sample in the last 15 minutes, and the gateway spend read in the last 2 hours | teamclaude lane | The sampler cannot vouch for itself: a stopped sampler writes nothing (Sen 2026-12-02: "fail when a sample is missed for 15 min"). |
 | `master-red` | `teamclaude-check-master-red.timer` | hourly at :35 | The default branch's newest commit and its check runs (GitHub), and the open Flow rows (`flow list --open --json`): green, red (which workflow and run, since when, which row owns it) or unmeasured | teamclaude lane | The date bomb of #99 kept master red with nobody's row on it (Sen 2026-11-24 06:4x): a red master is a Flow row within the hour (`test/README.md`). |
+| `request-pull` | `teamclaude-check-request-pull.timer` | every 5 min (:04/:09/…) | Copies the proxy's request ledger (one JSONL file per UTC day on the VM, `~/.config/teamclaude-requests/requests-<day>.jsonl`, written at each request's completion) to `~/Projects/plan.realm.watch/data/usage-ledger/requests/`, appending only: fail when the VM cannot be listed or copied, warn when a VM file is shorter than its copy (the copy is kept whole) or there is no day file | teamclaude lane | Sen 2026-12-10 (#120 r1 #7, row 6addc194): the 5-minute samples lose what happens between them and across a restart; the per-request log is the durable record, and the plan reads it on familiar. |
 
 ### forge-models
 
@@ -168,6 +169,13 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 - **Informational:** seats without a reading are named.
 - **Example:** `CHECK resets-banked ok · banked: weekly-clearing 2 (soonest expiry Dec 10), 5h-only 14 (soonest expiry Mar 9); spent in 7 days: 2, at 07:45 · next run tomorrow 07:45 · owner teamclaude lane`
 
+### request-pull
+
+- **What it copies.** Only regular files named `requests-YYYY-MM-DD.jsonl` from the VM's `~/.config/teamclaude-requests/` (src/request-ledger.js, PR 132): no symlink, directory or other name. Each record is one finished request: time, seat, client, session id, model, method, path (no query string), status, ms and token counts; no prompt or answer text.
+- **How.** `rsync --append-verify` over ssh (BatchMode, 8 s connect timeout), after a listing of the VM's sizes. The copies are 0640 in a 0750 directory, like the usage ledger, and a file removed on the VM stays here. A run holds `requests/.pull.lock`; a second run waits 60 s and then warns.
+- **Never shorter.** The VM's ledger only appends, so a VM file shorter than its copy was rewritten there: the run warns with the file and both sizes and keeps the copy whole (`--append-verify` skips such a file).
+- **Example:** `CHECK request-pull ok · 1 day files in …/usage-ledger/requests, requests-2026-12-11.jsonl has 2140 lines, +688431 bytes this run at 09:04 · next run in 5 min · owner teamclaude lane`.
+
 ### usage-ledger (and the sampler, usage-sample)
 
 - **The ledger.** One JSONL file per local day under `~/Projects/plan.realm.watch/data/usage-ledger/` (plan data, not scratch). The directory is 0750 and its files 0640, and the folder carries its own `.gitignore`. Every line has `t`:
@@ -288,7 +296,7 @@ The script does the following:
 To update, run it again with the newer commit. To roll back:
 
 ```
-systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan,proxy-creds,usage-sample,usage-ledger,master-red}.timer
+systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan,proxy-creds,usage-sample,usage-ledger,master-red,request-pull}.timer
 ```
 
 ## Adding a check

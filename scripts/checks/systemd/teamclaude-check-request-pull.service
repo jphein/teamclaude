@@ -1,0 +1,12 @@
+[Unit]
+Description=CHECK request-pull: copy the proxy's request ledger from the VM next to the usage ledger (teamclaude docs/CHECKS.md)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/libexec/teamclaude-checks/request-pull.sh
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# one listing and one append over ssh, each capped (90 s, 120 s)
+TimeoutStartSec=300
+Nice=10
+IOSchedulingClass=idle

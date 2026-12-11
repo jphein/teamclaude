@@ -2835,7 +2835,8 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         // hook (which can throw) and guarded, so a failing ledger costs the request nothing.
         if (requestLedger && !hideActivity) {
           try {
-            requestLedger.record({ seat: ctx.account, client, session: sessionId, model: ctx.model, status: ctx.status, ms: Date.now() - ctx.startedAt, usage: ctx.tokens });
+            requestLedger.record({ seat: ctx.account, client, session: sessionId, model: ctx.model, method: req.method,
+              path: classificationPath(req.url), status: ctx.status, ms: Date.now() - ctx.startedAt, usage: ctx.tokens });
           } catch (ledgerErr) {
             reportFailure('[TeamClaude] request ledger failed:', ledgerErr);
           }

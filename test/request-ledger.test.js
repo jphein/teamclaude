@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
-import { createRequestLedger, requestLedgerFrom } from '../src/request-ledger.js';
+import { ledgerRoute, ledgerMethod, createRequestLedger, requestLedgerFrom } from '../src/request-ledger.js';
 
 // Flow row ea2a3877 (Sen 2026-12-02 20:15, from PR 120's review): the usage ledger samples the proxy's cumulative
 // counters every 5 minutes, so a request that starts and ends between two samples, or one that ends just before a
@@ -18,7 +18,7 @@ import { createRequestLedger, requestLedgerFrom } from '../src/request-ledger.js
 const tmpdir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'tc-ledger-'));
 const lines = (file) => fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
 const at = (iso) => () => new Date(iso);
-const REC = { seat: 'claude3', client: 'katana', session: 'sess-1', model: 'claude-opus-5-5', status: 200, ms: 1234,
+const REC = { seat: 'claude3', client: 'katana', session: 'sess-1', model: 'claude-opus-5-5', method: 'POST', path: '/v1/messages', status: 200, ms: 1234,
   usage: { input_tokens: 12, output_tokens: 500, cache_read_input_tokens: 4000, cache_creation_input_tokens: 300 } };
 
 test('one record is one JSON line in requests-<UTC day>.jsonl, every field named', () => {
@@ -31,7 +31,57 @@ test('one record is one JSON line in requests-<UTC day>.jsonl, every field named
   const got = lines(file);
   assert.equal(got.length, 1);
   assert.deepEqual(got[0], { t: '2026-12-11T07:30:00.000Z', seat: 'claude3', client: 'katana', session: 'sess-1',
-    model: 'claude-opus-5-5', status: 200, ms: 1234, in: 12, out: 500, cache_read: 4000, cache_creation: 300 });
+    model: 'claude-opus-5-5', method: 'POST', route: '/v1/messages', status: 200, ms: 1234, in: 12, out: 500, cache_read: 4000, cache_creation: 300 });
+});
+
+test('ROUTE: the record keeps a route label, never path text: known API words stay, every other segment is :x', () => {
+  const cases = [
+    ['/v1/messages', '/v1/messages'],
+    ['/v1/messages/count_tokens', '/v1/messages/count_tokens'],
+    ['/api/oauth/usage', '/api/oauth/usage'],
+    ['/v1/messages/batches/msgbatch_01ABCDEF', '/v1/messages/batches/:x'],
+    ['/reset/SECRET_TOKEN_LEDGER01', '/:x/:x'],
+    ['/users/alice@example.com', '/users/:x'],
+    ['/api/key/sk-ant-LEDGERKEY01', '/api/:x/:x'],
+    ['/v1/messages?api_key=LEDGERSECRET01', '/v1/:x'],          // an encoded ? decoded once is part of a segment
+    ['/v1/messages#frag', '/v1/:x'],
+    ['/v1/messages\n"status":500', '/v1/:x'],
+    ['/v1/', '/v1/'],
+    ['/', '/'],
+    ['v1/messages', ':x'],
+    ['/a/b/c/d/e/f/g/h/i/j/k/l/m/n', '/:x/:x/:x/:x/:x/:x/:x/:x/:x/:x/:x/:x/…'],
+    ['/V1/Messages', '/:x/:x'],
+    ['/v1//messages/', '/v1//messages/'],                         // empty segments are kept as the route's shape
+    ['/v1/messages\r\nx', '/v1/:x'],
+  ];
+  for (const [p, want] of cases) assert.equal(ledgerRoute(p), want, p);
+  assert.equal(ledgerRoute(7), null);
+  assert.equal(ledgerRoute(undefined), null);
+  assert.equal(ledgerRoute('/' + 'messages/'.repeat(50)).length <= 200, true);
+});
+
+test('ROUTE: the method is one of the HTTP methods or OTHER; not a string is null', () => {
+  for (const m of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']) assert.equal(ledgerMethod(m), m);
+  assert.equal(ledgerMethod('PROPFIND'), 'OTHER');
+  assert.equal(ledgerMethod('post'), 'OTHER');
+  assert.equal(ledgerMethod('SECRETMETHOD01'), 'OTHER');
+  assert.equal(ledgerMethod(7), null);
+});
+
+test('ROUTE: record() writes the label, whatever the caller passes as path', () => {
+  const dir = tmpdir();
+  const l = createRequestLedger({ dir, now: at('2026-12-11T07:30:00.000Z') });
+  l.record({ ...REC, method: 7, path: { p: '/x' } });
+  l.record({ ...REC, method: 'BREW', path: '/reset/SECRET_TOKEN_LEDGER02' });
+  l.close();
+  const raw = fs.readFileSync(path.join(dir, 'requests-2026-12-11.jsonl'), 'utf8');
+  const got = lines(path.join(dir, 'requests-2026-12-11.jsonl'));
+  assert.equal(got[0].method, null);
+  assert.equal(got[0].route, null);
+  assert.equal(got[1].method, 'OTHER');
+  assert.equal(got[1].route, '/:x/:x');
+  assert.ok(!raw.includes('SECRET_TOKEN_LEDGER02') && !raw.includes('BREW'));
+  assert.ok(!('path' in got[0]), 'no path field: the route is the only form');
 });
 
 test('the file is 0600 and its directory 0700 (sessions and client names are not for every local user)', () => {
@@ -321,10 +371,45 @@ test('PROXY: a streaming turn writes one record with the seat, session, model, s
   assert.equal(r.model, 'claude-opus-5-5');
   assert.equal(r.status, 200);
   assert.equal(r.client, null, 'loopback with no key is unattributed');
+  assert.equal(r.method, 'POST');
+  assert.equal(r.route, '/v1/messages', 'the record names the route it served (row 6addc194: no-model 200s are told apart by it)');
   assert.deepEqual([r.in, r.out, r.cache_read, r.cache_creation], [12, 500, 4000, 300],
     'the record must carry the MERGED message usage: input and cache from message_start, output from message_delta');
   assert.ok(Number.isInteger(r.ms) && r.ms >= 0, 'the duration is a whole number of ms');
   assert.ok(!Number.isNaN(Date.parse(r.t)));
+});
+
+test('PATH: a request that is not a completion is told apart by its path; the query string never reaches the ledger', async () => {
+  const dir = tmpdir();
+  const ledger = createRequestLedger({ dir });
+  assert.equal(await through({ ledger, stream: false, path: '/v1/messages/count_tokens?beta=true&probe=LEDGERQUERY01' }), 200);
+  ledger.close();
+  const files = fs.readdirSync(dir);
+  assert.equal(files.length, 1, 'no ledger file was written, so this proves nothing');
+  const raw = fs.readFileSync(path.join(dir, files[0]), 'utf8');
+  const r = JSON.parse(raw.trim());
+  assert.equal(r.route, '/v1/messages/count_tokens');
+  assert.ok(!raw.includes('LEDGERQUERY01'), 'a query string can carry anything; the ledger keeps the path only');
+});
+
+test('ROUTE: through the proxy, an encoded query, a token segment and an encoded line break stay out of the ledger', async () => {
+  for (const reqPath of ['/v1/messages%3Fapi_key%3DLEDGERSECRET03', '/v1/messages/LEDGERSECRET04', '/v1/messages%0A%22status%22%3A500%2C%22x%22%3A%22LEDGERSECRET05',
+    '/v1/messages%0D%0A%22status%22%3A500%2C%22x%22%3A%22LEDGERSECRET06', '/v1/messages%0DLEDGERSECRET07']) {
+    const dir = tmpdir();
+    const ledger = createRequestLedger({ dir });
+    await through({ ledger, stream: false, path: reqPath });
+    ledger.close();
+    const files = fs.readdirSync(dir);
+    assert.equal(files.length, 1, `${reqPath}: no ledger file was written, so this proves nothing`);
+    const raw = fs.readFileSync(path.join(dir, files[0]), 'utf8');
+    assert.equal(raw.split('\n').filter(Boolean).length, 1, `${reqPath}: exactly one physical record`);
+    assert.ok(raw.endsWith('\n') && raw.indexOf('\n') === raw.length - 1, `${reqPath}: one terminating newline`);
+    assert.ok(!raw.includes('\r'), `${reqPath}: no CR in the file`);
+    const r = JSON.parse(raw.trim());
+    assert.ok(!/LEDGERSECRET0[34567]/.test(raw), `${reqPath}: the ledger holds no path text (${r.route})`);
+    assert.match(r.route, /^\/v1\/(messages\/)?:x$/);
+    assert.ok(!('x' in r));
+  }
 });
 
 test('PROXY: a buffered (non-streaming) answer writes its usage too', async () => {

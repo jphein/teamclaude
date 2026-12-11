@@ -1,0 +1,226 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { AccountManager } from '../src/account-manager.js';
+import { createProxyServer } from '../src/server.js';
+import { createRequestLedger, requestLedgerFrom } from '../src/request-ledger.js';
+
+// Flow row ea2a3877 (Sen 2026-12-02 20:15, from PR 120's review): the usage ledger samples the proxy's cumulative
+// counters every 5 minutes, so a request that starts and ends between two samples, or one that ends just before a
+// restart wipes the in-memory counters, cannot be told apart from the rest. The proxy now writes ONE durable record
+// per finished request (seat, client, session id, model, status, tokens in/out/cache) to a JSONL file on its own disk,
+// written synchronously at completion: a restart loses no finished request.
+
+const tmpdir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'tc-ledger-'));
+const lines = (file) => fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
+const at = (iso) => () => new Date(iso);
+const REC = { seat: 'claude3', client: 'katana', session: 'sess-1', model: 'claude-opus-5-5', status: 200, ms: 1234,
+  usage: { input_tokens: 12, output_tokens: 500, cache_read_input_tokens: 4000, cache_creation_input_tokens: 300 } };
+
+test('one record is one JSON line in requests-<UTC day>.jsonl, every field named', () => {
+  const dir = tmpdir();
+  const l = createRequestLedger({ dir, now: at('2026-12-11T07:30:00.000Z') });
+  l.record(REC);
+  l.close();
+  const file = path.join(dir, 'requests-2026-12-11.jsonl');
+  assert.ok(fs.existsSync(file), 'no file for the UTC day of the record');
+  const got = lines(file);
+  assert.equal(got.length, 1);
+  assert.deepEqual(got[0], { t: '2026-12-11T07:30:00.000Z', seat: 'claude3', client: 'katana', session: 'sess-1',
+    model: 'claude-opus-5-5', status: 200, ms: 1234, in: 12, out: 500, cache_read: 4000, cache_creation: 300 });
+});
+
+test('the file is 0600 and its directory 0700 (sessions and client names are not for every local user)', () => {
+  const dir = path.join(tmpdir(), 'nested', 'requests');
+  const l = createRequestLedger({ dir, now: at('2026-12-11T07:30:00.000Z') });
+  l.record(REC);
+  l.close();
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(path.join(dir, 'requests-2026-12-11.jsonl')).mode & 0o777, 0o600);
+});
+
+test('records append, and a new ledger on the same directory (a restart) keeps what was written', () => {
+  const dir = tmpdir();
+  const a = createRequestLedger({ dir, now: at('2026-12-11T07:30:00.000Z') });
+  a.record(REC);
+  a.record({ ...REC, session: 'sess-2' });
+  // no close(): a process that dies keeps every line already handed to the kernel
+  const b = createRequestLedger({ dir, now: at('2026-12-11T07:31:00.000Z') });
+  b.record({ ...REC, session: 'sess-3' });
+  b.close();
+  assert.deepEqual(lines(path.join(dir, 'requests-2026-12-11.jsonl')).map(r => r.session), ['sess-1', 'sess-2', 'sess-3']);
+});
+
+test('the day rolls over at UTC midnight into a new file; files past keepDays are pruned, nothing else is touched', () => {
+  const dir = tmpdir();
+  for (const d of ['2026-11-01', '2026-12-01', '2026-12-09']) fs.writeFileSync(path.join(dir, `requests-${d}.jsonl`), '{}\n');
+  fs.writeFileSync(path.join(dir, 'notes.txt'), 'keep me');
+  fs.writeFileSync(path.join(dir, 'requests-garbage.jsonl'), 'keep me too');
+  let now = new Date('2026-12-10T23:59:59.000Z');
+  const l = createRequestLedger({ dir, keepDays: 7, now: () => now });
+  l.record(REC);
+  now = new Date('2026-12-11T00:00:01.000Z');
+  l.record({ ...REC, session: 'after-midnight' });
+  l.close();
+  assert.deepEqual(lines(path.join(dir, 'requests-2026-12-10.jsonl')).map(r => r.session), ['sess-1']);
+  assert.deepEqual(lines(path.join(dir, 'requests-2026-12-11.jsonl')).map(r => r.session), ['after-midnight']);
+  const left = fs.readdirSync(dir).sort();
+  assert.deepEqual(left, ['notes.txt', 'requests-2026-12-09.jsonl', 'requests-2026-12-10.jsonl', 'requests-2026-12-11.jsonl', 'requests-garbage.jsonl'],
+    'only the dated files older than keepDays go');
+});
+
+test('odd values: tokens that are not finite non-negative numbers are 0, long strings are cut, absent ones are null', () => {
+  const dir = tmpdir();
+  const l = createRequestLedger({ dir, now: at('2026-12-11T07:30:00.000Z') });
+  l.record({ seat: 'x'.repeat(1000), client: undefined, session: 42, model: null, status: 'nope', ms: -5,
+    usage: { input_tokens: NaN, output_tokens: -3, cache_read_input_tokens: '7', cache_creation_input_tokens: Infinity } });
+  l.record({ seat: 'a' });
+  l.close();
+  const [r, s] = lines(path.join(dir, 'requests-2026-12-11.jsonl'));
+  assert.equal(r.seat.length, 200);
+  assert.equal(r.client, null);
+  assert.equal(r.session, null, 'a session id that is not a string is not written');
+  assert.equal(r.model, null);
+  assert.equal(r.status, null);
+  assert.equal(r.ms, null);
+  assert.deepEqual([r.in, r.out, r.cache_read, r.cache_creation], [0, 0, 0, 0]);
+  assert.deepEqual([s.in, s.out, s.cache_read, s.cache_creation], [0, 0, 0, 0], 'no usage at all is zeros, not a crash');
+});
+
+test('a ledger that cannot write never throws; it counts the error and says so once', () => {
+  const dir = tmpdir();
+  const blocker = path.join(dir, 'is-a-file');
+  fs.writeFileSync(blocker, 'x');
+  const said = [];
+  const l = createRequestLedger({ dir: blocker, now: at('2026-12-11T07:30:00.000Z'), log: (m) => said.push(m) });
+  assert.doesNotThrow(() => { l.record(REC); l.record(REC); });
+  assert.equal(l.stats().errors, 2);
+  assert.equal(l.stats().written, 0);
+  assert.equal(said.length, 1, 'the error is said once, not once per request');
+  l.close();
+});
+
+test('the setting: absent is on beside the config; false is off; dir and keepDays are honoured; bad values say so and use the default', () => {
+  const said = [];
+  const log = (m) => said.push(m);
+  assert.equal(requestLedgerFrom(false, '/etc/x/teamclaude.json', log), null);
+  assert.equal(requestLedgerFrom(undefined, '/etc/x/teamclaude.json', log).stats().dir, '/etc/x/teamclaude-requests');
+  const d = tmpdir();
+  const l = requestLedgerFrom({ dir: d, keepDays: 3 }, '/etc/x/teamclaude.json', log);
+  assert.equal(l.stats().dir, d);
+  assert.equal(said.length, 0, 'good settings say nothing');
+  assert.equal(requestLedgerFrom({ dir: 'relative/path' }, '/etc/x/teamclaude.json', log).stats().dir, '/etc/x/teamclaude-requests');
+  assert.equal(requestLedgerFrom({ keepDays: 0 }, '/etc/x/teamclaude.json', log).stats().dir, '/etc/x/teamclaude-requests');
+  assert.equal(requestLedgerFrom('yes', '/etc/x/teamclaude.json', log).stats().dir, '/etc/x/teamclaude-requests', 'a typo never turns it off');
+  assert.equal(said.length, 3);
+  // keepDays reaches the ledger: a 3-day ledger prunes a 5-day-old file
+  fs.writeFileSync(path.join(d, 'requests-2026-12-05.jsonl'), '{}\n');
+  const k = createRequestLedger({ dir: d, keepDays: 3, now: at('2026-12-11T01:00:00.000Z') });
+  k.record(REC); k.close();
+  assert.equal(fs.existsSync(path.join(d, 'requests-2026-12-05.jsonl')), false);
+});
+
+// ── the proxy writes it ────────────────────────────────────────────────────────────────────────────────────────────
+const listen = (s) => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
+const START = { input_tokens: 12, cache_read_input_tokens: 4000, cache_creation_input_tokens: 300, output_tokens: 2 };
+
+async function through({ stream = true, path: reqPath = '/v1/messages', ledger, upstreamStatus = 200, body = null } = {}) {
+  const upstream = http.createServer(async (req, res) => {
+    for await (const c of req) void c;
+    if (upstreamStatus !== 200) {
+      res.writeHead(upstreamStatus, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'no' } }));
+      return;
+    }
+    if (!stream) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'message', id: 'msg_1', usage: { ...START, output_tokens: 77 } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (const e of [{ type: 'message_start', message: { id: 'msg_1', usage: START } }, { type: 'message_delta', usage: { output_tokens: 500 } }, { type: 'message_stop' }]) {
+      res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+      await new Promise(r => setTimeout(r, 2));
+    }
+    res.end();
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([{ name: 'a', type: 'apikey', apiKey: 'k-a' }], 0.98);
+  const proxy = createProxyServer(am, { proxy: {}, upstream: `http://127.0.0.1:${upstreamPort}` }, {}, null, null, null, { requestLedger: ledger });
+  const port = await listen(proxy);
+  try {
+    const status = await new Promise((resolve, reject) => {
+      const rq = http.request({ host: '127.0.0.1', port, path: reqPath, method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-claude-code-session-id': 'sess-proxy' } },
+      (res) => { res.on('data', () => {}); res.on('end', () => resolve(res.statusCode)); });
+      rq.on('error', reject);
+      rq.end(body ?? JSON.stringify({ model: 'claude-opus-5-5', stream, messages: [] }));
+    });
+    await new Promise(r => setTimeout(r, 80));
+    return status;
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+}
+
+test('PROXY: a streaming turn writes one record with the seat, session, model, status and the merged usage', async () => {
+  const dir = tmpdir();
+  const ledger = createRequestLedger({ dir });
+  assert.equal(await through({ ledger }), 200);
+  ledger.close();
+  const files = fs.readdirSync(dir);
+  assert.equal(files.length, 1, 'no ledger file was written, so this proves nothing');
+  const got = lines(path.join(dir, files[0]));
+  assert.equal(got.length, 1, 'a turn is one record');
+  const r = got[0];
+  assert.equal(r.seat, 'a');
+  assert.equal(r.session, 'sess-proxy');
+  assert.equal(r.model, 'claude-opus-5-5');
+  assert.equal(r.status, 200);
+  assert.equal(r.client, null, 'loopback with no key is unattributed');
+  assert.deepEqual([r.in, r.out, r.cache_read, r.cache_creation], [12, 500, 4000, 300],
+    'the record must carry the MERGED message usage: input and cache from message_start, output from message_delta');
+  assert.ok(Number.isInteger(r.ms) && r.ms >= 0, 'the duration is a whole number of ms');
+  assert.ok(!Number.isNaN(Date.parse(r.t)));
+});
+
+test('PROXY: a buffered (non-streaming) answer writes its usage too', async () => {
+  const dir = tmpdir();
+  const ledger = createRequestLedger({ dir });
+  assert.equal(await through({ ledger, stream: false }), 200);
+  ledger.close();
+  const [r] = lines(path.join(dir, fs.readdirSync(dir)[0]));
+  assert.deepEqual([r.in, r.out, r.cache_read, r.cache_creation], [12, 77, 4000, 300]);
+});
+
+test('PROXY: an upstream error is recorded with its status and no tokens (a wall is visible on the ledger)', async () => {
+  const dir = tmpdir();
+  const ledger = createRequestLedger({ dir });
+  assert.equal(await through({ ledger, upstreamStatus: 400 }), 400);
+  ledger.close();
+  const [r] = lines(path.join(dir, fs.readdirSync(dir)[0]));
+  assert.equal(r.status, 400);
+  assert.deepEqual([r.in, r.out, r.cache_read, r.cache_creation], [0, 0, 0, 0]);
+});
+
+test('PROXY: the telemetry event log (hidden from the activity feed) writes no record', async () => {
+  const dir = tmpdir();
+  const ledger = createRequestLedger({ dir });
+  await through({ ledger, path: '/api/event_logging/batch', body: '{"events":[]}' });
+  ledger.close();
+  const files = fs.readdirSync(dir);
+  assert.equal(files.length ? lines(path.join(dir, files[0])).length : 0, 0);
+});
+
+test('PROXY: a ledger whose record throws costs the request nothing', async () => {
+  const ledger = { record() { throw new Error('disk on fire'); }, close() {}, stats() { return {}; } };
+  assert.equal(await through({ ledger }), 200);
+});
+
+test('PROXY: no ledger given (embedders, every older test): requests are served as before', async () => {
+  assert.equal(await through({ ledger: null }), 200);
+});

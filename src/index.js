@@ -38,6 +38,7 @@ import { Prober, probeApplicable } from './prober.js';
 import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { ClaudeResetRedeemer } from './claude-resets.js';
 import { WindowLedger, ResetsProbe, seatRows } from './seat-resets.js';
+import { requestLedgerFrom } from './request-ledger.js';
 import { drain, drainMsFrom, DRAIN_MARKER } from './drain.js';
 import { ruleFor, atWall } from './reset-rules.js';
 import { Warmer, warmApplicable } from './warmer.js';
@@ -1129,7 +1130,12 @@ async function serverCommand() {
   if (!(await isProxyUp(port).catch(() => true))) {
     await ensureCerts(mitmHosts(config)).catch((err) => console.error(`[TeamClaude] Could not renew the MITM certificate: ${err.message}`));
   }
-  const server = createProxyServer(accountManager, config, hooks, sx, clientUsage, dimensionUsage, { bindHost });
+  // The request ledger (row ea2a3877): one durable JSONL record per finished request, beside the config
+  // (<config>-requests/requests-<UTC day>.jsonl, 30 days). `requestLedger: false` turns it off; { dir, keepDays }
+  // moves or shortens it. Read at start only: a reload does not move it.
+  const requestLedger = requestLedgerFrom(config.requestLedger, getConfigPath());
+  if (requestLedger) console.log(`[TeamClaude] Request ledger: ${requestLedger.stats().dir}`);
+  const server = createProxyServer(accountManager, config, hooks, sx, clientUsage, dimensionUsage, { bindHost, requestLedger });
 
   // Optional TLS listener (proxy.tls): a second port serving the same handlers
   // over TLS. A malformed block is reported (log + status) and TLS stays off;

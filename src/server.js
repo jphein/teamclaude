@@ -3214,6 +3214,10 @@ export function resolveUpgradeAuth(req, socket, proxyConfig, boundHost = null) {
  * may carry a path prefix of its own (`https://gateway.example/anthropic`)
  * that resolution would discard.
  */
+/**
+ * @param {unknown} url a request target as received
+ * @returns {boolean}
+ */
 export function isOriginForm(url) {
   // Origin form: a single leading slash. `//host` is scheme-relative, and the
   // URL parser reads a backslash as a slash for http(s), so `/\host` is too.
@@ -3337,7 +3341,11 @@ export function relayUpgrade(req, socket, head, upstream, sx, { client = null, c
  * cannot hold the handler open waiting for a 'finish' that never comes.
  * Mid-stream (headers already out) there is no status left to send.
  */
-/** A 400 for a request whose upstream URL would leave the upstream's origin (security scan F1). */
+/**
+ * A 400 for a request whose upstream URL would leave the upstream's origin (security scan F1).
+ * @param {import('node:http').IncomingMessage} req
+ * @param {import('node:http').ServerResponse} res
+ */
 function refuseOffOrigin(req, res) {
   console.error(`[TeamClaude] refused: request target ${JSON.stringify(safeLine(req.url, 128))} does not stay on the upstream`);
   if (res.headersSent) { res.destroy(); return; }

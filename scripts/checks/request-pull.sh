@@ -30,8 +30,11 @@ dst=${CHECK_REQ_DIR:-$HOME/Projects/plan.realm.watch/data/usage-ledger/requests}
 rsh=${CHECK_REQ_RSH:-ssh -o BatchMode=yes -o ConnectTimeout=8}
 rsync=${CHECK_REQ_RSYNC:-rsync}
 lock_wait=${CHECK_REQ_LOCK_WAIT_S:-60}
-# The upstream release with the malicious-sender fixes. A distro build that backports them under an older number
-# (Ubuntu's 3.2.7-1ubuntu1.1, USN-7206-1) can lower this in the unit's environment, naming that build.
+# The upstream release with the malicious-sender fixes. Lowering it is the operator's word that the installed build
+# carries them (a distro backport under an older number, such as Ubuntu's 3.2.7-1ubuntu1.1, USN-7206-1): only the
+# upstream version number is compared, never the package revision, so an unpatched build of the same number passes
+# too. Lower it only after checking the package itself; the tests lower it to exercise transfers, not to vouch for
+# any build (xreview #134 r3).
 min_rsync=${CHECK_REQ_MIN_RSYNC:-3.4.0}
 [[ "$min_rsync" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || min_rsync=3.4.0
 RE='^requests-[0-9]{4}-[0-9]{2}-[0-9]{2}\.jsonl$'

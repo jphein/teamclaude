@@ -51,6 +51,8 @@ test('ROUTE: the record keeps a route label, never path text: known API words st
     ['v1/messages', ':x'],
     ['/a/b/c/d/e/f/g/h/i/j/k/l/m/n', '/:x/:x/:x/:x/:x/:x/:x/:x/:x/:x/:x/:x/…'],
     ['/V1/Messages', '/:x/:x'],
+    ['/v1//messages/', '/v1//messages/'],                         // empty segments are kept as the route's shape
+    ['/v1/messages\r\nx', '/v1/:x'],
   ];
   for (const [p, want] of cases) assert.equal(ledgerRoute(p), want, p);
   assert.equal(ledgerRoute(7), null);
@@ -391,7 +393,8 @@ test('PATH: a request that is not a completion is told apart by its path; the qu
 });
 
 test('ROUTE: through the proxy, an encoded query, a token segment and an encoded line break stay out of the ledger', async () => {
-  for (const reqPath of ['/v1/messages%3Fapi_key%3DLEDGERSECRET03', '/v1/messages/LEDGERSECRET04', '/v1/messages%0A%22status%22%3A500%2C%22x%22%3A%22LEDGERSECRET05']) {
+  for (const reqPath of ['/v1/messages%3Fapi_key%3DLEDGERSECRET03', '/v1/messages/LEDGERSECRET04', '/v1/messages%0A%22status%22%3A500%2C%22x%22%3A%22LEDGERSECRET05',
+    '/v1/messages%0D%0A%22status%22%3A500%2C%22x%22%3A%22LEDGERSECRET06', '/v1/messages%0DLEDGERSECRET07']) {
     const dir = tmpdir();
     const ledger = createRequestLedger({ dir });
     await through({ ledger, stream: false, path: reqPath });
@@ -400,8 +403,10 @@ test('ROUTE: through the proxy, an encoded query, a token segment and an encoded
     assert.equal(files.length, 1, `${reqPath}: no ledger file was written, so this proves nothing`);
     const raw = fs.readFileSync(path.join(dir, files[0]), 'utf8');
     assert.equal(raw.split('\n').filter(Boolean).length, 1, `${reqPath}: exactly one physical record`);
+    assert.ok(raw.endsWith('\n') && raw.indexOf('\n') === raw.length - 1, `${reqPath}: one terminating newline`);
+    assert.ok(!raw.includes('\r'), `${reqPath}: no CR in the file`);
     const r = JSON.parse(raw.trim());
-    assert.ok(!/LEDGERSECRET0[345]/.test(raw), `${reqPath}: the ledger holds no path text (${r.route})`);
+    assert.ok(!/LEDGERSECRET0[34567]/.test(raw), `${reqPath}: the ledger holds no path text (${r.route})`);
     assert.match(r.route, /^\/v1\/(messages\/)?:x$/);
     assert.ok(!('x' in r));
   }

@@ -8,10 +8,12 @@
 //   {"t":"…Z","seat":"claude3","client":"katana","session":"…","model":"claude-opus-5-5","method":"POST",
 //    "route":"/v1/messages","status":200,"ms":1234,"in":12,"out":500,"cache_read":4000,"cache_creation":300}
 //
-// - `route` is a LABEL made from the classification path, never the path's text (xreview #133 r1): each segment
-//   that is one of a fixed list of API words (ROUTE_WORDS: v1, messages, count_tokens, oauth, usage, …) stays, and
-//   every other segment becomes `:x`, so a token, a key, an address or anything percent-encoded into a segment (an
-//   encoded `?`, a line break) never reaches the ledger. Up to 12 segments, then `/…`. It tells a request that is
+// - `route` is a LABEL made from the classification path, never the path's text (xreview #133 r1): a segment whose
+//   decoded value is one of a fixed list of API words (ROUTE_WORDS: v1, messages, count_tokens, oauth, usage, …)
+//   stays, an empty segment stays empty (`/v1//messages/` keeps its separators), and every other segment becomes
+//   `:x`. Only allowlisted words and the route's shape are kept: a token, a key, an address, or a decoded `?`, CR
+//   or LF inside a segment, is replaced (an encoded word, `%6dessages`, decodes to the word and stays as it).
+//   Up to 12 segments, then `/…`. It tells a request that is
 //   not a completion (a token count, a profile read: no model, no tokens) apart from a turn (row 6addc194).
 //   `method` is one of GET POST PUT PATCH DELETE HEAD OPTIONS, else OTHER.
 //

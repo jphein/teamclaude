@@ -113,9 +113,10 @@ export function createRequestLedger({ dir, keepDays = 30, maxDayBytes = 64 * 102
     if (typeof process.getuid === 'function' && d.uid !== process.getuid()) throw new Error(`${dir} is not owned by this user`);
     if ((d.mode & 0o777) !== 0o700) fs.chmodSync(dir, 0o700);
     const name = path.join(dir, `requests-${today}.jsonl`);
-    // O_NOFOLLOW: a dated name that is a symlink is refused, never followed out of the directory. O_NONBLOCK: a dated
-    // name that is a FIFO fails at once (ENXIO) instead of blocking the event loop until a reader comes (xreview r2).
-    // O_RDWR: the tail is read below.
+    // O_NOFOLLOW: a dated name that is a symlink is refused, never followed out of the directory. O_NONBLOCK and
+    // O_RDWR: a dated name that is a FIFO never blocks the event loop waiting for a peer (on Linux an O_RDWR open of a
+    // FIFO succeeds at once; O_NONBLOCK covers systems where it would not), and the isFile check below refuses it
+    // before any read or write (xreview r2, r3). O_RDWR also lets the tail be read below.
     const f = fs.openSync(name, fs.constants.O_RDWR | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0), 0o600);
     try {
       const st = fs.fstatSync(f);
@@ -127,7 +128,10 @@ export function createRequestLedger({ dir, keepDays = 30, maxDayBytes = 64 * 102
       // here so the next record starts a line of its own (the fragment is one unreadable line; nothing else is).
       if (st.size > 0) {
         const last = Buffer.alloc(1);
-        if (fs.readSync(f, last, 0, 1, st.size - 1) === 1 && last[0] !== 0x0a) { fs.writeSync(f, '\n'); dayBytes += 1; }
+        if (fs.readSync(f, last, 0, 1, st.size - 1) === 1 && last[0] !== 0x0a) {
+          if (fs.writeSync(f, '\n') !== 1) throw new Error('could not end a partial line');   // retried on the next record
+          dayBytes += 1;
+        }
       }
     } catch (err) {
       fs.closeSync(f);

@@ -241,6 +241,26 @@ test('R2: a fragment left by a failed partial write is ended on reopen; the next
   assert.throws(() => JSON.parse(raw[1]), 'the fragment stays one unreadable line, alone');
 });
 
+test('R3: the newline that ends a fragment must be written; a zero-byte write leaves the ledger failing, not gluing', () => {
+  const dir = tmpdir();
+  const file = path.join(dir, 'requests-2026-12-11.jsonl');
+  fs.writeFileSync(file, '{"t":"x","se', { mode: 0o600 });
+  const real = fs.writeSync;
+  fs.writeSync = (fd, data, ...rest) => (data === '\n' ? 0 : real(fd, data, ...rest));
+  const l = createRequestLedger({ dir, now: at('2026-12-11T07:30:00.000Z'), log: () => {} });
+  try {
+    l.record({ ...REC, session: 'while-broken' });
+  } finally {
+    fs.writeSync = real;
+  }
+  assert.equal(fs.readFileSync(file, 'utf8'), '{"t":"x","se', 'a record was glued onto the fragment');
+  assert.deepEqual([l.stats().written, l.stats().errors], [0, 1]);
+  l.record({ ...REC, session: 'recovered' });
+  l.close();
+  const raw = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+  assert.equal(JSON.parse(raw[1]).session, 'recovered');
+});
+
 // ── the proxy writes it ────────────────────────────────────────────────────────────────────────────────────────────
 const listen = (s) => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const START = { input_tokens: 12, cache_read_input_tokens: 4000, cache_creation_input_tokens: 300, output_tokens: 2 };

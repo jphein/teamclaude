@@ -196,3 +196,24 @@ test('a throttle hidden behind a cap does not flip between the default ask and t
     Date.now = realNow;
   }
 });
+
+// ---- xreview r3 at f81a80a (gpt-6.1-sol).
+
+test('a bench end never stands in for a bar with no known end (r3 #1)', () => {
+  const now = Date.now();
+  const usd = (usedMinor) => ({ enabled: true, usedMinor, limitMinor: 1_000_000, currency: 'USD', exponent: 2 });
+  const am = new AccountManager([oauth('week'), oauth('money', { maxSpend: 10 })], thresholds);
+  const [week, money] = am.accounts;
+  // The shared week is spent with no known reset; a fable bench ends in 1 h.
+  Object.assign(week.quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 1, unified7dReset: null });
+  // Past its money cap with the fable bucket spent: the cap binds until readings or the month say otherwise.
+  Object.assign(money.quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 0.3, unified7dReset: now + 90 * H,
+    unified7dFable: 1, unified7dFableReset: null, spend: usd(2000) });
+  for (const a of [week, money]) {
+    a.usage.recentModels = { 'claude-fable-5-2': now - 1000 };
+    a.modelDenied = { 'claude-fable-5-2': now + H };
+  }
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_by_model.fable.live_seats, 0);
+  assert.equal(s.live_by_model.fable.next_reset, null, 'no seat can promise the bench end while another bar has no end');
+});

@@ -377,7 +377,7 @@ test('the counterexample is correct: live seats with unknown headroom give live_
   assert.equal(servable, 0, 'their headroom is unknown, and unknown headroom is never counted');
 });
 
-test('getQuotaSummary asks the routing predicate once per seat and shares the verdict', () => {
+test('getQuotaSummary takes one default verdict per seat and shares it; family asks never re-ask a throttled seat', () => {
   const am = quotaPool(['a', 0.1, 0.25], ['t', 0.2, 0.46, { status: 'throttled', rateLimitedUntil: Date.now() + H }], ['w', 0, 1]);
   const asked = new Map();
   const perModel = new Map();

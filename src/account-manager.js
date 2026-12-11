@@ -6199,7 +6199,22 @@ export class AccountManager {
    * @returns {number|null}
    */
   _backAt(account, now, model = null) {
-    if (account.disabled || account.status === 'error' || account.status === 'exhausted') return null;
+    const when = this._backWhen(account, now, model);
+    return when.unknown ? null : when.end;
+  }
+
+  /**
+   * _backAt's two answers kept apart: `end`, the last known end among the seat's
+   * bars (null when none is timed), and `unknown`, whether some bar has no known
+   * end. A caller that adds a bar of its own (a model bench) must not let its end
+   * stand in for an unknown one (xreview r3), so it needs both.
+   * @param {Record<string, any>} account
+   * @param {number} now
+   * @param {string|null} [model]
+   * @returns {{end: number|null, unknown: boolean}}
+   */
+  _backWhen(account, now, model = null) {
+    if (account.disabled || account.status === 'error' || account.status === 'exhausted') return { end: null, unknown: true };
     const q = account.quota;
     /** @type {number[]} */
     const ends = [];
@@ -6241,7 +6256,7 @@ export class AccountManager {
     bar(q.unified5h, q.unified5hReset, this.capFor('unified5h', account));
     bar(q.unified7d, q.unified7dReset, this.capFor('unified7d', account));
     if (bucket !== 'unified7d') bar(q[bucket], q[`${bucket}Reset`], this.capFor(bucket, account));
-    return unknown || !ends.length ? null : Math.max(...ends);
+    return { end: ends.length ? Math.max(...ends) : null, unknown };
   }
 
   /**
@@ -6320,9 +6335,10 @@ export class AccountManager {
         const reason = keep ? first : this.unavailableReason(account, model);
         if (reason == null) { live++; continue; }
         barred[reason] = (barred[reason] || 0) + 1;
-        if (account.disabled || account.status === 'error' || account.status === 'exhausted') continue;
         if (!this._routeAllows(account, model)) continue;
-        const ends = [this._backAt(account, now, model), this._modelDeniedUntil(account, model, now)].filter((t) => t != null);
+        const when = this._backWhen(account, now, model);
+        if (when.unknown) continue;
+        const ends = [when.end, this._modelDeniedUntil(account, model, now)].filter((t) => t != null);
         const back = ends.length ? Math.max(.../** @type {number[]} */ (ends)) : null;
         if (back != null && back < next) next = back;
       }

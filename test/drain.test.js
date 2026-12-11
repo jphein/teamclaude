@@ -194,3 +194,43 @@ test('drain marker: a write that fails leaves no marker or temp file, and says w
     assert.deepEqual(quiet, [], 'a missing directory is skipped quietly');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('a request sent upstream but still waiting for headers is drained, not cut (xreview PR 131 r2)', async () => {
+  // beginActivity runs after admission, before the request is sent upstream (server.js), so openStreams
+  // counts a request whose headers have not come back yet, and the drain waits for it.
+  let release;
+  const gate = new Promise(r => { release = r; });
+  let arrived;
+  const reached = new Promise(r => { arrived = r; });
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', async () => {
+      arrived();
+      await gate; // no headers until released
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'message', content: [] }));
+    });
+  });
+  const upPort = await listen(upstream);
+  const am = new AccountManager([{ name: 'k', type: 'apikey', apiKey: 'k1' }], 0.98);
+  const proxy = createProxyServer(am, { proxy: {}, upstream: `http://127.0.0.1:${upPort}` }, {});
+  const port = await listen(proxy);
+  try {
+    const pending = fetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'claude-opus-5', messages: [] }),
+    }).then(async res => ({ status: res.status, body: await res.text() }));
+    await reached;
+    assert.equal(am.openStreams(), 1, 'counted before any header came back');
+    let closedAll = false;
+    const done = drain({ am, drainMs: 10_000, pollMs: 5, log: () => {},
+      closeListeners: () => { proxy.close(); }, closeAll: () => { closedAll = true; proxy.closeAllConnections?.(); } });
+    await new Promise(res => setTimeout(res, 50));
+    assert.equal(closedAll, false, 'still waiting for the headers, so nothing is closed');
+    release();
+    const r = await pending;
+    assert.equal(r.status, 200);
+    assert.match(r.body, /"type":"message"/);
+    assert.equal((await done).drained, true);
+  } finally { proxy.close(); upstream.close(); }
+});

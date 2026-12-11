@@ -28,7 +28,8 @@
 # `--drain` restarts without waiting for an idle moment (Sen 2026-12-10 18:34: with nine live lanes the
 # evening has none). The proxy drains on SIGTERM itself (src/drain.js): it closes its listeners (a new
 # connection is refused until the new child listens; a client retries it), answers a request arriving on a
-# connection it already holds with a retryable 503, lets every open stream finish up to drainSeconds (90 on
+# connection it already holds with a retryable 503, lets every request already sent upstream finish, headers
+# back or not (openStreams counts from dispatch; a request still queued for admission is not sent), up to drainSeconds (90 on
 # the VM, under OpenRC's TERM/100/KILL/5; a stream still open then is cut), and exits. The sitting gate and
 # the restart proof are the same. VERIFY_WAIT is 130 s there: the proof's window AFTER rc-service returns,
 # room for a drain and a start still in progress; it is not a bound on the whole restart.

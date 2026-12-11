@@ -577,7 +577,7 @@ export function callerView(client, sso = null) {
  * @param {any} [sx]
  * @param {any} [clientUsage]
  * @param {any} [dimensionUsage]
- * @param {{ bindHost?: string|null }} [opts]  `bindHost`: the address the caller
+ * @param {{ bindHost?: string|null, requestLedger?: import('./request-ledger.js').RequestLedger|null }} [opts]  `bindHost`: the address the caller
  *   binds, when it is not `config.proxy.host` (TEAMCLAUDE_HOST overrides it). The
  *   DNS-rebinding Host check accepts that address as naming this machine; given
  *   only the config value, a server bound off-box through the env var refused a
@@ -2385,6 +2385,7 @@ export function clientSessionId(headers) {
  * @param {Object|null} [opts.clientUsage]
  * @param {string|null} [opts.forcedClient]
  * @param {Object|null} [opts.dimensionUsage]
+ * @param {import('./request-ledger.js').RequestLedger|null} [opts.requestLedger] one durable record per finished request (row ea2a3877)
  */
 export function createProxyRequestListener({ accountManager, upstream, logDir = null, hooks = {}, sx = null, holdMs = 0, config = {}, forcedPin = null, egress = null, clientUsage = null, forcedClient = null, dimensionUsage = null, requestLedger = null }) {
   // Shared with createProxyServer's status endpoint through hooks; a listener
@@ -5678,6 +5679,7 @@ export function readWithIdleTimeout(reader, ms) {
 
 /**
  * Stream an SSE response to the client, parsing usage data along the way.
+ * @param {((usage: Record<string, any>) => void)|null} [onTokens] handed the merged usage booked, for the request ledger
  */
 export async function streamResponse(webStream, res, accountIndex, accountManager, bodyWriter, onUsage = null, pinKey = null, model = null, onMessage = null, onTokens = null) {
   const reader = webStream.getReader();
@@ -5893,15 +5895,6 @@ function parseSSEDataLine(line, accountIndex, accountManager, onUsage = null, me
 }
 
 /**
- * @param {Buffer} buffer
- * @param {number} accountIndex
- * @param {any} accountManager
- * @param {((inputTokens: number, outputTokens: number) => void)|null} [onUsage]
- * @param {string|null} [pinKey]
- * @param {string|null} [model]
- * @param {((messageId: string) => void)|null} [onMessage] told the id of the message the body is
- */
-/**
  * Add one message's usage (the object recordTokenUsage books) to the request's own sum, for the request ledger. A
  * request normally books one message; a sum rather than a replace keeps every message a retried request booked.
  * @param {{ tokens: Record<string, number>|null }} ctx
@@ -5916,6 +5909,16 @@ export function addTokens(ctx, usage) {
   }
 }
 
+/**
+ * @param {Buffer} buffer
+ * @param {number} accountIndex
+ * @param {any} accountManager
+ * @param {((inputTokens: number, outputTokens: number) => void)|null} [onUsage]
+ * @param {string|null} [pinKey]
+ * @param {string|null} [model]
+ * @param {((messageId: string) => void)|null} [onMessage] told the id of the message the body is
+ * @param {((usage: Record<string, any>) => void)|null} [onTokens] handed the usage booked, for the request ledger
+ */
 function extractUsageFromBody(buffer, accountIndex, accountManager, onUsage = null, pinKey = null, model = null, onMessage = null, onTokens = null) {
   try {
     const json = JSON.parse(buffer.toString());

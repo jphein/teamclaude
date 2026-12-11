@@ -41,6 +41,11 @@ const count = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Ma
 const whole = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
 
 /**
+ * @typedef {{ record: (rec: { seat?: unknown, client?: unknown, session?: unknown, model?: unknown, status?: unknown, ms?: unknown, usage?: Record<string, unknown>|null }) => void,
+ *   stats: () => { dir: string, written: number, errors: number, dropped: number, day: string|null }, close: () => void }} RequestLedger
+ */
+
+/**
  * The ledger the config asks for. `requestLedger` absent: on, in `<config path without .json>-requests/`, 30 days.
  * `false`: off (null). `{ dir?, keepDays? }`: dir must be an absolute path, keepDays a whole number 1..3650; a value
  * that is not is reported and its default used (a typo must not turn the ledger off, nor point it somewhere odd).

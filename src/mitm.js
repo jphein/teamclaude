@@ -901,6 +901,7 @@ const CAP_HEADROOM = 32;
  * @param {Object|null} [opts.egress]
  * @param {Object|null} [opts.clientUsage]
  * @param {Object|null} [opts.dimensionUsage]
+ * @param {import('./request-ledger.js').RequestLedger|null} [opts.requestLedger] handed to the terminating listener
  * @param {import('./tunnel-stats.js').TunnelStats|null} [opts.tunnelStats]  counts blind tunnels per client
  * @param {Function} [opts.dialLookup]  the DNS lookup a blind tunnel dials with (tests delay it)
  */

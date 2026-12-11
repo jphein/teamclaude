@@ -123,11 +123,99 @@ test('the setting: absent is on beside the config; false is off; dir and keepDay
   assert.equal(fs.existsSync(path.join(d, 'requests-2026-12-05.jsonl')), false);
 });
 
+// ── round 1 of xreview (PR 132) ─────────────────────────────────────────────────────────────────────────────
+test('R1: an EXISTING directory at 0755 and an existing dated file at 0644 are tightened to 0700 / 0600', () => {
+  const dir = tmpdir();
+  fs.chmodSync(dir, 0o755);
+  const file = path.join(dir, 'requests-2026-12-11.jsonl');
+  fs.writeFileSync(file, '', { mode: 0o644 });
+  fs.chmodSync(file, 0o644);
+  const l = createRequestLedger({ dir, now: at('2026-12-11T07:30:00.000Z') });
+  l.record(REC); l.close();
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.equal(lines(file).length, 1);
+});
+
+test('R1: a dated name that is a SYMLINK is refused, never followed; the target is untouched', () => {
+  const dir = tmpdir();
+  const outside = path.join(tmpdir(), 'elsewhere.txt');
+  fs.writeFileSync(outside, 'precious\n');
+  fs.symlinkSync(outside, path.join(dir, 'requests-2026-12-11.jsonl'));
+  const said = [];
+  const l = createRequestLedger({ dir, now: at('2026-12-11T07:30:00.000Z'), log: (m) => said.push(m) });
+  l.record(REC); l.close();
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'precious\n', 'the append followed the symlink out of the directory');
+  assert.equal(l.stats().errors, 1);
+  assert.equal(said.length, 1);
+});
+
+test('R1: a ledger directory that is itself a symlink is refused', () => {
+  const real = tmpdir();
+  const link = path.join(tmpdir(), 'link');
+  fs.symlinkSync(real, link);
+  const l = createRequestLedger({ dir: link, now: at('2026-12-11T07:30:00.000Z'), log: () => {} });
+  l.record(REC); l.close();
+  assert.equal(l.stats().errors, 1);
+  assert.deepEqual(fs.readdirSync(real), []);
+});
+
+test('R1: the day file deleted (or the directory removed) after a good record is noticed and reopened the same day', () => {
+  const dir = tmpdir();
+  const file = path.join(dir, 'requests-2026-12-11.jsonl');
+  const l = createRequestLedger({ dir, recheckMs: 0, now: at('2026-12-11T07:30:00.000Z') });
+  l.record(REC);
+  fs.unlinkSync(file);
+  l.record({ ...REC, session: 'after-delete' });
+  assert.deepEqual(lines(file).map(r => r.session), ['after-delete'], 'the record went into the unlinked inode');
+  fs.rmSync(dir, { recursive: true });
+  l.record({ ...REC, session: 'after-rmdir' });
+  l.close();
+  assert.deepEqual(lines(file).map(r => r.session), ['after-rmdir']);
+  assert.equal(l.stats().errors, 0);
+});
+
+test('R1: a day stops at maxDayBytes: further records are counted as dropped and said once, nothing half-written', () => {
+  const dir = tmpdir();
+  const said = [];
+  const l = createRequestLedger({ dir, maxDayBytes: 600, now: at('2026-12-11T07:30:00.000Z'), log: (m) => said.push(m) });
+  for (let i = 0; i < 10; i++) l.record(REC);
+  l.close();
+  const file = path.join(dir, 'requests-2026-12-11.jsonl');
+  assert.ok(fs.statSync(file).size <= 600);
+  assert.equal(lines(file).length + l.stats().dropped, 10, 'every record is either written whole or counted');
+  assert.ok(l.stats().dropped > 0);
+  assert.equal(said.length, 1);
+});
+
+test('R1: a logger that throws neither turns a good write into an error nor escapes record()', () => {
+  const dir = tmpdir();
+  const blocker = path.join(dir, 'is-a-file');
+  fs.writeFileSync(blocker, 'x');
+  const l = createRequestLedger({ dir: blocker, now: at('2026-12-11T07:30:00.000Z'), log: () => { throw new Error('console gone'); } });
+  assert.doesNotThrow(() => l.record(REC));
+  assert.equal(l.stats().errors, 1);
+  const ok = createRequestLedger({ dir: tmpdir(), now: at('2026-12-11T07:30:00.000Z'), log: () => { throw new Error('console gone'); } });
+  assert.doesNotThrow(() => ok.record(REC));
+  assert.deepEqual([ok.stats().written, ok.stats().errors], [1, 0]);
+  ok.close();
+});
+
+test('R1: hostile strings (newlines, quotes, a closing brace) stay inside one JSON line', () => {
+  const dir = tmpdir();
+  const l = createRequestLedger({ dir, now: at('2026-12-11T07:30:00.000Z') });
+  l.record({ ...REC, session: 'a"\n}{"seat":"evil', model: 'm\r\nx' });
+  l.close();
+  const raw = fs.readFileSync(path.join(dir, 'requests-2026-12-11.jsonl'), 'utf8');
+  assert.equal(raw.split('\n').filter(Boolean).length, 1);
+  assert.equal(JSON.parse(raw).session, 'a"\n}{"seat":"evil');
+});
+
 // ── the proxy writes it ────────────────────────────────────────────────────────────────────────────────────────────
 const listen = (s) => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const START = { input_tokens: 12, cache_read_input_tokens: 4000, cache_creation_input_tokens: 300, output_tokens: 2 };
 
-async function through({ stream = true, path: reqPath = '/v1/messages', ledger, upstreamStatus = 200, body = null } = {}) {
+async function through({ stream = true, path: reqPath = '/v1/messages', ledger, upstreamStatus = 200, body = null, onAm = null, headers = {}, hooks = {} } = {}) {
   const upstream = http.createServer(async (req, res) => {
     for await (const c of req) void c;
     if (upstreamStatus !== 200) {
@@ -149,12 +237,13 @@ async function through({ stream = true, path: reqPath = '/v1/messages', ledger, 
   });
   const upstreamPort = await listen(upstream);
   const am = new AccountManager([{ name: 'a', type: 'apikey', apiKey: 'k-a' }], 0.98);
-  const proxy = createProxyServer(am, { proxy: {}, upstream: `http://127.0.0.1:${upstreamPort}` }, {}, null, null, null, { requestLedger: ledger });
+  onAm?.(am);
+  const proxy = createProxyServer(am, { proxy: {}, upstream: `http://127.0.0.1:${upstreamPort}` }, hooks, null, null, null, { requestLedger: ledger });
   const port = await listen(proxy);
   try {
     const status = await new Promise((resolve, reject) => {
       const rq = http.request({ host: '127.0.0.1', port, path: reqPath, method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-claude-code-session-id': 'sess-proxy' } },
+        headers: { 'content-type': 'application/json', 'x-claude-code-session-id': 'sess-proxy', ...headers } },
       (res) => { res.on('data', () => {}); res.on('end', () => resolve(res.statusCode)); });
       rq.on('error', reject);
       rq.end(body ?? JSON.stringify({ model: 'claude-opus-5-5', stream, messages: [] }));
@@ -218,9 +307,42 @@ test('PROXY: the telemetry event log (hidden from the activity feed) writes no r
 
 test('PROXY: a ledger whose record throws costs the request nothing', async () => {
   const ledger = { record() { throw new Error('disk on fire'); }, close() {}, stats() { return {}; } };
-  assert.equal(await through({ ledger }), 200);
+  const ended = [];
+  assert.equal(await through({ ledger, hooks: { onRequestEnd: (id, info) => ended.push(info.status) } }), 200);
+  // the response has already ended when the ledger runs, so the status alone cannot show a throw escaping: the
+  // activity hook that runs AFTER the ledger must still have closed the request, once, with its real status
+  assert.deepEqual(ended, [200], 'a throwing ledger skipped (or doubled) the activity hook');
 });
 
 test('PROXY: no ledger given (embedders, every older test): requests are served as before', async () => {
   assert.equal(await through({ ledger: null }), 200);
+});
+
+test('R1: the ledger totals equal what recordTokenUsage booked, for a stream and a buffered answer (every booking site feeds it)', async () => {
+  for (const stream of [true, false]) {
+    const dir = tmpdir();
+    const ledger = createRequestLedger({ dir });
+    const booked = { in: 0, out: 0, cache_read: 0, cache_creation: 0 };
+    await through({ ledger, stream, onAm: (am) => {
+      const orig = am.recordTokenUsage.bind(am);
+      am.recordTokenUsage = (i, s, m, u) => { booked.in += u.input_tokens || 0; booked.out += u.output_tokens || 0;
+        booked.cache_read += u.cache_read_input_tokens || 0; booked.cache_creation += u.cache_creation_input_tokens || 0; return orig(i, s, m, u); };
+    } });
+    ledger.close();
+    const [r] = lines(path.join(dir, fs.readdirSync(dir)[0]));
+    assert.ok(booked.in > 0, 'nothing was booked, so this proves nothing');
+    assert.deepEqual({ in: r.in, out: r.out, cache_read: r.cache_read, cache_creation: r.cache_creation }, booked, `stream=${stream}`);
+  }
+});
+
+test('R1: PRIVACY: the prompt text and the client\'s credentials never reach the ledger file', async () => {
+  const dir = tmpdir();
+  const ledger = createRequestLedger({ dir });
+  const prompt = 'PROMPT-TEXT-7d1f the secret plan';
+  await through({ ledger, headers: { authorization: 'Bearer sk-ant-LEDGERTESTKEY0001', 'x-api-key': 'sk-ant-LEDGERTESTKEY0002' },
+    body: JSON.stringify({ model: 'claude-opus-5-5', stream: true, messages: [{ role: 'user', content: prompt }] }) });
+  ledger.close();
+  const raw = fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf8');
+  assert.equal(raw.split('\n').filter(Boolean).length, 1, 'no record was written, so this proves nothing');
+  for (const needle of ['PROMPT-TEXT-7d1f', 'LEDGERTESTKEY', 'Bearer', 'secret plan']) assert.ok(!raw.includes(needle), `${needle} reached the ledger`);
 });

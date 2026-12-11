@@ -8,14 +8,22 @@
 //   {"t":"…Z","seat":"claude3","client":"katana","session":"…","model":"claude-opus-5-5","status":200,"ms":1234,
 //    "in":12,"out":500,"cache_read":4000,"cache_creation":300}
 //
-// - One file per UTC day, `requests-YYYY-MM-DD.jsonl`, in a directory of its own (0700; files 0600: session ids and
-//   client names are not for every local user). Files older than keepDays are pruned when a day's file is opened;
-//   nothing that does not match the dated name is ever touched.
-// - Written with one synchronous write to an O_APPEND descriptor per record: the line is in the kernel before the
-//   request's bookkeeping returns, so a proxy restart (or crash) loses no finished request. A power cut can lose the
-//   page cache; nothing here pays an fsync per request for that.
-// - It never throws into the request path. A write that fails is counted (stats().errors) and said ONCE, then every
-//   time the ledger recovers or fails again after recovering.
+// - One file per UTC day, `requests-YYYY-MM-DD.jsonl`, in a directory of its own. Session ids and client names are
+//   not for every local user, so the modes are ENFORCED, not just asked of mkdir/open: the directory must be a real
+//   directory owned by this user and is set to 0700; the file is opened with O_NOFOLLOW (a dated symlink is refused,
+//   never followed) and set to 0600. Files older than keepDays are pruned when a day's file is opened; nothing that
+//   does not match the dated name is ever touched; a failed prune is said once.
+// - A day's file stops at maxDayBytes (64 MB): further records that day are counted (stats().dropped), said once,
+//   and not written, so a runaway day cannot fill the disk.
+// - THE GUARANTEE, exactly: a record whose append completed is in the kernel, so it survives a restart or crash of
+//   the proxy process (a power cut can lose the page cache: there is no fsync per request). The record is written
+//   in the request's finally, after the response ended, so a crash in between loses that one record. A short write
+//   is finished in a loop, never left as half a line. A file deleted, moved or replaced under the open descriptor is
+//   noticed within recheckMs (10 s) and the ledger reopens at the dated name.
+// - THE COST: one synchronous write per finished request on the event loop. That is fine on the VM's local disk; a
+//   ledger dir on a slow or network filesystem would stall the proxy, so it belongs on local disk.
+// - It never throws into the request path, and a logger that throws is caught too. A write that fails is counted
+//   (stats().errors) and said ONCE, then once more when the ledger writes again.
 // - Strings are cut at 200 characters and must be strings; token counts must be finite and non-negative (else 0).
 //   JSON.stringify escapes what is left, so no field can break a line.
 
@@ -60,32 +68,80 @@ export function requestLedgerFrom(setting, configPath, log = (m) => console.erro
 }
 
 /**
- * @param {{ dir: string, keepDays?: number, now?: () => Date, log?: (msg: string) => void }} opts
+ * @param {{ dir: string, keepDays?: number, maxDayBytes?: number, recheckMs?: number, now?: () => Date, log?: (msg: string) => void }} opts
  */
-export function createRequestLedger({ dir, keepDays = 30, now = () => new Date(), log = (m) => console.error(m) }) {
+export function createRequestLedger({ dir, keepDays = 30, maxDayBytes = 64 * 1024 * 1024, recheckMs = 10_000, now = () => new Date(), log = (m) => console.error(m) }) {
   /** @type {number|null} */ let fd = null;
   /** @type {string|null} */ let day = null;
+  /** @type {string|null} */ let file = null;
+  let ino = 0;
+  let dayBytes = 0;
+  let checkedAt = 0;
   let written = 0;
   let errors = 0;
+  let dropped = 0;
   let failing = false;
+  let capped = false;
+  let pruneSaid = false;
 
+  /** A logger that throws must not turn a good write into an error, nor escape record(). @param {string} m */
+  const say = (m) => { try { log(m); } catch { /* best effort */ } };
+
+  /** @param {string} today */
   function prune(today) {
     const cutoff = Date.parse(`${today}T00:00:00.000Z`) - keepDays * 86_400_000;
     for (const name of fs.readdirSync(dir)) {
       const m = DAY_FILE.exec(name);
-      if (m && Date.parse(`${m[1]}T00:00:00.000Z`) < cutoff) {
-        try { fs.unlinkSync(path.join(dir, name)); } catch { /* gone already, or not ours to remove */ }
-      }
+      if (m && Date.parse(`${m[1]}T00:00:00.000Z`) < cutoff) fs.unlinkSync(path.join(dir, name));
     }
+  }
+
+  function shut() {
+    if (fd !== null) { try { fs.closeSync(fd); } catch { /* already closed */ } }
+    fd = null;
+    day = null;
+    file = null;
   }
 
   /** @param {string} today */
   function open(today) {
-    if (fd !== null) { try { fs.closeSync(fd); } catch { /* already closed */ } fd = null; }
+    shut();
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fd = fs.openSync(path.join(dir, `requests-${today}.jsonl`), 'a', 0o600);
+    // The directory as it IS, not as mkdir would have made it: a real directory (never a symlink), ours, 0700.
+    const d = fs.lstatSync(dir);
+    if (!d.isDirectory()) throw new Error(`${dir} is not a directory`);
+    if (typeof process.getuid === 'function' && d.uid !== process.getuid()) throw new Error(`${dir} is not owned by this user`);
+    if ((d.mode & 0o777) !== 0o700) fs.chmodSync(dir, 0o700);
+    const name = path.join(dir, `requests-${today}.jsonl`);
+    // O_NOFOLLOW: a dated name that is a symlink is refused, never followed out of the directory.
+    const f = fs.openSync(name, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0), 0o600);
+    try {
+      const st = fs.fstatSync(f);
+      if (!st.isFile()) throw new Error(`${name} is not a regular file`);
+      if ((st.mode & 0o777) !== 0o600) fs.fchmodSync(f, 0o600);
+      ino = st.ino;
+      dayBytes = st.size;
+    } catch (err) {
+      fs.closeSync(f);
+      throw err;
+    }
+    fd = f;
     day = today;
-    try { prune(today); } catch { /* pruning is housekeeping: a failure must not cost the record */ }
+    file = name;
+    checkedAt = Date.now();
+    capped = false;
+    try {
+      prune(today);
+    } catch (err) {
+      if (!pruneSaid) { pruneSaid = true; say(`[TeamClaude] Request ledger: could not prune old days in ${dir}: ${/** @type {any} */ (err)?.message || err}`); }
+    }
+  }
+
+  /** Is the open descriptor still the file at its name? (Deleted, moved or replaced → reopen.) */
+  function stillThere() {
+    if (Date.now() - checkedAt < recheckMs) return true;
+    checkedAt = Date.now();
+    try { return fs.lstatSync(/** @type {string} */ (file)).ino === ino; } catch { return false; }
   }
 
   /**
@@ -94,37 +150,40 @@ export function createRequestLedger({ dir, keepDays = 30, now = () => new Date()
    */
   function record(rec) {
     try {
-      const at = now();
-      const t = at.toISOString();
+      const t = now().toISOString();
       const today = t.slice(0, 10);
-      if (day !== today || fd === null) open(today);
+      if (day !== today || fd === null || !stillThere()) open(today);
       const u = rec.usage || {};
-      const line = JSON.stringify({
+      const buf = Buffer.from(JSON.stringify({
         t, seat: str(rec.seat), client: str(rec.client), session: str(rec.session), model: str(rec.model),
         status: Number.isInteger(rec.status) ? rec.status : null, ms: whole(rec.ms),
         in: count(u.input_tokens), out: count(u.output_tokens),
         cache_read: count(u.cache_read_input_tokens), cache_creation: count(u.cache_creation_input_tokens),
-      }) + '\n';
-      fs.writeSync(/** @type {number} */ (fd), line);
+      }) + '\n');
+      if (dayBytes + buf.length > maxDayBytes) {
+        dropped++;
+        if (!capped) { capped = true; say(`[TeamClaude] Request ledger: ${file} reached ${maxDayBytes} bytes; further records today are counted, not written`); }
+        return;
+      }
+      // A short write is finished, never left as half a line for the next record to run into.
+      let off = 0;
+      while (off < buf.length) off += fs.writeSync(/** @type {number} */ (fd), buf, off, buf.length - off);
+      dayBytes += buf.length;
       written++;
-      if (failing) { failing = false; log(`[TeamClaude] Request ledger: writing again (${dir})`); }
+      if (failing) { failing = false; say(`[TeamClaude] Request ledger: writing again (${dir})`); }
     } catch (err) {
       errors++;
-      day = null;   // reopen on the next record: the directory may come back
+      shut();   // reopen on the next record: the directory may come back
       if (!failing) {
         failing = true;
-        log(`[TeamClaude] Request ledger: cannot write to ${dir}: ${/** @type {any} */ (err)?.message || err}`);
+        say(`[TeamClaude] Request ledger: cannot write to ${dir}: ${/** @type {any} */ (err)?.message || err}`);
       }
     }
   }
 
   return {
     record,
-    stats: () => ({ dir, written, errors, day }),
-    close() {
-      if (fd !== null) { try { fs.closeSync(fd); } catch { /* already closed */ } }
-      fd = null;
-      day = null;
-    },
+    stats: () => ({ dir, written, errors, dropped, day }),
+    close: shut,
   };
 }

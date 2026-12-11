@@ -273,3 +273,25 @@ test('a capped family reading with no reset names the end of its hold, and the s
     Date.now = realNow;
   }
 });
+
+// ---- xreview r6 at bb33aef (gpt-6.1-sol).
+
+test('a seat past its money cap names no reset: the reset clears the reading the cap needs (r6)', () => {
+  const realNow = Date.now;
+  let t = realNow();
+  Date.now = () => t;
+  try {
+    const usd = (usedMinor) => ({ enabled: true, usedMinor, limitMinor: 1_000_000, currency: 'USD', exponent: 2 });
+    const am = new AccountManager([oauth('a', { maxSpend: 10 })], { default: 0.93, unified5h: 0.93, unified7d: 1 });
+    const a = am.accounts[0];
+    Object.assign(a.quota, { unified5h: 0.95, unified5hReset: t + H, unified7d: 0.2, unified7dReset: t + 90 * H, spend: usd(2000) });
+    const s = am.getQuotaSummary();
+    assert.equal(s.live_seats, 0, 'barred on the 5h threshold, the money cap not binding yet');
+    assert.equal(s.next_reset, null);
+    assert.equal(s.live_by_model.opus.next_reset, null);
+    t += H;
+    assert.equal(am.unavailableReason(a, 'claude-opus'), 'spend-capped', 'the reset left it barred: no clock brings it back');
+  } finally {
+    Date.now = realNow;
+  }
+});

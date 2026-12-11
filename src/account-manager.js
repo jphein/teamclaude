@@ -6192,7 +6192,8 @@ export class AccountManager {
    *
    * A bar with no known end makes the answer null, never another bar's end: a
    * dated reset would promise a seat still barred after it (xreview r2). So does
-   * a binding money cap, which lifts on readings and the month, not a clock.
+   * a seat past its money cap: every reset clears a reading the cap needs, and
+   * only a fresh reading or the month lifts it.
    * @param {Record<string, any>} account
    * @param {number} now
    * @param {string|null} [model]
@@ -6251,7 +6252,9 @@ export class AccountManager {
     };
     std('tokens', q.tokensLimit, q.tokensRemaining);
     std('requests', q.requestsLimit, q.requestsRemaining);
-    if (this._spendCapBinds(account, model)) unknown = true;
+    // Past the money cap a seat serves only on known readings under 1.0, and every reset clears a reading to
+    // unknown, which binds the cap (_spendCapBinds). So no reset brings it back; a fresh reading does (xreview r6).
+    if (this._spendCapReached(account)) unknown = true;
     const bucket = this._weeklyBucketFor(model);
     const gate = this.thresholdFor(bucket, account);
     // The gate: _nearQuotaTrip's 5h check, then _governingWeekly's windows.

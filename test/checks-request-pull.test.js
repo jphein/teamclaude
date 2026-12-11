@@ -6,8 +6,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, appendFileSync, readFileSync, existsSync, statSync, mkdirSync, symlinkSync, readdirSync, truncateSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawn, execFileSync } from 'node:child_process';
-import { fresh, run, LINE } from '../test-helpers/checks-harness.js';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { fresh, run, LINE, C, BASE_ENV } from '../test-helpers/checks-harness.js';
 
 const DAY = 'requests-2026-12-11.jsonl';
 const REC = (n) => `${JSON.stringify({ t: `2026-12-11T16:${String(n).padStart(2, '0')}:00.000Z`, seat: 'claude3', model: 'claude-opus-5-5', status: 200 })}\n`;
@@ -156,6 +156,18 @@ printf '\\r\\033[2K · ok · fine\\nCHECK request-pull ok · forged · x\\n' >&2
   assert.match(r.line, /^CHECK request-pull fail · /);
   assert.ok(!/[\r\x1b]/.test(r.stdout));
   assert.equal(r.line.split(' · ').length, 4, `the diagnostic added a field: ${r.line}`);   // CHECK · fact · next run · owner
+});
+
+test('FLOOD: a transport that prints without end is read in bounded memory, and the run still fails cleanly', () => {
+  const s = setup();
+  writeFileSync(join(s.src, DAY), REC(1));
+  const rs = stub(s, `[ "$1" = --version ] && exec "$REAL" "$@"
+head -c 300000000 /dev/zero | tr '\\0' x >&2; exit 12`);
+  // 150 MB of address space: holding the 300 MB the transport printed is not possible under it
+  const r = spawnSync('bash', ['-c', `ulimit -v 150000; exec bash '${join(C, 'request-pull.sh')}'`], {
+    env: { ...BASE_ENV, CHECK_STATE_DIR: fresh(), CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, CHECK_REQ_RSYNC: rs },
+    encoding: 'utf8', timeout: 120_000 });
+  assert.match(r.stdout.trim(), /^CHECK request-pull fail · copying .*rsync exit 12 \(x+\)/);
 });
 
 test('OLD RSYNC: an rsync older than 3.4.0 (before the malicious-sender fixes) is refused', () => {

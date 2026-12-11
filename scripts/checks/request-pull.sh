@@ -55,7 +55,8 @@ flock -E 75 -w "$lock_wait" 9; lrc=$?
 st="$dst/.staging"
 [ -L "$st" ] && fail "$st is a symlink; nothing copied"
 mkdir -p "$st" 2>/dev/null && chmod 0700 "$st" || fail "cannot make $st"
-out=$(timeout 180 "$rsync" -rtc --no-links --delete --chmod=F600 --timeout=60 -e "$rsh" "${FILTERS[@]}" "$src" "$st/" 2>&1); rc=$?
+out=$(timeout 180 "$rsync" -rtc --no-links --delete --chmod=F600 --timeout=60 -e "$rsh" "${FILTERS[@]}" "$src" "$st/" 2>&1 \
+  | tail -c 4096; exit "${PIPESTATUS[0]}"); rc=$?   # only the last 4 KB is kept: the other side decides how much it prints
 [ $rc -eq 0 ] || fail "copying $src: rsync exit $rc ($(plain "$out")); the copies are untouched"
 
 promoted=0; differ=(); staged=0

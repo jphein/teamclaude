@@ -10,7 +10,7 @@ JP asked for this on 2026-11-14 at 10:1x: "we should have more crons checking th
 
 Where each line goes:
 - **The journal.** Read it with `journalctl --user -u teamclaude-check-<name>`.
-- **`~/.local/state/checks/<name>.line`.** This holds the latest line, written as `.tmp` then renamed: the fleet's canonical place (FOR-AGENTS rule 24), which Hearth › Checks and the 08:11 pass read.
+- **`~/.local/state/checks/<name>.line`.** This holds the latest line, written to a private temporary file then renamed, under a `flock` on the state directory that also covers the `.log` append and its rotation (two runs of one check can overlap): the fleet's canonical place (FOR-AGENTS rule 24), which Hearth › Checks and the 08:11 pass read.
 - **`~/.local/state/checks/<name>.log`.** This keeps about 3 weeks of history.
 
 How a run exits: always 0, whatever it found. A check reports, it never gates; `fail` is a line, not a failed unit.
@@ -174,7 +174,7 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 - **What it copies.** Only regular files named `requests-YYYY-MM-DD.jsonl` from the VM's `~/.config/teamclaude-requests/` (src/request-ledger.js, PR 132): no symlink, directory or other name. Each record is one finished request: time, seat, client, session id, model, method, route label, status, ms and token counts; no prompt or answer text.
 - **Two steps.** First `rsync -rtc --no-links --delete` over ssh (BatchMode, 8 s connect timeout) mirrors the VM's day files into `requests/.staging` (0700); a transfer that fails stops there and the copies are untouched. Then each staged file is promoted into `requests/` by a copy to a temporary name and an atomic rename, when it is a new day or starts with exactly the bytes of the copy and is longer. Copies are 0640 in a 0750 directory, like the usage ledger; a file removed on the VM stays here.
 - **Never rewritten.** The VM's ledger only appends, so a VM file that is shorter, the same length but different, or changed at its start was rewritten there: the run warns with the file and both sizes, and the copy is kept byte for byte. `-c` (checksums) makes rsync see a same-length rewrite within the same second.
-- **Trust.** The VM is not trusted beyond rsync's own receiver checks, so rsync older than 3.4.0 (the malicious-sender fixes, CVE-2024-12084..12088) is refused. A transport message reaches the CHECK line only as plain characters on one line. The destination's parents belong to this user, and the destination must be owned by it; the lock is a `flock` on the destination directory itself (a second run waits 60 s, then warns).
+- **Trust.** The VM is not trusted beyond rsync's own receiver checks, so rsync older than 3.4.0 (the malicious-sender fixes, CVE-2024-12084..12088) is refused. Only the last 4 KB of what the transport prints is kept (the other side decides how much it prints), and it reaches the CHECK line only as plain characters on one line. The destination's parents belong to this user, and the destination must be owned by it; the lock is a `flock` on the destination directory itself (a second run waits 60 s, then warns).
 - **Example:** `CHECK request-pull ok · 1 day files in …/usage-ledger/requests, requests-2026-12-11.jsonl has 2140 lines, +738193 bytes this run at 09:04 · next run in 5 min · owner teamclaude lane`.
 
 ### usage-ledger (and the sampler, usage-sample)

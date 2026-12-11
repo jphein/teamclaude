@@ -736,6 +736,23 @@ test('lib: an unknown status becomes fail (still exit 0); the line file is writt
   assert.equal(existsSync(join(d, 'demo.line.tmp')), false);
 });
 
+test('lib: overlapping check_emit runs each publish a whole line and keep every log line, rotation included', async () => {
+  const d = fresh();
+  // past the rotation point (2500), so every run below rotates while the others append
+  writeFileSync(join(d, 'demo.log'), Array.from({ length: 2600 }, (_, i) => `old ${i}`).join('\n') + '\n');
+  const runs = Array.from({ length: 20 }, (_, i) => new Promise((resolve) => {
+    const c = spawn('bash', ['-c', `. '${join(C, 'lib.sh')}'; check_emit demo ok "fact ${'x'.repeat(i * 50)} n${i}" next`],
+      { env: { ...BASE_ENV, CHECK_STATE_DIR: d }, stdio: 'ignore' });
+    c.on('exit', resolve);
+  }));
+  await Promise.all(runs);
+  const line = readFileSync(join(d, 'demo.line'), 'utf8');
+  assert.match(line, /^CHECK demo ok · fact x* n\d+ · next\n$/, `the published line is not one whole line: ${JSON.stringify(line.slice(0, 120))}`);
+  const log = readFileSync(join(d, 'demo.log'), 'utf8');
+  for (let i = 0; i < 20; i++) assert.match(log, new RegExp(` n${i} · next$`, 'm'), `run ${i}'s log line was lost`);
+  assert.deepEqual(readdirSync(d).filter((f) => f.includes('.tmp') || /\.line\.|\.log\./.test(f)), []);
+});
+
 test('units: every check has a service and a timer; services run the installed copy', () => {
   for (const name of ['pool-quota', 'proxy-wrapper', 'forge-keys', 'fable-use', 'resets-banked', 'forge-models', 'security-scan', 'proxy-creds', 'usage-ledger', 'master-red']) {
     const svc = readFileSync(join(C, 'systemd', `teamclaude-check-${name}.service`), 'utf8');

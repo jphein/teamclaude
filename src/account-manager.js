@@ -6191,9 +6191,9 @@ export class AccountManager {
    * limits add their ends too (xreview r2).
    *
    * A bar with no known end makes the answer null, never another bar's end: a
-   * dated reset would promise a seat still barred after it (xreview r2). So does
-   * a seat past its money cap: every reset clears a reading the cap needs, and
-   * only a fresh reading or the month lifts it.
+   * dated reset would promise a seat still barred after it (xreview r2). A seat
+   * past its money cap is checked at the end named (_spendBarsAt): a reset that
+   * clears a reading the cap needs leaves it barred.
    * @param {Record<string, any>} account
    * @param {number} now
    * @param {string|null} [model]
@@ -6201,7 +6201,26 @@ export class AccountManager {
    */
   _backAt(account, now, model = null) {
     const when = this._backWhen(account, now, model);
-    return when.unknown ? null : when.end;
+    if (when.unknown || when.end == null) return null;
+    return this._spendBarsAt(account, when.end) ? null : when.end;
+  }
+
+  /**
+   * Whether a seat past its money cap would still be held by it at `at`. Past
+   * the cap it serves only on shared 5h and weekly readings that are known and
+   * under 1.0 (_spendCapBinds), and a reset clears a reading to unknown. So the
+   * cap still binds at `at` unless each reading the account meters survives to
+   * then (its reset is later, or it has none) and is under 1.0 (xreview r6, r7).
+   * A family reading is left out: cleared, it no longer binds. A rejection is
+   * already among the bars whose end `at` covers.
+   * @param {Record<string, any>} account @param {number} at
+   */
+  _spendBarsAt(account, at) {
+    if (!this._spendCapReached(account)) return false;
+    const q = account.quota;
+    /** @param {number|null|undefined} v @param {number|null|undefined} reset @param {boolean|undefined} stated */
+    const proves = (v, reset, stated) => (v == null ? stated === false : (reset == null || reset > at) && underOne(v));
+    return !(proves(q.unified5h, q.unified5hReset, q.sessionWindowStated) && proves(q.unified7d, q.unified7dReset, q.weeklyWindowStated));
   }
 
   /**
@@ -6252,9 +6271,6 @@ export class AccountManager {
     };
     std('tokens', q.tokensLimit, q.tokensRemaining);
     std('requests', q.requestsLimit, q.requestsRemaining);
-    // Past the money cap a seat serves only on known readings under 1.0, and every reset clears a reading to
-    // unknown, which binds the cap (_spendCapBinds). So no reset brings it back; a fresh reading does (xreview r6).
-    if (this._spendCapReached(account)) unknown = true;
     const bucket = this._weeklyBucketFor(model);
     const gate = this.thresholdFor(bucket, account);
     // The gate: _nearQuotaTrip's 5h check, then _governingWeekly's windows.
@@ -6379,7 +6395,8 @@ export class AccountManager {
         if (when.unknown) continue;
         const ends = [when.end, this._modelDeniedUntil(account, model, now)].filter((t) => t != null);
         const back = ends.length ? Math.max(.../** @type {number[]} */ (ends)) : null;
-        if (back != null && back < next) next = back;
+        if (back == null || this._spendBarsAt(account, back)) continue;
+        if (back < next) next = back;
       }
       out[family] = { model, live_seats: live, next_reset: Number.isFinite(next) ? new Date(next).toISOString() : null, barred };
     }
@@ -6461,7 +6478,8 @@ export class AccountManager {
     const servesNow = new Map(this.accounts.map((a) => [a, reasonNow.get(a) == null]));
     const canServe = (/** @type {any} */ account) => servesNow.get(account) === true;
     const base = { ...this.liveSeats(servesNow), ...this.nextRefresh(), ...buildQuotaSummary(this.accounts, { canServe }) };
-    // Last, so its per-family asks (which may clear an expired window) cannot move a figure above.
+    // Last, so its per-family asks cannot move a figure above. They can still clear an expired window or consume
+    // an expired cooldown in account state, as any status read does (xreview r7); only a throttle is never flipped.
     return { ...base, ...this.liveByModel(reasonNow) };
   }
 }

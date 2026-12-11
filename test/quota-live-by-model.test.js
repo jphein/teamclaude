@@ -207,9 +207,10 @@ test('a bench end never stands in for a bar with no known end (r3 #1)', () => {
   const [week, money] = am.accounts;
   // The shared week is spent with no known reset; a fable bench ends in 1 h.
   Object.assign(week.quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 1, unified7dReset: null });
-  // Past its money cap with the fable bucket spent: the cap binds until readings or the month say otherwise.
-  Object.assign(money.quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 0.3, unified7dReset: now + 90 * H,
-    unified7dFable: 1, unified7dFableReset: null, spend: usd(2000) });
+  // Past its money cap with the 5h reading spent: its reset (30 min) clears the reading to unknown before the
+  // bench ends, and an unknown reading binds the cap, so the bench end brings nothing back (r6, r7).
+  Object.assign(money.quota, { unified5h: 1, unified5hReset: now + 0.5 * H, unified7d: 0.3, unified7dReset: now + 90 * H,
+    spend: usd(2000) });
   for (const a of [week, money]) {
     a.usage.recentModels = { 'claude-fable-5-2': now - 1000 };
     a.modelDenied = { 'claude-fable-5-2': now + H };
@@ -291,6 +292,30 @@ test('a seat past its money cap names no reset: the reset clears the reading the
     assert.equal(s.live_by_model.opus.next_reset, null);
     t += H;
     assert.equal(am.unavailableReason(a, 'claude-opus'), 'spend-capped', 'the reset left it barred: no clock brings it back');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+// ---- xreview r7 at d6f290c (gpt-6.1-sol).
+
+test('past its money cap, a seat whose readings outlast a bench or hold names that end, and serves then (r7)', () => {
+  const realNow = Date.now;
+  let t = realNow();
+  Date.now = () => t;
+  try {
+    const usd = (usedMinor) => ({ enabled: true, usedMinor, limitMinor: 1_000_000, currency: 'USD', exponent: 2 });
+    const am = new AccountManager([oauth('a', { maxSpend: 10 })], thresholds);
+    const a = am.accounts[0];
+    Object.assign(a.quota, { unified5h: 0.1, unified5hReset: t + 2 * H, unified7d: 0.3, unified7dReset: t + 90 * H, spend: usd(2000) });
+    a.usage.recentModels = { 'claude-opus-5-5': t - 1000 };
+    a.modelDenied = { 'claude-opus-5-5': t + H };
+    a.entitlementDeniedUntil = t + 0.5 * H;
+    const s = am.getQuotaSummary();
+    assert.equal(s.next_reset, new Date(t + 0.5 * H).toISOString(), 'the hold ends inside both windows');
+    assert.equal(s.live_by_model.opus.next_reset, new Date(t + H).toISOString(), 'the bench ends inside both windows');
+    t += H;
+    assert.equal(am.unavailableReason(a, 'claude-opus-5-5'), null, 'it serves at the time named');
   } finally {
     Date.now = realNow;
   }

@@ -5,8 +5,12 @@
 // from the rest there. This writes ONE record per finished request, at completion, to a JSONL file on the proxy's
 // own disk:
 //
-//   {"t":"…Z","seat":"claude3","client":"katana","session":"…","model":"claude-opus-5-5","status":200,"ms":1234,
-//    "in":12,"out":500,"cache_read":4000,"cache_creation":300}
+//   {"t":"…Z","seat":"claude3","client":"katana","session":"…","model":"claude-opus-5-5","method":"POST",
+//    "path":"/v1/messages","status":200,"ms":1234,"in":12,"out":500,"cache_read":4000,"cache_creation":300}
+//
+// - `path` is the CLASSIFICATION path (classificationPath: one decode, no query string, no fragment), so a request
+//   that is not a completion (a token count, a profile read: no model, no tokens) is told apart from a turn
+//   (row 6addc194). The query string never reaches the ledger: it can carry anything.
 //
 // - One file per UTC day, `requests-YYYY-MM-DD.jsonl`, in a directory of its own. Session ids and client names are
 //   not for every local user, so the modes are ENFORCED, not just asked of mkdir/open: the directory must be a real
@@ -41,7 +45,7 @@ const count = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Ma
 const whole = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
 
 /**
- * @typedef {{ record: (rec: { seat?: unknown, client?: unknown, session?: unknown, model?: unknown, status?: unknown, ms?: unknown, usage?: Record<string, unknown>|null }) => void,
+ * @typedef {{ record: (rec: { seat?: unknown, client?: unknown, session?: unknown, model?: unknown, method?: unknown, path?: unknown, status?: unknown, ms?: unknown, usage?: Record<string, unknown>|null }) => void,
  *   stats: () => { dir: string, written: number, errors: number, dropped: number, day: string|null }, close: () => void }} RequestLedger
  */
 
@@ -162,7 +166,8 @@ export function createRequestLedger({ dir, keepDays = 30, maxDayBytes = 64 * 102
   }
 
   /**
-   * @param {{ seat?: unknown, client?: unknown, session?: unknown, model?: unknown, status?: unknown, ms?: unknown,
+   * @param {{ seat?: unknown, client?: unknown, session?: unknown, model?: unknown, method?: unknown, path?: unknown,
+   *           status?: unknown, ms?: unknown,
    *           usage?: Record<string, unknown>|null }} rec
    */
   function record(rec) {
@@ -173,6 +178,7 @@ export function createRequestLedger({ dir, keepDays = 30, maxDayBytes = 64 * 102
       const u = rec.usage || {};
       const buf = Buffer.from(JSON.stringify({
         t, seat: str(rec.seat), client: str(rec.client), session: str(rec.session), model: str(rec.model),
+        method: str(rec.method), path: str(rec.path),
         status: Number.isInteger(rec.status) ? rec.status : null, ms: whole(rec.ms),
         in: count(u.input_tokens), out: count(u.output_tokens),
         cache_read: count(u.cache_read_input_tokens), cache_creation: count(u.cache_creation_input_tokens),

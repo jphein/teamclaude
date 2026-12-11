@@ -18,7 +18,7 @@ import { createRequestLedger, requestLedgerFrom } from '../src/request-ledger.js
 const tmpdir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'tc-ledger-'));
 const lines = (file) => fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
 const at = (iso) => () => new Date(iso);
-const REC = { seat: 'claude3', client: 'katana', session: 'sess-1', model: 'claude-opus-5-5', status: 200, ms: 1234,
+const REC = { seat: 'claude3', client: 'katana', session: 'sess-1', model: 'claude-opus-5-5', method: 'POST', path: '/v1/messages', status: 200, ms: 1234,
   usage: { input_tokens: 12, output_tokens: 500, cache_read_input_tokens: 4000, cache_creation_input_tokens: 300 } };
 
 test('one record is one JSON line in requests-<UTC day>.jsonl, every field named', () => {
@@ -31,7 +31,19 @@ test('one record is one JSON line in requests-<UTC day>.jsonl, every field named
   const got = lines(file);
   assert.equal(got.length, 1);
   assert.deepEqual(got[0], { t: '2026-12-11T07:30:00.000Z', seat: 'claude3', client: 'katana', session: 'sess-1',
-    model: 'claude-opus-5-5', status: 200, ms: 1234, in: 12, out: 500, cache_read: 4000, cache_creation: 300 });
+    model: 'claude-opus-5-5', method: 'POST', path: '/v1/messages', status: 200, ms: 1234, in: 12, out: 500, cache_read: 4000, cache_creation: 300 });
+});
+
+test('PATH: method and path are strings or null, cut at 200 like every string', () => {
+  const dir = tmpdir();
+  const l = createRequestLedger({ dir, now: at('2026-12-11T07:30:00.000Z') });
+  l.record({ ...REC, method: 7, path: { p: '/x' } });
+  l.record({ ...REC, path: '/v1/' + 'a'.repeat(400) });
+  l.close();
+  const got = lines(path.join(dir, 'requests-2026-12-11.jsonl'));
+  assert.equal(got[0].method, null);
+  assert.equal(got[0].path, null);
+  assert.equal(got[1].path.length, 200);
 });
 
 test('the file is 0600 and its directory 0700 (sessions and client names are not for every local user)', () => {
@@ -321,10 +333,25 @@ test('PROXY: a streaming turn writes one record with the seat, session, model, s
   assert.equal(r.model, 'claude-opus-5-5');
   assert.equal(r.status, 200);
   assert.equal(r.client, null, 'loopback with no key is unattributed');
+  assert.equal(r.method, 'POST');
+  assert.equal(r.path, '/v1/messages', 'the record names the path it served (row 6addc194: no-model 200s are told apart by it)');
   assert.deepEqual([r.in, r.out, r.cache_read, r.cache_creation], [12, 500, 4000, 300],
     'the record must carry the MERGED message usage: input and cache from message_start, output from message_delta');
   assert.ok(Number.isInteger(r.ms) && r.ms >= 0, 'the duration is a whole number of ms');
   assert.ok(!Number.isNaN(Date.parse(r.t)));
+});
+
+test('PATH: a request that is not a completion is told apart by its path; the query string never reaches the ledger', async () => {
+  const dir = tmpdir();
+  const ledger = createRequestLedger({ dir });
+  assert.equal(await through({ ledger, stream: false, path: '/v1/messages/count_tokens?beta=true&probe=LEDGERQUERY01' }), 200);
+  ledger.close();
+  const files = fs.readdirSync(dir);
+  assert.equal(files.length, 1, 'no ledger file was written, so this proves nothing');
+  const raw = fs.readFileSync(path.join(dir, files[0]), 'utf8');
+  const r = JSON.parse(raw.trim());
+  assert.equal(r.path, '/v1/messages/count_tokens');
+  assert.ok(!raw.includes('LEDGERQUERY01'), 'a query string can carry anything; the ledger keeps the path only');
 });
 
 test('PROXY: a buffered (non-streaming) answer writes its usage too', async () => {

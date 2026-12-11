@@ -6186,7 +6186,13 @@ export class AccountManager {
    * windows are those the gate maxes over (_governingWeekly: the shared week,
    * plus the family bucket or the family's scoped window) against the governing
    * bucket's threshold, and those capExceeded reads, each under its own cap.
-   * With no model both lists reduce to the shared 5h and week, as before.
+   * With no model both lists reduce to the shared 5h and week. The timed holds
+   * (a 429, the entitlement, routing and 401 cooldowns) and the token and request
+   * limits add their ends too (xreview r2).
+   *
+   * A bar with no known end makes the answer null, never another bar's end: a
+   * dated reset would promise a seat still barred after it (xreview r2). So does
+   * a binding money cap, which lifts on readings and the month, not a clock.
    * @param {Record<string, any>} account
    * @param {number} now
    * @param {string|null} [model]
@@ -6197,12 +6203,30 @@ export class AccountManager {
     const q = account.quota;
     /** @type {number[]} */
     const ends = [];
+    let unknown = false;
     if (account.status === 'throttled' && account.rateLimitedUntil > now) ends.push(account.rateLimitedUntil);
+    for (const until of [account.entitlementDeniedUntil, account.routingFailedUntil, account.credentialRejectedUntil]) {
+      if (until > now) ends.push(until);
+    }
     /** @param {number|null|undefined} used @param {number|null|undefined} reset @param {number|null|undefined} limit */
     const bar = (used, reset, limit) => {
-      if (used == null || reset == null || reset <= now || limit == null) return;
-      if (used >= limit) ends.push(reset);
+      if (used == null || limit == null || used < limit) return;
+      // A window whose reset has passed is stale and cleared on the next read; one with no reset bars on no clock.
+      if (reset == null) unknown = true;
+      else if (reset > now) ends.push(reset);
     };
+    const stdReset = q.resetsAt ? Date.parse(q.resetsAt) : NaN;
+    /** @param {string} kind @param {number|null|undefined} limit @param {number|null|undefined} remaining */
+    const std = (kind, limit, remaining) => {
+      if (limit == null || remaining == null) return;
+      const used = 1 - remaining / limit;
+      const reset = Number.isFinite(stdReset) ? stdReset : null;
+      bar(used, reset, this.thresholdFor(kind, account));
+      bar(used, reset, this.capFor(kind, account));
+    };
+    std('tokens', q.tokensLimit, q.tokensRemaining);
+    std('requests', q.requestsLimit, q.requestsRemaining);
+    if (this._spendCapBinds(account, model)) unknown = true;
     const bucket = this._weeklyBucketFor(model);
     const gate = this.thresholdFor(bucket, account);
     // The gate: _nearQuotaTrip's 5h check, then _governingWeekly's windows.
@@ -6217,7 +6241,7 @@ export class AccountManager {
     bar(q.unified5h, q.unified5hReset, this.capFor('unified5h', account));
     bar(q.unified7d, q.unified7dReset, this.capFor('unified7d', account));
     if (bucket !== 'unified7d') bar(q[bucket], q[`${bucket}Reset`], this.capFor(bucket, account));
-    return ends.length ? Math.max(...ends) : null;
+    return unknown || !ends.length ? null : Math.max(...ends);
   }
 
   /**
@@ -6265,10 +6289,12 @@ export class AccountManager {
    * ONE DEFAULT VERDICT PER SEAT (Sen's ruling on #97). A seat whose default
    * verdict is one no model changes (MODEL_INDEPENDENT_REASONS: a throttle, a
    * login, a disable) keeps it for every family, so an expiring throttle cannot
-   * flip between two asks. The rest are asked per family: a live seat, and a seat
-   * barred on quota or a cap, which a family can see differently (its own
-   * threshold may be looser, xreview r1). Neither is throttled, since the default
-   * ask reached past the throttle check, so these asks flip no throttle.
+   * flip between two asks. So does a seat still marked throttled, whatever its
+   * verdict: a cap is checked before the throttle, so a capped seat can hide one
+   * (xreview r2). The rest are asked per family: a live seat, and a seat barred
+   * on quota or a cap with no throttle behind it, which a family can see
+   * differently (its own threshold may be looser, xreview r1). None is marked
+   * throttled, so these asks flip no throttle.
    *
    * A seat a route keeps from the family names no return time: no clock fixes
    * a route. A bench on the model adds its end to the seat's other bars.
@@ -6288,7 +6314,10 @@ export class AccountManager {
       const barred = {};
       for (const account of this.accounts) {
         const first = verdict.get(account) ?? null;
-        const reason = first != null && MODEL_INDEPENDENT_REASONS.has(first) ? first : this.unavailableReason(account, model);
+        // Still marked throttled after the default ask: a cap answered before the throttle check (xreview r2), so
+        // a second ask could flip it. Every family's gate includes the shared caps, so the default verdict holds.
+        const keep = first != null && (MODEL_INDEPENDENT_REASONS.has(first) || account.status === 'throttled');
+        const reason = keep ? first : this.unavailableReason(account, model);
         if (reason == null) { live++; continue; }
         barred[reason] = (barred[reason] || 0) + 1;
         if (account.disabled || account.status === 'error' || account.status === 'exhausted') continue;

@@ -136,3 +136,63 @@ test('a seat a route excludes from a family promises no return for it (r1 #4)', 
   assert.equal(s.live_by_model.fable.live_seats, 0);
   assert.equal(s.live_by_model.fable.next_reset, new Date(now + 4 * H).toISOString(), "a's 5h reset cannot bring fable back on a");
 });
+
+// ---- xreview r2 at be2f5c1 (gpt-6.1-sol).
+
+test('a bar with no known end is not hidden behind a dated one (r2 #1)', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a')], thresholds);
+  Object.assign(am.accounts[0].quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 1, unified7dReset: null,
+    unified7dFable: 1, unified7dFableReset: now + 24 * H });
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_by_model.fable.live_seats, 0);
+  assert.equal(s.live_by_model.fable.next_reset, null, 'the shared week still bars it after the fable reset, until a time nobody knows');
+  assert.equal(s.next_reset, null);
+});
+
+test('a timed hold names its end, alone or with a spent window (r2 #2)', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('held'), oauth('both')], thresholds);
+  const [held, both] = am.accounts;
+  Object.assign(held.quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 0.3, unified7dReset: now + 90 * H });
+  held.entitlementDeniedUntil = now + 0.1 * H;
+  Object.assign(both.quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 1, unified7dReset: now + 50 * H });
+  both.routingFailedUntil = now + 0.2 * H;
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_seats, 0);
+  assert.equal(s.next_reset, new Date(now + 0.1 * H).toISOString(), 'the entitlement hold ends first');
+  assert.equal(s.live_by_model.haiku.next_reset, new Date(now + 0.1 * H).toISOString());
+  assert.deepEqual(s.live_by_model.haiku.barred, { entitlement: 1, routing: 1 });
+  both.routingFailedUntil = now + 60 * H; held.entitlementDeniedUntil = now + 70 * H;
+  assert.equal(am.getQuotaSummary().live_by_model.opus.next_reset, new Date(now + 60 * H).toISOString(), 'the hold outlasting the week wins');
+});
+
+test('a spent token or request limit names its reset (r2 #3)', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a')], thresholds);
+  Object.assign(am.accounts[0].quota, { tokensLimit: 100, tokensRemaining: 0, resetsAt: new Date(now + H).toISOString() });
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_by_model.sonnet.live_seats, 0);
+  assert.equal(s.live_by_model.sonnet.next_reset, new Date(now + H).toISOString());
+});
+
+test('a throttle hidden behind a cap does not flip between the default ask and the family asks (r2 #5)', () => {
+  const realNow = Date.now;
+  let t = realNow();
+  Date.now = () => t;
+  try {
+    const am = new AccountManager([oauth('c', { maxUsage: { unified7d: 0.5 } })], thresholds);
+    const c = am.accounts[0];
+    Object.assign(c.quota, { unified5h: 0.1, unified5hReset: t + 2 * H, unified7d: 0.6, unified7dReset: t + 1000 });
+    c.status = 'throttled'; c.rateLimitedUntil = t + 500; c.throttledAt = t;
+    const real = am.unavailableReason.bind(am);
+    // The clock passes the cap's reset and the throttle's end right after the default verdict is taken.
+    am.unavailableReason = (acct, model, ...rest) => { const r = real(acct, model, ...rest); if (model == null) t += 2000; return r; };
+    const s = am.getQuotaSummary();
+    assert.equal(s.live_seats, 0);
+    for (const f of FAMILIES) assert.equal(s.live_by_model[f].live_seats, 0, `${f} keeps the verdict taken with the throttle`);
+    assert.equal(c.status, 'throttled', 'no family ask flipped it');
+  } finally {
+    Date.now = realNow;
+  }
+});

@@ -20,7 +20,7 @@
 # Trust: the destination's parents belong to this user (the plan's data directory); the VM is not trusted beyond
 # rsync's own receiver checks, which is why the version is checked.
 # Inputs (tests): CHECK_REQ_SRC (rsync source, ending in /), CHECK_REQ_DIR, CHECK_REQ_RSH, CHECK_REQ_RSYNC,
-# CHECK_REQ_LOCK_WAIT_S.
+# CHECK_REQ_LOCK_WAIT_S, CHECK_REQ_MIN_RSYNC.
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 NAME=request-pull
@@ -30,6 +30,10 @@ dst=${CHECK_REQ_DIR:-$HOME/Projects/plan.realm.watch/data/usage-ledger/requests}
 rsh=${CHECK_REQ_RSH:-ssh -o BatchMode=yes -o ConnectTimeout=8}
 rsync=${CHECK_REQ_RSYNC:-rsync}
 lock_wait=${CHECK_REQ_LOCK_WAIT_S:-60}
+# The upstream release with the malicious-sender fixes. A distro build that backports them under an older number
+# (Ubuntu's 3.2.7-1ubuntu1.1, USN-7206-1) can lower this in the unit's environment, naming that build.
+min_rsync=${CHECK_REQ_MIN_RSYNC:-3.4.0}
+[[ "$min_rsync" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || min_rsync=3.4.0
 RE='^requests-[0-9]{4}-[0-9]{2}-[0-9]{2}\.jsonl$'
 FILTERS=(--filter='- */' --filter='+ /requests-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl' --filter='- *')
 fail() { check_emit "$NAME" fail "$1 at $(check_now)" "$NEXT"; }
@@ -38,8 +42,8 @@ plain() { printf '%s' "$1" | tail -n 3 | tr '\n' ' ' | tr -cd 'A-Za-z0-9 ._:/()=
 
 v=$("$rsync" --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
 [ -n "$v" ] || fail "cannot read the rsync version"
-[ "$(printf '%s\n3.4.0\n' "$v" | sort -V | head -1)" = 3.4.0 ] \
-  || fail "rsync $v is older than 3.4.0 (the malicious-sender fixes); nothing copied"
+[ "$(printf '%s\n%s\n' "$v" "$min_rsync" | sort -V | head -1)" = "$min_rsync" ] \
+  || fail "rsync $v is older than $min_rsync (the malicious-sender fixes); nothing copied"
 
 [ -L "$dst" ] && fail "$dst is a symlink; nothing copied"
 [ -e "$dst" ] && [ ! -d "$dst" ] && fail "$dst is not a directory; nothing copied"

@@ -19,7 +19,9 @@ function setup() {
   mkdirSync(src, { recursive: true, mode: 0o700 });
   return { d, src, dst };
 }
-const pull = (s, extra = {}) => run('request-pull.sh', { CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, ...extra });
+// the hosts and CI that run these tests carry distro rsync builds (serialhub 3.2.8): the floor is lowered here and
+// checked at its default in OLD RSYNC
+const pull = (s, extra = {}) => run('request-pull.sh', { CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, CHECK_REQ_MIN_RSYNC: '0.0.0', ...extra });
 const mode = (p) => (statSync(p).mode & 0o777).toString(8);
 const copies = (dst) => readdirSync(dst).filter((f) => !f.startsWith('.')).sort();
 /** a stub rsync: `body` runs with the real rsync as $REAL and the arguments as "$@" */
@@ -165,7 +167,7 @@ test('FLOOD: a transport that prints without end is read in bounded memory, and 
 head -c 300000000 /dev/zero | tr '\\0' x >&2; exit 12`);
   // 150 MB of address space: holding the 300 MB the transport printed is not possible under it
   const r = spawnSync('bash', ['-c', `ulimit -v 150000; exec bash '${join(C, 'request-pull.sh')}'`], {
-    env: { ...BASE_ENV, CHECK_STATE_DIR: fresh(), CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, CHECK_REQ_RSYNC: rs },
+    env: { ...BASE_ENV, CHECK_STATE_DIR: fresh(), CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, CHECK_REQ_RSYNC: rs, CHECK_REQ_MIN_RSYNC: '0.0.0' },
     encoding: 'utf8', timeout: 120_000 });
   assert.match(r.stdout.trim(), /^CHECK request-pull fail · copying .*rsync exit 12 \(x+\)/);
 });
@@ -174,7 +176,7 @@ test('OLD RSYNC: an rsync older than 3.4.0 (before the malicious-sender fixes) i
   const s = setup();
   writeFileSync(join(s.src, DAY), REC(1));
   const rs = stub(s, `[ "$1" = --version ] && { echo 'rsync  version 3.2.7  protocol version 31'; exit 0; }\nexec "$REAL" "$@"`);
-  const r = pull(s, { CHECK_REQ_RSYNC: rs });
+  const r = run('request-pull.sh', { CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, CHECK_REQ_RSYNC: rs });   // the default floor
   assert.match(r.line, /^CHECK request-pull fail · /);
   assert.match(r.line, /3\.2\.7/);
   assert.equal(existsSync(join(s.dst, DAY)), false);

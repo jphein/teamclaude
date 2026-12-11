@@ -1,0 +1,66 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { AccountManager } from '../src/account-manager.js';
+
+// Row 5392d858 (Sen 2026-11-28 20:58): the sweep's hold rule reads live seats
+// PER MODEL, so a spent Fable bucket says "no seat for fable until <reset>"
+// instead of the lane reading a wall (or "not logged in") for every model.
+
+const H = 3_600_000;
+const FAMILIES = ['opus', 'haiku', 'sonnet', 'fable', 'mythos'];
+function oauth(name, extra = {}) {
+  return { name, type: 'oauth', accessToken: `token-${name}`, rateLimitTier: 'default_claude_max_5x', ...extra };
+}
+const thresholds = { default: 0.93, unified5h: 1, unified7d: 1, unified7dFable: 1, unified7dSonnet: 1 };
+
+test('live_by_model names every family with live_seats and next_reset', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a')], thresholds);
+  Object.assign(am.accounts[0].quota, { unified5h: 0.2, unified5hReset: now + 2 * H, unified7d: 0.3, unified7dReset: now + 90 * H });
+  const s = am.getQuotaSummary();
+  assert.deepEqual(Object.keys(s.live_by_model).sort(), [...FAMILIES].sort());
+  for (const f of FAMILIES) {
+    assert.equal(s.live_by_model[f].live_seats, 1, f);
+    assert.equal(s.live_by_model[f].next_reset, null, f);
+    assert.deepEqual(s.live_by_model[f].barred, {}, f);
+  }
+  assert.equal(s.live_seats, 1, 'the top-level count is unchanged');
+});
+
+test('a spent Fable bucket bars only fable, and names when it comes back', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a'), oauth('b')], thresholds);
+  const [a, b] = am.accounts;
+  Object.assign(a.quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 0.4, unified7dReset: now + 90 * H,
+    unified7dFable: 1, unified7dFableReset: now + 40 * H });
+  Object.assign(b.quota, { unified5h: 0.1, unified5hReset: now + 3 * H, unified7d: 0.5, unified7dReset: now + 80 * H,
+    unified7dFable: 1, unified7dFableReset: now + 30 * H });
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_seats, 2, 'a default request still has both seats');
+  assert.equal(s.live_by_model.opus.live_seats, 2);
+  assert.equal(s.live_by_model.haiku.live_seats, 2);
+  assert.equal(s.live_by_model.sonnet.live_seats, 2);
+  assert.equal(s.live_by_model.fable.live_seats, 0);
+  assert.equal(s.live_by_model.fable.next_reset, new Date(now + 30 * H).toISOString(), 'the soonest fable window');
+  assert.deepEqual(s.live_by_model.fable.barred, { quota: 2 });
+});
+
+test('a spent shared week bars the families too (the gate reads the higher bucket)', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a')], thresholds);
+  Object.assign(am.accounts[0].quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 1, unified7dReset: now + 50 * H,
+    unified7dFable: 0.2, unified7dFableReset: now + 20 * H });
+  const s = am.getQuotaSummary();
+  for (const f of FAMILIES) {
+    assert.equal(s.live_by_model[f].live_seats, 0, f);
+    assert.equal(s.live_by_model[f].next_reset, new Date(now + 50 * H).toISOString(), `${f} is back when the shared week resets`);
+  }
+});
+
+test('a model-scoped refusal is not read as a wall for the other models', () => {
+  const am = new AccountManager([oauth('a'), oauth('off', { disabled: true })], thresholds);
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_by_model.haiku.live_seats, 1);
+  assert.deepEqual(s.live_by_model.haiku.barred, { disabled: 1 }, 'the reason travels, so a lane can tell a wall from a logout');
+  assert.equal(s.live_by_model.haiku.next_reset, null, 'a disabled seat comes back on no clock');
+});

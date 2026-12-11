@@ -75,6 +75,8 @@ const FORCED_REFRESH_FLOOR_MS = 10_000;
 const REFRESH_429_HOLD_MS = 30_000;
 // How many distinct models an account's recentModels table remembers.
 const MAX_RECENT_MODELS = 8;
+// The families /teamclaude/quota's live_by_model reports, one entry each (row 5392d858).
+const LIVE_BY_MODEL_FAMILIES = ['opus', 'haiku', 'sonnet', 'fable', 'mythos'];
 // An organization-level OAuth policy denial is not repaired by an immediate
 // retry. Keep the account out of automatic rotation long enough for other
 // members to serve, then re-admit it so an administrator's policy change is
@@ -6169,11 +6171,15 @@ export class AccountManager {
    * it is back only when the LAST of them ends. Each bar is read from the same
    * threshold and cap the selector uses, so this cannot promise a seat the
    * rotation would still skip.
+   * With `model`, the weekly bar is the one that governs that model, read as the
+   * gate reads it (_nearQuotaTrip): the family's own window, and the shared week
+   * too, since the gate takes the higher of the two against the family's threshold.
    * @param {Record<string, any>} account
    * @param {number} now
+   * @param {string|null} [model]
    * @returns {number|null}
    */
-  _backAt(account, now) {
+  _backAt(account, now, model = null) {
     if (account.disabled || account.status === 'error' || account.status === 'exhausted') return null;
     const q = account.quota;
     /** @type {number[]} */
@@ -6187,9 +6193,42 @@ export class AccountManager {
       if (used >= limit) ends.push(reset);
     };
     bar('unified5h', q.unified5h, q.unified5hReset);
-    const weekly = this._governingWindow(account, null);
-    bar(this._weeklyBucketFor(null), weekly.utilization, weekly.resetAt);
+    const bucket = this._weeklyBucketFor(model);
+    const weekly = this._governingWindow(account, model);
+    bar(bucket, weekly.utilization, weekly.resetAt);
+    if (bucket !== 'unified7d') bar(bucket, q.unified7d, q.unified7dReset);
     return ends.length ? Math.max(...ends) : null;
+  }
+
+  /**
+   * live_seats and next_reset per model family, with the count of each reason
+   * the barred seats give, so the lead's sweep can hold one family ("no seat for
+   * fable until 05:00") without reading a wall for the rest, and can tell a spent
+   * bucket from a logout (row 5392d858). Each family is asked through the same
+   * unavailableReason the selector uses, with the model id `claude-<family>`; a
+   * route whose globs need a fuller id (`claude-fable-5*`) is not matched by it.
+   * @returns {{live_by_model: Record<string, {live_seats: number, next_reset: string|null, barred: Record<string, number>}>}}
+   */
+  liveByModel() {
+    const now = Date.now();
+    /** @type {Record<string, {live_seats: number, next_reset: string|null, barred: Record<string, number>}>} */
+    const out = {};
+    for (const family of LIVE_BY_MODEL_FAMILIES) {
+      const model = `claude-${family}`;
+      let live = 0;
+      let next = Infinity;
+      /** @type {Record<string, number>} */
+      const barred = {};
+      for (const account of this.accounts) {
+        const reason = this.unavailableReason(account, model);
+        if (reason == null) { live++; continue; }
+        barred[reason] = (barred[reason] || 0) + 1;
+        const back = this._backAt(account, now, model);
+        if (back != null && back < next) next = back;
+      }
+      out[family] = { live_seats: live, next_reset: Number.isFinite(next) ? new Date(next).toISOString() : null, barred };
+    }
+    return { live_by_model: out };
   }
 
   /**
@@ -6263,6 +6302,6 @@ export class AccountManager {
     /** @type {Map<any, boolean>} */
     const servesNow = new Map(this.accounts.map((a) => [a, this.unavailableReason(a) == null]));
     const canServe = (/** @type {any} */ account) => servesNow.get(account) === true;
-    return { ...this.liveSeats(servesNow), ...this.nextRefresh(), ...buildQuotaSummary(this.accounts, { canServe }) };
+    return { ...this.liveSeats(servesNow), ...this.liveByModel(), ...this.nextRefresh(), ...buildQuotaSummary(this.accounts, { canServe }) };
   }
 }

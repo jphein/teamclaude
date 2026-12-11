@@ -380,17 +380,18 @@ test('the counterexample is correct: live seats with unknown headroom give live_
 test('getQuotaSummary asks the routing predicate once per seat and shares the verdict', () => {
   const am = quotaPool(['a', 0.1, 0.25], ['t', 0.2, 0.46, { status: 'throttled', rateLimitedUntil: Date.now() + H }], ['w', 0, 1]);
   const asked = new Map();
-  const perModel = new Set();
+  const perModel = new Map();
   const real = am.unavailableReason.bind(am);
   am.unavailableReason = (acct, model, ...rest) => {
     if (model == null) asked.set(acct.name, (asked.get(acct.name) || 0) + 1);
-    else perModel.add(acct.name);
+    else perModel.set(acct.name, (perModel.get(acct.name) || 0) + 1);
     return real(acct, model, ...rest);
   };
   const s = am.getQuotaSummary();
   assert.deepEqual(Object.fromEntries(asked), { a: 1, t: 1, w: 1 }, 'one verdict per seat for both live_seats and servableRemaining');
-  // live_by_model (row 5392d858) asks per family only where that verdict said live, so it never re-asks a held seat.
-  assert.deepEqual([...perModel], ['a'], 'per-family asks only on the seat the default verdict calls live');
+  // live_by_model (row 5392d858) asks once per family, and only where a family can differ: the live seat and the
+  // spent-week one (a family's own threshold may be looser). Never the throttled seat, whose throttle could flip.
+  assert.deepEqual(Object.fromEntries(perModel), { a: 5, w: 5 }, 'one ask per family, never on a throttled seat');
   assert.equal(s.live_seats, 1);
   assert.equal(s.aggregate.fiveHour.servableRemaining, 0.3, "only a's room: 0.9 * 5 / 15");
 });

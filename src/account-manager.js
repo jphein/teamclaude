@@ -77,6 +77,10 @@ const REFRESH_429_HOLD_MS = 30_000;
 const MAX_RECENT_MODELS = 8;
 // The families /teamclaude/quota's live_by_model reports, one entry each (row 5392d858).
 const LIVE_BY_MODEL_FAMILIES = ['opus', 'haiku', 'sonnet', 'fable', 'mythos'];
+// unavailableReason verdicts that no model changes: a seat barred by one of these
+// is barred for every family, so live_by_model reuses the default verdict instead
+// of asking again (and an expiring throttle cannot flip between two asks).
+const MODEL_INDEPENDENT_REASONS = new Set(['disabled', 'entitlement', 'routing', 'credential', 'throttled', 'exhausted', 'error']);
 // An organization-level OAuth policy denial is not repaired by an immediate
 // retry. Keep the account out of automatic rotation long enough for other
 // members to serve, then re-admit it so an administrator's policy change is
@@ -2962,6 +2966,10 @@ export class AccountManager {
    * Returns one of: 'disabled', 'spend-capped', 'capped', 'throttled', 'error',
    * 'entitlement', 'exhausted', 'upstream-rejected', 'quota', 'route', 'routing',
    * 'credential', 'advisor-capped', 'advisor-quota', 'advisor-route'.
+   * @param {any} account
+   * @param {string|null} [model]
+   * @param {string|null} [advisorModel]
+   * @returns {string|null}
    */
   unavailableReason(account, model = null, advisorModel = null) {
     if (!account) return 'error';
@@ -6171,9 +6179,14 @@ export class AccountManager {
    * it is back only when the LAST of them ends. Each bar is read from the same
    * threshold and cap the selector uses, so this cannot promise a seat the
    * rotation would still skip.
-   * With `model`, the weekly bar is the one that governs that model, read as the
-   * gate reads it (_nearQuotaTrip): the family's own window, and the shared week
-   * too, since the gate takes the higher of the two against the family's threshold.
+   *
+   * Every window is read on its own clock, never through _governingWindow: that
+   * one picks ONE window for the ratio, and a bar on a window it did not pick
+   * (a shared week outlasting a scoped one) would go unnamed. With `model` the
+   * windows are those the gate maxes over (_governingWeekly: the shared week,
+   * plus the family bucket or the family's scoped window) against the governing
+   * bucket's threshold, and those capExceeded reads, each under its own cap.
+   * With no model both lists reduce to the shared 5h and week, as before.
    * @param {Record<string, any>} account
    * @param {number} now
    * @param {string|null} [model]
@@ -6185,21 +6198,59 @@ export class AccountManager {
     /** @type {number[]} */
     const ends = [];
     if (account.status === 'throttled' && account.rateLimitedUntil > now) ends.push(account.rateLimitedUntil);
-    // The gate's threshold and the cap are named apart: a family request meets
-    // the shared week under the FAMILY's threshold (_nearQuotaTrip) and under the
-    // shared week's OWN cap (capExceeded), so the two come from different buckets.
-    /** @param {string} gate @param {string} capped @param {number|null|undefined} used @param {number|null|undefined} reset */
-    const bar = (gate, capped, used, reset) => {
-      if (used == null || reset == null || reset <= now) return;
-      const cap = this.capFor(capped, account);
-      const limit = Math.min(this.thresholdFor(gate, account), cap ?? Infinity);
+    /** @param {number|null|undefined} used @param {number|null|undefined} reset @param {number|null|undefined} limit */
+    const bar = (used, reset, limit) => {
+      if (used == null || reset == null || reset <= now || limit == null) return;
       if (used >= limit) ends.push(reset);
     };
-    bar('unified5h', 'unified5h', q.unified5h, q.unified5hReset);
     const bucket = this._weeklyBucketFor(model);
-    const weekly = this._governingWindow(account, model);
-    bar(bucket, bucket, weekly.utilization, weekly.resetAt);
-    if (bucket !== 'unified7d') bar(bucket, 'unified7d', q.unified7d, q.unified7dReset);
+    const gate = this.thresholdFor(bucket, account);
+    // The gate: _nearQuotaTrip's 5h check, then _governingWeekly's windows.
+    bar(q.unified5h, q.unified5hReset, this.thresholdFor('unified5h', account));
+    bar(q.unified7d, q.unified7dReset, gate);
+    if (bucket !== 'unified7d') bar(q[bucket], q[`${bucket}Reset`], gate);
+    else {
+      const scoped = this._scopedWeekly(account, model);
+      if (scoped) bar(scoped.utilization, scoped.resetAt, gate);
+    }
+    // The caps: capExceeded's shared 5h and week, each under its own cap, and the family bucket under the family's.
+    bar(q.unified5h, q.unified5hReset, this.capFor('unified5h', account));
+    bar(q.unified7d, q.unified7dReset, this.capFor('unified7d', account));
+    if (bucket !== 'unified7d') bar(q[bucket], q[`${bucket}Reset`], this.capFor(bucket, account));
+    return ends.length ? Math.max(...ends) : null;
+  }
+
+  /**
+   * The model id live_by_model asks for `family`: the one the pool served most
+   * recently (each seat's usage.recentModels), so route globs and a model refusal,
+   * both keyed by the id lanes really send, are matched; `claude-<family>` when
+   * the pool has served none of that family.
+   * @param {string} family
+   */
+  _familyProbeModel(family) {
+    let best = null;
+    let at = -Infinity;
+    for (const account of this.accounts) {
+      /** @type {Record<string, number>} */
+      const seen = /** @type {Record<string, any>} */ (account.usage)?.recentModels || {};
+      for (const [id, t] of Object.entries(seen)) {
+        if (t > at && modelFamily(id) === family) { best = id; at = t; }
+      }
+    }
+    return best ?? `claude-${family}`;
+  }
+
+  /**
+   * When `model`'s bench on this account ends (ms), or null when it is not
+   * benched. Reads the same keys _modelDenied does, without consuming expiry.
+   * @param {Record<string, any>} account @param {string} model @param {number} now
+   */
+  _modelDeniedUntil(account, model, now) {
+    const denied = account?.modelDenied;
+    if (!denied) return null;
+    const map = account.modelMap && typeof account.modelMap === 'object' ? account.modelMap : null;
+    const sent = map && Object.hasOwn(map, model) && typeof map[model] === 'string' ? map[model] : model;
+    const ends = [model, sent].map((m) => denied[String(m).toLowerCase()]).filter((u) => u > now);
     return ends.length ? Math.max(...ends) : null;
   }
 
@@ -6208,39 +6259,45 @@ export class AccountManager {
    * the barred seats give, so the lead's sweep can hold one family ("no seat for
    * fable until 05:00") without reading a wall for the rest, and can tell a spent
    * bucket from a logout (row 5392d858). Each family is asked through the same
-   * unavailableReason the selector uses, with the model id `claude-<family>`; a
-   * route whose globs need a fuller id (`claude-fable-5*`) is not matched by it.
+   * unavailableReason the selector uses, with the id the pool last served for it
+   * (`model` in the output; _familyProbeModel).
    *
-   * ONE DEFAULT VERDICT PER SEAT (Sen's ruling on #97). A seat the default
-   * verdict bars keeps that verdict for every family: no family's gate is looser
-   * than the default request's (the same shared buckets and caps, plus its own),
-   * so asking again could only differ by a throttle expiring between the two
-   * asks, which is the drift the ruling forbids. Only seats the default verdict
-   * calls live are asked per family, and a live seat has no throttle left to
-   * flip, so these asks change no state. Each family's live_seats is therefore
-   * never above the top-level live_seats.
+   * ONE DEFAULT VERDICT PER SEAT (Sen's ruling on #97). A seat whose default
+   * verdict is one no model changes (MODEL_INDEPENDENT_REASONS: a throttle, a
+   * login, a disable) keeps it for every family, so an expiring throttle cannot
+   * flip between two asks. The rest are asked per family: a live seat, and a seat
+   * barred on quota or a cap, which a family can see differently (its own
+   * threshold may be looser, xreview r1). Neither is throttled, since the default
+   * ask reached past the throttle check, so these asks flip no throttle.
+   *
+   * A seat a route keeps from the family names no return time: no clock fixes
+   * a route. A bench on the model adds its end to the seat's other bars.
    * @param {Map<any, string|null>} [defaultReason] each seat's default verdict, as getQuotaSummary took it
-   * @returns {{live_by_model: Record<string, {live_seats: number, next_reset: string|null, barred: Record<string, number>}>}}
+   * @returns {{live_by_model: Record<string, {model: string, live_seats: number, next_reset: string|null, barred: Record<string, number>}>}}
    */
   liveByModel(defaultReason) {
     const now = Date.now();
     const verdict = defaultReason ?? new Map(this.accounts.map((a) => [a, this.unavailableReason(a)]));
-    /** @type {Record<string, {live_seats: number, next_reset: string|null, barred: Record<string, number>}>} */
+    /** @type {Record<string, {model: string, live_seats: number, next_reset: string|null, barred: Record<string, number>}>} */
     const out = {};
     for (const family of LIVE_BY_MODEL_FAMILIES) {
-      const model = `claude-${family}`;
+      const model = this._familyProbeModel(family);
       let live = 0;
       let next = Infinity;
       /** @type {Record<string, number>} */
       const barred = {};
       for (const account of this.accounts) {
-        const reason = verdict.get(account) ?? this.unavailableReason(account, model);
+        const first = verdict.get(account) ?? null;
+        const reason = first != null && MODEL_INDEPENDENT_REASONS.has(first) ? first : this.unavailableReason(account, model);
         if (reason == null) { live++; continue; }
         barred[reason] = (barred[reason] || 0) + 1;
-        const back = this._backAt(account, now, model);
+        if (account.disabled || account.status === 'error' || account.status === 'exhausted') continue;
+        if (!this._routeAllows(account, model)) continue;
+        const ends = [this._backAt(account, now, model), this._modelDeniedUntil(account, model, now)].filter((t) => t != null);
+        const back = ends.length ? Math.max(.../** @type {number[]} */ (ends)) : null;
         if (back != null && back < next) next = back;
       }
-      out[family] = { live_seats: live, next_reset: Number.isFinite(next) ? new Date(next).toISOString() : null, barred };
+      out[family] = { model, live_seats: live, next_reset: Number.isFinite(next) ? new Date(next).toISOString() : null, barred };
     }
     return { live_by_model: out };
   }
@@ -6319,6 +6376,8 @@ export class AccountManager {
     /** @type {Map<any, boolean>} */
     const servesNow = new Map(this.accounts.map((a) => [a, reasonNow.get(a) == null]));
     const canServe = (/** @type {any} */ account) => servesNow.get(account) === true;
-    return { ...this.liveSeats(servesNow), ...this.liveByModel(reasonNow), ...this.nextRefresh(), ...buildQuotaSummary(this.accounts, { canServe }) };
+    const base = { ...this.liveSeats(servesNow), ...this.nextRefresh(), ...buildQuotaSummary(this.accounts, { canServe }) };
+    // Last, so its per-family asks (which may clear an expired window) cannot move a figure above.
+    return { ...base, ...this.liveByModel(reasonNow) };
   }
 }

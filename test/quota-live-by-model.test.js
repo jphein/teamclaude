@@ -57,7 +57,7 @@ test('a spent shared week bars the families too (the gate reads the higher bucke
   }
 });
 
-test('a model-scoped refusal is not read as a wall for the other models', () => {
+test('a disabled seat keeps its reason and names no return time', () => {
   const am = new AccountManager([oauth('a'), oauth('off', { disabled: true })], thresholds);
   const s = am.getQuotaSummary();
   assert.equal(s.live_by_model.haiku.live_seats, 1);
@@ -75,4 +75,64 @@ test("the shared week's own cap bars a family too, and its reset is the one name
   assert.equal(s.live_by_model.fable.live_seats, 0);
   assert.deepEqual(s.live_by_model.fable.barred, { capped: 1 });
   assert.equal(s.live_by_model.fable.next_reset, new Date(now + 60 * H).toISOString());
+});
+
+// ---- xreview r1 at 3cf2f2c (gpt-6.1-sol): each counterexample below is its finding.
+
+test('a family whose threshold is looser than the default one is live where the default request is not (r1 #1)', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a')], { default: 0.93, unified5h: 1, unified7d: 0.5, unified7dFable: 1 });
+  Object.assign(am.accounts[0].quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 0.6, unified7dReset: now + 60 * H,
+    unified7dFable: 0.2, unified7dFableReset: now + 20 * H });
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_seats, 0, 'the default request is barred at the shared 50%');
+  assert.equal(s.live_by_model.fable.live_seats, 1, "fable's gate reads 0.6 against its own 1.0");
+  assert.equal(s.live_by_model.opus.live_seats, 0);
+});
+
+test('a scoped window does not hide the shared week that outlasts it (r1 #2)', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a')], { default: 0.93, unified5h: 1, unified7d: 0.9 });
+  Object.assign(am.accounts[0].quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 0.95, unified7dReset: now + 20 * H,
+    scopedWeekly: { opus: { utilization: 1, resetAt: now + 2 * H } } });
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_by_model.opus.live_seats, 0);
+  assert.equal(s.live_by_model.opus.next_reset, new Date(now + 20 * H).toISOString(), 'back when the LAST bar ends');
+});
+
+test("the shared week's cap is read on the shared value, not on a scoped one (r1 #3)", () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a', { maxUsage: { unified7d: 0.5 } })], thresholds);
+  Object.assign(am.accounts[0].quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 0.6, unified7dReset: now + 20 * H,
+    scopedWeekly: { opus: { utilization: 0.8, resetAt: now + 2 * H } } });
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_by_model.opus.live_seats, 0);
+  assert.equal(s.live_by_model.opus.next_reset, new Date(now + 20 * H).toISOString());
+});
+
+test('a model refusal is seen through the id lanes actually send, and its bench end is named (r1 #4)', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a'), oauth('b')], thresholds);
+  const [a, b] = am.accounts;
+  for (const acct of [a, b]) Object.assign(acct.quota, { unified5h: 0.1, unified5hReset: now + 2 * H, unified7d: 0.3, unified7dReset: now + 90 * H });
+  a.usage.recentModels = { 'claude-fable-5-2': now - 1000 };
+  a.modelDenied = { 'claude-fable-5-2': now + 3 * H };
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_by_model.fable.model, 'claude-fable-5-2', 'the family is asked with the id the pool last served');
+  assert.equal(s.live_by_model.fable.live_seats, 1);
+  assert.deepEqual(s.live_by_model.fable.barred, { 'model-denied': 1 });
+  assert.equal(s.live_by_model.fable.next_reset, new Date(now + 3 * H).toISOString());
+  assert.equal(s.live_by_model.opus.model, 'claude-opus', 'no id seen for opus: the family name stands in');
+});
+
+test('a seat a route excludes from a family promises no return for it (r1 #4)', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a'), oauth('b')], thresholds, { routes: [{ name: 'fable', match: ['claude-fable-*'], accounts: ['b'] }] });
+  const [a, b] = am.accounts;
+  Object.assign(a.quota, { unified5h: 1, unified5hReset: now + 2 * H, unified7d: 0.3, unified7dReset: now + 90 * H });
+  Object.assign(b.quota, { unified5h: 1, unified5hReset: now + 4 * H, unified7d: 0.3, unified7dReset: now + 90 * H });
+  b.usage.recentModels = { 'claude-fable-5-2': now - 1000 };
+  const s = am.getQuotaSummary();
+  assert.equal(s.live_by_model.fable.live_seats, 0);
+  assert.equal(s.live_by_model.fable.next_reset, new Date(now + 4 * H).toISOString(), "a's 5h reset cannot bring fable back on a");
 });

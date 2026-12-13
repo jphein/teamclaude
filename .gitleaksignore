@@ -13,3 +13,16 @@ f5e65cffe5855929ee7777ecdc6cbbd74614b28a:test/fixtures/pre-ski-listener-named/le
 #   Sec-WebSocket-Key in these two tests is RFC 6455's published sample nonce, as in upgrade-attribution above.
 905fa4fa244994fdb8dbbb709f2951943c7e3c5e:test/upstream-credential-hygiene.test.js:generic-api-key:219
 16ff4cd0e6ddba21132ea4e1e2c777cd2662e37e:test/cliproxy-api.test.js:generic-api-key:351
+# Read on 2026-12-13 by teamclaude-ac (rows 60b0216d b22c6a3c 19818d2a 8db0e021 2ae0f85d 9ccc4301 851e4b1a c1b6d4cb):
+#   checks tests: wrongKey/allowlist fixtures are made-up shapes (ab12-cd34-ef56-gh78, a1b2c3d4e5f6a7b8c9d0,
+#   an nvapi- prefix on a sequential 20-char body, a third of a real key's length).
+#   sso and upgrade-auth: Sec-WebSocket-Key is RFC 6455's published sample nonce, as above.
+#   tui-split-panes: the match is code (a.type === 'oauth' || a.quota…), no value at all.
+68b5a4e8d3542d669bc67f0f6584b270d30790a3:test/checks-forge-models.test.js:generic-api-key:169
+68b5a4e8d3542d669bc67f0f6584b270d30790a3:test/checks-forge-models.test.js:generic-api-key:676
+a9518c6d86f2dde9051f8d0d7cfa520aaed2a572:test/checks.test.js:generic-api-key:1173
+bb9e93f37f01085d8ef61554d79183caf797303c:test/checks.test.js:generic-api-key:1567
+dfa8a51ce11f677f2289afb16a068a5cc7a67554:test/sso.test.js:generic-api-key:200
+73dc7849ebb2871f70104b1092509e3f9e6448b1:test/upgrade-auth.test.js:generic-api-key:92
+ecafb6b003a3c43d9a6bb6e27e8f26c1e0b88d29:test/tui-split-panes.test.js:generic-api-key:31
+0a96c25ec305cc85ed0bcb90937dcd97eeed2d2c:test/tui-split-panes.test.js:generic-api-key:31

@@ -818,7 +818,10 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // applies to a running server, matching how eventLogging/blockedModels
       // are read live further down the pipeline.
       const clientKey = req.headers['x-api-key'];
-      const isLocal = loopbackExempt(req.headers, req.socket, config.proxy);
+      // Asked only where a key did not decide: each first answer is a scan of the machine's TCP table (F15).
+      /** @type {boolean|undefined} */
+      let isLocalAnswer;
+      const isLocal = () => (isLocalAnswer ??= loopbackExempt(req.headers, req.socket, config.proxy));
       // A valid key decides on its own. Without one, a dashboard SSO sign-in
       // relayed by the front proxy (sso.js: its address, TLS, the hop secret,
       // an allowed user, sent by the dashboard page itself) stands in as the
@@ -851,7 +854,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       stripFrontProxyHeaders(req.headers);
       req.tcSso = sso;
       const auth = sso ? { ok: true, client: null } : keyAuth;
-      if (!auth.ok && !isLocal) {
+      if (!auth.ok && !isLocal()) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           type: 'error',
@@ -1026,7 +1029,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         const keysConfigured = !resolveClientAuth(config.proxy, undefined).ok;
         const admin = !sso && (keysConfigured && auth.ok
           ? auth.client == null
-          : isLocal && isSameOriginControlRequest(req) && isLocalHostHeader(req.headers.host ?? req.headers[':authority'], config.proxy?.host));
+          : isLocal() && isSameOriginControlRequest(req) && isLocalHostHeader(req.headers.host ?? req.headers[':authority'], config.proxy?.host));
         if (!admin) { json(res, 403, { ok: false, error: 'spending a banked reset needs the shared proxy key' }); return; }
         /** @type {any} */
         let body;
@@ -1093,7 +1096,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         const keysConfigured = !resolveClientAuth(config.proxy, undefined).ok;
         const admin = keysConfigured && auth.ok
           ? auth.client == null
-          : isLocal && isSameOriginControlRequest(req) && isLocalHostHeader(req.headers.host ?? req.headers[':authority'], config.proxy?.host);
+          : isLocal() && isSameOriginControlRequest(req) && isLocalHostHeader(req.headers.host ?? req.headers[':authority'], config.proxy?.host);
         if (req.method === 'GET') {
           try { json(res, 200, { ...(await sh.getSettings()), canEdit: admin, ...(sso ? { ssoEditable: [...SSO_EDITABLE], ssoEditableAccount: [...SSO_EDITABLE_ACCOUNT] } : {}) }); }
           catch (err) { console.error('[TeamClaude] Settings read failed:', /** @type {Error} */ (err).message); json(res, 500, { error: 'settings unavailable; see the proxy log' }); }

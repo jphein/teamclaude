@@ -7,6 +7,8 @@
 // dials the wrong socket with the proxy key hands the key over.
 import net from 'node:net';
 import dns from 'node:dns/promises';
+import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 /**
  * The address to dial for a listening server, from its `server.address()`; null while it is not listening (or
@@ -41,24 +43,66 @@ export function clientDialHost(bound) {
 }
 
 /**
- * clientDialHost, with a name resolved to the address the server took for it: server.listen(port, name) binds the
- * first address dns.lookup gives, so this asks the same question and dials the number. A name such as localhost can
- * otherwise reach the other loopback family at dial time (a squatter's port), and the client that dials it (Claude
- * Code is a Bun binary) need not resolve it the way Node did. A name that does not resolve is returned as written:
- * the dial then fails as it would have.
+ * Where the running server records the address its socket holds: beside the config, so a second instance with its
+ * own config keeps its own record, in the operator's own directory.
+ * @param {string} configPath
+ * @returns {string}
+ */
+export function listenRecordPath(configPath) {
+  return join(dirname(configPath), 'teamclaude-listen.json');
+}
+
+/**
+ * Record, once the server listens, the numeric address its socket holds, for client commands on this machine to
+ * dial when the bind is a name (resolveClientDialHost). 0600, replaced whole by rename.
+ * @param {string} file
+ * @param {{ port: number, address: string }} rec
+ */
+export function writeListenRecord(file, { port, address }) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ pid: process.pid, port, address }) + '\n', { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+/**
+ * The running server's record for `port`, or null: no record, another port, not an address, or its process gone.
+ * @param {string} file
+ * @param {unknown} port
+ * @returns {{ address: string }|null}
+ */
+export function readListenRecord(file, port) {
+  let rec;
+  try { rec = JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
+  if (!rec || typeof rec !== 'object' || rec.port !== Number(port) || typeof rec.address !== 'string' || !net.isIP(rec.address)) return null;
+  if (!Number.isInteger(rec.pid) || rec.pid <= 0) return null;
+  try { process.kill(rec.pid, 0); } catch { return null; }
+  return { address: rec.address };
+}
+
+/**
+ * clientDialHost, with a name turned into a number before anything is sent: the client that receives the URL
+ * (Claude Code is a Bun binary) never resolves it again, so it cannot land on the other loopback family or another
+ * of the name's addresses, where a squatter may sit. The number is the running server's own record of its socket
+ * when there is one (readListenRecord); otherwise the name's first address, which is what server.listen binds for a
+ * name but can differ from it if the answer changed since. A name that does not resolve is refused, never handed on.
  * @param {unknown} bound
- * @param {(host: string) => Promise<{ address: string }>} [lookup]
+ * @param {{ lookup?: (host: string) => Promise<{ address: string }>, record?: { address: string }|null }} [opts]
  * @returns {Promise<string>}
  */
-export async function resolveClientDialHost(bound, lookup = (h) => dns.lookup(h)) {
+export async function resolveClientDialHost(bound, { lookup = (h) => dns.lookup(h), record = null } = {}) {
   const host = clientDialHost(bound);
   if (net.isIP(host)) return host;
+  const recorded = record ? dialAddress(record) : null;
+  if (recorded) return recorded;
+  let address;
   try {
-    const { address } = await lookup(host);
-    return dialAddress({ address }) ?? host;
-  } catch {
-    return host;
+    ({ address } = await lookup(host));
+  } catch (err) {
+    throw new Error(`the proxy's bind host ${host} does not resolve (${/** @type {any} */ (err)?.code || err}); set proxy.host or TEAMCLAUDE_HOST to an address`);
   }
+  const dial = dialAddress({ address });
+  if (!dial) throw new Error(`the proxy's bind host ${host} resolved to ${address}, which is not an address to dial`);
+  return dial;
 }
 
 /**

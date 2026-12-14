@@ -6,13 +6,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, writeFile, readFile, stat, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { clientDialHost, resolveClientDialHost } from '../src/bind-host.js';
-import { buildClaudeEnvLines, clearSelfProxyEnvLines } from '../src/claude-env.js';
+import { clientDialHost, resolveClientDialHost, listenRecordPath, writeListenRecord, readListenRecord } from '../src/bind-host.js';
+import { buildClaudeEnvLines, clearSelfProxyEnvLines, otherProxyInEnv } from '../src/claude-env.js';
 import { RemoteControl } from '../src/tui-remote.js';
+import { AccountManager } from '../src/account-manager.js';
+import { createProxyServer } from '../src/server.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -27,16 +29,41 @@ test('F13 client: clientDialHost maps the configured bind to the address to dial
   }
 });
 
-test('F13 client: a name is dialled at the address it resolves to, as server.listen bound it', async () => {
+test('F13 client: a name is dialled by number: the server\'s record first, else its first address; unresolvable is refused', async () => {
   const asked = [];
   const lookup = (answer) => async (h) => { asked.push(h); if (answer instanceof Error) throw answer; return { address: answer }; };
-  assert.equal(await resolveClientDialHost('localhost', lookup('::1')), '::1');
-  assert.equal(await resolveClientDialHost('proxy.lan', lookup('10.0.6.145')), '10.0.6.145');
-  assert.equal(await resolveClientDialHost('weird.lan', lookup('0.0.0.0')), '127.0.0.1');
-  assert.equal(await resolveClientDialHost('gone.lan', lookup(new Error('ENOTFOUND'))), 'gone.lan');
+  assert.equal(await resolveClientDialHost('localhost', { lookup: lookup('::1') }), '::1');
+  assert.equal(await resolveClientDialHost('proxy.lan', { lookup: lookup('10.0.6.145') }), '10.0.6.145');
+  assert.equal(await resolveClientDialHost('weird.lan', { lookup: lookup('0.0.0.0') }), '127.0.0.1');
+  await assert.rejects(resolveClientDialHost('gone.lan', { lookup: lookup(new Error('ENOTFOUND')) }), /does not resolve/);
+  // The running server's record of its socket wins over whatever the name answers now.
   asked.length = 0;
-  for (const bound of ['10.0.6.145', '::', '0.0.0.0', undefined]) await resolveClientDialHost(bound, lookup('192.0.2.1'));
+  assert.equal(await resolveClientDialHost('proxy.lan', { lookup: lookup('10.0.6.99'), record: { address: '10.0.6.145' } }), '10.0.6.145');
+  assert.equal(await resolveClientDialHost('localhost', { lookup: lookup('127.0.0.1'), record: { address: '::' } }), '::1');
+  assert.deepEqual(asked, [], 'a recorded name is not looked up');
+  for (const bound of ['10.0.6.145', '::', '0.0.0.0', undefined]) {
+    await resolveClientDialHost(bound, { lookup: lookup('192.0.2.1'), record: { address: '192.0.2.2' } });
+  }
   assert.deepEqual(asked, [], 'an address is never looked up');
+  assert.equal(await resolveClientDialHost('10.0.6.145', { record: { address: '192.0.2.2' } }), '10.0.6.145', 'an address bind ignores the record');
+});
+
+test('F13 client: the listen record is read only for its port and while its process lives', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-f13-rec-'));
+  const file = listenRecordPath(join(dir, 'config.json'));
+  assert.equal(file, join(dir, 'teamclaude-listen.json'));
+  assert.equal(readListenRecord(file, 3456), null, 'no record');
+  writeListenRecord(file, { port: 3456, address: '127.0.0.2' });
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.deepEqual(readListenRecord(file, 3456), { address: '127.0.0.2' });
+  assert.deepEqual(readListenRecord(file, '3456'), { address: '127.0.0.2' });
+  assert.equal(readListenRecord(file, 3457), null, 'another port');
+  for (const rec of [{ pid: 2 ** 22 + 12345, port: 3456, address: '127.0.0.2' }, { pid: process.pid, port: 3456, address: 'localhost' }, { pid: 'x', port: 3456, address: '127.0.0.2' }]) {
+    await writeFile(file, JSON.stringify(rec));
+    assert.equal(readListenRecord(file, 3456), null, JSON.stringify(rec));
+  }
+  await writeFile(file, '{not json');
+  assert.equal(readListenRecord(file, 3456), null);
 });
 
 test('F13 client: env lines put the key and the pin on the dialled host, IPv6 in brackets', () => {
@@ -67,10 +94,21 @@ test('F13 client: attach addresses an IPv6 proxy in brackets', async () => {
   assert.equal(urls[0], 'http://[::1]:8080/teamclaude/reload');
 });
 
-function listenOn(server, port, host) {
+/** `a` on a free port of `aHost`, then `b` on the same port of `bHost`; a port taken on `bHost` is tried again. */
+async function listenPair(a, aHost, b, bHost) {
+  for (let i = 0; ; i++) {
+    const port = await listenOn(a, 0, aHost);
+    try { await listenOn(b, port, bHost); return port; } catch (err) {
+      await new Promise(r => a.close(r));
+      if (i >= 9) throw err;
+    }
+  }
+}
+
+function listenOn(server, port, host, ipv6Only = false) {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, host, () => { server.off('error', reject); resolve(server.address().port); });
+    server.listen({ port, host, ipv6Only }, () => { server.off('error', reject); resolve(server.address().port); });
   });
 }
 
@@ -102,8 +140,7 @@ test('F13 client: with the proxy bound to one address, a squatter on 127.0.0.1 o
   };
   const proxy = http.createServer(answer(seen.proxy));
   const squatter = http.createServer(answer(seen.squatter));
-  const port = await listenOn(proxy, 0, '127.0.0.2');
-  await listenOn(squatter, port, '127.0.0.1');
+  const port = await listenPair(proxy, '127.0.0.2', squatter, '127.0.0.1');
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-f13-client-'));
   const configPath = join(dir, 'config.json');
   await writeFile(configPath, JSON.stringify({
@@ -163,4 +200,146 @@ test('F13 client: run builds its proxy and base URLs from the dialled host (src/
   assert.match(src, /env\.ANTHROPIC_BASE_URL = `http:\/\/\$\{urlHost\(selfHost\)\}:\$\{port\}`;/);
   assert.doesNotMatch(src, /http:\/\/localhost:\$\{(port|config\.proxy\.port)\}/);
   assert.doesNotMatch(src, /\$\{userinfo\}127\.0\.0\.1/);
+  // The server records its socket's address once it listens, where selfDialHost reads it.
+  const listen = src.indexOf('server.listen(port, bindHost, () => {');
+  assert.ok(listen > 0);
+  assert.match(src.slice(listen, listen + 1200),
+    /const a = server\.address\(\);\n\s+if \(a && typeof a === 'object'\) writeListenRecord\(listenRecordPath\(getConfigPath\(\)\), \{ port, address: a\.address \}\);/);
+  assert.match(src, /readListenRecord\(listenRecordPath\(getConfigPath\(\)\), config\?\.proxy\?\.port\)/);
+});
+
+/** A config in its own directory; returns its path. */
+async function writeTestConfig(proxy) {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-f13-client-'));
+  const configPath = join(dir, 'config.json');
+  await writeFile(configPath, JSON.stringify({
+    proxy: { apiKey: 'tc-test', ...proxy }, upstream: 'https://api.anthropic.com',
+    upstreamProxy: false, switchThreshold: 0.98, accounts: [{ name: 'alice@example.com', type: 'apikey', apiKey: 'k1' }],
+  }));
+  return configPath;
+}
+
+const recorder = (into) => (req, res) => {
+  into.push(`${req.headers.host} ${req.headers['x-api-key'] ?? '-'}`);
+  req.resume();
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ accounts: [], ok: true }));
+};
+
+test('F13 client: a name bind follows the server\'s listen record; a name with no record and no answer gets nothing', async () => {
+  const seen = { proxy: [], squatter: [] };
+  const proxy = http.createServer(recorder(seen.proxy));
+  const squatter = http.createServer(recorder(seen.squatter));
+  try {
+    const port = await listenPair(proxy, '127.0.0.2', squatter, '127.0.0.1');
+    // The name no longer resolves (or resolves elsewhere): the record of the live socket is what is dialled.
+    const configPath = await writeTestConfig({ port, host: 'tc-f13.invalid' });
+    writeListenRecord(listenRecordPath(configPath), { port, address: '127.0.0.2' });
+    await runCli(configPath, ['status']);
+    assert.deepEqual(seen.squatter, []);
+    assert.deepEqual(seen.proxy, [`127.0.0.2:${port} tc-test`]);
+    // No record: the unresolvable name is refused before anything is sent.
+    const bare = await writeTestConfig({ port, host: 'tc-f13.invalid' });
+    const res = await runCli(bare, ['status']);
+    assert.equal(res.code, 1);
+    assert.match(res.stderr, /tc-f13\.invalid does not resolve/);
+    assert.equal(seen.proxy.length, 1);
+    assert.deepEqual(seen.squatter, []);
+  } finally {
+    proxy.close(); squatter.close();
+  }
+});
+
+test('F13 client: run rebuilds a legacy pinned base URL on the dialled host and keeps an inherited proxy off it', async () => {
+  const seen = { proxy: [] };
+  const proxy = http.createServer(recorder(seen.proxy));
+  const port = await listenOn(proxy, 0, '127.0.0.2');
+  const bin = await mkdtemp(join(tmpdir(), 'teamclaude-f13-bin-'));
+  const out = join(bin, 'claude-env.txt');
+  await writeFile(join(bin, 'claude'), `#!/bin/sh\nprintf '%s\\n%s\\n' "$ANTHROPIC_BASE_URL" "$NO_PROXY" > "${out}"\n`);
+  await chmod(join(bin, 'claude'), 0o755);
+  try {
+    const configPath = await writeTestConfig({ port, host: '127.0.0.2' });
+    const res = await runCli(configPath, ['run', '--no-mitm'], {
+      PATH: `${bin}:${process.env.PATH}`,
+      ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}/tc-acct/work`,
+      HTTPS_PROXY: 'http://corp.example:3128', NO_PROXY: 'localhost', no_proxy: '',
+      TEAMCLAUDE_DISABLE_AUTOUPDATE: '1',
+    });
+    const [base, noProxy] = (await readFile(out, 'utf8')).split('\n');
+    assert.equal(base, `http://127.0.0.2:${port}/tc-acct/work`, res.stderr);
+    assert.ok(noProxy.split(',').includes('127.0.0.2'), noProxy);
+    assert.ok(noProxy.split(',').includes('localhost'), noProxy);
+  } finally {
+    proxy.close();
+  }
+});
+
+test('F13 client: base-URL mode names the dialled host in NO_PROXY only when the shell keeps another proxy', () => {
+  assert.equal(otherProxyInEnv(8080, { HTTPS_PROXY: 'http://corp.example:3128' }, '127.0.0.2'), true);
+  assert.equal(otherProxyInEnv(8080, { HTTPS_PROXY: 'http://a:b@127.0.0.2:8080' }, '127.0.0.2'), false);
+  assert.equal(otherProxyInEnv(8080, {}, '127.0.0.2'), false);
+  const lines = buildClaudeEnvLines({ port: 8080, useMitm: false, host: '127.0.0.2', inheritedNoProxy: 'localhost', otherProxy: true });
+  const np = lines.find(l => l.startsWith('export NO_PROXY='));
+  assert.ok(np && np.includes('127.0.0.2') && np.includes('localhost'), lines.join('\n'));
+  assert.ok(lines.some(l => l.startsWith('export no_proxy=')));
+  assert.deepEqual(buildClaudeEnvLines({ port: 8080, useMitm: false, host: '127.0.0.2' }), ['export ANTHROPIC_BASE_URL=http://127.0.0.2:8080']);
+});
+
+/** A proxy-aware fetch (Node's NODE_USE_ENV_PROXY) of `url` with HTTP_PROXY at `corp` and NO_PROXY as given. */
+function proxiedFetch(url, corp, noProxy) {
+  const env = { ...process.env, NODE_USE_ENV_PROXY: '1', HTTP_PROXY: corp, http_proxy: corp, NO_PROXY: noProxy, no_proxy: noProxy };
+  delete env.HTTPS_PROXY; delete env.https_proxy;
+  const child = spawn(process.execPath, ['-e', `fetch(${JSON.stringify(url)}).then(r => r.text()).then(() => process.exit(0), () => process.exit(3))`], { env, stdio: 'ignore' });
+  const timer = setTimeout(() => child.kill('SIGKILL'), 10_000);
+  return new Promise((resolve) => child.on('exit', (code) => { clearTimeout(timer); resolve(code); }));
+}
+
+test('F13 client: a proxy-aware client honours the emitted NO_PROXY and reaches the proxy, not the corporate proxy', async (t) => {
+  const seen = { proxy: [], corp: [] };
+  const proxy = http.createServer(recorder(seen.proxy));
+  const corp = http.createServer(recorder(seen.corp));
+  // Node's env proxy tunnels plain http too: the corp proxy sees a CONNECT, refused here once recorded.
+  corp.on('connect', (req, sock) => { seen.corp.push(`CONNECT ${req.url}`); sock.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); });
+  const port = await listenOn(proxy, 0, '127.0.0.2');
+  const corpPort = await listenOn(corp, 0, '127.0.0.1');
+  const corpUrl = `http://127.0.0.1:${corpPort}`;
+  try {
+    const url = `http://127.0.0.2:${port}/v1/models`;
+    // Positive control: NO_PROXY=localhost alone, as an operator's shell might have it, sends this URL to the corp proxy.
+    await proxiedFetch(url, corpUrl, 'localhost');
+    if (seen.corp.length === 0) { t.skip('this Node does not honour NODE_USE_ENV_PROXY'); return; }
+    seen.corp.length = 0; seen.proxy.length = 0;
+    const lines = buildClaudeEnvLines({ port, useMitm: false, host: '127.0.0.2', inheritedNoProxy: 'localhost', otherProxy: true });
+    const noProxy = /^export NO_PROXY='?([^']*)'?$/.exec(lines.find(l => l.startsWith('export NO_PROXY=')) || '')?.[1];
+    assert.ok(noProxy, lines.join('\n'));
+    await proxiedFetch(url, corpUrl, noProxy);
+    assert.deepEqual(seen.corp, []);
+    assert.equal(seen.proxy.length, 1);
+  } finally {
+    proxy.close(); corp.close();
+  }
+});
+
+test('F13 client: the real server\'s Host check accepts the URL the client builds, for each bind form', async (t) => {
+  const am = new AccountManager([{ name: 'a', type: 'apikey', apiKey: 'k' }], 0.98);
+  const config = { proxy: { apiKey: 'tc-key' }, upstream: 'http://127.0.0.1:9' };
+  for (const [bind, listenOpts] of [
+    ['127.0.0.2', { host: '127.0.0.2' }],
+    ['localhost', { host: 'localhost' }],
+    ['::', { host: '::', ipv6Only: true }],
+    ['::ffff:127.0.0.2', { host: '::ffff:127.0.0.2' }],
+  ]) {
+    const server = createProxyServer(am, config, {}, null, null, null, { bindHost: bind });
+    try {
+      try { await listenOn(server, 0, listenOpts.host, listenOpts.ipv6Only); } catch { t.diagnostic(`cannot bind ${bind} here: skipped`); continue; }
+      const host = await resolveClientDialHost(bind, { record: { address: server.address().address } });
+      // Key-less: the request that leans on the Host check (Claude Code's own login in base-URL mode).
+      const res = await fetch(`http://${host.includes(':') ? `[${host}]` : host}:${server.address().port}/teamclaude/status`);
+      await res.arrayBuffer();
+      assert.equal(res.status, 200, `${bind} -> ${host}`);
+    } finally {
+      server.closeAllConnections?.(); server.close();
+    }
+  }
 });

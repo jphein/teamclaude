@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { dialAddress, resolveClientDialHost, urlHost } from './bind-host.js';
+import { dialAddress, resolveClientDialHost, urlHost, listenRecordPath, writeListenRecord, readListenRecord } from './bind-host.js';
 import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createWriteStream } from 'node:fs';
@@ -56,7 +56,7 @@ import { renderStatus, formatPercent } from './status-renderer.js';
 import { sanitizeText, safeLine } from './safe-text.js';
 import { modelLabel } from './model.js';
 import { ClientUsageTracker, UsageDimensionTracker } from './client-usage.js';
-import { buildClaudeEnvLines, bypassesAllHosts, clearSelfProxyEnvLines, encodePinComponent, LOCAL_LOGIN_HINT_WINDOW_MS, localLoginHint, mergeNoProxy, resolveClientMode } from './claude-env.js';
+import { buildClaudeEnvLines, bypassesAllHosts, clearSelfProxyEnvLines, otherProxyInEnv, encodePinComponent, LOCAL_LOGIN_HINT_WINDOW_MS, localLoginHint, mergeNoProxy, resolveClientMode } from './claude-env.js';
 import { serviceKind, installService, uninstallService, serviceStatus, renderService, logPath } from './service.js';
 import { formatTerminalTitle, titleSequence, TITLE_STACK_PUSH, TITLE_STACK_POP } from './terminal-title.js';
 import { getUpstreamProxy, describeProxy, describeSelfProxy, localListener, isSelfProxy } from './upstream-proxy.js';
@@ -1128,7 +1128,7 @@ async function serverCommand() {
   // logged, never minted over. Skipped when something already listens on the
   // port: this start is about to fail, and the server holding the port
   // presents the chain on disk.
-  if (!(await isProxyUp(port, (await resolveClientDialHost(bindHost))).catch(() => true))) {
+  if (!(await isProxyUp(port, (await resolveClientDialHost(bindHost).catch(() => '127.0.0.1'))).catch(() => true))) {
     await ensureCerts(mitmHosts(config)).catch((err) => console.error(`[TeamClaude] Could not renew the MITM certificate: ${err.message}`));
   }
   // The request ledger (row ea2a3877): one durable JSONL record per finished request, beside the config
@@ -1165,6 +1165,13 @@ async function serverCommand() {
     // benign runtime handler so a later 'error' is logged rather than thrown.
     server.removeListener('error', onListenError);
     server.on('error', err => console.error(`[TeamClaude] Server error: ${err.message}`));
+    // The address the socket holds, for client commands on this machine when the bind is a name (bind-host.js).
+    try {
+      const a = server.address();
+      if (a && typeof a === 'object') writeListenRecord(listenRecordPath(getConfigPath()), { port, address: a.address });
+    } catch (err) {
+      console.error(`[TeamClaude] Could not record the listen address: ${/** @type {Error} */ (err).message}`);
+    }
     // The TLS port starts only once the plain one is up. A TLS failure (bad
     // cert path, port in use) is logged and leaves the plain proxy serving:
     // this process is every local client's proxy too.
@@ -1775,7 +1782,7 @@ async function envCommand() {
   try {
     lines = buildClaudeEnvLines({
       port, useMitm, caPath, holdSeconds: config.holdSeconds,
-      account, proxyApiKey: config.proxy?.apiKey || '', host: selfHost,
+      account, proxyApiKey: config.proxy?.apiKey || '', host: selfHost, otherProxy: otherProxyInEnv(port, process.env, selfHost),
       // The shell doing the eval keeps its own NO_PROXY entries; re-running is
       // idempotent, since the merged value is what it will have next time.
       // `noProxy` in the config adds operator-fixed bypasses (e.g. a homelab's
@@ -1903,8 +1910,16 @@ async function runCommand() {
       if (tcAcct) {
         env.ANTHROPIC_BASE_URL = `http://${urlHost(selfHost)}:${port}/tc-acct/${encodePinComponent(tcAcct)}`;
         console.error(`[TeamClaude] Pinned to account "${tcAcct}" (TC_ACCT)`);
-      } else if (!pinnedBase) {
+      } else if (pinnedBase) {
+        // A legacy pin keeps its path, never its authority: 127.0.0.1 or localhost there may not be where this proxy
+        // listens, and Claude Code's login rides on the URL (xreview PR 151 r1).
+        env.ANTHROPIC_BASE_URL = `http://${urlHost(selfHost)}:${port}${new URL(/** @type {string} */ (process.env.ANTHROPIC_BASE_URL)).pathname}`;
+      } else {
         env.ANTHROPIC_BASE_URL = `http://${urlHost(selfHost)}:${port}`;
+      }
+      // An inherited proxy (a corporate one) must not carry these requests: name the dialled host in NO_PROXY.
+      if (otherProxyInEnv(port, process.env, selfHost)) {
+        env.NO_PROXY = env.no_proxy = mergeNoProxy(process.env.NO_PROXY, process.env.no_proxy, selfHost);
       }
     }
   } else if (autoFallback) {
@@ -2108,12 +2123,10 @@ async function resetsRedeemCommand(config) {
 async function attachCommand() {
   const config = await loadOrCreateConfig();
   const port = config.proxy.port;
-  // Reach the server where it actually binds (see serverCommand): a host set in
-  // the config or the environment is not reachable as localhost, and reporting
+  // Reach the server where it actually binds (selfDialHost): a host set in the
+  // config or the environment is not reachable as localhost, and reporting
   // "not running" for a server that is plainly up is the worst of the answers.
-  // A wildcard bind is not an address to dial, so dial this machine instead.
-  const bound = envVar('HOST') || config.proxy.host || '127.0.0.1';
-  const host = await resolveClientDialHost(bound);
+  const host = await selfDialHost(config);
 
   // Checked before connecting: the dashboard needs raw-mode input, and failing
   // on that after a successful poll would be a confusing order to report it in.
@@ -2149,8 +2162,7 @@ async function attachCommand() {
 async function dashboardCommand() {
   const config = await loadOrCreateConfig();
   const port = config.proxy.port;
-  const bound = envVar('HOST') || config.proxy.host || '127.0.0.1';
-  const host = await resolveClientDialHost(bound);
+  const host = await selfDialHost(config);
   const dashboardUrl = `http://${urlHost(host)}:${port}/teamclaude/dashboard`;
   if (!(await isProxyUp(port, host))) {
     console.error(`[TeamClaude] Proxy not running on port ${port}.`);
@@ -3800,7 +3812,14 @@ async function notifyRunningServer(config) {
  * @returns {Promise<string>}
  */
 async function selfDialHost(config) {
-  return resolveClientDialHost(envVar('HOST') || config?.proxy?.host || '127.0.0.1');
+  const record = readListenRecord(listenRecordPath(getConfigPath()), config?.proxy?.port);
+  try {
+    return await resolveClientDialHost(envVar('HOST') || config?.proxy?.host || '127.0.0.1', { record });
+  } catch (err) {
+    // Fail closed: a host that cannot be named as a number gets no key.
+    console.error(`[TeamClaude] ${/** @type {Error} */ (err).message}`);
+    process.exit(1);
+  }
 }
 
 /**

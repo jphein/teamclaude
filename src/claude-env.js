@@ -124,6 +124,18 @@ function pointsAtLoopback(value, port, selfHost = '127.0.0.1') {
 }
 
 /**
+ * Whether `env` holds a proxy that is not this one (a corporate proxy), which base-URL mode has to steer around.
+ * @param {unknown} port
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {string} [selfHost]
+ * @returns {boolean}
+ */
+export function otherProxyInEnv(port, env = process.env, selfHost = '127.0.0.1') {
+  const checkedPort = validPort(port);
+  return SHELL_PROXY_VARS.some(name => env[name] && !pointsAtLoopback(env[name], checkedPort, selfHost));
+}
+
+/**
  * `unset` lines for proxy variables a previous MITM-mode eval left in the
  * shell, so re-evaluating in base-URL mode takes the proxy back out of it. Only
  * a value naming THIS proxy's loopback port is touched: a real corporate proxy
@@ -173,8 +185,10 @@ export function clearSelfProxyEnvLines(port, env = process.env, selfHost = '127.
  * @param {string|null} [opts.inheritedNoProxy]
  * @param {string} [opts.host] where the proxy is dialled (bind-host.js clientDialHost); the key or Claude Code's own
  *   login rides on these URLs, so never a loopback port the proxy may not hold (security scan 12-11 F13)
+ * @param {boolean} [opts.otherProxy] base-URL mode: the shell keeps a proxy of its own (otherProxyInEnv), so NO_PROXY
+ *   must name the dialled host or Claude Code's login goes to that proxy instead
  */
-export function buildClaudeEnvLines({ port, useMitm = true, caPath = null, holdSeconds = 0, account = null, proxyApiKey = '', inheritedNoProxy = null, host = '127.0.0.1' }) {
+export function buildClaudeEnvLines({ port, useMitm = true, caPath = null, holdSeconds = 0, account = null, proxyApiKey = '', inheritedNoProxy = null, host = '127.0.0.1', otherProxy = false }) {
   const lines = [];
   const pin = (account || '').trim();
   // The port is interpolated unquoted into URLs the shell evals, so it has to
@@ -203,6 +217,12 @@ export function buildClaudeEnvLines({ port, useMitm = true, caPath = null, holdS
   } else {
     const prefix = pin ? `/tc-acct/${encodePinComponent(pin)}` : '';
     lines.push(`export ANTHROPIC_BASE_URL=http://${urlHost(host)}:${port}${prefix}`);
+    // A proxy the shell keeps (a corporate one) would otherwise carry the request, login and all: its NO_PROXY may
+    // name localhost alone, and the URL now names a number (security scan 12-11 F13, xreview PR 151 r1).
+    if (otherProxy) {
+      const noProxy = mergeNoProxy(inheritedNoProxy, host);
+      lines.push(`export NO_PROXY=${shellQuote(noProxy)}`, `export no_proxy=${shellQuote(noProxy)}`);
+    }
   }
 
   // The pin is now carried by the routing itself; keep it out of the child.

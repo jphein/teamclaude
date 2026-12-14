@@ -10,7 +10,7 @@ import { mkdtemp, writeFile, readFile, stat, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { clientDialHost, resolveClientDialHost, listenRecordPath, writeListenRecord, readListenRecord } from '../src/bind-host.js';
+import { clientDialHost, resolveClientDialHost } from '../src/bind-host.js';
 import { buildClaudeEnvLines, clearSelfProxyEnvLines, otherProxyInEnv } from '../src/claude-env.js';
 import { RemoteControl } from '../src/tui-remote.js';
 import { AccountManager } from '../src/account-manager.js';
@@ -29,41 +29,21 @@ test('F13 client: clientDialHost maps the configured bind to the address to dial
   }
 });
 
-test('F13 client: a name is dialled by number: the server\'s record first, else its first address; unresolvable is refused', async () => {
+test('F13 client: localhost is dialled at its first address; any other name is refused, never guessed', async () => {
   const asked = [];
   const lookup = (answer) => async (h) => { asked.push(h); if (answer instanceof Error) throw answer; return { address: answer }; };
   assert.equal(await resolveClientDialHost('localhost', { lookup: lookup('::1') }), '::1');
-  assert.equal(await resolveClientDialHost('proxy.lan', { lookup: lookup('10.0.6.145') }), '10.0.6.145');
-  assert.equal(await resolveClientDialHost('weird.lan', { lookup: lookup('0.0.0.0') }), '127.0.0.1');
-  await assert.rejects(resolveClientDialHost('gone.lan', { lookup: lookup(new Error('ENOTFOUND')) }), /does not resolve/);
-  // The running server's record of its socket wins over whatever the name answers now.
+  assert.equal(await resolveClientDialHost('LocalHost', { lookup: lookup('127.0.0.1') }), '127.0.0.1');
+  assert.equal(await resolveClientDialHost('[localhost]', { lookup: lookup('127.0.0.1') }), '127.0.0.1');
+  await assert.rejects(resolveClientDialHost('localhost', { lookup: lookup(new Error('ENOTFOUND')) }), /does not resolve/);
+  assert.equal(await resolveClientDialHost('localhost', { lookup: lookup('0.0.0.0') }), '127.0.0.1', 'a wildcard answer is dialled as loopback');
   asked.length = 0;
-  assert.equal(await resolveClientDialHost('proxy.lan', { lookup: lookup('10.0.6.99'), record: { address: '10.0.6.145' } }), '10.0.6.145');
-  assert.equal(await resolveClientDialHost('localhost', { lookup: lookup('127.0.0.1'), record: { address: '::' } }), '::1');
-  assert.deepEqual(asked, [], 'a recorded name is not looked up');
-  for (const bound of ['10.0.6.145', '::', '0.0.0.0', undefined]) {
-    await resolveClientDialHost(bound, { lookup: lookup('192.0.2.1'), record: { address: '192.0.2.2' } });
+  for (const name of ['proxy.lan', 'localhost.attacker.example', 'familiar', 'localhost.']) {
+    await assert.rejects(resolveClientDialHost(name, { lookup: lookup('10.0.6.145') }), /binds by the name .*set proxy\.host or TEAMCLAUDE_HOST to the address/, name);
   }
+  assert.deepEqual(asked, [], 'a refused name is not even looked up');
+  for (const bound of ['10.0.6.145', '::', '0.0.0.0', undefined, '::ffff:127.0.0.2']) await resolveClientDialHost(bound, { lookup: lookup('192.0.2.1') });
   assert.deepEqual(asked, [], 'an address is never looked up');
-  assert.equal(await resolveClientDialHost('10.0.6.145', { record: { address: '192.0.2.2' } }), '10.0.6.145', 'an address bind ignores the record');
-});
-
-test('F13 client: the listen record is read only for its port and while its process lives', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-f13-rec-'));
-  const file = listenRecordPath(join(dir, 'config.json'));
-  assert.equal(file, join(dir, 'teamclaude-listen.json'));
-  assert.equal(readListenRecord(file, 3456), null, 'no record');
-  writeListenRecord(file, { port: 3456, address: '127.0.0.2' });
-  assert.equal((await stat(file)).mode & 0o777, 0o600);
-  assert.deepEqual(readListenRecord(file, 3456), { address: '127.0.0.2' });
-  assert.deepEqual(readListenRecord(file, '3456'), { address: '127.0.0.2' });
-  assert.equal(readListenRecord(file, 3457), null, 'another port');
-  for (const rec of [{ pid: 2 ** 22 + 12345, port: 3456, address: '127.0.0.2' }, { pid: process.pid, port: 3456, address: 'localhost' }, { pid: 'x', port: 3456, address: '127.0.0.2' }]) {
-    await writeFile(file, JSON.stringify(rec));
-    assert.equal(readListenRecord(file, 3456), null, JSON.stringify(rec));
-  }
-  await writeFile(file, '{not json');
-  assert.equal(readListenRecord(file, 3456), null);
 });
 
 test('F13 client: env lines put the key and the pin on the dialled host, IPv6 in brackets', () => {
@@ -200,12 +180,6 @@ test('F13 client: run builds its proxy and base URLs from the dialled host (src/
   assert.match(src, /env\.ANTHROPIC_BASE_URL = `http:\/\/\$\{urlHost\(selfHost\)\}:\$\{port\}`;/);
   assert.doesNotMatch(src, /http:\/\/localhost:\$\{(port|config\.proxy\.port)\}/);
   assert.doesNotMatch(src, /\$\{userinfo\}127\.0\.0\.1/);
-  // The server records its socket's address once it listens, where selfDialHost reads it.
-  const listen = src.indexOf('server.listen(port, bindHost, () => {');
-  assert.ok(listen > 0);
-  assert.match(src.slice(listen, listen + 1200),
-    /const a = server\.address\(\);\n\s+if \(a && typeof a === 'object'\) writeListenRecord\(listenRecordPath\(getConfigPath\(\)\), \{ port, address: a\.address \}\);/);
-  assert.match(src, /readListenRecord\(listenRecordPath\(getConfigPath\(\)\), config\?\.proxy\?\.port\)/);
 });
 
 /** A config in its own directory; returns its path. */
@@ -226,25 +200,23 @@ const recorder = (into) => (req, res) => {
   res.end(JSON.stringify({ accounts: [], ok: true }));
 };
 
-test('F13 client: a name bind follows the server\'s listen record; a name with no record and no answer gets nothing', async () => {
+test('F13 client: a proxy bound by a name other than localhost gets no key from a client command; the command says why', async () => {
   const seen = { proxy: [], squatter: [] };
   const proxy = http.createServer(recorder(seen.proxy));
   const squatter = http.createServer(recorder(seen.squatter));
   try {
     const port = await listenPair(proxy, '127.0.0.2', squatter, '127.0.0.1');
-    // The name no longer resolves (or resolves elsewhere): the record of the live socket is what is dialled.
-    const configPath = await writeTestConfig({ port, host: 'tc-f13.invalid' });
-    writeListenRecord(listenRecordPath(configPath), { port, address: '127.0.0.2' });
-    await runCli(configPath, ['status']);
-    assert.deepEqual(seen.squatter, []);
-    assert.deepEqual(seen.proxy, [`127.0.0.2:${port} tc-test`]);
-    // No record: the unresolvable name is refused before anything is sent.
-    const bare = await writeTestConfig({ port, host: 'tc-f13.invalid' });
-    const res = await runCli(bare, ['status']);
-    assert.equal(res.code, 1);
-    assert.match(res.stderr, /tc-f13\.invalid does not resolve/);
-    assert.equal(seen.proxy.length, 1);
-    assert.deepEqual(seen.squatter, []);
+    // A name that resolves (here to the squatter's family) and one that does not: neither is dialled.
+    for (const host of ['ip6-localhost', 'tc-f13.invalid']) {
+      const configPath = await writeTestConfig({ port, host });
+      for (const cliArgs of [['status'], ['switch'], ['env']]) {
+        const res = await runCli(configPath, cliArgs);
+        assert.equal(res.code, 1, `${host} ${cliArgs}: ${res.stderr}`);
+        assert.match(res.stderr, new RegExp(`binds by the name ${host.replace(/\./g, '\\.')}`));
+        assert.equal(res.stdout, '', 'env prints nothing for the shell to eval');
+      }
+    }
+    assert.deepEqual(seen, { proxy: [], squatter: [] });
   } finally {
     proxy.close(); squatter.close();
   }
@@ -333,7 +305,7 @@ test('F13 client: the real server\'s Host check accepts the URL the client build
     const server = createProxyServer(am, config, {}, null, null, null, { bindHost: bind });
     try {
       try { await listenOn(server, 0, listenOpts.host, listenOpts.ipv6Only); } catch { t.diagnostic(`cannot bind ${bind} here: skipped`); continue; }
-      const host = await resolveClientDialHost(bind, { record: { address: server.address().address } });
+      const host = bind === 'localhost' ? server.address().address : await resolveClientDialHost(bind);
       // Key-less: the request that leans on the Host check (Claude Code's own login in base-URL mode).
       const res = await fetch(`http://${host.includes(':') ? `[${host}]` : host}:${server.address().port}/teamclaude/status`);
       await res.arrayBuffer();

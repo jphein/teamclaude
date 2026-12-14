@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { dialAddress, resolveClientDialHost, urlHost, listenRecordPath, writeListenRecord, readListenRecord } from './bind-host.js';
+import { dialAddress, resolveClientDialHost, urlHost } from './bind-host.js';
 import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createWriteStream } from 'node:fs';
@@ -1165,13 +1165,6 @@ async function serverCommand() {
     // benign runtime handler so a later 'error' is logged rather than thrown.
     server.removeListener('error', onListenError);
     server.on('error', err => console.error(`[TeamClaude] Server error: ${err.message}`));
-    // The address the socket holds, for client commands on this machine when the bind is a name (bind-host.js).
-    try {
-      const a = server.address();
-      if (a && typeof a === 'object') writeListenRecord(listenRecordPath(getConfigPath()), { port, address: a.address });
-    } catch (err) {
-      console.error(`[TeamClaude] Could not record the listen address: ${/** @type {Error} */ (err).message}`);
-    }
     // The TLS port starts only once the plain one is up. A TLS failure (bad
     // cert path, port in use) is logged and leaves the plain proxy serving:
     // this process is every local client's proxy too.
@@ -3812,9 +3805,8 @@ async function notifyRunningServer(config) {
  * @returns {Promise<string>}
  */
 async function selfDialHost(config) {
-  const record = readListenRecord(listenRecordPath(getConfigPath()), config?.proxy?.port);
   try {
-    return await resolveClientDialHost(envVar('HOST') || config?.proxy?.host || '127.0.0.1', { record });
+    return await resolveClientDialHost(envVar('HOST') || config?.proxy?.host || '127.0.0.1');
   } catch (err) {
     // Fail closed: a host that cannot be named as a number gets no key.
     console.error(`[TeamClaude] ${/** @type {Error} */ (err).message}`);

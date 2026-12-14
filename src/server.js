@@ -2000,9 +2000,19 @@ async function readControlBody(req, limit = 64 * 1024) {
  * deleting an account would silently repoint every later pin at a DIFFERENT
  * account — a wrong-account misroute rather than an honest failure.
  */
+/**
+ * The form an account pin is compared in: trimmed and lower-cased. resolveAccountPin compares only this form, so a
+ * token and its normalizePin resolve to the same account under every account list.
+ * @param {unknown} s
+ * @returns {string}
+ */
+export function normalizePin(s) {
+  return String(s || '').trim().toLowerCase();
+}
+
 export function resolveAccountPin(accountManager, token) {
   const accounts = accountManager.accounts || [];
-  const norm = (s) => (s || '').trim().toLowerCase();
+  const norm = normalizePin;
   const t = norm(token);
   if (!t) return null;
 

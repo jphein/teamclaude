@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
-import { ancestorProblem, ensurePrivateDir, NEW_LOG_FILE_FLAGS } from '../src/private-dir.js';
+import { ancestorProblem, ensurePrivateDir, NEW_LOG_FILE_FLAGS, pathProblem } from '../src/private-dir.js';
 
 const posix = process.platform !== 'win32';
 
@@ -30,23 +30,24 @@ test('F14: ensurePrivateDir makes or keeps a private directory and refuses one a
     assert.throws(() => ensurePrivateDir(join(base, 'file')), /not a directory|EEXIST|ENOTDIR/);
     symlinkSync(fresh, join(base, 'link'));
     assert.throws(() => ensurePrivateDir(join(base, 'link')), /is a symlink/);
-    // Owned by someone else (simulated: the uid it is required to have).
-    assert.throws(() => ensurePrivateDir(loose, { uid: process.getuid() + 1 }), /loose is owned by uid \d+, not this user/);
+    // Owned by someone else: root's /usr, under root's / (nothing is created or changed there).
+    if (process.getuid() !== 0) assert.throws(() => ensurePrivateDir('/usr'), /\/usr is owned by uid 0, not this user/);
     // Above it, a directory others can write to and that is not sticky: they could rename ours away.
     const open = join(base, 'open');
     mkdirSync(open);
     chmodSync(open, 0o777);
     assert.throws(() => ensurePrivateDir(join(open, 'logs')), /writable by other users and not sticky/);
+    assert.throws(() => readdirSync(join(open, 'logs')), /ENOENT/, 'nothing is created inside a directory others control');
     // Sticky, as /tmp is: fine.
     const sticky = join(base, 'sticky');
     mkdirSync(sticky);
     chmodSync(sticky, 0o1777);
     ensurePrivateDir(join(sticky, 'logs'));
-    // A symlink on the way: its own parent is checked (the path as written) ...
+    // A symlink on the way: the directory it sits in is checked ...
     mkdirSync(join(base, 'real'), { mode: 0o700 });
     symlinkSync(join(base, 'real'), join(open, 'via'));
     assert.throws(() => ensurePrivateDir(join(open, 'via', 'logs')), /writable by other users/);
-    // ... and so is where it leads (the path resolved).
+    // ... and so is where it leads.
     const safe = join(base, 'safe');
     mkdirSync(safe, { mode: 0o700 });
     mkdirSync(join(open, 'target'));
@@ -57,6 +58,50 @@ test('F14: ensurePrivateDir makes or keeps a private directory and refuses one a
     chmodSync(join(base, 'open'), 0o700);
     rmSync(base, { recursive: true, force: true });
   }
+});
+
+/** A filesystem for pathProblem: path -> { uid, mode } for a directory, { uid, link } for a symlink. */
+function fakeFs(entries) {
+  const lstat = (q) => {
+    const e = entries[q];
+    if (!e) throw Object.assign(new Error(`ENOENT: ${q}`), { code: 'ENOENT' });
+    return { uid: e.uid, mode: e.link ? 0o120777 : (e.mode ?? 0o40755), isSymbolicLink: () => !!e.link, isDirectory: () => !e.link && !e.file };
+  };
+  const readlink = (q) => entries[q].link;
+  return { lstat, readlink, cwd: '/home/op' };
+}
+
+test('F14 r1: the path is walked as the kernel walks it, every symlink hop and every `..` included', () => {
+  const op = 1000, mallory = 1001;
+  const base = {
+    '/': { uid: 0 }, '/home': { uid: 0 }, '/home/op': { uid: op, mode: 0o40700 }, '/home/op/real': { uid: op, mode: 0o40700 },
+    '/tmp': { uid: 0, mode: 0o41777 }, '/var': { uid: 0 }, '/var/home': { uid: 0 }, '/var/home/op': { uid: op, mode: 0o40700 },
+  };
+  const check = (p, extra, opts = {}) => pathProblem(p, op, { ...fakeFs({ ...base, ...extra }), ...opts });
+  // Another user's symlink in sticky /tmp: sticky stops others, not the link's owner, from replacing it.
+  assert.match(String(check('/tmp/via', { '/tmp/via': { uid: mallory, link: '/home/op' } })), /^\/tmp\/via is owned by uid 1001$/);
+  // An intermediate hop: our link leads through another user's directory to another link of theirs.
+  assert.match(String(check('/home/op/via', {
+    '/home/op/via': { uid: op, link: '/tmp/attacker/hop' }, '/tmp/attacker': { uid: mallory }, '/tmp/attacker/hop': { uid: mallory, link: '/home/op/real' },
+  })), /^\/tmp\/attacker is owned by uid 1001$/);
+  // `..` after a symlink steps back along the path taken: /home/op/a/.. is /tmp/attacker here, not /home/op.
+  assert.match(String(check('/home/op/a/../logs', {
+    '/home/op/a': { uid: op, link: '/tmp/attacker/x' }, '/tmp/attacker': { uid: mallory }, '/tmp/attacker/x': { uid: mallory },
+  })), /owned by uid 1001/);
+  // A relative target is read against the link's own directory.
+  assert.match(String(check('/home/op/rel', { '/home/op/rel': { uid: op, link: '../../tmp/open' }, '/tmp/open': { uid: op, mode: 0o40777 } })),
+    /^\/tmp\/open is writable by other users and not sticky$/);
+  // A loop ends.
+  assert.match(String(check('/home/op/loop', { '/home/op/loop': { uid: op, link: '/home/op/loop' } })), /more than 40 symlinks/);
+  // Clean chains pass: root's /home -> /var/home link, our own relative link, a relative path from cwd.
+  assert.equal(check('/home/op/real', { '/home': { uid: 0, link: '/var/home' }, '/var/home/op/real': { uid: op, mode: 0o40700 } }), null);
+  assert.equal(check('/home/op/mine', { '/home/op/mine': { uid: op, link: 'real' } }), null);
+  assert.equal(check('real', {}), null);
+  assert.match(String(check('real', { '/home/op': { uid: mallory, mode: 0o40755 } })), /^\/home\/op is owned by uid 1001$/);
+  // A file on the way is not a directory; a missing name ends the walk only when it is about to be created.
+  assert.match(String(check('/home/op/f/x', { '/home/op/f': { uid: op, file: true } })), /\/home\/op\/f is not a directory/);
+  assert.throws(() => check('/home/op/none/x', {}), /ENOENT/);
+  assert.equal(check('/home/op/none/x', {}, { allowMissing: true }), null);
 });
 
 test('F14: a directory above is fine only if this user or root owns it and others cannot write to it unless it is sticky', () => {
@@ -178,7 +223,7 @@ test('F14: a logDir another user could swap is refused at startup, with the reas
   }
   try {
     assert.equal(errors.filter(e => /Request logging disabled: cannot use logDir .*writable by other users and not sticky/.test(e)).length, 1, JSON.stringify(errors));
-    assert.deepEqual(readdirSync(dir), [], 'nothing was logged into it');
+    assert.throws(() => readdirSync(dir), /ENOENT/, 'nothing was created, let alone logged, inside a directory others control');
   } finally {
     chmodSync(open, 0o700);
     rmSync(base, { recursive: true, force: true });

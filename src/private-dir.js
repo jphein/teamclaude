@@ -3,36 +3,71 @@
 // mkdir({ recursive: true }) accepts an existing directory of any owner and mode, so a log directory another local
 // user made first (the docs once suggested /tmp/requests) let them plant symlinks or files at the names the logger
 // writes: appends to the operator's own files (~/.bashrc), or the logs read by someone else. The directory itself has
-// to be ours and 0700, and nothing above it may let another user replace it after the check: every directory on the
-// way down is owned by us or root, and one that others can write to is sticky (as /tmp is), where they cannot rename
-// or delete what we own.
+// to be ours and 0700, and no other user may be able to redirect the path to it, then or later: the lookup is walked
+// as the kernel walks it, every symlink hop followed, `..` taken physically, and every entry it passes through (a
+// directory or a link) must be owned by this user or root, in a directory others cannot write to unless it is sticky
+// (as /tmp is: there only an entry's owner can rename or delete it, and the owner is us or root).
 import fs from 'node:fs';
 import path from 'node:path';
 
+const MAX_SYMLINK_HOPS = 40;
+
 /**
- * Create `dir` 0700 if it is absent, then make sure it is a real directory (never a symlink) owned by this user, set
- * it to 0700, and check every directory above it. Throws, saying why, when the directory cannot be made private.
- * @param {string} dir
- * @param {{ uid?: number }} [opts]  the user to require (default: this process's; none on a platform without uids)
+ * Why another user could redirect a lookup of `p`, or null when nobody but this user or root can. Walks `p` one name
+ * at a time from the root as the kernel does: a symlink is followed and its target walked the same way (every hop of a
+ * chain, relative targets against the link's own directory), and `..` steps back along the path actually taken, never
+ * lexically. Every entry passed through must be owned by this user or root; every directory looked up in must not be
+ * writable by others unless it is sticky.
+ * @param {string} p
+ * @param {number} uid
+ * @param {{ allowMissing?: boolean, lstat?: (p: string) => fs.Stats, readlink?: (p: string) => string, cwd?: string }} [opts]
+ *   allowMissing: a name that does not exist yet ends the walk without a problem (it is about to be created, by us).
+ *   lstat/readlink/cwd: the filesystem, for tests.
+ * @returns {string|null}
  */
-export function ensurePrivateDir(dir, { uid = typeof process.getuid === 'function' ? process.getuid() : undefined } = {}) {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const d = fs.lstatSync(dir);
-  if (d.isSymbolicLink()) throw new Error(`${dir} is a symlink`);
-  if (!d.isDirectory()) throw new Error(`${dir} is not a directory`);
-  if (uid === undefined) return;
-  if (d.uid !== uid) throw new Error(`${dir} is owned by uid ${d.uid}, not this user (${uid})`);
-  if ((d.mode & 0o777) !== 0o700) fs.chmodSync(dir, 0o700);
-  // The path as written and the path it resolves to: a symlink on the way (a /home link, say) is replaced in its
-  // own parent, which the first walk checks; the directories it leads to are checked by the second.
-  const seen = new Set();
-  for (const start of [path.dirname(path.resolve(dir)), path.dirname(fs.realpathSync(dir))]) {
-    for (let cur = start; !seen.has(cur); cur = path.dirname(cur)) {
-      seen.add(cur);
-      const problem = ancestorProblem(fs.statSync(cur), uid);
-      if (problem) throw new Error(`${cur}, above ${dir}, ${problem}: they can replace ${dir}`);
+export function pathProblem(p, uid, { allowMissing = false, lstat = fs.lstatSync, readlink = (q) => fs.readlinkSync(q, 'utf8'), cwd = process.cwd() } = {}) {
+  /** @type {string[]} */
+  let todo = (p.startsWith('/') ? p : `${cwd}/${p}`).split('/');
+  let cur = '/';
+  const root = dirProblem('/', lstat('/'), uid);
+  if (root) return root;
+  let hops = 0;
+  while (todo.length) {
+    const name = /** @type {string} */ (todo.shift());
+    if (name === '' || name === '.') continue;
+    if (name === '..') { cur = path.dirname(cur); continue; }
+    const next = cur === '/' ? `/${name}` : `${cur}/${name}`;
+    let st;
+    try { st = lstat(next); } catch (err) {
+      if (allowMissing && /** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT') return null;
+      throw err;
     }
+    // `next` sits in `cur`, which only we, root, or (sticky) its entries' owners can change: so it must be ours or root's.
+    if (st.uid !== uid && st.uid !== 0) return `${next} is owned by uid ${st.uid}`;
+    if (st.isSymbolicLink()) {
+      if (++hops > MAX_SYMLINK_HOPS) return `${p} passes through more than ${MAX_SYMLINK_HOPS} symlinks`;
+      const target = readlink(next);
+      if (target.startsWith('/')) cur = '/';
+      todo = [...target.split('/'), ...todo];
+      continue;
+    }
+    const problem = dirProblem(next, st, uid);
+    if (problem) return problem;
+    cur = next;
   }
+  return null;
+}
+
+/**
+ * Why a directory on the way would let another user replace what is below it, or null.
+ * @param {string} where
+ * @param {{ uid: number, mode: number, isDirectory: () => boolean }} st
+ * @param {number} uid
+ * @returns {string|null}
+ */
+function dirProblem(where, st, uid) {
+  if (!st.isDirectory()) return `${where} is not a directory`;
+  return ancestorProblem(st, uid) && `${where} ${ancestorProblem(st, uid)}`;
 }
 
 /**
@@ -46,6 +81,52 @@ export function ancestorProblem(st, uid) {
   if (st.uid !== uid && st.uid !== 0) return `is owned by uid ${st.uid}`;
   if ((st.mode & 0o022) !== 0 && (st.mode & 0o1000) === 0) return 'is writable by other users and not sticky';
   return null;
+}
+
+/**
+ * Create `dir` 0700 if it is absent, then make sure it is a real directory (never a symlink) owned by this user and
+ * set to 0700, with no other user able to redirect the path to it. The path above is checked before anything is
+ * created (nothing is made inside a directory someone else controls) and again after; the directory itself is then
+ * opened without following a symlink, and checked and tightened through that descriptor, so it cannot be swapped
+ * between the check and the chmod. Throws, saying why, when the directory cannot be made private.
+ * @param {string} dir
+ * @param {{ uid?: number }} [opts]  the user to require (default: this process's; none on a platform without uids)
+ */
+export function ensurePrivateDir(dir, { uid = typeof process.getuid === 'function' ? process.getuid() : undefined } = {}) {
+  if (uid === undefined) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const d = fs.lstatSync(dir);
+    if (d.isSymbolicLink()) throw new Error(`${dir} is a symlink`);
+    if (!d.isDirectory()) throw new Error(`${dir} is not a directory`);
+    return;
+  }
+  const trimmed = dir.replace(/\/+$/, '') || '/';
+  const leaf = trimmed.slice(trimmed.lastIndexOf('/') + 1);
+  if (leaf === '' || leaf === '.' || leaf === '..') throw new Error(`${dir} does not name a directory of its own`);
+  const parent = trimmed.includes('/') ? trimmed.slice(0, trimmed.lastIndexOf('/')) || '/' : '.';
+  const above = (/** @type {boolean} */ allowMissing) => {
+    const problem = pathProblem(parent, uid, { allowMissing });
+    if (problem) throw new Error(`${problem}, so another user could redirect ${dir}`);
+  };
+  above(true);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  above(false);
+  let fd;
+  try {
+    fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  } catch (err) {
+    // Linux answers ENOTDIR for a symlink under O_DIRECTORY | O_NOFOLLOW, other systems ELOOP.
+    const code = /** @type {NodeJS.ErrnoException} */ (err).code;
+    if (code !== 'ELOOP' && code !== 'ENOTDIR') throw err;
+    throw new Error(`${dir} ${fs.lstatSync(dir).isSymbolicLink() ? 'is a symlink' : 'is not a directory'}`);
+  }
+  try {
+    const d = fs.fstatSync(fd);
+    if (d.uid !== uid) throw new Error(`${dir} is owned by uid ${d.uid}, not this user (${uid})`);
+    if ((d.mode & 0o777) !== 0o700) fs.fchmodSync(fd, 0o700);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**

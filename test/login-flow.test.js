@@ -256,3 +256,40 @@ test('F20: the page goes in XDG_RUNTIME_DIR only when no one else may enter it',
     rmSync(run, { recursive: true, force: true });
   }
 });
+
+test('F20 r1: Ctrl-C while the page is up removes it, and the process still ends on the signal', { skip: process.platform === 'win32' && 'POSIX signals' }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tc-f20-sig-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = mkdtempSync(join(tmpdir(), 'tc-f20-bin-'));
+  t.after(() => rmSync(bin, { recursive: true, force: true }));
+  writeFileSync(join(bin, 'xdg-open'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'open'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const mod = new URL('../src/login-flow.js', import.meta.url).href;
+  const script = `import(${JSON.stringify(mod)}).then((m) => { m.openBrowserPrivately('https://callback.example/a?redirect_uri=polltoken:p', { dir: ${JSON.stringify(dir)} }); console.log('up'); setInterval(() => {}, 1000); });`;
+  const { spawn } = await import('node:child_process');
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, stdio: ['ignore', 'pipe', 'inherit'] });
+  await new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('exit', () => reject(new Error('exited early'))); });
+  assert.equal(readdirSync(dir).length, 1, 'the page is up');
+  const ended = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  child.kill('SIGINT');
+  assert.deepEqual(await ended, { code: null, signal: 'SIGINT' }, 'still ended by the signal');
+  assert.deepEqual(readdirSync(dir), [], 'and the page went first');
+});
+
+test('F20 r1: on Windows nothing is opened and no page is written', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tc-f20-win-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const real = Object.getOwnPropertyDescriptor(process, 'platform');
+  const realErr = console.error;
+  const said = [];
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  console.error = (m) => said.push(String(m));
+  try {
+    openBrowserPrivately('https://callback.example/a?redirect_uri=polltoken:p', { dir })();
+  } finally {
+    Object.defineProperty(process, 'platform', real);
+    console.error = realErr;
+  }
+  assert.deepEqual(readdirSync(dir), []);
+  assert.match(said.join('\n'), /not handed to a browser/);
+});

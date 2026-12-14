@@ -88,7 +88,8 @@ export function openBrowser(url) {
 }
 
 /**
- * Open `url` in the default browser without putting it on any command line.
+ * Open `url` in the default browser without putting it on the opener's
+ * command line.
  *
  * Any account on the machine can read a process's arguments (`ps`,
  * /proc/<pid>/cmdline), and the opener and the browser it starts both carry
@@ -96,9 +97,20 @@ export function openBrowser(url) {
  * callback.net's approval link carries the poll token that claims the sign-in
  * (security scan 12-11 F20). So the link goes into a page only this user can
  * read, in a directory only this user can enter, and the opener is handed the
- * page's path; the page sends the browser on to the link. A browser that
- * cannot read the page (one confined away from that directory) shows an error
- * instead, and the caller has put the link on the screen either way.
+ * page's path; the page sends the browser on to the link. A browser follows
+ * that redirect itself; an opener or browser set up to hand http links to some
+ * other program would put the link on that program's command line, which is
+ * outside what this can control. A browser that cannot read the page (one
+ * confined away from that directory) shows an error instead; the link is never
+ * passed to the opener as a fallback, and the caller has put it on the screen.
+ *
+ * POSIX only. On Windows the file modes below do not make a file private (its
+ * ACL is inherited), so nothing is opened there and the person opens the
+ * printed link by hand.
+ *
+ * The page goes when the returned function is called, at a normal exit, or on
+ * SIGINT/SIGTERM/SIGHUP (it is removed, then the signal is raised again). A
+ * process killed outright leaves it behind, still readable by this user only.
  *
  * Best effort, like openBrowser: a failure costs a console line.
  *
@@ -110,9 +122,17 @@ export function openBrowserPrivately(url, { dir } = {}) {
   const o = opener();
   const href = checkedHref(url, o.report);
   if (!href) return () => {};
+  if (o.win) {
+    o.report('on Windows this link is not handed to a browser, as nothing here can keep it private');
+    return () => {};
+  }
   let d = '';
+  const SIGNALS = /** @type {const} */ (['SIGINT', 'SIGTERM', 'SIGHUP']);
+  /** @param {NodeJS.Signals} sig */
+  const onSignal = (sig) => { remove(); process.kill(process.pid, sig); };
   const remove = () => {
     process.off('exit', remove);
+    for (const s of SIGNALS) process.off(s, onSignal);
     if (!d) return;
     const gone = d;
     d = '';
@@ -124,6 +144,8 @@ export function openBrowserPrivately(url, { dir } = {}) {
     const page = join(d, 'open.html');
     writeFileSync(page, redirectPage(href), { mode: 0o600, flag: 'wx' });
     process.once('exit', remove);
+    // Removed, then raised again: with this listener gone the signal does what it would have.
+    for (const s of SIGNALS) process.once(s, onSignal);
     launch(o, pathToFileURL(page).href);
   } catch (err) {
     o.report(err instanceof Error ? err.message : String(err));

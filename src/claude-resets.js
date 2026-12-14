@@ -28,7 +28,7 @@ import { randomUUID } from 'node:crypto';
 import { atWall } from './reset-rules.js';
 
 import { USAGE_URL, OAUTH_USAGE_BETA, USAGE_USER_AGENT, normalizeUsagePayload } from './oauth.js';
-import { providerOf, DEFAULT_PROVIDER } from './provider.js';
+import { isClaudeSeat } from './provider.js';
 import { safeLine } from './safe-text.js';
 import { proxyFetch } from './upstream-fetch.js';
 
@@ -273,7 +273,7 @@ export class ClaudeResetRedeemer {
 
   /** @param {Record<string, any>} account */
   _isClaude(account) {
-    return !!account && providerOf(account) === DEFAULT_PROVIDER && !account.upstream && account.type === 'oauth';
+    return isClaudeSeat(account);
   }
 
   /**

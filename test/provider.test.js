@@ -123,3 +123,16 @@ test('Codex waits longer for the response head than the fleet default', () => {
   assert.equal(defaultHeadersTimeoutFor({ type: 'oauth' }), null);
   assert.equal(defaultHeadersTimeoutFor(undefined), null);
 });
+
+// security scan 12-11 F2: one predicate for every sender that puts a seat's credential on api.anthropic.com
+test('isClaudeSeat: an Anthropic OAuth login only; never a third-party backend in the oauth + upstream shape', async () => {
+  const { isClaudeSeat } = await import('../src/provider.js');
+  assert.equal(isClaudeSeat({ type: 'oauth', credential: 't' }), true, 'no provider field = anthropic');
+  assert.equal(isClaudeSeat({ type: 'oauth', provider: 'anthropic' }), true);
+  assert.equal(isClaudeSeat({ type: 'oauth', upstream: 'https://api.z.ai/api/anthropic' }), false);
+  assert.equal(isClaudeSeat({ type: 'oauth', provider: 'anthropic', upstream: 'https://nano-gpt.com/api' }), false);
+  assert.equal(isClaudeSeat({ type: 'oauth', provider: 'codex' }), false);
+  assert.equal(isClaudeSeat({ type: 'api', credential: 'k' }), false);
+  assert.equal(isClaudeSeat(null), false);
+  assert.equal(isClaudeSeat(undefined), false);
+});

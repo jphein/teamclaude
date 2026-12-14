@@ -15,7 +15,7 @@
 
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { fetchClaudeResetStatus } from './claude-resets.js';
-import { providerOf } from './provider.js';
+import { isClaudeSeat } from './provider.js';
 
 const WEEK_MS = 7 * 24 * 3600_000;
 const HOUR_MS = 3600_000;
@@ -359,7 +359,8 @@ export class ResetsProbe {
 
 /** @param {Record<string, any>} account */
 function isClaudeOAuth(account) {
-  return account?.type === 'oauth' && providerOf(account) === 'anthropic' && account.disabled !== true;
+  // a third-party backend (oauth + upstream) is never read against api.anthropic.com (scan 12-11 F2)
+  return isClaudeSeat(account) && account.disabled !== true;
 }
 
 /** @param {number|null|undefined} ms */

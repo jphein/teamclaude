@@ -379,3 +379,26 @@ test('resetSummary: weeklyBanked counts weekly-clearing resets not usable yet; o
   assert.equal(s?.otherExpiresAt, NOW + 80 * 24 * H);
   assert.equal(s?.expiresAt, NOW + 3 * 24 * H);
 });
+
+// ---------- a third-party backend's key never goes to api.anthropic.com (security scan 12-11 F2)
+test('ResetsProbe: an oauth account with an upstream (DeepSeek, Z.ai, NanoGPT) is never read or listed as a seat', async () => {
+  /** @type {string[]} */ const calls = [];
+  /** @type {string[]} */ const refreshed = [];
+  const accounts = [
+    { name: 'seat', type: 'oauth', credential: 't' },
+    { name: 'zai', type: 'oauth', credential: 'zai-key', upstream: 'https://api.z.ai/api/anthropic' },
+    { name: 'ds', type: 'oauth', credential: 'ds-key', upstream: 'https://api.deepseek.com/anthropic', modelMap: { 'claude-opus-5-5': 'deepseek-chat' } },
+  ];
+  const p = new ResetsProbe({
+    accounts: () => accounts,
+    fetchStatus: async (/** @type {any} */ acc) => { calls.push(acc.name); return { error: 'HTTP 401', status: 401 }; },
+    refresh: async (/** @type {any} */ acc) => { refreshed.push(acc.name); },
+    now: () => NOW,
+  });
+  await p.probe({ force: true });
+  assert.deepEqual(calls.filter(n => n !== 'seat'), [], 'no backend account reaches fetchStatus, not even on the 401 retry');
+  assert.ok(calls.includes('seat'), 'control: the Claude seat is still read');
+  assert.deepEqual(refreshed.filter(n => n !== 'seat'), []);
+  const rows = seatRows({ accounts, ledger: null, probe: p, staggerSeats: [], poolWeeklyRemaining: 1, now: NOW, dryRun: true });
+  assert.deepEqual(rows.map((/** @type {any} */ r) => r.name), ['seat'], 'a backend is not a seat row either');
+});

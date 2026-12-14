@@ -70,3 +70,33 @@ test('F5: depth exactly at the bound behaves as before; one past is counted', ()
   assert.equal(g.isObj.length, MAX_SCAN_DEPTH);
   assert.equal(g.deep, 1);
 });
+
+// xreview PR 142 r1 #4: an overlong bare scalar, and escapes split across chunks inside a counted-depth string
+test('F5 r1: a bare scalar longer than the bound reads as absent', () => {
+  const f = new TopLevelFieldFinder('stream');
+  assert.equal(f.push(Buffer.from('{"stream":' + '1'.repeat(MAX_TOKEN_BYTES + 1) + ',"x":1}')), null);
+  assert.ok(f.buf.length <= MAX_TOKEN_BYTES);
+  assert.equal(new TopLevelFieldFinder('stream').push(Buffer.from('{"stream":true}')), 'true');
+});
+
+test('F5 r1: odd and even backslash runs split right before a quote inside a counted-depth string', () => {
+  const n = MAX_SCAN_DEPTH + 5;
+  for (const run of [1, 2, 3, 4]) {
+    // the string holds `run` backslashes then a quote: odd escapes it (string continues), even closes it
+    const inner = run % 2 === 1 ? '\\'.repeat(run) + '"]]]x' : '\\'.repeat(run);
+    const body = '{"messages":' + deep(n) + '"' + inner + '"' + close(n) + ',"output_config":{"effort":"low"},"model":"m"}';
+    const buf = Buffer.from(body);
+    const cut = buf.indexOf('\\'.repeat(run)) + run;   // split between the backslashes and the quote
+    for (const mk of [() => new NestedFieldFinder('output_config', 'effort'), () => new TopLevelFieldFinder('model'), () => new AdvisorModelFinder()]) {
+      const whole = mk(); whole.push(buf);
+      const split = mk(); split.push(buf.subarray(0, cut)); split.push(buf.subarray(cut));
+      assert.equal(split.value, whole.value, 'run ' + run + ': split equals whole');
+    }
+    const nested = new NestedFieldFinder('output_config', 'effort');
+    nested.push(buf.subarray(0, cut)); nested.push(buf.subarray(cut));
+    assert.equal(nested.value, 'low', 'run ' + run);
+    const top = new TopLevelFieldFinder('model');
+    top.push(buf.subarray(0, cut)); top.push(buf.subarray(cut));
+    assert.equal(top.value, 'm', 'run ' + run);
+  }
+});

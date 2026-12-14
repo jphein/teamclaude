@@ -1,4 +1,5 @@
 import { TUI } from './tui.js';
+import { urlHost } from './bind-host.js';
 import { SessionTitles } from './session-titles.js';
 import { modelGlobMatches, resolveSwitchThreshold } from './model.js';
 import { safeLine } from './safe-text.js';
@@ -106,7 +107,7 @@ export class RemoteControl {
 
     let res;
     try {
-      res = await this._fetch(`http://${this.host}:${this.port}${path}`, {
+      res = await this._fetch(`http://${urlHost(this.host)}:${this.port}${path}`, {
         method, headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         // A socket that is open but silent — the server stopped, the laptop

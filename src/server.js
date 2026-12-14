@@ -1926,7 +1926,8 @@ export function isSameOriginControlRequest(req) {
 // Names a browser can reach this machine by. `::ffff:127.0.0.1` is how a
 // dual-stack listener reports loopback and is accepted for symmetry with
 // isLoopbackAddr, though no browser writes it in a URL.
-const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '::ffff:127.0.0.1']);
+// Held as a URL writes them (canonicalHostname): ::ffff:127.0.0.1 is ::ffff:7f00:1 in a Host header.
+const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1']);
 // Binding to a wildcard says nothing about what name reaches us, so it does
 // not widen the set.
 const WILDCARD_BINDS = new Set(['0.0.0.0', '::', '']);
@@ -1961,11 +1962,28 @@ function hostnameOf(host) {
  */
 export function isLocalHostHeader(host, bindHost = null) {
   if (host == null || host === '') return true;
-  const name = hostnameOf(host);
+  const name = canonicalHostname(hostnameOf(host));
   if (name == null) return false;
   if (LOCAL_HOSTNAMES.has(name)) return true;
-  const bound = typeof bindHost === 'string' ? hostnameOf(bindHost) : null;
-  return bound != null && !WILDCARD_BINDS.has(bound) && bound === name;
+  const raw = typeof bindHost === 'string' ? hostnameOf(bindHost) : null;
+  if (raw == null || WILDCARD_BINDS.has(raw)) return false;
+  return canonicalHostname(raw) === name;
+}
+
+/**
+ * A hostname as a URL serializes it, so a client's Host header and the configured bind compare equal however each
+ * spells the address: a URL writes ::ffff:127.0.0.2 as ::ffff:7f00:2 and FD7A::0001 as fd7a::1 (security scan 12-11
+ * F13: clients now dial the bind by number). null stays null; a value no URL accepts is kept as it is.
+ * @param {string|null} h
+ * @returns {string|null}
+ */
+function canonicalHostname(h) {
+  if (h == null) return null;
+  try {
+    return new URL(`http://${h.includes(':') ? `[${h}]` : h}/`).hostname.replace(/^\[|\]$/g, '');
+  } catch {
+    return h;
+  }
 }
 
 // Read a control-endpoint body as text. Capped, unlike the proxied request path:

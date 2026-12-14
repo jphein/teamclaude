@@ -24,6 +24,37 @@ export function dialAddress(addr) {
 }
 
 /**
+ * The host a client command on this machine dials for a proxy configured to bind `bound` (TEAMCLAUDE_HOST or
+ * proxy.host), before any name is resolved: the client is another process, so the socket's own address is not at
+ * hand. A wildcard as loopback of its own family: 0.0.0.0 (or nothing configured) as 127.0.0.1, :: as ::1, which an
+ * IPv6 wildcard owns whether or not it is IPv6-only. A specific address as itself; a name as written, for
+ * resolveClientDialHost to refuse.
+ * @param {unknown} bound
+ * @returns {string}
+ */
+export function clientDialHost(bound) {
+  const b = String(bound ?? '').trim().replace(/^\[(.*)\]$/, '$1');
+  if (b === '' || b === '0.0.0.0') return '127.0.0.1';
+  if (b === '::') return '::1';
+  return b;
+}
+
+/**
+ * clientDialHost, as the address a client command on this machine sends the proxy key (or Claude Code's login) to.
+ * Only an address bind has one answer. A name, localhost included, is refused: which of its addresses the server
+ * holds depends on how that process resolved it (address-order settings such as --dns-result-order, the Node
+ * version, the resolver's configuration), and another process cannot confirm it, so no key goes to a guess where a
+ * squatter may sit (xreview PR 151 r2, r3). Set proxy.host or TEAMCLAUDE_HOST to the address instead.
+ * @param {unknown} bound
+ * @returns {Promise<string>}
+ */
+export async function resolveClientDialHost(bound) {
+  const host = clientDialHost(bound);
+  if (net.isIP(host)) return host;
+  throw new Error(`the proxy binds by the name ${host}; client commands send the proxy key only to an address, since which of a name's addresses the server holds cannot be confirmed: set proxy.host or TEAMCLAUDE_HOST to the address it binds (127.0.0.1 for localhost)`);
+}
+
+/**
  * `host` as it goes into a URL's authority: an IPv6 literal in brackets.
  * @param {string} host
  * @returns {string}

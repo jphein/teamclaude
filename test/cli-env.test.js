@@ -60,7 +60,7 @@ test('env defaults to MITM and exports the forward proxy', async () => {
 test('defaultClientMode: base-url makes env emit the base URL only', async () => {
   const result = await runEnv([], { config: { defaultClientMode: 'base-url' } });
   assert.equal(result.code, 0, result.stderr);
-  assert.match(result.stdout, /^export ANTHROPIC_BASE_URL=http:\/\/localhost:3456$/m);
+  assert.match(result.stdout, /^export ANTHROPIC_BASE_URL=http:\/\/127\.0\.0\.1:3456$/m);
   assert.doesNotMatch(result.stdout, /^export (?:HTTP|HTTPS|ALL)_PROXY|NODE_EXTRA_CA_CERTS/m);
   assert.match(result.stderr, /default mode is base-URL/);
 });

@@ -199,7 +199,7 @@ for (const [path, onWire] of [
 // ── the same endpoints, reached under a /tc-acct/ pin ────────────────────────
 //
 // A pinned session sends EVERY request under the prefix: claude-env.js and
-// index.js both emit `ANTHROPIC_BASE_URL=http://localhost:<port>/tc-acct/<acct>`,
+// index.js both emit `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/tc-acct/<acct>`,
 // so `/api/oauth/*` and `/v1/code/*` arrive carrying it too. This is ordinary
 // traffic from a supported configuration, not a probe.
 //

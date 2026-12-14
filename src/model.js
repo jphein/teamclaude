@@ -364,6 +364,15 @@ export function findFamilyBlock(patterns, family) {
 // a `"model": "..."` sitting inside conversation text (a message, a tool result)
 // is nested deeper and is never mistaken for the real field. No regex, no
 // whole-body buffering, so the relay can peek just the first frames.
+// Bounds shared by the three finders below (security scan 12-11 F5). Each reads fields at depth 1-3 only, so a
+// container deeper than MAX_SCAN_DEPTH is counted (\`deep\`), not pushed: one integer instead of a frame per '[' or
+// '{'. A key, value or scalar longer than MAX_TOKEN_BYTES stops accumulating and can never match (no key, model id or
+// effort is that long), so a 64 MiB key or a 64 MiB run of brackets costs a bounded amount of memory.
+export const MAX_SCAN_DEPTH = 64;
+export const MAX_TOKEN_BYTES = 4096;
+// A key that was too long to keep: equal to no real key.
+const OVERLONG_KEY = '\u0000overlong';
+
 export class TopLevelFieldFinder {
   constructor(field) {
     this.field = field;               // target key at the root, e.g. 'model'
@@ -379,6 +388,8 @@ export class TopLevelFieldFinder {
     this.value = null;                // the found value, or null
     this.scalar = false;              // the value was a bare scalar, not a quoted string
     this.done = false;                // found it, or the root object closed without it
+    this.deep = 0;                    // containers past MAX_SCAN_DEPTH, counted rather than stacked
+    this.over = false;                // the token being read passed MAX_TOKEN_BYTES
   }
 
   /** Feed a chunk (Buffer). Returns the found value so far (string) or null. */
@@ -388,13 +399,16 @@ export class TopLevelFieldFinder {
     return this.value;
   }
 
+  /** @param {number} b */
+  #keep(b) { if (this.buf.length < MAX_TOKEN_BYTES) this.buf.push(b); else this.over = true; }
+
   #atRoot() { return this.isObj.length === 1 && this.isObj[0] === true; }
 
   // A bare scalar (`true`, `false`, `null`, a number) has no closing quote; it
   // ends at the first byte that cannot be part of it. The token is kept as its
   // source text, so `stream: true` reads back as the string 'true'.
   #endScalar() {
-    this.value = Buffer.from(this.buf).toString('utf8'); this.buf = [];
+    this.value = this.over ? null : Buffer.from(this.buf).toString('utf8'); this.buf = [];
     this.readingScalar = false; this.scalar = true; this.done = true;
   }
 
@@ -402,30 +416,39 @@ export class TopLevelFieldFinder {
     if (this.readingScalar) {
       const scalarByte = (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a)
         || b === 0x2b || b === 0x2d || b === 0x2e;                 // 0-9 a-z A-Z + - .
-      if (scalarByte) { this.buf.push(b); return; }
+      if (scalarByte) { this.#keep(b); return; }
       this.#endScalar();
       // Fall through: the byte that ended the scalar still counts as structure.
     }
     if (this.inStr) {
-      if (this.esc) { this.esc = false; if (this.readingKey || this.readingValue) this.buf.push(b); return; }
-      if (b === 0x5c) { this.esc = true; if (this.readingKey || this.readingValue) this.buf.push(b); return; } // backslash
+      if (this.esc) { this.esc = false; if (this.readingKey || this.readingValue) this.#keep(b); return; }
+      if (b === 0x5c) { this.esc = true; if (this.readingKey || this.readingValue) this.#keep(b); return; } // backslash
       if (b === 0x22) {                                            // closing quote
         this.inStr = false;
         if (this.readingKey) {
-          this.curKey = Buffer.from(this.buf).toString('utf8'); this.buf = []; this.readingKey = false;
+          this.curKey = this.over ? OVERLONG_KEY : Buffer.from(this.buf).toString('utf8'); this.buf = []; this.readingKey = false;
         } else if (this.readingValue) {
-          this.value = Buffer.from(this.buf).toString('utf8'); this.buf = [];
+          this.value = this.over ? null : Buffer.from(this.buf).toString('utf8'); this.buf = [];
           this.readingValue = false; this.done = true;             // the one top-level field we want
         }
         return;
       }
-      if (this.readingKey || this.readingValue) this.buf.push(b);
+      if (this.readingKey || this.readingValue) this.#keep(b);
       return;
     }
 
+    if (this.deep > 0) {                                           // past MAX_SCAN_DEPTH: structure only
+      if (b === 0x7b || b === 0x5b) this.deep++;
+      else if (b === 0x7d || b === 0x5d) this.deep--;
+      else if (b === 0x22) { this.inStr = true; this.esc = false; }
+      return;
+    }
     switch (b) {
-      case 0x7b: this.isObj.push(true); this.awaitingKey = true; this.curKey = null; break;   // {
-      case 0x5b: this.isObj.push(false); this.awaitingKey = false; break;                     // [
+      case 0x7b: case 0x5b:                                        // { [
+        if (this.isObj.length >= MAX_SCAN_DEPTH) { this.deep = 1; break; }
+        if (b === 0x7b) { this.isObj.push(true); this.awaitingKey = true; this.curKey = null; }
+        else { this.isObj.push(false); this.awaitingKey = false; }
+        break;
       case 0x7d: case 0x5d:                                                                    // } ]
         this.isObj.pop(); this.curKey = null;
         if (this.isObj.length === 0) this.done = true;             // root closed → field absent
@@ -433,6 +456,7 @@ export class TopLevelFieldFinder {
       case 0x3a: this.awaitingKey = false; break;                  // :
       case 0x2c: this.awaitingKey = this.isObj[this.isObj.length - 1] === true; break;        // ,
       case 0x22:                                                   // string begins
+        this.over = false;
         if (this.awaitingKey && this.isObj[this.isObj.length - 1]) {
           this.readingKey = true; this.buf = [];
         } else if (this.#atRoot() && this.curKey === this.field) {
@@ -443,7 +467,7 @@ export class TopLevelFieldFinder {
       default:                                                     // scalars / whitespace
         if (this.#atRoot() && this.curKey === this.field && !this.awaitingKey
           && b !== 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) {
-          this.readingScalar = true; this.buf = [b];               // the target field's bare value
+          this.readingScalar = true; this.buf = [b]; this.over = false;   // the target field's bare value
         }
         break;
     }
@@ -502,6 +526,8 @@ export class NestedFieldFinder {
     /** @type {string|null} */
     this.value = null;                // the found value, or null
     this.done = false;                // found it, or its parent / the root closed without it
+    this.deep = 0;                    // containers past MAX_SCAN_DEPTH, counted rather than stacked
+    this.over = false;                // the string being read passed MAX_TOKEN_BYTES
   }
 
   /**
@@ -546,27 +572,37 @@ export class NestedFieldFinder {
   }
 
   /** @param {number} b */
+  /** @param {number} b */
+  #keep(b) { if (this.buf.length < MAX_TOKEN_BYTES) this.buf.push(b); else this.over = true; }
+
   #byte(b) {
     if (this.inStr) {
-      if (this.esc) { this.esc = false; if (this.reading) this.buf.push(b); return; }
-      if (b === 0x5c) { this.esc = true; if (this.reading) this.buf.push(b); return; } // backslash
+      if (this.esc) { this.esc = false; if (this.reading) this.#keep(b); return; }
+      if (b === 0x5c) { this.esc = true; if (this.reading) this.#keep(b); return; } // backslash
       if (b === 0x22) {                                            // closing quote
         this.inStr = false;
         if (this.reading === 'key') {
           const raw = Buffer.from(this.buf).toString('utf8');
-          this.stack[this.stack.length - 1].key = NestedFieldFinder.#unescape(raw) ?? raw;
+          this.stack[this.stack.length - 1].key = this.over ? OVERLONG_KEY : (NestedFieldFinder.#unescape(raw) ?? raw);
         } else if (this.reading === 'value') {
-          this.value = NestedFieldFinder.#unescape(Buffer.from(this.buf).toString('utf8'));
+          this.value = this.over ? null : NestedFieldFinder.#unescape(Buffer.from(this.buf).toString('utf8'));
           this.done = true;
         }
         this.reading = null;
         this.buf = [];
         return;
       }
-      if (this.reading) this.buf.push(b);
+      if (this.reading) this.#keep(b);
       return;
     }
 
+    if (this.deep > 0) {                                           // past MAX_SCAN_DEPTH: structure only
+      if (b === 0x7b || b === 0x5b) this.deep++;
+      else if (b === 0x7d || b === 0x5d) this.deep--;
+      else if (b === 0x22) { this.inStr = true; this.esc = false; this.reading = null; }
+      return;
+    }
+    if ((b === 0x7b || b === 0x5b) && this.stack.length >= MAX_SCAN_DEPTH) { this.deep = 1; return; }
     switch (b) {
       case 0x7b: this.stack.push({ isObj: true, key: null, awaitingKey: true }); break;   // {
       case 0x5b: this.stack.push({ isObj: false, key: null, awaitingKey: false }); break; // [
@@ -583,6 +619,7 @@ export class NestedFieldFinder {
         else if (this.#inParent() && t.key === this.childKey) this.reading = 'value';
         else this.reading = null;                                  // uninteresting string: skip bytes
         this.buf = [];
+        this.over = false;
         this.inStr = true;
         this.esc = false;
         break;
@@ -656,6 +693,8 @@ export class AdvisorModelFinder {
     this.toolModel = null;
     this.value = null;                // the advisor model, once found
     this.done = false;
+    this.deep = 0;                    // containers past MAX_SCAN_DEPTH, counted rather than stacked
+    this.over = false;                // the string being read passed MAX_TOKEN_BYTES
   }
 
   /** Feed a chunk (Buffer). Returns the found value so far (string) or null. */
@@ -671,15 +710,18 @@ export class AdvisorModelFinder {
     return s.length === 3 && s[0].isObj && s[0].key === 'tools' && !s[1].isObj && s[2].isObj;
   }
 
+  /** @param {number} b */
+  #keep(b) { if (this.buf.length < MAX_TOKEN_BYTES) this.buf.push(b); else this.over = true; }
+
   #byte(b) {
     if (this.inStr) {
-      if (this.esc) { this.esc = false; if (this.reading) this.buf.push(b); return; }
-      if (b === 0x5c) { this.esc = true; if (this.reading) this.buf.push(b); return; } // backslash
+      if (this.esc) { this.esc = false; if (this.reading) this.#keep(b); return; }
+      if (b === 0x5c) { this.esc = true; if (this.reading) this.#keep(b); return; } // backslash
       if (b === 0x22) {                                            // closing quote
         this.inStr = false;
         if (this.reading) {
-          const text = Buffer.from(this.buf).toString('utf8');
-          if (this.reading === 'key') this.stack[this.stack.length - 1].key = text;
+          const text = this.over ? null : Buffer.from(this.buf).toString('utf8');
+          if (this.reading === 'key') this.stack[this.stack.length - 1].key = text ?? OVERLONG_KEY;
           else if (this.reading === 'type') this.toolType = text;
           else this.toolModel = text;
           this.reading = null;
@@ -687,10 +729,17 @@ export class AdvisorModelFinder {
         }
         return;
       }
-      if (this.reading) this.buf.push(b);
+      if (this.reading) this.#keep(b);
       return;
     }
 
+    if (this.deep > 0) {                                           // past MAX_SCAN_DEPTH: structure only
+      if (b === 0x7b || b === 0x5b) this.deep++;
+      else if (b === 0x7d || b === 0x5d) this.deep--;
+      else if (b === 0x22) { this.inStr = true; this.esc = false; this.reading = null; }
+      return;
+    }
+    if ((b === 0x7b || b === 0x5b) && this.stack.length >= MAX_SCAN_DEPTH) { this.deep = 1; return; }
     switch (b) {
       case 0x7b:                                                   // {
         this.stack.push({ isObj: true, key: null, awaitingKey: true });
@@ -717,6 +766,7 @@ export class AdvisorModelFinder {
         else if (this.#inToolElement() && (t.key === 'type' || t.key === 'model')) this.reading = t.key;
         else this.reading = null;                                  // uninteresting string: skip bytes
         this.buf = [];
+        this.over = false;
         this.inStr = true;
         this.esc = false;
         break;

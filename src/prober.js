@@ -9,7 +9,7 @@
 
 import { fetchUsage } from './oauth.js';
 import { fetchBackendQuota, hasBackendQuota } from './backend-quota.js';
-import { providerOf } from './provider.js';
+import { providerOf, isClaudeSeat } from './provider.js';
 import { fetchCodexUsage } from './codex-usage.js';
 
 // Node's timers take a 32-bit signed delay: anything above 2^31-1 ms is
@@ -25,8 +25,7 @@ function clampInterval(ms) {
 // Which accounts the probe reads, one rule per source. Exported so the status
 // payload a server builds before its Prober exists states the same answer the
 // Prober will (#512), instead of keeping a copy of the rule.
-const isAnthropicProbeTarget = (/** @type {any} */ account) => !!account && providerOf(account) === 'anthropic'
-  && account.type === 'oauth' && !!account.credential && !account.upstream;
+const isAnthropicProbeTarget = (/** @type {any} */ account) => isClaudeSeat(account) && !!account.credential;
 
 const isCodexProbeTarget = (/** @type {any} */ account) => !!account && providerOf(account) === 'codex'
   && account.type === 'oauth' && !!account.credential && !!account.accountId && !account.upstream;

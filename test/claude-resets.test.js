@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { createDefaultConfig } from '../src/config.js';
-import { parseResetStatus, claimableGrant, claimClaudeReset, blockedUntil, ClaudeResetRedeemer } from '../src/claude-resets.js';
+import { parseResetStatus, claimableGrant, claimClaudeReset, fetchClaudeResetStatus, blockedUntil, ClaudeResetRedeemer } from '../src/claude-resets.js';
 
 // Banked Claude usage-limit resets. Nothing here reaches the network: the claim
 // spends a real reset on a real account, so every test injects its own fetch.
@@ -590,4 +590,31 @@ test('the CLI sends breakHold only on --break-hold, and documents it in the usag
   assert.match(src, /body: JSON\.stringify\(\{ seat, dryRun, fiveHour, \.\.\.\(breakHold \? \{ breakHold: true \} : \{\}\) \}\)/);
   assert.match(src, /Usage: teamclaude resets redeem <seat> \[--five-hour\] \[--break-hold\]/);
   assert.match(src, /hold broken by operator/);
+});
+
+// ── security scan 12-11 F2: the sinks refuse a credential Anthropic did not issue (xreview PR 139 r1) ──────────
+test('fetchClaudeResetStatus and claimClaudeReset build no request for a third-party backend key (oauth + upstream)', async () => {
+  /** @type {any[]} */ const sent = [];
+  const fetchImpl = async (/** @type {any} */ url, /** @type {any} */ opts) => { sent.push({ url, auth: opts?.headers?.Authorization }); return { ok: true, json: async () => ({ result: 'reset' }) }; };
+  for (const acc of [
+    { type: 'oauth', credential: 'zai-key', orgUuid: 'o', upstream: 'https://api.z.ai/api/anthropic' },
+    { type: 'oauth', provider: 'anthropic', credential: 'nano-key', orgUuid: 'o', upstream: 'https://nano-gpt.com/api' },
+    { type: 'oauth', provider: 'codex', credential: 'codex-tok', orgUuid: 'o' },
+  ]) {
+    assert.match((await fetchClaudeResetStatus(acc, { fetchImpl })).error, /not an Anthropic credential/);
+    assert.match((await claimClaudeReset(acc, { grantId: 'g_1', requestId: 'r1' }, { fetchImpl })).error, /not an Anthropic credential/);
+  }
+  assert.deepEqual(sent, [], 'no request was built, so no key left the process');
+  // control: a Claude seat still reaches both sinks
+  await fetchClaudeResetStatus({ type: 'oauth', credential: 'tok' }, { fetchImpl });
+  await claimClaudeReset({ type: 'oauth', credential: 'tok', orgUuid: 'o' }, { grantId: 'g_1', requestId: 'r1' }, { fetchImpl });
+  assert.deepEqual(sent.map(s => s.auth), ['Bearer tok', 'Bearer tok']);
+});
+
+test('the redeemer classifies with isClaudeSeat: a backend is never a redeem candidate', () => {
+  const r = new ClaudeResetRedeemer({});
+  assert.equal(r._isClaude({ type: 'oauth', credential: 't' }), true);
+  assert.equal(r._isClaude({ type: 'oauth', credential: 't', upstream: 'https://api.deepseek.com/anthropic' }), false);
+  assert.equal(r._isClaude({ type: 'oauth', provider: 'codex', credential: 't' }), false);
+  assert.equal(r._isClaude({ type: 'oauth', credential: 't', disabled: true }), true, 'unchanged: disabled is filtered by the caller, not here');
 });

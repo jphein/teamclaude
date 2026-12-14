@@ -67,6 +67,31 @@ export function providerOf(account) {
 }
 
 /**
+ * Whether an account is a Claude seat: an Anthropic OAuth login whose credential Anthropic issued. A
+ * third-party backend in the documented shape (type 'oauth' + `upstream`, no provider field: DeepSeek,
+ * Z.ai, NanoGPT) is NOT one, though providerOf calls it 'anthropic': its credential is another vendor's
+ * key, and anything that sends a seat's credential to api.anthropic.com must never send that one
+ * (security scan 12-11 F2: the banked-reset probe did, every 30 min). The one predicate for every
+ * Anthropic-bound sender (the resets probe, the prober, the reset redeemer), so they cannot drift.
+ *
+ * @param {Record<string, any>|null|undefined} account
+ */
+export function isClaudeSeat(account) {
+  return !!account && account.type === 'oauth' && issuedByAnthropic(account);
+}
+
+/**
+ * Whether an account's credential was issued by Anthropic: provider anthropic and no `upstream`. The boundary
+ * for every sink that puts the credential on an Anthropic host (claude-resets' fetchClaudeResetStatus and
+ * claimClaudeReset check it themselves, whatever their caller checked: xreview PR 139 r1).
+ *
+ * @param {Record<string, any>|null|undefined} account
+ */
+export function issuedByAnthropic(account) {
+  return !!account && providerOf(account) === DEFAULT_PROVIDER && !account.upstream;
+}
+
+/**
  * Whether an account is a SUBSCRIPTION, and therefore tied to the app whose plan
  * it belongs to.
  *

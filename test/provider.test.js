@@ -123,3 +123,30 @@ test('Codex waits longer for the response head than the fleet default', () => {
   assert.equal(defaultHeadersTimeoutFor({ type: 'oauth' }), null);
   assert.equal(defaultHeadersTimeoutFor(undefined), null);
 });
+
+// security scan 12-11 F2: one predicate for every sender that puts a seat's credential on api.anthropic.com
+test('isClaudeSeat: an Anthropic OAuth login only; never a third-party backend in the oauth + upstream shape', async () => {
+  const { isClaudeSeat } = await import('../src/provider.js');
+  assert.equal(isClaudeSeat({ type: 'oauth', credential: 't' }), true, 'no provider field = anthropic');
+  assert.equal(isClaudeSeat({ type: 'oauth', provider: 'anthropic' }), true);
+  assert.equal(isClaudeSeat({ type: 'oauth', upstream: 'https://api.z.ai/api/anthropic' }), false);
+  assert.equal(isClaudeSeat({ type: 'oauth', provider: 'anthropic', upstream: 'https://nano-gpt.com/api' }), false);
+  assert.equal(isClaudeSeat({ type: 'oauth', provider: 'codex' }), false);
+  assert.equal(isClaudeSeat({ type: 'api', credential: 'k' }), false);
+  assert.equal(isClaudeSeat(null), false);
+  assert.equal(isClaudeSeat(undefined), false);
+});
+
+// xreview PR 139 r1: each caller keeps its own policy around the shared predicate; pin them
+test('callers keep their own policies around isClaudeSeat (prober: needs a credential, disabled not filtered here)', async () => {
+  const { probeApplicable } = await import('../src/prober.js');
+  const { issuedByAnthropic } = await import('../src/provider.js');
+  assert.equal(probeApplicable({ type: 'oauth', credential: 't' }), true);
+  assert.equal(probeApplicable({ type: 'oauth' }), false, 'no credential: nothing to read');
+  assert.equal(probeApplicable({ type: 'oauth', credential: 't', disabled: true }), true, 'unchanged: disabled is the caller\'s filter');
+  assert.equal(probeApplicable({ type: 'oauth', credential: 'k', upstream: 'https://backend.example/anthropic' }), false, 'a backend with no quota reader of its own is not read against Anthropic');
+  assert.equal(issuedByAnthropic({ credential: 't' }), true, 'the sink boundary needs no type');
+  assert.equal(issuedByAnthropic({ type: 'api', credential: 'k' }), true, 'an Anthropic API key is Anthropic-issued');
+  assert.equal(issuedByAnthropic({ type: 'oauth', upstream: 'https://x.example' }), false);
+  assert.equal(issuedByAnthropic({ provider: 'codex' }), false);
+});

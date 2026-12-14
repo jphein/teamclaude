@@ -11,6 +11,12 @@
 // Whitespace outside strings is dropped and re-inserted; strings (including any
 // whitespace/escapes inside them) are copied verbatim. Operates on latin1 so a
 // multi-byte UTF-8 sequence split across chunks is preserved byte-for-byte.
+// Indentation stops growing past this depth (security scan 12-11 F3). Each token after an opener or a comma
+// emits a newline plus the indent, so an unbounded indent made N nested brackets cost about N^2 characters:
+// a 23 KB body wrote about 0.5 GB. Depth itself is still tracked exactly; only the indent is clamped, so the
+// output stays linear in the input (at most about 2 * MAX_INDENT_DEPTH + 3 characters per input byte).
+export const MAX_INDENT_DEPTH = 16;
+
 export class JsonStreamFormatter {
   constructor(indent = 2) {
     this.pad = ' '.repeat(indent);
@@ -23,7 +29,7 @@ export class JsonStreamFormatter {
   /**
    * @param {number} depth
    */
-  nl(depth) { return '\n' + this.pad.repeat(depth); }
+  nl(depth) { return '\n' + this.pad.repeat(Math.min(depth, MAX_INDENT_DEPTH)); }
 
   // Feed a chunk; returns the formatted text for that chunk.
   /**

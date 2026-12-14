@@ -329,3 +329,22 @@ test('logMaxBodyBytes truncates the request body and still forwards it whole', {
     proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// security scan 12-11 F3: the body cap counted input bytes only; a pretty-printed section now has an output budget too
+test('BodyWriter: a pretty-printed section writes at most PRETTY_OUTPUT_FACTOR x the cap, then the rest raw with a note', async () => {
+  const { BodyWriter, PRETTY_OUTPUT_FACTOR, prettyStopNote } = await import('../src/request-log.js');
+  let written = '';
+  const cap = 4096;
+  const w = new BodyWriter((t) => { written += t; }, 'request body', 'application/json', cap);
+  // a comma flood at depth 16: each byte expands to about 35 characters
+  const body = Buffer.from('[' + '['.repeat(15) + ','.repeat(cap));
+  for (let i = 0; i < body.length; i += 512) w.chunk(body.subarray(i, i + 512));
+  w.end();
+  assert.ok(written.length <= PRETTY_OUTPUT_FACTOR * cap + cap + 512, `wrote ${written.length} for a ${cap}-byte cap`);
+  assert.ok(written.includes(prettyStopNote), 'says where pretty-printing stopped');
+  // control: a small JSON body is pretty-printed whole, no note
+  let small = '';
+  const w2 = new BodyWriter((t) => { small += t; }, 'request body', 'application/json', cap);
+  w2.chunk(Buffer.from('{"a":[1,2]}')); w2.end();
+  assert.ok(small.includes('"a": [\n') && !small.includes(prettyStopNote));
+});

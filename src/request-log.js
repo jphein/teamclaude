@@ -9,6 +9,10 @@
 import { JsonStreamFormatter } from './json-format-stream.js';
 
 export const truncationNote = (/** @type {number} */ bytes) => `... truncated ${bytes} bytes ...`;
+// A pretty-printed section may write at most this many times the body cap; past it the rest of the kept body is
+// written raw (security scan 12-11 F3: the cap counted input bytes only, and pretty-printing expands them).
+export const PRETTY_OUTPUT_FACTOR = 4;
+export const prettyStopNote = '... pretty-printing stopped (output cap); the rest is raw ...';
 
 // Tracks how one direction's body is written: decide formatter-vs-raw on the
 // first chunk (event-stream → raw; otherwise pretty-print if it looks like JSON,
@@ -30,6 +34,7 @@ export class BodyWriter {
     // Counted in body bytes rather than bytes written: the cap answers how much
     // of the body is kept, and pretty-printing expands whatever it keeps.
     this.remaining = maxBytes > 0 ? maxBytes : Infinity;
+    this.prettyBudget = maxBytes > 0 ? PRETTY_OUTPUT_FACTOR * maxBytes : Infinity;
     this.dropped = 0;
   }
   /**
@@ -47,7 +52,14 @@ export class BodyWriter {
     const kept = buf.length <= this.remaining ? buf : buf.subarray(0, this.remaining);
     this.dropped += buf.length - kept.length;
     this.remaining -= kept.length;
-    this.write(this.fmt ? this.fmt.push(kept) : kept.toString('latin1'));
+    if (this.fmt) {
+      const out = this.fmt.push(kept);
+      if (out.length <= this.prettyBudget) { this.prettyBudget -= out.length; this.write(out); return; }
+      // over the budget: this chunk and the rest go raw, so a section writes at most budget + its kept bytes
+      this.fmt = null;
+      this.write(`\n${prettyStopNote}\n`);
+    }
+    this.write(kept.toString('latin1'));
   }
   // A body arriving in chunks is truncated from the head only. A tail would need
   // a ring buffer per in-flight stream, so the cost would scale with concurrency

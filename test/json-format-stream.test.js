@@ -56,3 +56,17 @@ test('more closers than openers never throws (depth floors at zero)', () => {
   assert.equal(f.depth, 0);
   assert.match(out, /"a": 1/);
 });
+
+// security scan 12-11 F3: N nested openers cost about N^2 characters with an unbounded indent
+test('deep nesting: output stays linear in the input (indent clamped at MAX_INDENT_DEPTH), depth still exact', async () => {
+  const { MAX_INDENT_DEPTH } = await import('../src/json-format-stream.js');
+  const n = 23_000;
+  const body = '{"a":' + '['.repeat(n) + ']'.repeat(n) + '}';
+  const out = new JsonStreamFormatter().push(Buffer.from(body));
+  assert.ok(out.length <= body.length * (2 * MAX_INDENT_DEPTH + 3), `output ${out.length} for ${body.length} input bytes`);
+  assert.ok(out.length < 5_000_000, 'a 46 KB body no longer writes hundreds of MB');
+  assert.equal(out.replace(/[ \n]/g, ''), body, 'the same tokens: only whitespace was added (JSON.parse cannot take 23,000 levels)');
+  // up to the clamp the format is JSON.stringify's exactly
+  const shallow = { a: [[[{ b: [1, 2] }]]] };
+  assert.equal(new JsonStreamFormatter().push(Buffer.from(JSON.stringify(shallow))), JSON.stringify(shallow, null, 2));
+});

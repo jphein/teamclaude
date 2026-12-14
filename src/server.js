@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { ensureCerts, createConnectHandler, mitmHosts, proxyAuthorizationAuth, describeCa } from './mitm.js';
 import { resolveSigil } from './version-sigil.js';
+import { loopbackPeerIsUs } from './loopback-peer.js';
 import { patchAccountUuid } from './account-uuid-rewrite.js';
 import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
@@ -359,11 +360,22 @@ export function isForwardedRequest(headers) {
  *   - `proxy.trustLoopback: false` switches the exemption off outright. The CLI
  *     presents the proxy key on every call of its own, so a local install keeps
  *     working with it; documented as required behind a reverse proxy.
+ *
+ * And a loopback address says the caller is on this machine, not that it is
+ * the operator: any local account can connect to 127.0.0.1 (security scan
+ * 12-11 F15). Where the kernel says who holds the other end (/proc/net/tcp),
+ * the exemption is this user's and root's alone (loopback-peer.js); elsewhere
+ * it stays the address, as documented.
+ * @param {Record<string, any>|undefined} headers
+ * @param {{ remoteAddress?: string, remotePort?: number, localAddress?: string, localPort?: number }|null|undefined} socket  our end of the caller's connection
+ * @param {Record<string, any>|undefined} proxyConfig
+ * @returns {boolean}
  */
-export function loopbackExempt(headers, remoteAddress, proxyConfig) {
+export function loopbackExempt(headers, socket, proxyConfig) {
   if (proxyConfig?.trustLoopback === false) return false;
-  if (!isLoopbackAddr(remoteAddress)) return false;
-  return !isForwardedRequest(headers);
+  if (!isLoopbackAddr(socket?.remoteAddress)) return false;
+  if (isForwardedRequest(headers)) return false;
+  return loopbackPeerIsUs(socket);
 }
 
 /**
@@ -380,14 +392,14 @@ export function loopbackExempt(headers, remoteAddress, proxyConfig) {
  * simply send `Host: localhost`. It is still asked, because a page rebound to
  * 127.0.0.1 does arrive from loopback.
  * @param {import('node:http').IncomingHttpHeaders} headers
- * @param {string|undefined} remoteAddress
+ * @param {{ remoteAddress?: string, remotePort?: number, localAddress?: string, localPort?: number }|null|undefined} socket  our end of the caller's connection
  * @param {Record<string, any>|undefined} proxyConfig
  * @param {string|null} [boundHost]  the address the server bound, when it is not `proxyConfig.host`
  * @returns {string|null}
  */
-export function keylessMcpRefusal(headers, remoteAddress, proxyConfig, boundHost = null) {
+export function keylessMcpRefusal(headers, socket, proxyConfig, boundHost = null) {
   if (!resolveClientAuth(proxyConfig, undefined).ok) return null;
-  if (!loopbackExempt(headers, remoteAddress, proxyConfig)) {
+  if (!loopbackExempt(headers, socket, proxyConfig)) {
     return 'request refused: with no proxy key configured the MCP endpoint serves only this machine; set proxy.apiKey to reach it from elsewhere';
   }
   // The address actually bound, when the caller knows it (TEAMCLAUDE_HOST can
@@ -806,7 +818,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // applies to a running server, matching how eventLogging/blockedModels
       // are read live further down the pipeline.
       const clientKey = req.headers['x-api-key'];
-      const isLocal = loopbackExempt(req.headers, req.socket.remoteAddress, config.proxy);
+      const isLocal = loopbackExempt(req.headers, req.socket, config.proxy);
       // A valid key decides on its own. Without one, a dashboard SSO sign-in
       // relayed by the front proxy (sso.js: its address, TLS, the hop secret,
       // an allowed user, sent by the dashboard page itself) stands in as the
@@ -1758,7 +1770,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // into a client by hand, and a near miss would fall through to the
       // forwarder below with a fleet credential attached.
       if (/^\/teamclaude\/mcp\/?(\?|$)/.test(req.url || '')) {
-        const refusal = keylessMcpRefusal(req.headers, req.socket.remoteAddress, config.proxy, boundHost());
+        const refusal = keylessMcpRefusal(req.headers, req.socket, config.proxy, boundHost());
         if (refusal) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: refusal }));
@@ -3184,7 +3196,7 @@ export function resolveUpgradeAuth(req, socket, proxyConfig, boundHost = null) {
   // loopback-sourced too. What it cannot forge is `Origin`, which a browser
   // sets on every handshake and a CLI never sends, nor `Host`, which a
   // rebound name (attacker.example → 127.0.0.1) leaves naming the attacker.
-  if (!loopbackExempt(req?.headers, socket?.remoteAddress, proxyConfig)) return auth;
+  if (!loopbackExempt(req?.headers, socket, proxyConfig)) return auth;
   const bindHost = boundHost || proxyConfig?.host;
   const origin = req?.headers?.origin;
   if (origin) {

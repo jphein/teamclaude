@@ -1,5 +1,6 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { loopbackSocket } from './helpers/loopback-socket.js';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, resolveClientAuth } from '../src/server.js';
@@ -91,7 +92,9 @@ test('a clientKeys entry duplicating the shared key still yields its name', () =
 
 const basic = (user, pass) => ({ headers: { 'proxy-authorization': `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}` } });
 const remote = { remoteAddress: '203.0.113.7' };
-const local = { remoteAddress: '127.0.0.1' };
+// Our end of a real connection from this process: the gate asks the kernel who holds the other end.
+const local = await loopbackSocket();
+after(() => local.done());
 
 test('resolveConnectAuth resolves client keys in either Basic slot and Bearer', () => {
   assert.deepEqual(resolveConnectAuth(basic('alice-key', ''), remote, PROXY), { ok: true, client: 'alice' });

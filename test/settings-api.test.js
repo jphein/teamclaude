@@ -5,8 +5,9 @@ import { mkdtemp, writeFile, readFile, readdir, stat, rm } from 'node:fs/promise
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { AccountManager } from '../src/account-manager.js';
-import { createProxyServer } from '../src/server.js';
+import { createProxyServer, isLoopbackAddr } from '../src/server.js';
 import { publicSettings, saveSettings, SettingsError, MASK } from '../src/settings.js';
+import { loopbackSocket } from './helpers/loopback-socket.js';
 
 // /teamclaude/settings: GET for any authenticated caller (secrets masked),
 // POST only for the admin — the shared key, or key-less loopback. A client
@@ -25,10 +26,19 @@ function makeServer(hooks) {
 }
 
 // Same in-process request driver as ui-remote.test.js: lets a test choose the
-// peer address, which a real socket in a test cannot.
-function request(server, { method = 'GET', url = '/teamclaude/settings', headers = {}, body = '', from = REMOTE }) {
+// peer address, which a real socket in a test cannot. A loopback caller is a
+// real connection from this process, since the gate asks the kernel who holds
+// its other end (scan F15).
+async function request(server, { method = 'GET', url = '/teamclaude/settings', headers = {}, body = '', from = REMOTE }) {
+  const local = isLoopbackAddr(from) ? await loopbackSocket(from === '::1' ? '::1' : '127.0.0.1') : null;
+  try {
+    return await requestOn(server, { method, url, headers, body, socket: local || { remoteAddress: from } });
+  } finally { local?.done(); }
+}
+
+function requestOn(server, { method, url, headers, body, socket }) {
   const req = Readable.from(body ? [Buffer.from(body)] : []);
-  Object.assign(req, { method, url, headers, socket: { remoteAddress: from } });
+  Object.assign(req, { method, url, headers, socket });
   let done;
   const finished = new Promise(r => { done = r; });
   const res = {

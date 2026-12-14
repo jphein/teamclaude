@@ -1,9 +1,10 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, loopbackExempt, isForwardedRequest, resolveUpgradeAuth } from '../src/server.js';
 import { resolveConnectAuth } from '../src/mitm.js';
+import { loopbackSocket } from './helpers/loopback-socket.js';
 
 // The loopback exemption behind a reverse proxy on the same host. nginx or
 // Caddy terminating TLS in front of a listener bound to 127.0.0.1 is the
@@ -21,7 +22,9 @@ import { resolveConnectAuth } from '../src/mitm.js';
 // configured to send none of them.
 
 const PROXY = { apiKey: 'the-operator-key', clientKeys: [{ name: 'alice', key: 'alice-key' }] };
-const local = '127.0.0.1';
+// Our end of a real connection from this process: the gates ask the kernel who holds the other end.
+const local = await loopbackSocket();
+after(() => local.done());
 const listen = (s) => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 
 test('loopbackExempt: a forwarding header or trustLoopback:false refuses the exemption', () => {
@@ -32,7 +35,7 @@ test('loopbackExempt: a forwarding header or trustLoopback:false refuses the exe
   }
   assert.equal(loopbackExempt({}, local, { ...PROXY, trustLoopback: false }), false);
   assert.equal(loopbackExempt({}, local, { trustLoopback: false }), false, 'even with no keys, the flag stands');
-  assert.equal(loopbackExempt({}, '203.0.113.7', PROXY), false, 'a remote address was never exempt');
+  assert.equal(loopbackExempt({}, { remoteAddress: '203.0.113.7' }, PROXY), false, 'a remote address was never exempt');
   // The setting is off only when it says so; any other value keeps the default.
   assert.equal(loopbackExempt({}, local, { ...PROXY, trustLoopback: 'false' }), true);
   assert.equal(loopbackExempt({}, local, undefined), true);
@@ -46,7 +49,7 @@ test('isForwardedRequest: an empty header value is not a forwarding mark', () =>
 });
 
 test('the WebSocket and CONNECT gates refuse the same requests', () => {
-  const sock = { remoteAddress: local };
+  const sock = local;
   const refused = { ok: false, client: null };
   const exempt = { ok: true, client: null };
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: 'localhost:8484' } }, sock, PROXY), exempt);

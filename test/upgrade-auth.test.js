@@ -1,9 +1,10 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, resolveUpgradeAuth } from '../src/server.js';
+import { loopbackSocket } from './helpers/loopback-socket.js';
 
 // `server.on('upgrade')` is a different event from the one requestHandler
 // serves, so it does not inherit the key gate — it has to ask for itself.
@@ -13,6 +14,9 @@ import { createProxyServer, resolveUpgradeAuth } from '../src/server.js';
 
 const PROXY = { apiKey: 'shared-key', clientKeys: [{ name: 'alice', key: 'alice-key' }] };
 const sock = (remoteAddress) => ({ remoteAddress });
+// Our end of a real connection from this process: the gate asks the kernel who holds the other end.
+const loopback = await loopbackSocket();
+after(() => loopback.done());
 const listen = (s) => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 
 test('the upgrade gate answers like the other two', () => {
@@ -23,7 +27,7 @@ test('the upgrade gate answers like the other two', () => {
   assert.deepEqual(resolveUpgradeAuth({ headers: { 'x-api-key': 'wrong' } }, remote, PROXY), { ok: false, client: null });
   // Loopback is exempt, as it is on the HTTP and CONNECT gates, so a local
   // `teamclaude attach` keeps working with no key.
-  assert.deepEqual(resolveUpgradeAuth({ headers: {} }, sock('127.0.0.1'), PROXY), { ok: true, client: null });
+  assert.deepEqual(resolveUpgradeAuth({ headers: {} }, loopback, PROXY), { ok: true, client: null });
   // A deployment with no keys configured is open by choice, unchanged.
   assert.deepEqual(resolveUpgradeAuth({ headers: {} }, remote, {}), { ok: true, client: null });
 });
@@ -34,7 +38,7 @@ test('the loopback exemption is refused to a web page: foreign Origin or Host', 
   // handshake and CLIs never do; a DNS-rebound page also leaves Host naming
   // the attacker. Same two checks the request path applies to key-less
   // loopback callers.
-  const local = sock('127.0.0.1');
+  const local = loopback;
   const refused = { ok: false, client: null };
   const exempt = { ok: true, client: null };
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: '127.0.0.1:3456', origin: 'https://attacker.example' } }, local, PROXY), refused);

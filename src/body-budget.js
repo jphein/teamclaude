@@ -5,9 +5,9 @@
 // N × 64 MiB, and the VM has under 1 GiB. Each request now takes its bytes from one shared budget as they arrive and
 // gives them back when its response closes; one client (one authenticating key) may hold at most half of it, so a
 // single tenant cannot starve the rest. Over either limit the request is answered 503 with Retry-After, not buffered.
-// What is counted is each body as received, then as rewritten (resize); a copy made while a body is assembled or
-// rewritten lives briefly beside it, so memory can touch about twice the budget at worst, which is why the default is
-// a quarter of the machine's memory.
+// What is counted is each body as received, then as rewritten up front (resize). This limits the bodies held, not all
+// the memory bodies use: the copies made while a body is assembled, decoded, parsed or rewritten, and an attempt's own
+// rewritten copy, are not counted. The default, at most a quarter of the machine's memory, leaves the rest for those.
 import os from 'node:os';
 
 /** The default budget never exceeds this, and never a quarter of the machine's memory. */

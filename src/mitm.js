@@ -1275,6 +1275,37 @@ function redactToken(token) {
   return `"${safeLine(s.slice(0, 2), 2)}…" (${s.length} chars)`;
 }
 
+/** Line terminators: what `.` in a regex does not match. */
+const LINE_TERMINATOR = /[\n\r\u2028\u2029]/;
+
+/**
+ * A Proxy-Authorization value as `/^\s*(basic|bearer)\s+(.+?)\s*$/i` reads it ({ scheme, credentials } for its two
+ * groups, or null where it does not match), computed in linear time (security scan 12-11 F8). The regex itself ran
+ * on this unauthenticated header in time quadratic in its inner whitespace: 'Basic a' + 16,000 spaces + 'b' is ~1e8
+ * steps on the event loop. Its exact reading, case by case (xreview PR 145 r1):
+ *  - leading whitespace, then the scheme, then at least one whitespace (none: no match);
+ *  - the rest, trimmed, when it is not empty: the credentials, unless they hold a line terminator, which `.+?`
+ *    cannot cross (no match);
+ *  - the rest all whitespace: `\s+` gives back characters until `.+?` can take one, so the credentials are the last
+ *    character at index 1 or later that is not a line terminator (none: no match).
+ * @param {unknown} raw
+ * @returns {{ scheme: string, credentials: string } | null}
+ */
+export function parseProxyAuthorization(raw) {
+  const v = typeof raw === 'string' ? raw : String(raw || '');
+  let i = 0;
+  while (i < v.length && /\s/.test(v[i])) i++;
+  const m = /^(basic|bearer)/i.exec(v.slice(i, i + 6));
+  if (!m) return null;
+  const rest = v.slice(i + m[1].length);
+  const lead = rest.length - rest.trimStart().length;
+  if (lead === 0) return null;
+  const core = rest.trim();
+  if (core) return LINE_TERMINATOR.test(core) ? null : { scheme: m[1], credentials: core };
+  for (let k = rest.length - 1; k >= 1; k--) if (!LINE_TERMINATOR.test(rest[k])) return { scheme: m[1], credentials: rest[k] };
+  return null;
+}
+
 /**
  * The client a `Proxy-Authorization` header authenticates as: Bearer <key>,
  * or Basic where the key is the username or the password (so
@@ -1286,16 +1317,10 @@ function redactToken(token) {
  * @returns {{ ok: boolean, client: string|null }}
  */
 export function proxyAuthorizationAuth(headers, proxyConfig) {
-  // Parsed without backtracking (security scan 12-11 F8): the old /^\s*(basic|bearer)\s+(.+?)\s*$/i ran this
-  // unauthenticated header in time quadratic in its inner whitespace ('Basic a' + 16,000 spaces + 'b' is ~1e8
-  // steps on the event loop). Same result: trim (the same whitespace set as \s), a scheme, at least one whitespace,
-  // then the credentials as they stand, which must not be empty.
-  const value = String(headers?.['proxy-authorization'] || '').trim();
-  const head = /^(basic|bearer)\s+/i.exec(value);
-  const cred = head ? value.slice(head[0].length) : '';
-  if (!head || !cred) return { ok: false, client: null };
-  if (head[1].toLowerCase() !== 'basic') return resolveClientAuth(proxyConfig, cred);
-  const dec = Buffer.from(cred, 'base64').toString('utf8'); // "user:pass"
+  const parsed = parseProxyAuthorization(headers?.['proxy-authorization']);
+  if (!parsed) return { ok: false, client: null };
+  if (parsed.scheme.toLowerCase() !== 'basic') return resolveClientAuth(proxyConfig, parsed.credentials);
+  const dec = Buffer.from(parsed.credentials, 'base64').toString('utf8'); // "user:pass"
   const i = dec.indexOf(':');
   const user = i >= 0 ? dec.slice(0, i) : dec;
   const pass = i >= 0 ? dec.slice(i + 1) : '';

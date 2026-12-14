@@ -29,6 +29,8 @@ test('F19: one client holds at most half; all of them at most the whole; what is
   assert.equal(b.take('c', 50, 100), true);
   assert.deepEqual(b.stats(), { bytes: 100, clients: 2 });
   assert.equal(b.take('d', 1e12, Infinity), true, 'no limit');
+  assert.equal(b.stats().bytes, 100 + 1e12, 'counted even with no limit (xreview PR 156 r1)');
+  b.give('d', 1e12);
   const h = holdFor(b, 'b', () => 100);
   b.give('b', 50);
   assert.equal(h.take(30), true);
@@ -37,8 +39,22 @@ test('F19: one client holds at most half; all of them at most the whole; what is
   assert.deepEqual(b.stats(), { bytes: 50, clients: 1 }, 'released once, exactly what it held');
 });
 
+test('F19 r1: a rewritten body is charged as it stands: growth taken (or refused), shrinkage given back', () => {
+  const b = createBodyBudget();
+  const h = holdFor(b, 'a', () => 100);
+  assert.equal(h.take(30), true);
+  assert.equal(h.resize(45), true, 'grew 15');
+  assert.equal(b.stats().bytes, 45);
+  assert.equal(h.resize(60), false, 'past a\'s half');
+  assert.equal(h.held(), 45, 'a refused growth takes nothing');
+  assert.equal(h.resize(10), true);
+  assert.deepEqual(b.stats(), { bytes: 10, clients: 1 });
+  h.release();
+  assert.deepEqual(b.stats(), { bytes: 0, clients: 0 });
+});
+
 /** A proxy with client keys and a small budget, in front of an upstream that answers at once. */
-async function proxyWithBudget(budget) {
+async function proxyWithBudget(budget, holdConfig = null) {
   const upstream = http.createServer(async (req, res) => {
     for await (const c of req) void c;
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -46,10 +62,12 @@ async function proxyWithBudget(budget) {
   });
   const up = await listen(upstream);
   const am = new AccountManager([{ name: 'pooled', type: 'api_key', apiKey: 'sk-POOLED' }], 0.98);
-  const proxy = createProxyServer(am, {
+  const config = {
     proxy: { apiKey: 'op-key', trustLoopback: false, maxBufferedBodyBytes: budget, clientKeys: [{ name: 'alice', key: 'alice-key' }, { name: 'bob', key: 'bob-key' }, { name: 'carol', key: 'carol-key' }] },
     upstream: `http://127.0.0.1:${up}`,
-  });
+  };
+  if (holdConfig) holdConfig.config = config;
+  const proxy = createProxyServer(am, config);
   const port = await listen(proxy);
   return { port, close: () => { proxy.close(); upstream.close(); } };
 }
@@ -130,4 +148,65 @@ test('F19: with the budget off (0), a large body is read as before', async () =>
     const r = heldUpload(p.port, 'alice-key', 2048 * KiB, 2048 * KiB);
     assert.equal(await r.answered, 200);
   } finally { p.close(); }
+});
+
+test('F19 r1: turning the budget on by a reload charges the uploads already being held', async () => {
+  const before = bodyBudget.stats().bytes;
+  const box = {};
+  const p = await proxyWithBudget(0, box);
+  const held = [];
+  try {
+    // With the budget off, alice and bob start uploads they hold open.
+    held.push(heldUpload(p.port, 'alice-key', 500 * KiB, 400 * KiB));
+    held.push(heldUpload(p.port, 'bob-key', 500 * KiB, 400 * KiB));
+    await settle();
+    // A reload turns it on at 1 MiB: their 800 KiB already count, so carol's 300 KiB would pass the whole.
+    box.config.proxy.maxBufferedBodyBytes = 1024 * KiB;
+    const carol = heldUpload(p.port, 'carol-key', 300 * KiB, 300 * KiB);
+    assert.equal(await carol.answered, 503);
+    const small = heldUpload(p.port, 'carol-key', 10 * KiB, 10 * KiB);
+    assert.equal(await small.answered, 200, 'positive control: what fits is served');
+  } finally {
+    for (const h of held) h.c.destroy();
+    p.close();
+  }
+  await settle();
+  assert.equal(bodyBudget.stats().bytes, before, 'every byte given back');
+});
+
+test('F19 r1: a policy rewrite that grows a body is charged for the growth, and refused past the budget', async () => {
+  const before = bodyBudget.stats().bytes;
+  const upstream = http.createServer(async (req, res) => {
+    for await (const c of req) void c;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ type: 'message', content: [], usage: { input_tokens: 1, output_tokens: 1 } }));
+  });
+  const up = await listen(upstream);
+  const am = new AccountManager([{ name: 'pooled', type: 'api_key', apiKey: 'sk-POOLED' }], 0.98);
+  // alice is not on mythos.allow, so her Mythos request is rewritten to mythos.model: a long one grows the body.
+  const config = {
+    proxy: { apiKey: 'op-key', trustLoopback: false, maxBufferedBodyBytes: 4000, clientKeys: [{ name: 'alice', key: 'alice-key' }] },
+    upstream: `http://127.0.0.1:${up}`,
+    mythos: { allow: [], model: 'claude-opus-5' },
+  };
+  const proxy = createProxyServer(am, config);
+  const port = await listen(proxy);
+  const post = () => new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port, path: '/v1/messages', method: 'POST', agent: false, headers: { 'content-type': 'application/json', 'x-api-key': 'alice-key' } },
+      (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+    r.on('error', reject);
+    r.end(JSON.stringify({ model: 'claude-mythos-5', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }));
+  });
+  const realLog = console.log;
+  console.log = () => {};
+  try {
+    assert.equal(await post(), 200, 'a short rewrite fits alice\'s 2000-byte half');
+    config.mythos.model = 'claude-opus-5-' + 'x'.repeat(2500);
+    assert.equal(await post(), 503, 'the rewritten body would pass her half');
+  } finally {
+    console.log = realLog;
+    proxy.close(); upstream.close();
+  }
+  await settle();
+  assert.equal(bodyBudget.stats().bytes, before, 'every byte given back');
 });

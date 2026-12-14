@@ -2733,6 +2733,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       }
       /** @type {Buffer} */
       let body = Buffer.concat(bodyChunks);
+      bodyChunks.length = 0;   // the chunks are copied: keep one body, not two (F19)
 
       let model = modelFinder.done ? modelFinder.value : parseRequestModel(body);
       // An advisor request (Claude Code's advisor tool) carries a SECOND model
@@ -2802,6 +2803,14 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         }
         if (out.changed) {
           body = out.body;
+          // A decoded or rewritten body is charged as it now stands (F19).
+          if (!hold.resize(body.length)) {
+            await refuseBodyBudget(req, res);
+            recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
+            openEntry = null;
+            if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: '(busy)', status: 503, model, sessionId, pinned: pinnedIndex != null });
+            return;
+          }
           if (out.dropEncoding) familyDropEncoding = true;
           model = parseRequestModel(body) ?? model;
           advisorModel = parseAdvisorModel(body);
@@ -2827,6 +2836,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         const fixed = prepareForClaude(body, (id) => failoverState.localToolIds.has(id));
         if (fixed.changed) {
           body = fixed.body;
+          hold.resize(Math.min(body.length, hold.held()));   // a repair only removes: give back what it freed (F19)
           if (fixed.droppedThinking) console.log('[TeamClaude] Failover repair: thinking off for this turn (the last assistant tool_use came from the local model and has no thinking block)');
         }
       }
@@ -3553,6 +3563,7 @@ export async function relayRaw(req, res, upstream, sx, maxBodyBytes = DEFAULT_MA
     bodyChunks.push(chunk);
   }
   const body = Buffer.concat(bodyChunks);
+  bodyChunks.length = 0;   // copied: keep one body, not two (F19)
 
   try {
     const upstreamRes = await upstreamFetch(`${upstream}${req.url}`, {

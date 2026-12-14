@@ -5,6 +5,9 @@
 // N × 64 MiB, and the VM has under 1 GiB. Each request now takes its bytes from one shared budget as they arrive and
 // gives them back when its response closes; one client (one authenticating key) may hold at most half of it, so a
 // single tenant cannot starve the rest. Over either limit the request is answered 503 with Retry-After, not buffered.
+// What is counted is each body as received, then as rewritten (resize); a copy made while a body is assembled or
+// rewritten lives briefly beside it, so memory can touch about twice the budget at worst, which is why the default is
+// a quarter of the machine's memory.
 import os from 'node:os';
 
 /** The default budget never exceeds this, and never a quarter of the machine's memory. */
@@ -37,9 +40,9 @@ export function createBodyBudget() {
   const byClient = new Map();
   return {
     take(client, n, limit) {
-      if (limit === Infinity) return true;
       const mine = byClient.get(client) ?? 0;
-      if (total + n > limit || mine + n > Math.floor(limit * CLIENT_SHARE)) return false;
+      // Counted even while the limit is off, so turning it on by a reload charges the bodies already held.
+      if (limit !== Infinity && (total + n > limit || mine + n > Math.floor(limit * CLIENT_SHARE))) return false;
       total += n;
       byClient.set(client, mine + n);
       return true;
@@ -55,8 +58,8 @@ export function createBodyBudget() {
 }
 
 /**
- * One request's hold on the budget: take() as chunks arrive, release() once (idempotent) when the response closes.
- * Bytes taken while the limit was Infinity are not counted, so they are never given back either.
+ * One request's hold on the budget: take() as chunks arrive, resize() when a rewrite replaces the body, release() once
+ * (idempotent) when the response closes.
  * @param {ReturnType<typeof createBodyBudget>} budget
  * @param {string|null} client
  * @param {() => number} limit  read on every take, so a reload applies to the next chunk
@@ -68,9 +71,21 @@ export function holdFor(budget, client, limit) {
     /** @param {number} n @returns {boolean} */
     take(n) {
       if (released) return false;
-      const l = limit();
-      if (!budget.take(client, n, l)) return false;
-      if (l !== Infinity) held += n;
+      if (!budget.take(client, n, limit())) return false;
+      held += n;
+      return true;
+    },
+    /**
+     * Charge the body as it now stands: take the growth (false, taking nothing, when that would go over) or give back
+     * the shrinkage.
+     * @param {number} n
+     * @returns {boolean}
+     */
+    resize(n) {
+      if (released) return false;
+      if (n > held) return this.take(n - held);
+      budget.give(client, held - n);
+      held = n;
       return true;
     },
     release() {

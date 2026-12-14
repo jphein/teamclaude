@@ -133,8 +133,9 @@ export function openBrowserPrivately(url, { dir } = {}) {
   /** @param {NodeJS.Signals} sig */
   const onSignal = (sig) => {
     remove();
-    // Another listener got this same delivery and owns what it means; with none, Node's default (ending the
-    // process) is what this listener displaced, so the signal is raised again for it.
+    // This runs first (prepended), so every other listener for this delivery, a once-listener included, is still
+    // registered and counted here. With any, that listener owns what the signal means; with none, Node's default
+    // (ending the process) is what this listener displaced, so the signal is raised again for it.
     if (process.listenerCount(sig) === 0) process.kill(process.pid, sig);
   };
   const remove = () => {
@@ -151,7 +152,7 @@ export function openBrowserPrivately(url, { dir } = {}) {
     const page = join(d, 'open.html');
     writeFileSync(page, redirectPage(href), { mode: 0o600, flag: 'wx' });
     process.once('exit', remove);
-    for (const s of SIGNALS) process.once(s, onSignal);
+    for (const s of SIGNALS) process.prependOnceListener(s, onSignal);
     launch(o, pathToFileURL(page).href);
   } catch (err) {
     o.report(err instanceof Error ? err.message : String(err));

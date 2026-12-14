@@ -325,3 +325,19 @@ test('F20 r1: on Windows nothing is opened and no page is written', async (t) =>
   assert.deepEqual(readdirSync(dir), []);
   assert.match(said.join('\n'), /not handed to a browser/);
 });
+
+test('F20 r3: a caller\'s once-listener registered before the page also gets the one delivery, and the process lives on', { skip: process.platform === 'win32' && 'POSIX signals' }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tc-f20-sig-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { child, ended, out } = await pageChild(t, dir, "process.once('SIGINT', () => { console.log('handled once'); });");
+  child.kill('SIGINT');
+  const end = Date.now() + 5000;
+  while (!out().includes('handled once') && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(out().match(/handled once/g)?.length, 1, out());
+  assert.deepEqual(readdirSync(dir), [], 'the page went');
+  assert.equal(child.exitCode, null, 'the caller handled it; the process was not ended for it');
+  assert.equal(child.signalCode, null);
+  child.kill('SIGTERM');
+  assert.deepEqual(await ended(), { code: null, signal: 'SIGTERM' });
+});

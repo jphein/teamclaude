@@ -23,7 +23,10 @@ import http2 from 'node:http2';
 import { getConfigPath } from './config.js';
 import { cachedLookup } from './dns-cache.js';
 import { generateCertChain } from './x509.js';
-import { createProxyRequestListener, resolveClientAuth, loopbackExempt, relayUpgrade, resolveAccountPin, describeConnectError, KEEP_ALIVE_TIMEOUT_MS, shouldStripOverageHeaders } from './server.js';
+import { createProxyRequestListener, resolveClientAuth, loopbackExempt, relayUpgrade, resolveAccountPin, normalizePin, describeConnectError, KEEP_ALIVE_TIMEOUT_MS, shouldStripOverageHeaders } from './server.js';
+
+/** The most terminating h2/TLS servers the per-pin MITM map keeps (security scan 12-11 F9); the oldest goes first. */
+export const MAX_MITM_SERVERS = 256;
 import { interceptHostsFor, isNeverIntercepted, providerForPath, DEFAULT_PROVIDER } from './provider.js';
 import { forwardRefusal, guardedLookup, FORBIDDEN_FORWARD } from './forward-target.js';
 import { safeLine } from './safe-text.js';
@@ -936,8 +939,12 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
   // Proxy over the session socket. A listener bound to the account is the same
   // information with none of that. The client identity from the CONNECT's
   // Proxy-Authorization rides the same mechanism (a listener bound to the
-  // client), for the same reason. The map is bounded by accounts × client keys,
-  // both operator-controlled.
+  // client), for the same reason. The pin is normalised (resolveConnectPin), so
+  // for one account list a client reaches at most five keys per account (the
+  // forms resolveAccountPin accepts); MAX_MITM_SERVERS bounds what reloads add
+  // on top (security scan 12-11 F9). Dropping an entry closes nothing: tunnels
+  // already handed to that server keep it alive until they end, and the next
+  // CONNECT for the key mints a fresh one.
   const serverPromises = new Map();
   const getServer = (pin = '', /** @type {string|null} */ client = null) => {
     const mapKey = `${pin}\u0000${client || ''}`;
@@ -1037,11 +1044,12 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
       serverPromises.delete(mapKey);
       throw err;
     });
+    if (serverPromises.size >= MAX_MITM_SERVERS) serverPromises.delete(serverPromises.keys().next().value);
     serverPromises.set(mapKey, p);
     return p;
   };
 
-  return (req, clientSocket, head) => {
+  const onConnect = (req, clientSocket, head) => {
     clientSocket.on('error', () => {});
 
     // Auth gate — mirror the HTTP path: loopback is exempt, everything else must
@@ -1219,6 +1227,9 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
       srv.emit('connection', clientSocket);
     }).catch((err) => { log(`[TeamClaude] MITM ${host}: ${err.message}`); reply502Raw(clientSocket); clientSocket.destroy(); });
   };
+  /** How many terminating servers the per-pin map holds now. */
+  onConnect.mitmServerCount = () => serverPromises.size;
+  return onConnect;
 }
 
 // The Basic username from a CONNECT's `Proxy-Authorization`, or null. This is
@@ -1261,7 +1272,10 @@ export function resolveConnectPin(req, accountManager, proxyConfig) {
   if (resolveAccountPin(accountManager, token) == null) {
     return { pin: null, error: `Unknown account pin ${redactToken(token)}` };
   }
-  return { pin: token, error: null };
+  // The normalised token, never the raw one (security scan 12-11 F9): resolveAccountPin compares only this form,
+  // so it names the same account the raw token did, under every reload, while ' alice', 'ALICE' and 'alice' + 12 KB
+  // of spaces share one cache key and one terminating server instead of minting one each.
+  return { pin: normalizePin(token), error: null };
 }
 
 // An unrecognized CONNECT username reaches the log, and it is not necessarily a

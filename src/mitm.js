@@ -937,7 +937,8 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
   // information with none of that. The client identity from the CONNECT's
   // Proxy-Authorization rides the same mechanism (a listener bound to the
   // client), for the same reason. The map is bounded by accounts × client keys,
-  // both operator-controlled.
+  // both operator-controlled, because the pin is the account's canonical spelling
+  // (canonicalPin), never the raw token a client sent (security scan 12-11 F9).
   const serverPromises = new Map();
   const getServer = (pin = '', /** @type {string|null} */ client = null) => {
     const mapKey = `${pin}\u0000${client || ''}`;
@@ -1258,10 +1259,26 @@ export function resolveConnectPin(req, accountManager, proxyConfig) {
   if (resolveClientAuth(proxy, token).ok && (proxy?.apiKey || proxy?.clientKeys?.length)) {
     return { pin: null, error: null };
   }
-  if (resolveAccountPin(accountManager, token) == null) {
+  const index = resolveAccountPin(accountManager, token);
+  if (index == null) {
     return { pin: null, error: `Unknown account pin ${redactToken(token)}` };
   }
-  return { pin: token, error: null };
+  return { pin: canonicalPin(accountManager.accounts[index]) ?? token, error: null };
+}
+
+/**
+ * One spelling per account for a pin (security scan 12-11 F9). A pin is matched after trim().toLowerCase(), so
+ * ' Alice', 'ALICE' and 'alice' + 12 KB of spaces all name one account; keyed by the raw token, each minted and kept
+ * its own terminating h2/TLS server, and a tenant could grow that map without end. The canonical spelling is
+ * `accountUuid/orgUuid` when both are known (resolveAccountPin tries that form first, and it is unique), else the
+ * configured name; either resolves back to the same account on every request in the tunnel.
+ * @param {any} account
+ * @returns {string|null}
+ */
+export function canonicalPin(account) {
+  if (!account) return null;
+  if (account.accountUuid && account.orgUuid) return `${account.accountUuid}/${account.orgUuid}`;
+  return typeof account.name === 'string' && account.name ? account.name : null;
 }
 
 // An unrecognized CONNECT username reaches the log, and it is not necessarily a

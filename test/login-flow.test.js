@@ -1,7 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { isRemoteSession, codeRace, pasteFromTerminal } from '../src/login-flow.js';
+import { isRemoteSession, codeRace, pasteFromTerminal, openBrowserPrivately, privatePageDir } from '../src/login-flow.js';
+import { mkdtempSync, writeFileSync, readFileSync, statSync, existsSync, readdirSync, chmodSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // The pieces both OAuth logins share: whether a browser opened here would be
 // one anybody sees, and the race between the browser's redirect and a paste.
@@ -152,4 +156,103 @@ test('paste prompt: closes when the browser wins, without calling onEnd', async 
   // A line typed after the close reaches nobody.
   input.write('late\n');
   assert.deepEqual(await race.result, { code: 'abc', via: 'listener' });
+});
+
+// ── openBrowserPrivately (security scan 12-11 F20) ──
+
+/**
+ * A stand-in xdg-open first on PATH: it records its arguments, and copies the page it was handed (with its mode and
+ * its directory's) while the page is still there. Returns where those land.
+ */
+function recordingOpener(t) {
+  const bin = mkdtempSync(join(tmpdir(), 'tc-f20-bin-'));
+  const rec = join(bin, 'rec');
+  writeFileSync(join(bin, 'xdg-open'), [
+    '#!/bin/sh',
+    'printf "%s\\n" "$@" > "$REC.argv.tmp"',
+    'f=$(printf "%s" "$1" | sed "s#^file://##")',
+    'cat "$f" > "$REC.page" 2>/dev/null',
+    'stat -c "%a" "$f" "$(dirname "$f")" > "$REC.mode" 2>/dev/null',
+    'mv "$REC.argv.tmp" "$REC.argv"',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  const prev = { PATH: process.env.PATH, REC: process.env.REC };
+  process.env.PATH = `${bin}:${process.env.PATH}`;
+  process.env.REC = rec;
+  t.after(() => {
+    process.env.PATH = prev.PATH;
+    if (prev.REC === undefined) delete process.env.REC; else process.env.REC = prev.REC;
+    rmSync(bin, { recursive: true, force: true });
+  });
+  return { rec, bin };
+}
+
+async function until(pred, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error('timed out');
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+const linuxOnly = { skip: process.platform !== 'linux' && 'xdg-open is the Linux opener' };
+
+test('F20: the opener is handed a private page, never the link; the page forwards to it and goes when asked', linuxOnly, async (t) => {
+  const { rec } = recordingOpener(t);
+  const dir = mkdtempSync(join(tmpdir(), 'tc-f20-run-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const link = 'https://callback.example/_rest/OAuth2:auth?client_id=c&redirect_uri=polltoken:poll-fixture&x="<y>"';
+  const remove = openBrowserPrivately(link, { dir });
+  await until(() => existsSync(`${rec}.argv`));
+  const argv = readFileSync(`${rec}.argv`, 'utf8').trim().split('\n');
+  assert.equal(argv.length, 1);
+  assert.ok(!argv[0].includes('poll-fixture'), 'the poll token is not on the command line');
+  assert.match(argv[0], /^file:\/\//);
+  const page = fileURLToPath(argv[0]);
+  assert.ok(page.startsWith(dir + '/'), 'made where it was asked');
+  assert.deepEqual(readFileSync(`${rec}.mode`, 'utf8').trim().split('\n'), ['600', '700'], 'the page is 0600 in a 0700 directory');
+  const html = readFileSync(`${rec}.page`, 'utf8');
+  const href = new URL(link).href.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  assert.ok(html.includes(`<meta http-equiv="refresh" content="0;url=${href}">`), html);
+  assert.ok(html.includes('polltoken:poll-fixture'), 'the page carries the link');
+  assert.ok(!/<y>|"<|>"/.test(html.replace(/<[a-z!/][^<>]*>/gi, '')), 'nothing in the link becomes markup');
+  assert.ok(existsSync(page), 'kept until the caller is done');
+  remove();
+  assert.equal(existsSync(page), false);
+  assert.deepEqual(readdirSync(dir), [], 'its directory goes too');
+  remove();
+});
+
+test('F20: a link that is not http(s) opens nothing and leaves no page', linuxOnly, async (t) => {
+  const { rec } = recordingOpener(t);
+  const dir = mkdtempSync(join(tmpdir(), 'tc-f20-run-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const realErr = console.error;
+  const said = [];
+  console.error = (m) => said.push(String(m));
+  try {
+    const remove = openBrowserPrivately('javascript:alert(1)', { dir });
+    remove();
+  } finally {
+    console.error = realErr;
+  }
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(readdirSync(dir), []);
+  assert.equal(existsSync(`${rec}.argv`), false, 'no opener ran');
+  assert.match(said.join('\n'), /refusing a javascript: link/);
+});
+
+test('F20: the page goes in XDG_RUNTIME_DIR only when no one else may enter it', { skip: typeof process.getuid !== 'function' && 'no uids here' }, () => {
+  const run = mkdtempSync(join(tmpdir(), 'tc-f20-xdg-'));
+  try {
+    chmodSync(run, 0o700);
+    assert.equal(privatePageDir({ XDG_RUNTIME_DIR: run }), run);
+    chmodSync(run, 0o755);
+    assert.equal(privatePageDir({ XDG_RUNTIME_DIR: run }), tmpdir(), 'a directory others may enter is not used');
+    assert.equal(privatePageDir({ XDG_RUNTIME_DIR: join(run, 'missing') }), tmpdir());
+    assert.equal(privatePageDir({}), tmpdir());
+    assert.equal(statSync(run).isDirectory(), true);
+  } finally {
+    rmSync(run, { recursive: true, force: true });
+  }
 });

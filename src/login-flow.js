@@ -11,6 +11,10 @@
 // prompt.
 
 import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import { envVar } from './brand.js';
 import { sanitizeText } from './safe-text.js';
@@ -78,25 +82,114 @@ export function isRemoteSession(env = process.env, platform = process.platform) 
  * @param {string} url
  */
 export function openBrowser(url) {
+  const o = opener();
+  const href = checkedHref(url, o.report);
+  if (href) launch(o, href);
+}
+
+/**
+ * Open `url` in the default browser without putting it on any command line.
+ *
+ * Any account on the machine can read a process's arguments (`ps`,
+ * /proc/<pid>/cmdline), and the opener and the browser it starts both carry
+ * the link there. That matters for a link that is itself a credential:
+ * callback.net's approval link carries the poll token that claims the sign-in
+ * (security scan 12-11 F20). So the link goes into a page only this user can
+ * read, in a directory only this user can enter, and the opener is handed the
+ * page's path; the page sends the browser on to the link. A browser that
+ * cannot read the page (one confined away from that directory) shows an error
+ * instead, and the caller has put the link on the screen either way.
+ *
+ * Best effort, like openBrowser: a failure costs a console line.
+ *
+ * @param {string} url
+ * @param {{ dir?: string }} [opts]  where the page's directory is made (default: privatePageDir())
+ * @returns {() => void}  removes the page; call it once the link has done its work (safe to call twice)
+ */
+export function openBrowserPrivately(url, { dir } = {}) {
+  const o = opener();
+  const href = checkedHref(url, o.report);
+  if (!href) return () => {};
+  let d = '';
+  const remove = () => {
+    process.off('exit', remove);
+    if (!d) return;
+    const gone = d;
+    d = '';
+    try { rmSync(gone, { recursive: true, force: true }); } catch { /* best effort */ }
+  };
+  try {
+    // mkdtemp makes the directory 0700 whatever the umask; the page is 0600.
+    d = mkdtempSync(join(dir ?? privatePageDir(), 'teamclaude-open-'));
+    const page = join(d, 'open.html');
+    writeFileSync(page, redirectPage(href), { mode: 0o600, flag: 'wx' });
+    process.once('exit', remove);
+    launch(o, pathToFileURL(page).href);
+  } catch (err) {
+    o.report(err instanceof Error ? err.message : String(err));
+    remove();
+  }
+  return remove;
+}
+
+/**
+ * Where openBrowserPrivately makes its page's directory: $XDG_RUNTIME_DIR when
+ * it is a directory of this user's that no one else may enter, else the
+ * system's temporary directory (the page's own directory is 0700 there).
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function privatePageDir(env = process.env) {
+  const run = env.XDG_RUNTIME_DIR;
+  if (run) {
+    try {
+      const s = statSync(run);
+      const mine = typeof process.getuid !== 'function' || s.uid === process.getuid();
+      if (s.isDirectory() && mine && (s.mode & 0o077) === 0) return run;
+    } catch { /* not there: the temp dir */ }
+  }
+  return tmpdir();
+}
+
+/** @param {string} href  already re-serialized by checkedHref */
+function redirectPage(href) {
+  const attr = href.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/'/g, '&#39;');
+  return '<!doctype html>\n<meta charset="utf-8">\n<meta name="referrer" content="no-referrer">\n'
+    + `<meta http-equiv="refresh" content="0;url=${attr}">\n<title>TeamClaude sign-in</title>\n`
+    + `<p><a href="${attr}" rel="noreferrer">Continue to sign in</a></p>\n`;
+}
+
+function opener() {
   const win = process.platform === 'win32';
-  const opener = process.platform === 'darwin' ? 'open' : win ? 'start' : 'xdg-open';
-  const report = (/** @type {string} */ why) => console.error(`Could not open a browser (${opener}): ${why}. Open the link by hand instead.`);
-  // The callback.net verification link comes from that server, not from us.
-  // Re-serialized through URL, a quote or space in it is percent-encoded and
-  // cannot break out of cmd's quoting below; anything but http(s) is refused.
-  let href;
+  const cmd = process.platform === 'darwin' ? 'open' : win ? 'start' : 'xdg-open';
+  const report = (/** @type {string} */ why) => console.error(`Could not open a browser (${cmd}): ${why}. Open the link by hand instead.`);
+  return { win, cmd, report };
+}
+
+/**
+ * The link re-serialized through URL, or null (reported) when it is not http(s).
+ * The callback.net verification link comes from that server, not from us.
+ * Re-serialized, a quote or space in it is percent-encoded and cannot break
+ * out of cmd's quoting in launch(); anything but http(s) is refused.
+ * @param {string} url @param {(why: string) => void} report
+ */
+function checkedHref(url, report) {
   try {
     const u = new URL(url);
     if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error(`refusing a ${u.protocol} link`);
-    href = u.href;
+    return u.href;
   } catch (err) {
     report(err instanceof Error ? err.message : String(err));
-    return;
+    return null;
   }
+}
+
+/** @param {ReturnType<typeof opener>} o @param {string} target  an http(s) or file: URL */
+function launch({ win, cmd, report }, target) {
   try {
     // `start` reads its first quoted argument as a window title, and cmd would
     // split an unquoted URL at `&`.
-    const child = spawn(opener, win ? ['""', `"${href}"`] : [href], { stdio: 'ignore', shell: win, detached: !win });
+    const child = spawn(cmd, win ? ['""', `"${target}"`] : [target], { stdio: 'ignore', shell: win, detached: !win });
     child.on('error', err => report(err.message));
     child.on('exit', code => { if (code) report(`exit code ${code}`); });
     child.unref();

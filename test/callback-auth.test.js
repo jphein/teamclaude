@@ -370,13 +370,15 @@ test('signing out revokes the grant and forgets the token, reachable server or n
 
 // ── the command ──────────────────────────────────────────────
 
-function runCli(configPath, base, cliArgs) {
+function runCli(configPath, base, cliArgs, extraEnv = {}) {
   // The child must not inherit a proxy from the shell: see test/README.md.
   const env = {
     ...process.env, TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_DISABLE_AUTOUPDATE: '1',
     TEAMCLAUDE_CALLBACK_API_BASE: base, TEAMCLAUDE_CALLBACK_CLIENT_ID: CLIENT,
   };
   for (const key of Object.keys(env)) if (/^(https?|all|no)_proxy$/i.test(key) || /^TEAMROUTER_/.test(key)) delete env[key];
+  Object.assign(env, extraEnv);
+  for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key];
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cliPath, 'callback', ...cliArgs], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
@@ -445,4 +447,47 @@ test('a CALLBACK_API_BASE that is set but not acceptable sends nothing, to the d
     if (before === undefined) delete process.env.TEAMROUTER_CALLBACK_API_BASE;
     else process.env.TEAMROUTER_CALLBACK_API_BASE = before;
   }
+});
+
+test('teamclaude callback login: the browser is opened on a private page, never with the poll token on a command line (scan F20)', { skip: process.platform !== 'linux' && 'xdg-open is the Linux opener' }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-callback-cli-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const run = join(dir, 'run');
+  const bin = join(dir, 'bin');
+  const { mkdir, chmod, readdir } = await import('node:fs/promises');
+  await mkdir(run, { mode: 0o700 });
+  await chmod(run, 0o700);
+  await mkdir(bin);
+  const rec = join(dir, 'rec');
+  await writeFile(join(bin, 'xdg-open'), [
+    '#!/bin/sh',
+    'printf "%s\\n" "$@" > "$REC.argv.tmp"',
+    'f=$(printf "%s" "$1" | sed "s#^file://##")',
+    'cat "$f" > "$REC.page" 2>/dev/null',
+    'mv "$REC.argv.tmp" "$REC.argv"',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  // Not approved until the opener has run, so the page is still there when it reads it.
+  const api = await mockApi(t, { pollsBeforeApproval: 1e9 });
+  const waitOpener = (async () => {
+    const end = Date.now() + 20_000;
+    for (;;) {
+      try { await stat(`${rec}.argv`); break; } catch { /* not yet */ }
+      if (Date.now() > end) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    api.state.pollsBeforeApproval = 0;
+  })();
+  const login = await runCli(join(dir, 'config.json'), api.base, ['login'], {
+    PATH: `${bin}:${process.env.PATH}`, REC: rec, DISPLAY: ':0', XDG_RUNTIME_DIR: run,
+    SSH_CONNECTION: undefined, SSH_TTY: undefined, TEAMCLAUDE_REMOTE: undefined,
+  });
+  await waitOpener;
+  assert.equal(login.code, 0, login.stderr);
+  assert.ok(login.stdout.includes('polltoken%3Apoll-1'), 'the link is still printed');
+  const argv = await readFile(`${rec}.argv`, 'utf8');
+  assert.ok(!argv.includes('poll-1'), `the opener's command line has no poll token: ${argv}`);
+  assert.ok(argv.startsWith(`file://${run}/teamclaude-open-`), argv);
+  assert.ok((await readFile(`${rec}.page`, 'utf8')).includes('polltoken%3Apoll-1'), 'the page forwards to the link');
+  assert.deepEqual(await readdir(run), [], 'the page is gone once signed in');
 });

@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { isRemoteSession, codeRace, pasteFromTerminal, openBrowserPrivately, privatePageDir, sweepStalePages, STALE_PAGE_MS } from '../src/login-flow.js';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, statSync, existsSync, readdirSync, chmodSync, rmSync, utimesSync, lutimesSync, symlinkSync } from 'node:fs';
+import { isRemoteSession, codeRace, pasteFromTerminal, openBrowserPrivately, privatePageDir, sweepStalePages, safeParent, STALE_PAGE_MS } from '../src/login-flow.js';
+import { mkdtempSync, mkdirSync, realpathSync, writeFileSync, readFileSync, statSync, existsSync, readdirSync, chmodSync, rmSync, utimesSync, lutimesSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -310,4 +310,52 @@ test('F20 r4: a page left behind (a process ended on a signal) is swept once the
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('F20 r5: no page and no sweep where other users could change the directory; sticky and private dirs are fine', { skip: typeof process.getuid !== 'function' && 'no uids here' }, async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'tc-f20-parent-'));
+  t.after(() => { chmodSync(base, 0o700); rmSync(base, { recursive: true, force: true }); });
+  const past = (Date.now() - STALE_PAGE_MS - 60_000) / 1000;
+  const leftover = (dir) => { const l = join(dir, 'teamclaude-open-left'); mkdirSync(l, { mode: 0o700 }); utimesSync(l, past, past); return l; };
+
+  // Shared and not sticky: anyone could rename entries here.
+  const shared = join(base, 'shared');
+  mkdirSync(shared);
+  chmodSync(shared, 0o777);
+  const l1 = leftover(shared);
+  assert.equal(safeParent(shared), null);
+  sweepStalePages(shared);
+  assert.equal(existsSync(l1), true, 'not swept');
+  const realErr = console.error;
+  const said = [];
+  console.error = (m) => said.push(String(m));
+  try {
+    openBrowserPrivately('https://callback.example/a?redirect_uri=polltoken:p', { dir: shared })();
+  } finally {
+    console.error = realErr;
+  }
+  assert.deepEqual(readdirSync(shared), ['teamclaude-open-left'], 'no page written');
+  assert.match(said.join('\n'), /other users can change/);
+
+  // Private itself, but under that shared one: the path to it could be swapped.
+  const under = join(shared, 'mine');
+  mkdirSync(under, { mode: 0o700 });
+  assert.equal(safeParent(under), null);
+
+  // Sticky, like /tmp: fine, and leftovers there are swept.
+  const sticky = join(base, 'sticky');
+  mkdirSync(sticky);
+  chmodSync(sticky, 0o1777);
+  const l2 = leftover(sticky);
+  assert.equal(safeParent(sticky), realpathSync(sticky));
+  sweepStalePages(sticky);
+  assert.equal(existsSync(l2), false, 'swept');
+
+  // Reached through a link: judged, and used, by its real path.
+  const link = join(base, 'link');
+  symlinkSync(sticky, link);
+  assert.equal(safeParent(link), realpathSync(sticky));
+  const viaShared = join(base, 'link2');
+  symlinkSync(shared, viaShared);
+  assert.equal(safeParent(viaShared), null);
 });

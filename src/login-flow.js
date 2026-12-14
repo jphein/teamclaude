@@ -11,9 +11,9 @@
 // prompt.
 
 import { spawn } from 'node:child_process';
-import { lstatSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import { envVar } from './brand.js';
@@ -115,6 +115,10 @@ export function openBrowser(url) {
  * stays readable by this user only and is swept by the next call once it is
  * older than the poll token's lifetime (STALE_PAGE_MS).
  *
+ * Both happen only in a parent no other user can rename or replace entries in
+ * (see safeParent); in any other, nothing is opened and the person opens the
+ * printed link by hand.
+ *
  * Best effort, like openBrowser: a failure costs a console line.
  *
  * @param {string} url
@@ -130,7 +134,11 @@ export function openBrowserPrivately(url, { dir, ttlMs = PAGE_TTL_MS } = {}) {
     o.report('on Windows this link is not handed to a browser, as nothing here can keep it private');
     return () => {};
   }
-  const parent = dir ?? privatePageDir();
+  const parent = safeParent(dir ?? privatePageDir());
+  if (!parent) {
+    o.report('the link is not handed to a browser: the directory for its page is one other users can change');
+    return () => {};
+  }
   sweepStalePages(parent);
   let d = '';
   /** @type {NodeJS.Timeout | null} */
@@ -159,6 +167,29 @@ export function openBrowserPrivately(url, { dir, ttlMs = PAGE_TTL_MS } = {}) {
   return remove;
 }
 
+/**
+ * `dir`'s real path when no other user can rename, remove or replace an entry anywhere along it, else null: every
+ * directory from it up to / is owned by root or by this user, and is not writable by group or others unless it has
+ * the sticky bit (as /tmp does, where only an entry's owner can rename or remove it). The page's directory is made
+ * there, and leftovers are swept there, so nobody can slip their own directory in under our name, or swap a live
+ * page in for a stale one between the sweep's check and its removal.
+ * @param {string} dir
+ * @returns {string|null}
+ */
+export function safeParent(dir) {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  let real;
+  try { real = realpathSync(dir); } catch { return null; }
+  if (uid == null) return real;   // no uids (not POSIX); callers on Windows have returned already
+  for (let p = real; ; p = dirname(p)) {
+    let s;
+    try { s = lstatSync(p); } catch { return null; }
+    if (!s.isDirectory() || (s.uid !== 0 && s.uid !== uid)) return null;
+    if ((s.mode & 0o022) !== 0 && (s.mode & 0o1000) === 0) return null;
+    if (dirname(p) === p) return real;
+  }
+}
+
 /** How long a page is kept: long enough for a browser to start and read it. */
 export const PAGE_TTL_MS = 60_000;
 /** A leftover page older than this holds a poll token past its lifetime (15 minutes) and is swept. */
@@ -171,6 +202,10 @@ const PAGE_PREFIX = 'teamclaude-open-';
  * @param {string} parent @param {number} [now]
  */
 export function sweepStalePages(parent, now = Date.now()) {
+  // Only where no one else can swap an entry between the check below and the removal.
+  const safe = safeParent(parent);
+  if (!safe) return;
+  parent = safe;
   let names;
   try { names = readdirSync(parent); } catch { return; }
   const uid = typeof process.getuid === 'function' ? process.getuid() : null;

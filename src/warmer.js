@@ -36,7 +36,7 @@
 // end of one (2026-09-21: two accounts sat cold for 12 h with only the
 // exhaustion trigger).
 
-import { dialHost, urlHost } from './bind-host.js';
+import { urlHost } from './bind-host.js';
 import { spawn } from 'node:child_process';
 import { encodePinComponent } from './claude-env.js';
 
@@ -76,7 +76,8 @@ export class Warmer {
    * @param {'direct'|'claude'} [opts.transport]
    * @param {typeof fetch} [opts.fetchFn]
    * @param {number} [opts.port]
-   * @param {string} [opts.host] the server's bind host; dialled as bind-host.js says (127.0.0.1 for a wildcard)
+   * @param {string|(() => string|null)} [opts.host] where the proxy listens: an address, or a function read at each
+   *   warm-up (the server passes dialAddress(server.address()), bind-host.js); null means not listening yet
    * @param {string|null} [opts.apiKey]
    * @param {string} [opts.model]
    * @param {string} [opts.prompt]
@@ -121,7 +122,8 @@ export class Warmer {
     this.suspendSweeps = false;
     this.transport = transport === 'claude' ? 'claude' : 'direct';
     this.port = port;
-    this.host = dialHost(host);
+    /** @type {() => string|null} */
+    this.hostFn = typeof host === 'function' ? host : () => host;
     this.apiKey = apiKey;
     this.model = model;
     this.prompt = prompt;
@@ -512,9 +514,12 @@ export class Warmer {
     const identity = account.accountUuid && account.orgUuid
       ? `${account.accountUuid}/${account.orgUuid}`
       : account.accountUuid || account.name;
-    // The address the server bound (bind-host.js, security scan 12-11 F13): the key rides on this request, and
-    // 127.0.0.1:<port> belongs to whoever took it when the server is bound to one specific address.
-    return `http://${urlHost(this.host)}:${this.port}/tc-acct/${encodePinComponent(identity)}`;
+    // The address the listening socket holds (bind-host.js, security scan 12-11 F13): the key rides on this request,
+    // and 127.0.0.1:<port> belongs to whoever took it when the server is bound elsewhere. Not listening yet: no
+    // request at all (the throw is recorded as this account's warm-up error).
+    const host = this.hostFn();
+    if (!host) throw new Error('the proxy is not listening yet');
+    return `http://${urlHost(host)}:${this.port}/tc-acct/${encodePinComponent(identity)}`;
   }
 
   /** The direct-transport request for one account. Pure so tests can assert

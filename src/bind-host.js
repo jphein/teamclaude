@@ -1,19 +1,26 @@
-// Where to dial this machine's own proxy: the address the server bound, not a
-// hard-coded 127.0.0.1 (security scan 12-11 F13). A server bound to one
-// specific address leaves 127.0.0.1:<port> free for any local user to take,
-// and whatever dials that port with the proxy key hands the key over. A
-// wildcard bind (0.0.0.0, ::) is not an address to dial; it includes loopback,
-// so loopback is dialled instead.
+// Where this process dials its own proxy: the numeric address the listening
+// socket actually holds, never a hard-coded 127.0.0.1 and never the bind
+// hostname re-resolved (security scan 12-11 F13). A server bound to one
+// specific address leaves 127.0.0.1:<port> free for any local user to take;
+// a hostname such as localhost can resolve to another family at dial time
+// than at bind time; and an IPv6 wildcard listener may be IPv6-only. Whatever
+// dials the wrong socket with the proxy key hands the key over.
 import net from 'node:net';
 
 /**
- * The host to dial for a server bound to `bound`.
- * @param {unknown} bound  the bind host (config proxy.host, TEAMCLAUDE_HOST, or the default)
- * @returns {string}
+ * The address to dial for a listening server, from its `server.address()`; null while it is not listening (or
+ * listens on a pipe). A wildcard is not an address to dial: 0.0.0.0 is dialled as 127.0.0.1, and :: as ::1, which
+ * the IPv6 wildcard owns whether or not it is IPv6-only.
+ * @param {unknown} addr  `server.address()`
+ * @returns {string|null}
  */
-export function dialHost(bound) {
-  const b = String(bound ?? '').trim().replace(/^\[(.*)\]$/, '$1');
-  return (b === '' || b === '0.0.0.0' || b === '::') ? '127.0.0.1' : b;
+export function dialAddress(addr) {
+  if (!addr || typeof addr !== 'object') return null;
+  const a = /** @type {{ address?: unknown }} */ (addr).address;
+  if (typeof a !== 'string' || !net.isIP(a)) return null;
+  if (a === '0.0.0.0') return '127.0.0.1';
+  if (a === '::') return '::1';
+  return a;
 }
 
 /**

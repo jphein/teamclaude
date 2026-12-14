@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { jsonShapeWithin, parseRequestJson, MAX_PARSE_VALUES, MAX_PARSE_DEPTH } from '../src/request-json.js';
 import { sanitizeToolPairs } from '../src/tool-pair-sanitize.js';
-import { requestThread, rewriteModel, stripBodyFields } from '../src/server.js';
+import { refusesThreadContinue, requestThread, rewriteModel, stripBodyFields } from '../src/server.js';
 import { bodyForFailover } from '../src/failover.js';
 import { sanitizeContentBlocks } from '../src/content-block-sanitize.js';
 import { sanitizeCacheControl } from '../src/cache-control-sanitize.js';
@@ -30,13 +30,22 @@ test('F6: a body over the limits is refused with a RangeError; one within parses
   assert.throws(() => parseRequestJson(Buffer.from('{"a":')), SyntaxError);
 });
 
-test('F6: the scan verdict is kept per Buffer, so a retry does not rescan', () => {
-  const big = flood(MAX_PARSE_VALUES + 5);
-  assert.throws(() => parseRequestJson(big), RangeError);
-  // the same Buffer, its bytes rewritten in place into small valid JSON: still refused, from the kept verdict
-  big.fill(0x20); big.write('{"a":1}');
-  assert.throws(() => parseRequestJson(big), RangeError);
-  assert.deepEqual(parseRequestJson(Buffer.from(big)), { a: 1 }, 'a new Buffer with those bytes is scanned and parses');
+test('F6: every call judges the bytes as they are now, not a verdict about the Buffer (xreview PR 143 r1)', () => {
+  // approved, then rewritten in place past the limit: refused
+  const b = Buffer.alloc(4 * (MAX_PARSE_VALUES + 10), 0x20);
+  b.write('{}');
+  assert.deepEqual(parseRequestJson(b), {});
+  b.write('[' + '0,'.repeat(MAX_PARSE_VALUES + 2) + '0]');
+  assert.throws(() => parseRequestJson(b), RangeError, 'approved -> over the limit');
+  // refused, then rewritten into small valid JSON: parses
+  b.fill(0x20); b.write('{"a":1}');
+  assert.deepEqual(parseRequestJson(b), { a: 1 }, 'refused -> legitimate');
+  // approved, then rewritten through an overlapping view: refused
+  const c = Buffer.alloc(4 * (MAX_PARSE_VALUES + 10), 0x20);
+  c.write('{}');
+  assert.deepEqual(parseRequestJson(c), {});
+  c.subarray(0).write('[' + '0,'.repeat(MAX_PARSE_VALUES + 2) + '0]');
+  assert.throws(() => parseRequestJson(c), RangeError, 'mutated through a view');
 });
 
 // Each body below is one the caller WOULD change if it parsed it; padded past the value limit, it must come back
@@ -50,8 +59,9 @@ const ORPHAN = { model: 'claude', messages: [
 const ADDITION = { model: 'claude', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }, { type: 'tool_addition', tool: {} }] }] };
 const SCOPED = { model: 'claude', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral', scope: 'global' } }] }] };
 const M = '/v1/messages'; const CT = 'application/json';
+const THIRD_PARTY = { type: 'apikey', apiKey: 'k', upstream: 'https://zen.example' };
 
-test('F6: every request-path caller treats an over-shaped body as not JSON (untouched / absent)', () => {
+test('F6: each exported request-path caller treats an over-shaped body as not JSON (untouched / absent)', () => {
   let b;
   b = padded(ORPHAN); assert.equal(sanitizeToolPairs(b, M, CT), b, 'tool-pair repair skipped');
   b = padded(ADDITION); assert.equal(sanitizeContentBlocks(b, M, CT, new Set(['tool_addition'])), b, 'content-block strip skipped');
@@ -59,6 +69,7 @@ test('F6: every request-path caller treats an over-shaped body as not JSON (unto
   b = padded({ x: 1, y: 2 }); assert.equal(stripBodyFields(b, ['x']), b);
   b = padded({ model: 'a' }); assert.equal(rewriteModel(b, { a: 'b' }), b);
   b = padded({ thread: { type: 'continue', previous_message_id: 'm1' } }); assert.equal(requestThread(b), null);
+  assert.equal(refusesThreadContinue(b, THIRD_PARTY, M), false, 'no continue is read from it');
   b = padded({ model: 'claude', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] }); assert.equal(bodyForFailover(b, 'qwen'), null);
 });
 
@@ -68,10 +79,11 @@ test('F6: the same bodies unpadded are changed, so the test above is not vacuous
   b = j(ORPHAN); assert.notEqual(sanitizeToolPairs(b, M, CT), b);
   b = j(ADDITION); assert.notEqual(sanitizeContentBlocks(b, M, CT, new Set(['tool_addition'])), b);
   b = j(SCOPED); assert.notEqual(sanitizeCacheControl(b, M, CT, new Set(['scope'])), b);
+  assert.equal(refusesThreadContinue(j({ thread: { type: 'continue', previous_message_id: 'm1' } }), THIRD_PARTY, M), true);
   assert.notEqual(bodyForFailover(j({ model: 'claude', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] }), 'qwen'), null);
 });
 
-test('F6: within the limits the callers behave as before', () => {
+test('F6: within the limits these callers behave as before', () => {
   assert.equal(rewriteModel(Buffer.from('{"model":"a"}'), { a: 'b' }).toString(), '{"model":"b"}');
   assert.equal(stripBodyFields(Buffer.from('{"x":1,"y":2}'), ['x']).toString(), '{"y":2}');
   assert.deepEqual(requestThread(Buffer.from('{"thread":{"type":"continue","previous_message_id":"m1"}}')), { continues: 'm1' });

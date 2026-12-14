@@ -6,17 +6,16 @@
 // request path goes through parseRequestJson, which first runs a scan that allocates nothing: it counts values
 // (each container and each comma outside a string) and nesting depth, skips string contents with indexOf, and
 // stops at the first limit crossed. A body over either limit is refused as if it were not JSON, which every caller
-// already handles (forward the body untouched, no thread, no rewrite). The verdict is kept per Buffer, so retries
-// of the same body do not scan it again.
+// already handles (forward the body untouched, no thread, no rewrite). Every call scans: a verdict kept per Buffer
+// would judge identity, not bytes, and a Buffer (or a view sharing its memory) rewritten after an approval would
+// skip the scan (xreview PR 143 r1). The scan is linear, skips strings with indexOf and stops at the first limit,
+// so it costs far less than the parse it guards.
 //
 // Real conversations are mostly string bytes: a long Claude Code session has thousands of messages and tens of
 // thousands of content blocks, far under MAX_PARSE_VALUES.
 
 export const MAX_PARSE_VALUES = 1_000_000;
 export const MAX_PARSE_DEPTH = 256;
-
-/** @type {WeakMap<Buffer, boolean>} */
-const verdicts = new WeakMap();
 
 /**
  * Whether a JSON text stays within the value and depth limits. Malformed input is not judged here (the parse
@@ -59,11 +58,6 @@ export function jsonShapeWithin(buf, { maxValues = MAX_PARSE_VALUES, maxDepth = 
  */
 export function parseRequestJson(body) {
   const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
-  let ok = Buffer.isBuffer(body) ? verdicts.get(body) : undefined;
-  if (ok === undefined) {
-    ok = jsonShapeWithin(buf);
-    if (Buffer.isBuffer(body)) verdicts.set(body, ok);
-  }
-  if (!ok) throw new RangeError('request body has too many JSON values or is nested too deeply to parse');
+  if (!jsonShapeWithin(buf)) throw new RangeError('request body has too many JSON values or is nested too deeply to parse');
   return JSON.parse(buf.toString('utf8'));
 }

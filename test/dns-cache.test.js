@@ -268,3 +268,67 @@ test('F4: serve-stale still answers within the grace; past it the entry is dropp
   let a2; lookup('api.x', {}, (e, a) => { a2 = e ? e.code : a; });
   assert.equal(a2, 'ENOTFOUND', 'past the grace: not served, the resolver error surfaces');
 });
+
+// ---------- xreview PR 141 r1: pending work bounded; stale recency; stale kept through eviction; early truncation
+test('F4 r1: pending names and waiters per name are bounded; past either, EOVERLOAD at once', () => {
+  const { fn, calls } = deferredResolver();
+  const lookup = makeCachedLookup({ resolve4: fn, resolve6: noV6, maxInflight: 3, maxWaiters: 2 });
+  /** @type {any[]} */ const got = [];
+  for (const h of ['a.x', 'b.x', 'c.x']) lookup(h, {}, (e) => got.push(e?.code ?? 'ok'));
+  lookup('d.x', {}, (e) => got.push(e?.code ?? 'ok'));
+  assert.deepEqual(got, ['EOVERLOAD'], 'a fourth pending name is refused, not queued');
+  assert.equal(calls.length, 3, 'and no query was started for it');
+  lookup('a.x', {}, (e) => got.push(e?.code ?? 'ok'));   // second waiter on a.x: room
+  lookup('a.x', {}, (e) => got.push(e?.code ?? 'ok'));   // third: over maxWaiters
+  assert.deepEqual(got, ['EOVERLOAD', 'EOVERLOAD']);
+  calls[0].cb(null, ['10.0.0.1']);                         // a.x settles: its two waiters answered
+  assert.deepEqual(got, ['EOVERLOAD', 'EOVERLOAD', 'ok', 'ok']);
+  lookup('d.x', {}, (e) => got.push(e?.code ?? 'ok'));   // a slot is free again
+  assert.equal(calls.length, 4);
+});
+
+test('F4 r1: serving stale makes the host young again, so new names evict others first', () => {
+  let t = 0; let fail = false;
+  /** @type {string[]} */ const asked = [];
+  const lookup = makeCachedLookup({
+    resolve4: (h, cb) => { asked.push(h); return fail && h === 'api.x' ? cb(Object.assign(new Error('ESERVFAIL'), { code: 'ESERVFAIL' })) : cb(null, ['1.2.3.4']); },
+    resolve6: noV6, now: () => t, ttlMs: 1000, staleGraceMs: 100_000, maxEntries: 2,
+    fallbackLookup: (h, o, cb) => cb(Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' })),
+  });
+  lookup('api.x', {}, () => {}); lookup('b.x', {}, () => {});   // api.x is the oldest
+  fail = true; t = 5_000;
+  let got; lookup('api.x', {}, (e, a) => { got = e ? e.code : a; });
+  assert.equal(got, '1.2.3.4', 'stale served');
+  lookup('c.x', {}, () => {});                                   // must evict b.x, not api.x
+  got = undefined;
+  lookup('api.x', {}, (e, a) => { got = e ? e.code : a; });
+  assert.equal(got, '1.2.3.4', 'api.x still has its stale answer (evicted, it would be ENOTFOUND)');
+});
+
+test('F4 r1: an eviction while a refresh is pending does not take away the stale answer it started with', () => {
+  let t = 0;
+  /** @type {Array<{ host: string, cb: Function }>} */ const calls = [];
+  const lookup = makeCachedLookup({
+    resolve4: (h, cb) => calls.push({ host: h, cb }), resolve6: noV6,
+    fallbackLookup: (h, o, cb) => cb(Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' })),
+    now: () => t, ttlMs: 1000, staleGraceMs: 100_000, maxEntries: 1,
+  });
+  lookup('api.x', {}, () => {}); calls.shift().cb(null, ['1.2.3.4']);
+  t = 5_000;
+  let got; lookup('api.x', {}, (e, a) => { got = e ? e.code : a; });   // refresh pending
+  const pending = calls.shift();
+  lookup('other.x', {}, () => {}); calls.shift().cb(null, ['9.9.9.9']);  // evicts api.x from the cache
+  pending.cb(Object.assign(new Error('ESERVFAIL'), { code: 'ESERVFAIL' }));
+  assert.equal(got, '1.2.3.4', 'the held last-known-good answer is served');
+});
+
+test('F4 r1: oversized answers are cut on arrival, the getaddrinfo fallback too', () => {
+  const many = Array.from({ length: 500 }, (_, i) => '10.1.' + (i >> 8) + '.' + (i & 255));
+  const lookup = makeCachedLookup({
+    resolve4: (h, cb) => cb(Object.assign(new Error('ENODATA'), { code: 'ENODATA' })), resolve6: noV6,
+    fallbackLookup: (h, o, cb) => cb(null, many.map((address) => ({ address, family: 4 }))), maxIps: 8,
+  });
+  let out; lookup('lan.x', { all: true }, (e, a) => { out = a; });
+  assert.equal(out.length, 8);
+  assert.equal(out[0].address, '10.1.0.0');
+});

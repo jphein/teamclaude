@@ -148,7 +148,8 @@ test('host model file: every provider id shape passes; no file leaves ANTHROPIC_
   try {
     let r = run(srv.address().port);
     assert.match(r.stdout, /^MODEL=unset$/m);
-    for (const id of ['us.anthropic.claude-opus-5-5', 'claude-opus-4-5@20251101', 'claude-sonnet-4-5-20250929[1m]', 'deepseek-r1:70b', 'library/qwen3']) {
+    for (const id of ['us.anthropic.claude-opus-5-5', 'claude-opus-4-5@20251101', 'claude-sonnet-4-5-20250929[1m]', 'deepseek-r1:70b', 'library/qwen3',
+      'claude-' + 'x'.repeat(121)]) {   // the last is exactly 128: the cap is inclusive
       setModel(id + '\n');
       r = run(srv.address().port);
       assert.equal(r.status, 0, r.stderr);
@@ -162,7 +163,9 @@ test('host model file: shell text, spaces, a leading dash or an over-long line a
   const srv = await listen();
   try {
     const hostile = ['claude-x$(touch ' + pwned + ')', 'claude-x`touch ' + pwned + '`', 'a b', '-rf', 'claude;id',
-      'claude|id', "claude'x", '$HOME', 'x'.repeat(129), '', '[1m]'];
+      'claude|id', "claude'x", '$HOME', 'x'.repeat(129), '', '[1m]',
+      // brackets only as one [1m] suffix, the rule cc and its dry-run plan apply (switcher PR 17 xreview r2 #2)
+      'foo[2m]', 'x[1m][1m]', 'claude[1m]x', 'a]b', 'a[b', 'claude-opus-5-5[1m'];
     for (const bad of hostile) {
       setModel(bad + '\n');
       const r = run(srv.address().port);

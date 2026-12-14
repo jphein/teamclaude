@@ -20,7 +20,9 @@
 # writes one line to ~/.config/claude-code/model on this host, never to the
 # tracked ~/.claude/settings.json. When ANTHROPIC_MODEL is unset the wrapper
 # exports that line, which outranks settings.json; --model and /model still
-# win. Only a model id's characters pass; anything else is ignored.
+# win. The rule is cc's own (_cc_model_id_ok): an alphanumeric, then
+# [A-Za-z0-9._:@/-], then at most one [1m] suffix, at most 128 in all;
+# anything else is ignored.
 # Test knobs: TEAMCLAUDE_PROXY_PORT (default 3456),
 # TEAMCLAUDE_REAL_CLAUDE (default: where ~/.local/bin/claude points).
 # Source of truth: jphein/teamclaude scripts/claude-wrapper.sh.
@@ -51,7 +53,7 @@ else
   exit 69
 fi
 if [ -z "${ANTHROPIC_MODEL+x}" ]; then
-  _cc_m=$(head -n 1 "$HOME/.config/claude-code/model" 2>/dev/null)
-  case $_cc_m in ""|[!A-Za-z0-9]*|*[!]A-Za-z0-9._:@/[-]*) ;; *) if [ ${#_cc_m} -le 128 ]; then export ANTHROPIC_MODEL="$_cc_m"; fi ;; esac
+  _cc_m=$(head -n 1 "$HOME/.config/claude-code/model" 2>/dev/null); _cc_b=${_cc_m%\[1m\]}
+  case $_cc_b in ""|[!A-Za-z0-9]*|*[!A-Za-z0-9._:@/-]*) ;; *) if [ ${#_cc_m} -le 128 ]; then export ANTHROPIC_MODEL="$_cc_m"; fi ;; esac
 fi
 exec "$REAL" "$@"

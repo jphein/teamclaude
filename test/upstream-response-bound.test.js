@@ -121,3 +121,50 @@ test('F7: through the proxy, a non-streaming answer declared past the limit fail
     upstream.closeAllConnections?.(); upstream.close();
   }
 });
+
+// ---------- xreview PR 144 r1
+test('F7 r1: HEAD and 304 answers declaring a representation past the limit are bodyless, not refused', async () => {
+  const upstream = http.createServer((req, res) => {
+    const status = req.url === '/304' ? 304 : 200;
+    res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(MAX_RESPONSE_BYTES + 1) });
+    res.end();
+  });
+  const port = await listen(upstream);
+  try {
+    const head = await upstreamFetch('http://127.0.0.1:' + port + '/', { method: 'HEAD' });
+    assert.equal((await head.text()), '');
+    const nm = await upstreamFetch('http://127.0.0.1:' + port + '/304', {});
+    assert.equal((await readResponseBytes(nm)).length, 0);
+    const native = await fetch('http://127.0.0.1:' + port + '/', { method: 'HEAD' });
+    assert.equal((await readResponseBytes(native, undefined, { method: 'HEAD' })).length, 0);
+  } finally {
+    upstream.closeAllConnections?.();
+    upstream.close();
+  }
+});
+
+test('F7 r1: a native fetch body of unknown length is cancelled past the limit and its upstream closed', async () => {
+  let closed = false;
+  const upstream = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });   // chunked: no declared length
+    const tick = setInterval(() => res.write('x'.repeat(64 * 1024)), 1);
+    res.on('close', () => { closed = true; clearInterval(tick); });
+  });
+  const port = await listen(upstream);
+  try {
+    const r = await fetch('http://127.0.0.1:' + port + '/');
+    await assert.rejects(readResponseBytes(r, 1024 * 1024), (e) => e.code === 'TEAMCLAUDE_RESPONSE_TOO_LARGE');
+    for (let i = 0; i < 100 && !closed; i++) await new Promise((f) => setTimeout(f, 20));
+    assert.equal(closed, true, 'the upstream connection was torn down');
+  } finally {
+    upstream.closeAllConnections?.();
+    upstream.close();
+  }
+});
+
+test('F7 r1: arbitrary binary bytes come back unchanged, exactly at the limit', async () => {
+  const bytes = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+  const body = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(bytes)); c.close(); } });
+  const out = await readResponseBytes({ body }, 256);
+  assert.ok(out.equals(bytes));
+});

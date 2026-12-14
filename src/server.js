@@ -3399,7 +3399,8 @@ export async function relayRaw(req, res, upstream, sx, maxBodyBytes = DEFAULT_MA
       body: body.length > 0 ? body : undefined,
     }, sx, sx?.useByDefault());
 
-    const responseBody = (await readResponseBytes(upstreamRes)).toString('utf8');   // bounded (scan F7)
+    // bounded (scan F7); decoded as fetch's text() does (a leading BOM dropped; xreview PR 144 r1)
+    const responseBody = new TextDecoder().decode(await readResponseBytes(upstreamRes, undefined, { method: req.method }));
     const responseHeaders = {};
     for (const [key, value] of upstreamRes.headers.entries()) {
       // `.text()` already decompressed the body, so drop content-encoding and
@@ -5553,7 +5554,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       }
       l?.end();
     } else {
-      const buf = await readResponseBytes(upstreamRes);   // bounded (scan F7); a native fetch Response too
+      const buf = await readResponseBytes(upstreamRes, undefined, { method: req.method });   // bounded (scan F7); a native fetch Response too
       extractUsageFromBody(buf, account.index, accountManager, ctx.onUsage, ctx.pinKey, ctx.model, ctx.onMessage, ctx.onTokens);
       const l = getLog();
       if (l) { l.body('RESPONSE BODY', buf, contentType); l.end(); }

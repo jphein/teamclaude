@@ -312,7 +312,7 @@ function sendNodeRequest(u, opts, timeoutMs, { transport, agent }, release) {
         res.once('end', finish);
         res.once('close', finish);
         res.once('error', finish);
-        resolve(makeResponse(res));
+        resolve(makeResponse(res, opts.method || 'GET'));
       },
     );
     const timer = setTimeout(() => req.destroy(headersTimeoutError(timeoutMs)), timeoutMs);
@@ -380,7 +380,14 @@ function nodeToWeb(res) {
 // limit, so an upstream that answered 200 with a body that never ends (a hostile third-party backend) grew the
 // proxy's memory until the host killed it. Past MAX_RESPONSE_BYTES the read is cancelled (the upstream socket is
 // destroyed) and a TEAMCLAUDE_RESPONSE_TOO_LARGE error is thrown; a declared Content-Length past it is refused
-// before a byte is read. Streaming (SSE) relays are not read whole and are unaffected.
+// before a byte is read, except on a response that has no body whatever it declares (HEAD, 1xx, 204, 304: their
+// Content-Length describes the representation, not bytes on the wire). Streaming (SSE) relays are not read whole
+// and are unaffected.
+//
+// Scope (xreview PR 144 r1): this module's own responses (makeResponse) are bounded in text/json/arrayBuffer. A
+// native fetch Response (directFetch under UPSTREAM_GLOBAL_FETCH, proxyFetch's direct path) keeps fetch's own
+// unbounded methods; its whole-body readers are the two forwarding sinks in server.js, which read through
+// readResponseBytes, and proxyFetch's control-plane callers, which talk only to the fixed OAuth/profile endpoints.
 export const MAX_RESPONSE_BYTES = 256 * 1024 * 1024;
 
 /** @param {number} limit */
@@ -391,12 +398,15 @@ function responseTooLarge(limit) {
 /**
  * Read a response's whole body as a Buffer, at most `limit` bytes. Works on this module's responses and on a
  * global fetch Response alike (both expose `body` as a web ReadableStream, and `headers.get`).
- * @param {{ body: ReadableStream<Uint8Array>|null, headers?: { get(name: string): string|null } }} res
+ * @param {{ body: ReadableStream<Uint8Array>|null, status?: number, headers?: { get(name: string): string|null } }} res
  * @param {number} [limit]
+ * @param {{ method?: string }} [request] the request's method, so a HEAD answer is known to be bodyless
  * @returns {Promise<Buffer>}
  */
-export async function readResponseBytes(res, limit = MAX_RESPONSE_BYTES) {
-  const declared = Number(res.headers?.get?.('content-length'));
+export async function readResponseBytes(res, limit = MAX_RESPONSE_BYTES, { method } = {}) {
+  const status = Number(res.status);
+  const bodyless = String(method || '').toUpperCase() === 'HEAD' || status === 204 || status === 304 || (status >= 100 && status < 200);
+  const declared = bodyless ? NaN : Number(res.headers?.get?.('content-length'));
   if (Number.isFinite(declared) && declared > limit) {
     await res.body?.cancel().catch(() => {});
     throw responseTooLarge(limit);
@@ -420,11 +430,12 @@ export async function readResponseBytes(res, limit = MAX_RESPONSE_BYTES) {
 }
 
 // Wrap a Node IncomingMessage as the subset of a fetch Response that server.js uses.
-function makeResponse(res) {
+/** @param {any} res @param {string} [method] */
+function makeResponse(res, method) {
   const web = nodeToWeb(res); // single web stream — one consumer either way
   const headers = makeHeaders(res.headers);
-  // text()/json()/arrayBuffer() share the bound (F7): no caller reads an unbounded body whole
-  const collect = () => readResponseBytes({ body: web, headers });
+  // text()/json()/arrayBuffer() share the bound (F7)
+  const collect = () => readResponseBytes({ body: web, headers, status: res.statusCode }, MAX_RESPONSE_BYTES, { method });
   return {
     status: res.statusCode,
     statusText: res.statusMessage || '',

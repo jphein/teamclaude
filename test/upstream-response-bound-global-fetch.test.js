@@ -80,3 +80,26 @@ test('F7 (global fetch): relayRaw refuses an oversized answer with 502 and drops
     upstream.closeAllConnections?.(); upstream.close();
   }
 });
+
+test('F7 r1: relayRaw decodes as fetch text() does: a leading BOM is dropped', async () => {
+  const { relayRaw } = await import('../src/server.js');
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"access_token":"t"}')]));
+    });
+  });
+  const upPort = await listen(upstream);
+  const front = http.createServer((req, res) => { relayRaw(req, res, 'http://127.0.0.1:' + upPort, null); });
+  const port = await listen(front);
+  try {
+    const res = await fetch('http://127.0.0.1:' + port + '/v1/oauth/token', { method: 'POST', body: '{}' });
+    const raw = Buffer.from(await res.arrayBuffer());
+    assert.equal(res.status, 200);
+    assert.equal(raw.toString('utf8'), '{"access_token":"t"}', 'no BOM in what the client gets');
+  } finally {
+    front.closeAllConnections?.(); front.close();
+    upstream.closeAllConnections?.(); upstream.close();
+  }
+});

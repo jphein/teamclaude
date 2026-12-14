@@ -5,6 +5,7 @@ import http from 'node:http';
 import net from 'node:net';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { FailoverState } from '../src/failover.js';
 import { bodyBudget, createBodyBudget, holdFor, resolveBodyBudgetBytes, DEFAULT_BODY_BUDGET_CAP } from '../src/body-budget.js';
 
 const listen = (s) => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
@@ -203,6 +204,51 @@ test('F19 r1: a policy rewrite that grows a body is charged for the growth, and 
     assert.equal(await post(), 200, 'a short rewrite fits alice\'s 2000-byte half');
     config.mythos.model = 'claude-opus-5-' + 'x'.repeat(2500);
     assert.equal(await post(), 503, 'the rewritten body would pass her half');
+  } finally {
+    console.log = realLog;
+    proxy.close(); upstream.close();
+  }
+  await settle();
+  assert.equal(bodyBudget.stats().bytes, before, 'every byte given back');
+});
+
+test('F19 r2: a failover repair that re-serializes a body larger is charged for it, and refused past the budget', async () => {
+  const before = bodyBudget.stats().bytes;
+  const upstream = http.createServer(async (req, res) => {
+    for await (const c of req) void c;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ type: 'message', content: [], usage: { input_tokens: 1, output_tokens: 1 } }));
+  });
+  const up = await listen(upstream);
+  const am = new AccountManager([{ name: 'pooled', type: 'api_key', apiKey: 'sk-POOLED' }], 0.98);
+  const config = {
+    proxy: { apiKey: 'op-key', trustLoopback: false, maxBufferedBodyBytes: 8000, clientKeys: [{ name: 'alice', key: 'alice-key' }] },
+    upstream: `http://127.0.0.1:${up}`,
+    failover: { enabled: true, url: 'http://127.0.0.1:9', afterSeconds: 600 },
+  };
+  // The session was answered by the local model, so its next body is repaired before Claude sees it.
+  const failoverState = new FailoverState();
+  failoverState.noteServedSession('s-repair');
+  const proxy = createProxyServer(am, config, { failoverState });
+  const port = await listen(proxy);
+  // An unsigned thinking block is removed (the repair), and every 1e20 is re-serialized as 21 digits.
+  const raw = (n) => '{"model":"claude-opus-5","max_tokens":8,"metadata":{"n":[' + Array(n).fill('1e20').join(',') + ']},'
+    + '"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"local"},{"type":"text","text":"ok"}]},{"role":"user","content":"again"}]}';
+  const post = (text) => new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port, path: '/v1/messages', method: 'POST', agent: false,
+      headers: { 'content-type': 'application/json', 'x-api-key': 'alice-key', 'x-claude-code-session-id': 's-repair' } },
+      (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+    r.on('error', reject);
+    r.end(text);
+  });
+  const realLog = console.log;
+  console.log = () => {};
+  try {
+    assert.equal(await post(raw(10)), 200, 'a small repair fits');
+    const big = raw(300);
+    assert.ok(big.length < 4000, `sent ${big.length} bytes: under alice's half`);
+    assert.ok(JSON.stringify(JSON.parse(big)).length > 4000, 'repaired, it is over her half');
+    assert.equal(await post(big), 503, 'the repaired body would pass her half');
   } finally {
     console.log = realLog;
     proxy.close(); upstream.close();

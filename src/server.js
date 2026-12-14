@@ -2836,7 +2836,16 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         const fixed = prepareForClaude(body, (id) => failoverState.localToolIds.has(id));
         if (fixed.changed) {
           body = fixed.body;
-          hold.resize(Math.min(body.length, hold.held()));   // a repair only removes: give back what it freed (F19)
+          // Charged as it now stands (F19, xreview PR 156 r2): removing blocks
+          // usually shrinks it, but re-serializing can grow what is left (1e20
+          // becomes 100000000000000000000).
+          if (!hold.resize(body.length)) {
+            await refuseBodyBudget(req, res);
+            recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
+            openEntry = null;
+            if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: '(busy)', status: 503, model, sessionId, pinned: pinnedIndex != null });
+            return;
+          }
           if (fixed.droppedThinking) console.log('[TeamClaude] Failover repair: thinking off for this turn (the last assistant tool_use came from the local model and has no thinking block)');
         }
       }

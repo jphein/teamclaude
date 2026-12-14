@@ -15,6 +15,12 @@
 // string: account_uuid \ " : \ "
 const PREFIX = Buffer.from('account_uuid\\":\\"', 'latin1');
 
+// Bounded state (security scan 12-11 F11): metadata.user_id lives at depth 2, so only the root and depth-2 containers
+// keep a frame; deeper nesting is a counter, and a key is kept only while it could still equal one this patcher looks
+// for. A body of 60M `[` once grew a frame each, gigabytes of heap; now it is an integer.
+const KEPT_DEPTH = 2;
+const MAX_KEY_BYTES = 64; // longer than every key compared ('metadata', 'user_id'), so a cut key still never matches
+
 export class AccountUuidPatcher {
   /**
    * @param {unknown} newUuid  a 36-character account uuid; anything else disables the patcher
@@ -22,7 +28,8 @@ export class AccountUuidPatcher {
   constructor(newUuid) {
     this.newUuid = (typeof newUuid === 'string' && newUuid.length === 36) ? Buffer.from(newUuid, 'latin1') : null;
     /** @type {Array<{ container: 'obj'|'arr', name: string|null, key: string|null, awaitingKey: boolean }>} */
-    this.frames = [];          // container stack
+    this.frames = [];          // container stack, depths 1..KEPT_DEPTH only
+    this.depth = 0;            // the real nesting depth
     this.inStr = false;
     this.esc = false;
     this.readingKey = false;
@@ -59,22 +66,30 @@ export class AccountUuidPatcher {
     if (this.target) return this.#targetByte(b);
 
     if (this.inStr) {
-      if (this.esc) { this.esc = false; if (this.readingKey) this.keyBuf.push(b); return b; }
+      if (this.esc) { this.esc = false; if (this.readingKey) this.#keyByte(b); return b; }
       if (b === 0x5c) { this.esc = true; return b; }             // backslash
       if (b === 0x22) {                                          // end of string
         this.inStr = false;
         if (this.readingKey) { this.#top().key = Buffer.from(this.keyBuf).toString('latin1'); this.keyBuf = []; this.readingKey = false; }
         return b;
       }
-      if (this.readingKey) this.keyBuf.push(b);
+      if (this.readingKey) this.#keyByte(b);
       return b;
     }
 
-    const top = this.#top();
+    // The container these bytes belong to, when it is one that keeps a frame; deeper, structure is only counted.
+    const top = this.depth <= KEPT_DEPTH ? this.#top() : undefined;
     switch (b) {
-      case 0x7b: this.frames.push({ container: 'obj', name: top ? top.key : null, key: null, awaitingKey: true }); break; // {
-      case 0x5b: this.frames.push({ container: 'arr', name: top ? top.key : null, key: null, awaitingKey: false }); break; // [
-      case 0x7d: case 0x5d: this.frames.pop(); break;            // } ]
+      case 0x7b: case 0x5b:                                      // { [
+        this.depth++;
+        if (this.depth <= KEPT_DEPTH) {
+          const obj = b === 0x7b;
+          this.frames.push({ container: obj ? 'obj' : 'arr', name: top ? top.key : null, key: null, awaitingKey: obj });
+        }
+        break;
+      case 0x7d: case 0x5d:                                      // } ]
+        if (this.depth > 0) { if (this.depth <= KEPT_DEPTH) this.frames.pop(); this.depth--; }
+        break;
       case 0x3a: if (top) top.awaitingKey = false; break;        // : (key → value)
       case 0x2c: if (top && top.container === 'obj') top.awaitingKey = true; break; // ,
       case 0x22:                                                 // string start
@@ -82,7 +97,7 @@ export class AccountUuidPatcher {
           this.readingKey = true; this.keyBuf = []; this.inStr = true; this.esc = false;
         } else {
           this.inStr = true; this.esc = false; this.readingKey = false;
-          if (top && top.container === 'obj' && top.name === 'metadata' && top.key === 'user_id' && this.frames.length === 2) {
+          if (top && top.container === 'obj' && top.name === 'metadata' && top.key === 'user_id' && this.depth === 2) {
             this.target = true; this.matchPos = 0; this.uuidRemaining = 0;
           }
         }
@@ -90,6 +105,14 @@ export class AccountUuidPatcher {
       default: break; // scalars / whitespace
     }
     return b;
+  }
+
+  /**
+   * One byte of a key being read, kept only up to MAX_KEY_BYTES.
+   * @param {number} b
+   */
+  #keyByte(b) {
+    if (this.keyBuf.length < MAX_KEY_BYTES) this.keyBuf.push(b);
   }
 
   // Inside the metadata.user_id string value: stream-match the account_uuid key

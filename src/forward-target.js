@@ -90,7 +90,8 @@ const METADATA_V4 = new Set(['100.100.100.200', '168.63.129.16', '192.0.0.192'])
  *  - 64:ff9b::/96, the well-known prefix: the low 32 bits.
  *  - 64:ff9b:1::/48, the local-use prefix (RFC 8215): an operator may run any prefix length within it, which this
  *    code cannot know, so every RFC 6052 layout from /48 on (/48, /56, /64 with the u octet zero, and /96). An
- *    address that some layout decodes to a refused IPv4 (other than 0.0.0.0/8) is refused (xreview PR 147 r1).
+ *    address that some layout decodes to a refused IPv4 is refused (xreview PR 147 r1); a 0.0.0.0/8 reading counts
+ *    only when no layout reads anything else.
  *  A translator on the network's own prefix (a network-specific prefix) is invisible here and needs the operator's
  *  own policy.
  * @param {number[]} g  eight 16-bit groups
@@ -101,15 +102,17 @@ function nat64Embedded(g) {
   if (g[0] !== 0x64 || g[1] !== 0xff9b) return [];
   if (g.slice(2, 6).every((x) => x === 0)) return [quad([g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff])];
   if (g[2] !== 0x0001) return [];
-  const out = [quad([g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff])];                     // /96
+  const all = [quad([g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff])];                     // /96
   if ((g[4] >> 8) === 0) {                                                                // u octet (bits 64-71)
-    out.push(quad([g[3] >> 8, g[3] & 0xff, g[4] & 0xff, g[5] >> 8]));                    // /48
-    out.push(quad([g[3] & 0xff, g[4] & 0xff, g[5] >> 8, g[5] & 0xff]));                  // /56
-    out.push(quad([g[4] & 0xff, g[5] >> 8, g[5] & 0xff, g[6] >> 8]));                    // /64
+    all.push(quad([g[3] >> 8, g[3] & 0xff, g[4] & 0xff, g[5] >> 8]));                    // /48
+    all.push(quad([g[3] & 0xff, g[4] & 0xff, g[5] >> 8, g[5] & 0xff]));                  // /56
+    all.push(quad([g[4] & 0xff, g[5] >> 8, g[5] & 0xff, g[6] >> 8]));                    // /64
   }
-  // Under a layout the operator does not use, the bits are mostly zero; 0.0.0.0/8 is no destination a translator
-  // reaches, so such a reading is no evidence and would refuse every ordinary local-use address.
-  return out.filter((v4) => !v4.startsWith('0.'));
+  // Under a layout the operator does not use, the bits are mostly zero: every /48 address reads 0.0.0.0 under /96,
+  // and every /96 one 0.x under /48. So a 0.0.0.0/8 reading counts only when every layout reads 0.0.0.0/8, as
+  // 64:ff9b:1::1 does (xreview PR 147 r2); otherwise the layouts that carry a real address are judged.
+  const real = all.filter((v4) => !v4.startsWith('0.'));
+  return real.length ? real : all;
 }
 
 /**

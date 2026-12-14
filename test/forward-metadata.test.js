@@ -45,7 +45,8 @@ test('F10: a name resolving to a metadata address is refused by the guarded look
 test('F10: local-use NAT64 (64:ff9b:1::/48) is judged under every RFC 6052 layout from /48 on', () => {
   for (const ip of [
     '64:ff9b:1:a9fe:a9:fe00::',          // /48 layout: 169.254.169.254
-    '64:ff9b:1:fe:a9:fea9:fe00:0',       // /56 layout: 169.254.169.254 (u octet zero)
+    '64:ff9b:1:a9:fe:a9fe::',            // /56 layout only: 169.254.169.254 (u octet zero)
+    '64:ff9b:1::1', '64:ff9b::1',        // /96 layout: 0.0.0.1, unspecified, judged in full
     '64:ff9b:1:0:64:6464:c800:0',        // /64 layout: 100.100.100.200
     '64:ff9b:1::a83f:8110',              // /96 layout: 168.63.129.16
     '64:ff9b:1::7f00:1',                 // /96 layout: loopback
@@ -53,6 +54,7 @@ test('F10: local-use NAT64 (64:ff9b:1::/48) is judged under every RFC 6052 layou
   ]) {
     assert.notEqual(forbiddenAddressReason(ip), null, ip);
   }
+  // Public translations under /96 and /48 stay open, though each reads 0.x under the other layout.
   for (const ip of ['64:ff9b:1::808:808', '64:ff9b:1:808:8:800::', '64:ff9b:2::7f00:1']) {
     assert.equal(forbiddenAddressReason(ip), null, ip);
   }

@@ -24,6 +24,8 @@
 // returned as the SAME Buffer instance (identity preserved), so the forwarder's
 // `sendBody !== body` check keeps it a no-op with zero cost on the hot path.
 
+import { parseRequestJson } from './request-json.js';
+
 const MESSAGES_PATH = '/v1/messages';
 
 // A tool_use / tool_result block type can only appear in the body as one of
@@ -200,7 +202,7 @@ export function sanitizeToolPairs(body, url, contentType) {
 
   let payload;
   try {
-    payload = JSON.parse(body.toString('utf8'));
+    payload = parseRequestJson(body);
   } catch {
     return body; // not JSON we can reason about — never break it
   }

@@ -29,21 +29,13 @@ test('F13 client: clientDialHost maps the configured bind to the address to dial
   }
 });
 
-test('F13 client: localhost is dialled at its first address; any other name is refused, never guessed', async () => {
-  const asked = [];
-  const lookup = (answer) => async (h) => { asked.push(h); if (answer instanceof Error) throw answer; return { address: answer }; };
-  assert.equal(await resolveClientDialHost('localhost', { lookup: lookup('::1') }), '::1');
-  assert.equal(await resolveClientDialHost('LocalHost', { lookup: lookup('127.0.0.1') }), '127.0.0.1');
-  assert.equal(await resolveClientDialHost('[localhost]', { lookup: lookup('127.0.0.1') }), '127.0.0.1');
-  await assert.rejects(resolveClientDialHost('localhost', { lookup: lookup(new Error('ENOTFOUND')) }), /does not resolve/);
-  assert.equal(await resolveClientDialHost('localhost', { lookup: lookup('0.0.0.0') }), '127.0.0.1', 'a wildcard answer is dialled as loopback');
-  asked.length = 0;
-  for (const name of ['proxy.lan', 'localhost.attacker.example', 'familiar', 'localhost.']) {
-    await assert.rejects(resolveClientDialHost(name, { lookup: lookup('10.0.6.145') }), /binds by the name .*set proxy\.host or TEAMCLAUDE_HOST to the address/, name);
+test('F13 client: only an address bind is dialled; every name, localhost included, is refused', async () => {
+  for (const name of ['localhost', 'LocalHost', '[localhost]', 'proxy.lan', 'localhost.attacker.example', 'familiar', 'localhost.']) {
+    await assert.rejects(resolveClientDialHost(name), /binds by the name .*set proxy\.host or TEAMCLAUDE_HOST to the address/, name);
   }
-  assert.deepEqual(asked, [], 'a refused name is not even looked up');
-  for (const bound of ['10.0.6.145', '::', '0.0.0.0', undefined, '::ffff:127.0.0.2']) await resolveClientDialHost(bound, { lookup: lookup('192.0.2.1') });
-  assert.deepEqual(asked, [], 'an address is never looked up');
+  for (const [bound, want] of [['10.0.6.145', '10.0.6.145'], ['::', '::1'], ['0.0.0.0', '127.0.0.1'], [undefined, '127.0.0.1'], ['::ffff:127.0.0.2', '::ffff:127.0.0.2']]) {
+    assert.equal(await resolveClientDialHost(bound), want, String(bound));
+  }
 });
 
 test('F13 client: env lines put the key and the pin on the dialled host, IPv6 in brackets', () => {
@@ -144,35 +136,6 @@ test('F13 client: with the proxy bound to one address, a squatter on 127.0.0.1 o
   }
 });
 
-test('F13 client: a proxy bound by name is reached at the address it took; a squatter on the other family sees nothing', async (t) => {
-  const seen = { proxy: [], squatter: [] };
-  const answer = (into) => (req, res) => {
-    into.push(req.headers['x-api-key'] ?? '-');
-    req.resume();
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ accounts: [], ok: true }));
-  };
-  const proxy = http.createServer(answer(seen.proxy));
-  const squatter = http.createServer(answer(seen.squatter));
-  const port = await listenOn(proxy, 0, 'localhost');
-  const other = proxy.address().family === 'IPv6' ? '127.0.0.1' : '::1';
-  try {
-    try { await listenOn(squatter, port, other); } catch { t.skip('cannot bind both loopback families here'); return; }
-    const dir = await mkdtemp(join(tmpdir(), 'teamclaude-f13-client-'));
-    const configPath = join(dir, 'config.json');
-    await writeFile(configPath, JSON.stringify({
-      proxy: { port, host: 'localhost', apiKey: 'tc-test' }, upstream: 'https://api.anthropic.com',
-      upstreamProxy: false, switchThreshold: 0.98, accounts: [{ name: 'alice@example.com', type: 'apikey', apiKey: 'k1' }],
-    }));
-    await runCli(configPath, ['status']);
-    await runCli(configPath, ['switch']);
-    assert.deepEqual(seen.squatter, [], `the squatter on ${other} saw a request`);
-    assert.deepEqual(seen.proxy, ['tc-test', 'tc-test']);
-  } finally {
-    proxy.close(); squatter.close();
-  }
-});
-
 test('F13 client: run builds its proxy and base URLs from the dialled host (src/index.js wiring)', async () => {
   const src = await readFile(cliPath, 'utf8');
   assert.match(src, /const proxyUrl = `http:\/\/\$\{userinfo\}\$\{urlHost\(selfHost\)\}:\$\{port\}`;/);
@@ -200,14 +163,14 @@ const recorder = (into) => (req, res) => {
   res.end(JSON.stringify({ accounts: [], ok: true }));
 };
 
-test('F13 client: a proxy bound by a name other than localhost gets no key from a client command; the command says why', async () => {
+test('F13 client: a proxy bound by a name, localhost included, gets no key from a client command; the command says why', async () => {
   const seen = { proxy: [], squatter: [] };
   const proxy = http.createServer(recorder(seen.proxy));
   const squatter = http.createServer(recorder(seen.squatter));
   try {
     const port = await listenPair(proxy, '127.0.0.2', squatter, '127.0.0.1');
     // A name that resolves (here to the squatter's family) and one that does not: neither is dialled.
-    for (const host of ['ip6-localhost', 'tc-f13.invalid']) {
+    for (const host of ['localhost', 'ip6-localhost', 'tc-f13.invalid']) {
       const configPath = await writeTestConfig({ port, host });
       for (const cliArgs of [['status'], ['switch'], ['env']]) {
         const res = await runCli(configPath, cliArgs);

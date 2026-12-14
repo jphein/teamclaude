@@ -73,7 +73,53 @@ export function v6Groups(ip) {
   return [...head, ...new Array(8 - known).fill(0), ...rest, ...v4tail];
 }
 
-/** Why `ip` (a literal address) may not be a forward target, or null when it may. */
+/**
+ * Cloud instance-metadata and host-agent endpoints outside 169.254/16 and fe80::/10 (security scan 12-11 F10): each
+ * answers credentials or instance secrets to any caller on the host's network, so a forward or tunnel there is a
+ * credential theft no matter how low the client key's trust. Named singly, not by range: 100.64/10 also carries
+ * Tailscale and carrier NAT, and fd00::/8 is anyone's ULA.
+ *  - 100.100.100.200: Alibaba Cloud metadata.
+ *  - 168.63.129.16: Azure WireServer (and host DNS/health probe), which hands out VM extension settings.
+ *  - 192.0.0.192: Oracle Cloud (OCI) metadata on some images.
+ *  - fd00:ec2::/64: the AWS Nitro IPv6 link (IMDS at fd00:ec2::254, DNS ::253, NTP ::123).
+ */
+const METADATA_V4 = new Set(['100.100.100.200', '168.63.129.16', '192.0.0.192']);
+
+/**
+ * The IPv4 addresses a NAT64 address could carry (RFC 6052), as dotted quads; empty for any other address.
+ *  - 64:ff9b::/96, the well-known prefix: the low 32 bits.
+ *  - 64:ff9b:1::/48, the local-use prefix (RFC 8215): an operator may run any prefix length within it, which this
+ *    code cannot know, so every RFC 6052 layout from /48 on (/48, /56, /64 with the u octet zero, and /96). An
+ *    address that some layout decodes to a refused IPv4 is refused (xreview PR 147 r1); a 0.0.0.0/8 reading counts
+ *    only when no layout reads anything else.
+ *  A translator on the network's own prefix (a network-specific prefix) is invisible here and needs the operator's
+ *  own policy.
+ * @param {number[]} g  eight 16-bit groups
+ * @returns {string[]}
+ */
+function nat64Embedded(g) {
+  const quad = (/** @type {number[]} */ o) => o.join('.');
+  if (g[0] !== 0x64 || g[1] !== 0xff9b) return [];
+  if (g.slice(2, 6).every((x) => x === 0)) return [quad([g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff])];
+  if (g[2] !== 0x0001) return [];
+  const all = [quad([g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff])];                     // /96
+  if ((g[4] >> 8) === 0) {                                                                // u octet (bits 64-71)
+    all.push(quad([g[3] >> 8, g[3] & 0xff, g[4] & 0xff, g[5] >> 8]));                    // /48
+    all.push(quad([g[3] & 0xff, g[4] & 0xff, g[5] >> 8, g[5] & 0xff]));                  // /56
+    all.push(quad([g[4] & 0xff, g[5] >> 8, g[5] & 0xff, g[6] >> 8]));                    // /64
+  }
+  // Under a layout the operator does not use, the bits are mostly zero: every /48 address reads 0.0.0.0 under /96,
+  // and every /96 one 0.x under /48. So a 0.0.0.0/8 reading counts only when every layout reads 0.0.0.0/8, as
+  // 64:ff9b:1::1 does (xreview PR 147 r2); otherwise the layouts that carry a real address are judged.
+  const real = all.filter((v4) => !v4.startsWith('0.'));
+  return real.length ? real : all;
+}
+
+/**
+ * Why `ip` (a literal address) may not be a forward target, or null when it may.
+ * @param {string} ip
+ * @returns {string|null}
+ */
 export function forbiddenAddressReason(ip) {
   const kind = net.isIP(ip);
   if (kind === 4) {
@@ -82,6 +128,7 @@ export function forbiddenAddressReason(ip) {
     if (o[0] === 127) return 'loopback';
     if (o[0] === 0) return 'unspecified';           // 0.0.0.0/8 — connects to loopback
     if (o[0] === 169 && o[1] === 254) return 'link-local';
+    if (METADATA_V4.has(o.join('.'))) return 'cloud metadata';
     return null;
   }
   if (kind === 6) {
@@ -91,10 +138,16 @@ export function forbiddenAddressReason(ip) {
     if (zeroTo(8)) return 'unspecified';                                   // ::
     if (zeroTo(7) && g[7] === 1) return 'loopback';                        // ::1
     if ((g[0] & 0xffc0) === 0xfe80) return 'link-local';                  // fe80::/10
+    if (g[0] === 0xfd00 && g[1] === 0x0ec2 && g[2] === 0 && g[3] === 0) return 'cloud metadata'; // fd00:ec2::/64
     // ::ffff:a.b.c.d (mapped) and the deprecated ::a.b.c.d (compatible) both
     // carry an IPv4 address in the low 32 bits; judge that address.
     if (zeroTo(5) && (g[5] === 0xffff || g[5] === 0)) {
       return forbiddenAddressReason(`${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`);
+    }
+    // NAT64 reaches the IPv4 address it embeds through a translator on the host's network; judge that address.
+    for (const v4 of nat64Embedded(g)) {
+      const why = forbiddenAddressReason(v4);
+      if (why) return why;
     }
     return null;
   }

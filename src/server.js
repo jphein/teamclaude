@@ -3269,7 +3269,10 @@ export function resolveUpgradeAuth(req, socket, proxyConfig, boundHost = null) {
   // included (security scan 12-11 F16): every caller is then held to the
   // Origin check, and a loopback caller to the Host one too, as on the
   // request path. A LAN bind with no key trusts the LAN, not the pages its
-  // users' browsers open: those still carry a foreign Origin.
+  // users' browsers open. Nothing the proxy serves opens a WebSocket, so a
+  // handshake carrying any Origin but this machine's loopback names is a
+  // page's, and is refused: matching Host and Origin prove nothing, since a
+  // rebound name (attacker.example → the LAN address) sends both.
   const open = auth.ok && resolveClientAuth(proxyConfig, undefined).ok;
   if (auth.ok && !open) return auth;
   const loopback = isLoopbackAddr(socket?.remoteAddress);
@@ -3287,10 +3290,7 @@ export function resolveUpgradeAuth(req, socket, proxyConfig, boundHost = null) {
   if (origin) {
     let originHost;
     try { originHost = new URL(origin).host; } catch { return refused; }
-    // A LAN caller of a key-less LAN bind names the machine however it reaches it, so a page the proxy itself served
-    // there has an Origin equal to the Host it was asked by; any other site's page does not.
-    const sameHostOnLan = open && !loopback && originHost.toLowerCase() === String(req?.headers?.host ?? '').toLowerCase();
-    if (!isLocalHostHeader(originHost, bindHost) && !sameHostOnLan) return refused;
+    if (!isLocalHostHeader(originHost, bindHost)) return refused;
   }
   if ((!open || loopback) && !isLocalHostHeader(req?.headers?.host, bindHost)) return refused;
   return { ok: true, client: null };

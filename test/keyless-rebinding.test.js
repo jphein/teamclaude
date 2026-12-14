@@ -114,7 +114,9 @@ test('F16: the WebSocket upgrade gate holds a key-less proxy\'s loopback caller 
   // The LAN is trusted, not every page a LAN user's browser opens (xreview PR 154 r1).
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: '192.168.1.10:3456', origin: 'https://attacker.example' } }, lan, open, '0.0.0.0'), refused, 'a foreign page on a LAN machine');
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: '192.168.1.10:3456', origin: 'not a url' } }, lan, open, '0.0.0.0'), refused);
-  assert.deepEqual(resolveUpgradeAuth({ headers: { host: '192.168.1.10:3456', origin: 'http://192.168.1.10:3456' } }, lan, open, '0.0.0.0'), ok, 'a page the proxy itself served on the LAN');
+  // A name rebound to the LAN address sends a Host and an Origin that match (xreview PR 154 r2).
+  assert.deepEqual(resolveUpgradeAuth({ headers: { host: 'attacker.example:3456', origin: 'http://attacker.example:3456' } }, lan, open, '0.0.0.0'), refused, 'a rebound page on the LAN');
+  assert.deepEqual(resolveUpgradeAuth({ headers: { host: '192.168.1.10:3456', origin: 'http://192.168.1.10:3456' } }, lan, open, '0.0.0.0'), refused, 'any page: the proxy serves none that opens a WebSocket');
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: '192.168.1.10:3456' } }, lan, open, '0.0.0.0'), ok, 'a LAN client with no Origin (the CLI, Node)');
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: 'attacker.example:3456', 'x-api-key': 'k' } }, loop, { apiKey: 'k' }), ok, 'a key decides');
 });

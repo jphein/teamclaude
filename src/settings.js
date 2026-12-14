@@ -211,7 +211,7 @@ export const FIELDS = [
   { key: 'proxy.maxBodyBytes', group: 'Proxy & access', label: 'Max request body (bytes)', type: 'int', apply: 'restart', def: 64 * 1024 * 1024, min: 0,
     help: 'Largest request body accepted. 0 = no limit.' },
   { key: 'proxy.maxBufferedBodyBytes', group: 'Proxy & access', label: 'Request bodies held at once (bytes)', type: 'int', apply: 'hot', def: null, min: 0,
-    help: 'Most request-body bytes the proxy holds in memory at once, across all requests; one client key may hold half. Over it a request gets 503 and retries. Empty = 256 MiB or a quarter of memory, whichever is smaller. 0 = no limit.' },
+    help: 'Limit on the buffered request bodies counted across all requests (as received and as rewritten up front); working copies made while a body is decoded or rewritten, and an attempt\'s own rewritten copy, are not counted. One client key may hold half. Over it a request gets 503 and retries. Empty = 256 MiB or a quarter of memory, whichever is smaller. 0 = no limit.' },
   { key: 'proxy.tls', group: 'Proxy & access', label: 'TLS listener', type: 'json', apply: 'restart', def: null, danger: true,
     help: 'Second port that speaks TLS for off-box clients, e.g. { "port": 3443, "host": "0.0.0.0", "hosts": ["10.0.6.145"] }. Empty = off.',
     check: (v, cfg) => { try { resolveTlsConfig({ ...(cfg?.proxy || {}), tls: v }); return null; } catch (e) { return /** @type {Error} */ (e).message; } } },

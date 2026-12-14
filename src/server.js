@@ -3266,10 +3266,13 @@ export function relayStream(req, res, upstream, sx, stripOverage = false) {
 export function resolveUpgradeAuth(req, socket, proxyConfig, boundHost = null) {
   const auth = resolveClientAuth(proxyConfig, req?.headers?.['x-api-key']);
   // With no key configured the key gate admits everybody, a rebound page
-  // included (security scan 12-11 F16): a loopback caller is then held to the
-  // same two browser checks as one the loopback exemption admits.
+  // included (security scan 12-11 F16): every caller is then held to the
+  // Origin check, and a loopback caller to the Host one too, as on the
+  // request path. A LAN bind with no key trusts the LAN, not the pages its
+  // users' browsers open: those still carry a foreign Origin.
   const open = auth.ok && resolveClientAuth(proxyConfig, undefined).ok;
-  if (auth.ok && !(open && isLoopbackAddr(socket?.remoteAddress))) return auth;
+  if (auth.ok && !open) return auth;
+  const loopback = isLoopbackAddr(socket?.remoteAddress);
   const refused = { ok: false, client: null };
   // Loopback is exempt from the key requirement, exactly as the HTTP and
   // CONNECT gates are — with the request path's two conditions on top, for
@@ -3284,9 +3287,12 @@ export function resolveUpgradeAuth(req, socket, proxyConfig, boundHost = null) {
   if (origin) {
     let originHost;
     try { originHost = new URL(origin).host; } catch { return refused; }
-    if (!isLocalHostHeader(originHost, bindHost)) return refused;
+    // A LAN caller of a key-less LAN bind names the machine however it reaches it, so a page the proxy itself served
+    // there has an Origin equal to the Host it was asked by; any other site's page does not.
+    const sameHostOnLan = open && !loopback && originHost.toLowerCase() === String(req?.headers?.host ?? '').toLowerCase();
+    if (!isLocalHostHeader(originHost, bindHost) && !sameHostOnLan) return refused;
   }
-  if (!isLocalHostHeader(req?.headers?.host, bindHost)) return refused;
+  if ((!open || loopback) && !isLocalHostHeader(req?.headers?.host, bindHost)) return refused;
   return { ok: true, client: null };
 }
 

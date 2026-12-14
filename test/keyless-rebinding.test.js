@@ -5,9 +5,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, resolveUpgradeAuth } from '../src/server.js';
+import { allowLoopbackForward } from '../src/forward-target.js';
 
 const listen = (s, host = '127.0.0.1') => new Promise(r => s.listen(0, host, () => r(s.address().port)));
 
@@ -25,7 +27,7 @@ async function withOpenProxy(fn, { proxy = {}, bind = '127.0.0.1' } = {}) {
   const hooks = { restart: async () => { restarts.push(1); return { ok: true }; } };
   const server = createProxyServer(am, { proxy: { host: bind, ...proxy }, upstream: `http://127.0.0.1:${up}` }, hooks);
   const port = await listen(server, bind);
-  try { await fn({ port, seen, restarts }); } finally { server.close(); upstream.close(); }
+  try { await fn({ port, seen, restarts, server }); } finally { server.close(); upstream.close(); }
 }
 
 /** A request with the Host (and Origin) a browser would send for the page's own URL. */
@@ -109,5 +111,37 @@ test('F16: the WebSocket upgrade gate holds a key-less proxy\'s loopback caller 
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: 'localhost:3456', origin: 'http://attacker.example' } }, loop, open), refused);
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: 'localhost:3456', origin: 'not a url' } }, loop, open), refused);
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: 'attacker.example:3456' } }, lan, open), ok, 'a LAN caller of a key-less LAN bind, as before');
+  // The LAN is trusted, not every page a LAN user's browser opens (xreview PR 154 r1).
+  assert.deepEqual(resolveUpgradeAuth({ headers: { host: '192.168.1.10:3456', origin: 'https://attacker.example' } }, lan, open, '0.0.0.0'), refused, 'a foreign page on a LAN machine');
+  assert.deepEqual(resolveUpgradeAuth({ headers: { host: '192.168.1.10:3456', origin: 'not a url' } }, lan, open, '0.0.0.0'), refused);
+  assert.deepEqual(resolveUpgradeAuth({ headers: { host: '192.168.1.10:3456', origin: 'http://192.168.1.10:3456' } }, lan, open, '0.0.0.0'), ok, 'a page the proxy itself served on the LAN');
+  assert.deepEqual(resolveUpgradeAuth({ headers: { host: '192.168.1.10:3456' } }, lan, open, '0.0.0.0'), ok, 'a LAN client with no Origin (the CLI, Node)');
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: 'attacker.example:3456', 'x-api-key': 'k' } }, loop, { apiKey: 'k' }), ok, 'a key decides');
+});
+
+// CONNECT is outside the browser's reach: Fetch forbids the method, so no page can send one, and a page cannot make
+// the browser use this proxy as its HTTP proxy. The CONNECT gate is therefore unchanged by F16; this pins that a key-less
+// proxy still tunnels a CLI's CONNECT, whose Host names the tunnel's destination, not this proxy.
+test('F16: a key-less proxy still tunnels a key-less CONNECT whose Host names its destination', async () => {
+  const echo = net.createServer(s => s.on('data', d => s.write(d)));
+  const echoPort = await listen(echo);
+  try {
+    await withOpenProxy(async ({ port, server }) => {
+      allowLoopbackForward(server);
+      const got = await new Promise((resolve, reject) => {
+        const c = net.connect(port, '127.0.0.1', () => c.write(`CONNECT localhost:${echoPort} HTTP/1.1\r\nHost: localhost:${echoPort}\r\n\r\n`));
+        let b = '';
+        let sent = false;
+        c.on('data', (d) => {
+          b += d;
+          if (!sent && b.includes('\r\n\r\n')) { sent = true; c.write('ping'); }
+          if (b.endsWith('ping')) { c.destroy(); resolve(b); }
+        });
+        c.on('error', reject);
+        setTimeout(() => { c.destroy(); resolve(b); }, 5000);
+      });
+      assert.match(got, /^HTTP\/1\.1 200 /, got);
+      assert.ok(got.endsWith('ping'), 'the tunnel carries bytes');
+    });
+  } finally { echo.close(); }
 });

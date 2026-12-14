@@ -1286,10 +1286,16 @@ function redactToken(token) {
  * @returns {{ ok: boolean, client: string|null }}
  */
 export function proxyAuthorizationAuth(headers, proxyConfig) {
-  const m = /^\s*(basic|bearer)\s+(.+?)\s*$/i.exec(headers?.['proxy-authorization'] || '');
-  if (!m) return { ok: false, client: null };
-  if (m[1].toLowerCase() !== 'basic') return resolveClientAuth(proxyConfig, m[2]);
-  const dec = Buffer.from(m[2], 'base64').toString('utf8'); // "user:pass"
+  // Parsed without backtracking (security scan 12-11 F8): the old /^\s*(basic|bearer)\s+(.+?)\s*$/i ran this
+  // unauthenticated header in time quadratic in its inner whitespace ('Basic a' + 16,000 spaces + 'b' is ~1e8
+  // steps on the event loop). Same result: trim (the same whitespace set as \s), a scheme, at least one whitespace,
+  // then the credentials as they stand, which must not be empty.
+  const value = String(headers?.['proxy-authorization'] || '').trim();
+  const head = /^(basic|bearer)\s+/i.exec(value);
+  const cred = head ? value.slice(head[0].length) : '';
+  if (!head || !cred) return { ok: false, client: null };
+  if (head[1].toLowerCase() !== 'basic') return resolveClientAuth(proxyConfig, cred);
+  const dec = Buffer.from(cred, 'base64').toString('utf8'); // "user:pass"
   const i = dec.indexOf(':');
   const user = i >= 0 ? dec.slice(0, i) : dec;
   const pass = i >= 0 ? dec.slice(i + 1) : '';

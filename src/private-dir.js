@@ -13,24 +13,26 @@ import path from 'node:path';
 const MAX_SYMLINK_HOPS = 40;
 
 /**
- * Why another user could redirect a lookup of `p`, or null when nobody but this user or root can. Walks `p` one name
- * at a time from the root as the kernel does: a symlink is followed and its target walked the same way (every hop of a
- * chain, relative targets against the link's own directory), and `..` steps back along the path actually taken, never
- * lexically. Every entry passed through must be owned by this user or root; every directory looked up in must not be
- * writable by others unless it is sticky.
+ * Walk `p` one name at a time from the root as the kernel does: a symlink is followed and its target walked the same
+ * way (every hop of a chain, relative targets against the link's own directory), and `..` steps back along the path
+ * actually taken, never lexically. Every entry passed through must be owned by this user or root; every directory
+ * looked up in must not be writable by others unless it is sticky. With `create`, a missing directory is made (0700)
+ * there and then, and checked like any other before the walk goes into it, so nothing is ever made inside a directory
+ * another user created in the meantime.
  * @param {string} p
  * @param {number} uid
- * @param {{ allowMissing?: boolean, lstat?: (p: string) => fs.Stats, readlink?: (p: string) => string, cwd?: string }} [opts]
- *   allowMissing: a name that does not exist yet ends the walk without a problem (it is about to be created, by us).
- *   lstat/readlink/cwd: the filesystem, for tests.
- * @returns {string|null}
+ * @param {{ create?: boolean, lstat?: (p: string) => { uid: number, mode: number, isSymbolicLink: () => boolean, isDirectory: () => boolean }, readlink?: (p: string) => string, mkdir?: (p: string) => void, cwd?: string }} [opts]
+ *   lstat/readlink/mkdir/cwd: the filesystem, for tests.
+ * @returns {{ problem: string|null, physical: string }}  why another user could redirect the lookup (null when only
+ *   this user or root can), and the path it reached, symlinks and `..` resolved
  */
-export function pathProblem(p, uid, { allowMissing = false, lstat = fs.lstatSync, readlink = (q) => fs.readlinkSync(q, 'utf8'), cwd = process.cwd() } = {}) {
+export function walkPath(p, uid, { create = false, lstat = fs.lstatSync, readlink = (q) => fs.readlinkSync(q, 'utf8'), mkdir = (q) => fs.mkdirSync(q, { mode: 0o700 }), cwd = process.cwd() } = {}) {
   /** @type {string[]} */
   let todo = (p.startsWith('/') ? p : `${cwd}/${p}`).split('/');
   let cur = '/';
+  const done = (/** @type {string|null} */ problem) => ({ problem, physical: cur });
   const root = dirProblem('/', lstat('/'), uid);
-  if (root) return root;
+  if (root) return done(root);
   let hops = 0;
   while (todo.length) {
     const name = /** @type {string} */ (todo.shift());
@@ -39,23 +41,36 @@ export function pathProblem(p, uid, { allowMissing = false, lstat = fs.lstatSync
     const next = cur === '/' ? `/${name}` : `${cur}/${name}`;
     let st;
     try { st = lstat(next); } catch (err) {
-      if (allowMissing && /** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT') return null;
-      throw err;
+      if (!create || /** @type {NodeJS.ErrnoException} */ (err).code !== 'ENOENT') throw err;
+      // Made here, in `cur`, already checked; if someone else got there first, the checks below see whose it is.
+      try { mkdir(next); } catch (e) { if (/** @type {NodeJS.ErrnoException} */ (e).code !== 'EEXIST') throw e; }
+      st = lstat(next);
     }
     // `next` sits in `cur`, which only we, root, or (sticky) its entries' owners can change: so it must be ours or root's.
-    if (st.uid !== uid && st.uid !== 0) return `${next} is owned by uid ${st.uid}`;
+    if (st.uid !== uid && st.uid !== 0) return done(`${next} is owned by uid ${st.uid}`);
     if (st.isSymbolicLink()) {
-      if (++hops > MAX_SYMLINK_HOPS) return `${p} passes through more than ${MAX_SYMLINK_HOPS} symlinks`;
+      if (++hops > MAX_SYMLINK_HOPS) return done(`${p} passes through more than ${MAX_SYMLINK_HOPS} symlinks`);
       const target = readlink(next);
       if (target.startsWith('/')) cur = '/';
       todo = [...target.split('/'), ...todo];
       continue;
     }
     const problem = dirProblem(next, st, uid);
-    if (problem) return problem;
+    if (problem) return done(problem);
     cur = next;
   }
-  return null;
+  return done(null);
+}
+
+/**
+ * Why another user could redirect a lookup of `p`, or null when nobody but this user or root can (walkPath).
+ * @param {string} p
+ * @param {number} uid
+ * @param {Parameters<typeof walkPath>[2]} [opts]
+ * @returns {string|null}
+ */
+export function pathProblem(p, uid, opts) {
+  return walkPath(p, uid, opts).problem;
 }
 
 /**
@@ -85,12 +100,15 @@ export function ancestorProblem(st, uid) {
 
 /**
  * Create `dir` 0700 if it is absent, then make sure it is a real directory (never a symlink) owned by this user and
- * set to 0700, with no other user able to redirect the path to it. The path above is checked before anything is
- * created (nothing is made inside a directory someone else controls) and again after; the directory itself is then
- * opened without following a symlink, and checked and tightened through that descriptor, so it cannot be swapped
- * between the check and the chmod. Throws, saying why, when the directory cannot be made private.
+ * set to 0700, with no other user able to redirect the path to it. The path above is walked (walkPath), missing
+ * directories made one at a time as it goes, so nothing is made inside a directory someone else controls; the
+ * directory itself is made in the physical parent, opened without following a symlink, and checked and tightened
+ * through that descriptor, so it cannot be swapped between the check and the chmod. Throws, saying why, when the
+ * directory cannot be made private. Returns the physical path, which is the one to write under: joining names onto
+ * `dir` as written would take `..` lexically, and land somewhere the walk did not check.
  * @param {string} dir
  * @param {{ uid?: number }} [opts]  the user to require (default: this process's; none on a platform without uids)
+ * @returns {string}
  */
 export function ensurePrivateDir(dir, { uid = typeof process.getuid === 'function' ? process.getuid() : undefined } = {}) {
   if (uid === undefined) {
@@ -98,27 +116,24 @@ export function ensurePrivateDir(dir, { uid = typeof process.getuid === 'functio
     const d = fs.lstatSync(dir);
     if (d.isSymbolicLink()) throw new Error(`${dir} is a symlink`);
     if (!d.isDirectory()) throw new Error(`${dir} is not a directory`);
-    return;
+    return dir;
   }
   const trimmed = dir.replace(/\/+$/, '') || '/';
   const leaf = trimmed.slice(trimmed.lastIndexOf('/') + 1);
   if (leaf === '' || leaf === '.' || leaf === '..') throw new Error(`${dir} does not name a directory of its own`);
   const parent = trimmed.includes('/') ? trimmed.slice(0, trimmed.lastIndexOf('/')) || '/' : '.';
-  const above = (/** @type {boolean} */ allowMissing) => {
-    const problem = pathProblem(parent, uid, { allowMissing });
-    if (problem) throw new Error(`${problem}, so another user could redirect ${dir}`);
-  };
-  above(true);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  above(false);
+  const { problem, physical } = walkPath(parent, uid, { create: true });
+  if (problem) throw new Error(`${problem}, so another user could redirect ${dir}`);
+  const target = physical === '/' ? `/${leaf}` : `${physical}/${leaf}`;
+  try { fs.mkdirSync(target, { mode: 0o700 }); } catch (err) { if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'EEXIST') throw err; }
   let fd;
   try {
-    fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
   } catch (err) {
     // Linux answers ENOTDIR for a symlink under O_DIRECTORY | O_NOFOLLOW, other systems ELOOP.
     const code = /** @type {NodeJS.ErrnoException} */ (err).code;
     if (code !== 'ELOOP' && code !== 'ENOTDIR') throw err;
-    throw new Error(`${dir} ${fs.lstatSync(dir).isSymbolicLink() ? 'is a symlink' : 'is not a directory'}`);
+    throw new Error(`${dir} ${fs.lstatSync(target).isSymbolicLink() ? 'is a symlink' : 'is not a directory'}`);
   }
   try {
     const d = fs.fstatSync(fd);
@@ -127,6 +142,7 @@ export function ensurePrivateDir(dir, { uid = typeof process.getuid === 'functio
   } finally {
     fs.closeSync(fd);
   }
+  return target;
 }
 
 /**

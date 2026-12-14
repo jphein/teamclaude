@@ -608,7 +608,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   let logDir = config.logDir || null;
   if (logDir) {
     try {
-      ensurePrivateDir(logDir);
+      logDir = ensurePrivateDir(logDir);  // the physical path, the one the walk checked
     } catch (err) {
       console.error(`[TeamClaude] Request logging disabled: cannot use logDir ${logDir}: ${err.message}`);
       logDir = null;

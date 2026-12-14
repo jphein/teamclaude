@@ -4,12 +4,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, createWriteStream, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, createWriteStream, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
-import { ancestorProblem, ensurePrivateDir, NEW_LOG_FILE_FLAGS, pathProblem } from '../src/private-dir.js';
+import { ancestorProblem, ensurePrivateDir, NEW_LOG_FILE_FLAGS, pathProblem, walkPath } from '../src/private-dir.js';
 
 const posix = process.platform !== 'win32';
 
@@ -68,7 +68,13 @@ function fakeFs(entries) {
     return { uid: e.uid, mode: e.link ? 0o120777 : (e.mode ?? 0o40755), isSymbolicLink: () => !!e.link, isDirectory: () => !e.link && !e.file };
   };
   const readlink = (q) => entries[q].link;
-  return { lstat, readlink, cwd: '/home/op' };
+  const made = [];
+  const mkdir = (q) => {
+    made.push(q);
+    if (entries[q]) throw Object.assign(new Error(`EEXIST: ${q}`), { code: 'EEXIST' });
+    entries[q] = { uid: 1000, mode: 0o40700 };
+  };
+  return { lstat, readlink, mkdir, made, cwd: '/home/op' };
 }
 
 test('F14 r1: the path is walked as the kernel walks it, every symlink hop and every `..` included', () => {
@@ -101,7 +107,22 @@ test('F14 r1: the path is walked as the kernel walks it, every symlink hop and e
   // A file on the way is not a directory; a missing name ends the walk only when it is about to be created.
   assert.match(String(check('/home/op/f/x', { '/home/op/f': { uid: op, file: true } })), /\/home\/op\/f is not a directory/);
   assert.throws(() => check('/home/op/none/x', {}), /ENOENT/);
-  assert.equal(check('/home/op/none/x', {}, { allowMissing: true }), null);
+});
+
+test('F14 r2: missing directories are made one at a time, each checked before the walk goes into it', () => {
+  const op = 1000, mallory = 1001;
+  const entries = { '/': { uid: 0 }, '/home': { uid: 0 }, '/home/op': { uid: op, mode: 0o40700 }, '/tmp': { uid: 0, mode: 0o41777 } };
+  const fsx = fakeFs(entries);
+  assert.deepEqual(walkPath('/home/op/a/b', op, { ...fsx, create: true }), { problem: null, physical: '/home/op/a/b' });
+  assert.deepEqual(fsx.made, ['/home/op/a', '/home/op/a/b']);
+  // Another user makes /tmp/new between our lookup and our mkdir: theirs is refused, and nothing is made inside it.
+  const raced = fakeFs(entries);
+  const mkdir = (q) => { if (q === '/tmp/new') entries[q] = { uid: mallory, mode: 0o40777 }; raced.mkdir(q); };
+  assert.match(String(walkPath('/tmp/new/logs', op, { ...raced, mkdir, create: true }).problem), /^\/tmp\/new is owned by uid 1001$/);
+  assert.deepEqual(raced.made, ['/tmp/new'], 'no mkdir below their directory');
+  // The physical path comes back: through a link and `..`.
+  const linked = fakeFs({ ...entries, '/home/op/via': { uid: op, link: '/home/op/a/b' } });
+  assert.deepEqual(walkPath('/home/op/via/../c', op, { ...linked, create: true }), { problem: null, physical: '/home/op/a/c' });
 });
 
 test('F14: a directory above is fine only if this user or root owns it and others cannot write to it unless it is sticky', () => {
@@ -226,6 +247,31 @@ test('F14: a logDir another user could swap is refused at startup, with the reas
     assert.throws(() => readdirSync(dir), /ENOENT/, 'nothing was created, let alone logged, inside a directory others control');
   } finally {
     chmodSync(open, 0o700);
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// Last: it takes a log sequence number, and the exploit test above plants for the first one.
+test('F14 r2: the logger writes where the walk went (a link then `..`), never where the path reads lexically', { skip: !posix, timeout: 20_000 }, async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'tc-f14-dotdot-')));
+  mkdirSync(join(base, 'a'), { mode: 0o700 });
+  mkdirSync(join(base, 'x', 'y'), { recursive: true, mode: 0o700 });
+  symlinkSync(join(base, 'x', 'y'), join(base, 'a', 'via'));
+  const asWritten = `${base}/a/via/../logs`;
+  assert.equal(ensurePrivateDir(asWritten), join(base, 'x', 'logs'));
+  const { upstream, am } = makeStack();
+  const upPort = await listen(upstream);
+  let proxy;
+  try {
+    proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upPort}`, logDir: asWritten });
+    const port = await listen(proxy);
+    const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: 'POST', headers: { 'x-api-key': 'k' }, body: '{"model":"x"}' });
+    await res.text();
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(readdirSync(join(base, 'x', 'logs')).length, 1, 'the log is in the directory that was checked');
+    assert.throws(() => readdirSync(join(base, 'a', 'logs')), /ENOENT/, 'nothing at the lexical reading of the path');
+  } finally {
+    proxy?.close(); upstream.close();
     rmSync(base, { recursive: true, force: true });
   }
 });

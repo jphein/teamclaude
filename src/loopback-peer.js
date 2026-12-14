@@ -286,12 +286,17 @@ export function createPeerJudge({
     timer = null;
     running = true;
     const taking = now();
+    // At most batchMax queued entries are looked at: a backlog held open behind them costs this pass nothing. A
+    // destroyed one met on the way is answered and dropped (its close would do the same).
     /** @type {any[]} */
     const batch = [];
+    /** @type {any[]} */
+    const gone = [];
     for (const sock of waiting.keys()) {
-      if (batch.length >= batchMax) break;
-      if (!sock.destroyed) batch.push(sock);
+      if (batch.length + gone.length >= batchMax) break;
+      (sock.destroyed ? gone : batch).push(sock);
     }
+    for (const sock of gone) release(sock);
     const tookMs = now() - taking;
     /** @type {Record<string, Buffer|string|null>} */
     let raw = {};
@@ -304,26 +309,26 @@ export function createPeerJudge({
       ]);
     } catch { /* nothing read in time: nobody found */ } finally { clearTimeout(readTimer); }
     const started = now();
+    // A connection that closed while the read was out has already been answered and left the queue: not judged.
+    const live = batch.filter(sock => waiting.has(sock));
     /** @type {Map<object, number|null>} */
     let owners = new Map();
     try {
       /** @type {Record<string, string|null>} */
       const texts = {};
       for (const [table, b] of Object.entries(raw)) texts[table] = b === null ? null : String(b);
-      owners = loopbackPeerUids(batch, {
+      owners = loopbackPeerUids(live, {
         read: (t) => { if (!(t in texts)) throw new Error('unreadable'); return texts[t]; },
         endian,
       });
     } catch { /* nobody found */ }
     stats.passes++;
-    stats.judged += batch.length;
-    for (const sock of batch) {
+    stats.judged += live.length;
+    for (const sock of live) {
       const owner = owners.get(sock) ?? null;
       if (owner !== null) verdicts.set(sock, owner === uid || owner === 0);
       release(sock);
     }
-    // Destroyed while queued without a close yet seen: answered now, judged never.
-    for (const sock of [...waiting.keys()]) if (sock.destroyed) release(sock);
     const loopMs = tookMs + (now() - started);
     stats.loopMs += loopMs;
     nextAt = now() + Math.max(minGapMs, loopMs * (1 / share - 1));

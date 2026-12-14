@@ -1,6 +1,7 @@
 // Security scan 12-11 F15: a key-less loopback caller is the operator only when the kernel says its end of the
 // connection belongs to this user (or root). Any local account can reach 127.0.0.1; on the VM there are two.
 import net from 'node:net';
+import { EventEmitter } from 'node:events';
 import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -141,10 +142,13 @@ test('F15 r4: a connection that closes while it waits leaves the queue at once, 
   const accepted = [];
   srv.on('connection', x => accepted.push(x));
   const clients = [];
+  try {
   for (let i = 0; i < 200; i++) clients.push(await new Promise(r => { const c = net.connect(srv.address().port, '127.0.0.1', () => r(c)); }));
   while (accepted.length < 200) await new Promise(r => setImmediate(r));
   const waits = accepted.map(x => judge.settle(x));
   assert.equal(judge.pending(), 200);
+  // The pass has taken them and its read is in flight (held): from here only a close can answer them.
+  while (reads === 0) await new Promise(r => setImmediate(r));
   // Churn: every one of them goes away while the read is still held.
   const t0 = performance.now();
   for (const x of accepted) x.resetAndDestroy();
@@ -157,7 +161,30 @@ test('F15 r4: a connection that closes while it waits leaves the queue at once, 
   await new Promise(r => setTimeout(r, 20));
   assert.equal(judge.stats.judged, 0, 'none of them judged');
   assert.ok(reads <= 1);
-  srv.close();
+  } finally {
+    open();
+    for (const x of accepted) x.destroy();
+    for (const c of clients) c.destroy();
+    srv.close();
+  }
+});
+
+test('F15 r5: a connection destroyed before its pass, its close not yet seen, is answered by the pass and never judged', async () => {
+  let reads = 0;
+  const judge = createPeerJudge({ uid: 1000, canTell: () => true, endian: 'LE', minGapMs: 0,
+    readTables: async () => { reads++; return { '/proc/net/tcp': table([rowFor(1, 1000), rowFor(2, 1000)]) }; } });
+  // Emitters that never emit 'close': only the pass can let them go.
+  const gone = Object.assign(new EventEmitter(), end(1), { destroyed: false });
+  const live = Object.assign(new EventEmitter(), end(2), { destroyed: false });
+  const waits = [judge.settle(gone), judge.settle(live)];
+  gone.destroyed = true;
+  const answered = await Promise.race([Promise.all(waits).then(() => true), new Promise(r => setTimeout(() => r(false), 2000))]);
+  assert.ok(answered, 'both waiters answered by the pass');
+  assert.equal(judge.pending(), 0, 'the destroyed one is not left queued');
+  assert.equal(judge.isUs(gone), false, 'and is not judged');
+  assert.equal(judge.isUs(live), true);
+  assert.equal(judge.stats.judged, 1);
+  assert.equal(reads, 1, 'one read for the pair');
 });
 
 test('F15 r4: a read that stalls is given up after its timeout, its waiters answered "not us"; the next read works', { timeout: 10_000 }, async () => {
@@ -172,6 +199,32 @@ test('F15 r4: a read that stalls is given up after its timeout, its waiters answ
   stall = false;
   await judge.settle(one);
   assert.equal(judge.isUs(one), true);
+});
+
+test('F15 r5: a pass looks at no more of the queue than its batch, however much is held open behind it', async () => {
+  let looks = 0;
+  /** A connection that counts every look at whether it is destroyed, and can be closed. */
+  const counted = (n) => {
+    const o = Object.assign(new EventEmitter(), end(n));
+    Object.defineProperty(o, 'destroyed', { get() { looks++; return false; } });
+    return o;
+  };
+  const rows = [];
+  for (let n = 1; n <= 1000; n++) rows.push(rowFor(n, 1000));
+  const judge = createPeerJudge({ uid: 1000, canTell: () => true, endian: 'LE', batchMax: 10, minGapMs: 200,
+    readTables: async () => ({ '/proc/net/tcp': table(rows) }) });
+  const socks = rows.map((_, i) => counted(i + 1));
+  const waits = socks.map(x => judge.settle(x));
+  looks = 0;
+  // The first pass runs at once; the gap keeps the second away while this looks.
+  await waits[9];
+  assert.ok(looks <= 10, `the first pass looked at ${looks} connections`);
+  assert.equal(judge.pending(), 990, 'the rest still wait, untouched');
+  assert.ok(socks.slice(0, 10).every(x => judge.isUs(x)));
+  // The backlog goes away: each close answers its waiter and leaves the queue.
+  for (const x of socks.slice(10)) x.emit('close');
+  await Promise.all(waits);
+  assert.equal(judge.pending(), 0);
 });
 
 test('F15 r4: one pass judges at most its batch; the rest are judged by the next', async () => {

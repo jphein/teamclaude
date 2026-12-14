@@ -1,4 +1,5 @@
 import zlib from 'node:zlib';
+import { topLevelFieldAmbiguity, parseRequestModel } from './model.js';
 
 // Per-family model rationing: Fable (JP, 2026-10-11: "you and my claudes
 // should use fable") and Mythos (JP, 2026-10-20: "we need to add mythos
@@ -214,12 +215,43 @@ export function rewriteFamilyBody(family, body, to, contentEncoding = null, maxB
 /** Bounded: each stage stops at maxBytes (maxOutputLength), so a small
  * compressed body cannot expand past the size the proxy accepts uncompressed.
  * @param {Buffer} body @param {string} enc @param {number} maxBytes */
+/**
+ * The request's top-level model as upstream will read it (security scan 12-11 F21): a compressed body is read
+ * decoded (bounded by `maxBytes`), and a body whose model could be read two ways says so instead, as does a compressed
+ * body this cannot decode ('undecodable').
+ *
+ * @param {Buffer} body
+ * @param {string|string[]|null|undefined} contentEncoding
+ * @param {number} maxBytes
+ * @returns {{ ambiguity: null | 'repeated' | 'escaped-key' | 'escaped-value' | 'undecodable', decoded: boolean, model: string|null }}
+ */
+export function requestModelAsRead(body, contentEncoding, maxBytes) {
+  const enc = String(Array.isArray(contentEncoding) ? contentEncoding.join(',') : contentEncoding ?? '').trim().toLowerCase();
+  let raw = body;
+  let decoded = false;
+  if (enc && enc !== 'identity') {
+    const d = decodeBody(body, enc, maxBytes);
+    // Not decodable here (an encoding this does not know, corrupt, or past maxBytes once decoded): the model it asks
+    // for is unknown, and upstream may still decode it, so the caller refuses it rather than route it blind.
+    if (!d) return { ambiguity: 'undecodable', decoded: false, model: null };
+    raw = d;
+    decoded = true;
+  }
+  const ambiguity = topLevelFieldAmbiguity(raw, 'model');
+  return { ambiguity, decoded, model: decoded && !ambiguity ? parseRequestModel(raw) : null };
+}
+
+/**
+ * The body with every listed Content-Encoding undone, each step bounded by `maxBytes`; null when one cannot be.
+ * @param {Buffer} body @param {string} enc @param {number} maxBytes
+ * @returns {Buffer|null}
+ */
 function decodeBody(body, enc, maxBytes) {
   try {
     const z = /** @type {any} */ (zlib);
     let out = body;
     // Applied in reverse of the order listed ("gzip, br" = gzip first, then br).
-    for (const e of enc.split(',').map((x) => x.trim()).filter(Boolean).reverse()) {
+    for (const e of enc.split(',').map((/** @type {string} */ x) => x.trim()).filter(Boolean).reverse()) {
       if (e === 'identity') continue;
       const opts = { maxOutputLength: maxBytes };
       if (e === 'gzip' || e === 'x-gzip') out = zlib.gunzipSync(out, opts);

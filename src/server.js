@@ -3,7 +3,7 @@ import { validName as validAccountName } from './add-account.js';
 import { failoverPolicy, failoverEligibility, bodyForFailover, prepareForClaude, countLocalTokens, estimateInputTokens, MIN_ANSWER_TOKENS, FailoverState, createFailoverRewriter, rewriteFailoverJson, FAILOVER_JSON_LIMIT } from './failover.js';
 import { FableStats } from './fable-policy.js';
 import { TunnelStats } from './tunnel-stats.js';
-import { FAMILIES, familyPolicy, rewriteFamilyBody, familyModelIn, isFamilyModel, clientAllowed, FamilyStats, isFamilyRefusal } from './family-policy.js';
+import { FAMILIES, familyPolicy, rewriteFamilyBody, familyModelIn, isFamilyModel, clientAllowed, FamilyStats, isFamilyRefusal, requestModelAsRead } from './family-policy.js';
 import https from 'node:https';
 import { timingSafeEqual } from 'node:crypto';
 import { createUiTicketStore } from './ui-ticket.js';
@@ -2736,6 +2736,35 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       bodyChunks.length = 0;   // the chunks are copied: keep one body, not two (F19)
 
       let model = modelFinder.done ? modelFinder.value : parseRequestModel(body);
+      // The model every decision below is made on (routes, family buckets,
+      // caps, rationing) must be the one upstream reads (security scan 12-11
+      // F21). The streaming finder reads raw bytes and the first key; a JSON
+      // parser decodes escapes and keeps the last key. So a body whose model
+      // could be read two ways is refused, and a compressed body is judged by
+      // its decoded model, not by the finder's view of the compressed bytes.
+      {
+        const asRead = requestModelAsRead(body, req.headers['content-encoding'], Math.min(resolveMaxBodyBytes(config), 2 ** 31 - 1));
+        if (asRead.ambiguity) {
+          const undecodable = asRead.ambiguity === 'undecodable';
+          const why = asRead.ambiguity === 'repeated' ? 'names its top-level "model" field more than once'
+            : asRead.ambiguity === 'escaped-key' ? 'spells its top-level "model" key with an escape'
+              : 'writes its top-level "model" value with an escape';
+          const status = undecodable ? 415 : 400;
+          const message = undecodable
+            ? 'teamclaude could not decode this request body (an unsupported Content-Encoding, a corrupt one, or larger than the proxy limit once decoded), so it cannot tell which model the request asks for.'
+            : `teamclaude refuses a request body that ${why}: the proxy and the API could read two different models from it.`;
+          if (!res.headersSent) {
+            res.writeHead(status, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message } }));
+          }
+          recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
+          openEntry = null;
+          if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: undecodable ? '(undecodable body)' : '(ambiguous model)', status, model: null, sessionId, pinned: pinnedIndex != null });
+          return;
+        }
+        // From here a compressed body's model is the decoded one, never the finder's reading of compressed bytes.
+        if (asRead.decoded) model = asRead.model;
+      }
       // An advisor request (Claude Code's advisor tool) carries a SECOND model
       // nested in tools[]; the advisor sub-inference runs on the selected
       // account, so selection must be eligible for it too (issue #98).

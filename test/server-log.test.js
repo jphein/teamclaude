@@ -193,7 +193,7 @@ test('an uncreatable logDir is reported once at startup and requests still flow'
     console.error = origError;
     proxy?.close(); upstream.close(); rmSync(parent, { recursive: true, force: true });
   }
-  const disabled = errors.filter(e => /Request logging disabled: cannot create logDir/.test(e));
+  const disabled = errors.filter(e => /Request logging disabled: cannot use logDir/.test(e));
   assert.equal(disabled.length, 1, JSON.stringify(errors));
   assert.equal(errors.filter(e => /Failed to write log|abandoned/.test(e)).length, 0, 'no per-request noise');
 });

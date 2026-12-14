@@ -9,7 +9,8 @@ import { timingSafeEqual } from 'node:crypto';
 import { createUiTicketStore } from './ui-ticket.js';
 import { createSsoGate, stripFrontProxyHeaders } from './sso.js';
 import { ssoForbiddenChanges, SSO_EDITABLE, SSO_EDITABLE_ACCOUNT } from './settings.js';
-import { createWriteStream, mkdirSync, writeSync } from 'node:fs';
+import { createWriteStream, writeSync } from 'node:fs';
+import { ensurePrivateDir, NEW_LOG_FILE_FLAGS } from './private-dir.js';
 import { readFile, readdir, stat, unlink } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -600,14 +601,16 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   // cannot be a directory (a file sitting there, no permission) is reported
   // ONCE here and logging is switched off — instead of the server looking
   // healthy while every request discovers the failure on its own. Never fatal:
-  // a broken log directory is no reason to refuse traffic. 0700 because the
-  // files hold full prompts and responses; an existing directory keeps its mode.
+  // a broken log directory is no reason to refuse traffic. The files hold full
+  // prompts and responses, so the directory has to be private: ours, 0700, and
+  // not replaceable by another user from above (private-dir.js, scan F14). One
+  // that is not is refused, with the reason, rather than written into.
   let logDir = config.logDir || null;
   if (logDir) {
     try {
-      mkdirSync(logDir, { recursive: true, mode: 0o700 });
+      logDir = ensurePrivateDir(logDir);  // the physical path, the one the walk checked
     } catch (err) {
-      console.error(`[TeamClaude] Request logging disabled: cannot create logDir ${logDir}: ${err.message}`);
+      console.error(`[TeamClaude] Request logging disabled: cannot use logDir ${logDir}: ${err.message}`);
       logDir = null;
     }
   }
@@ -3585,8 +3588,9 @@ let logFileSeq = 0;
 
 function openRequestLog(logDir, _reqId, { level = DEFAULT_LOG_LEVEL, maxBodyBytes = DEFAULT_LOG_MAX_BODY_BYTES } = {}) {
   const filename = `${logTimestamp()}_${String(++logFileSeq).padStart(5, '0')}.log`;
-  // 0600: the file holds the full request and response bodies.
-  const ws = createWriteStream(join(logDir, filename), { flags: 'a', mode: 0o600 });
+  // 0600: the file holds the full request and response bodies. Always a new file (O_EXCL, O_NOFOLLOW): a name that
+  // already exists, as a planted file, symlink or FIFO, is refused and this log abandoned (scan F14).
+  const ws = createWriteStream(join(logDir, filename), { flags: NEW_LOG_FILE_FLAGS, mode: 0o600 });
   let ended = false;
   let failed = false;
   // Whether the last write was queued rather than flushed. The streaming path

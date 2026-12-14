@@ -73,6 +73,18 @@ export function v6Groups(ip) {
   return [...head, ...new Array(8 - known).fill(0), ...rest, ...v4tail];
 }
 
+/**
+ * Cloud instance-metadata and host-agent endpoints outside 169.254/16 and fe80::/10 (security scan 12-11 F10): each
+ * answers credentials or instance secrets to any caller on the host's network, so a forward or tunnel there is a
+ * credential theft no matter how low the client key's trust. Named singly, not by range: 100.64/10 also carries
+ * Tailscale and carrier NAT, and fd00::/8 is anyone's ULA.
+ *  - 100.100.100.200: Alibaba Cloud metadata.
+ *  - 168.63.129.16: Azure WireServer (and host DNS/health probe), which hands out VM extension settings.
+ *  - 192.0.0.192: Oracle Cloud (OCI) metadata on some images.
+ *  - fd00:ec2::/64: the AWS Nitro IPv6 link (IMDS at fd00:ec2::254, DNS ::253, NTP ::123).
+ */
+const METADATA_V4 = new Set(['100.100.100.200', '168.63.129.16', '192.0.0.192']);
+
 /** Why `ip` (a literal address) may not be a forward target, or null when it may. */
 export function forbiddenAddressReason(ip) {
   const kind = net.isIP(ip);
@@ -82,6 +94,7 @@ export function forbiddenAddressReason(ip) {
     if (o[0] === 127) return 'loopback';
     if (o[0] === 0) return 'unspecified';           // 0.0.0.0/8 — connects to loopback
     if (o[0] === 169 && o[1] === 254) return 'link-local';
+    if (METADATA_V4.has(o.join('.'))) return 'cloud metadata';
     return null;
   }
   if (kind === 6) {
@@ -91,9 +104,14 @@ export function forbiddenAddressReason(ip) {
     if (zeroTo(8)) return 'unspecified';                                   // ::
     if (zeroTo(7) && g[7] === 1) return 'loopback';                        // ::1
     if ((g[0] & 0xffc0) === 0xfe80) return 'link-local';                  // fe80::/10
+    if (g[0] === 0xfd00 && g[1] === 0x0ec2 && g[2] === 0 && g[3] === 0) return 'cloud metadata'; // fd00:ec2::/64
     // ::ffff:a.b.c.d (mapped) and the deprecated ::a.b.c.d (compatible) both
     // carry an IPv4 address in the low 32 bits; judge that address.
     if (zeroTo(5) && (g[5] === 0xffff || g[5] === 0)) {
+      return forbiddenAddressReason(`${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`);
+    }
+    // NAT64 (64:ff9b::/96, RFC 6052) reaches the IPv4 address in the low 32 bits through the host's translator.
+    if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) {
       return forbiddenAddressReason(`${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`);
     }
     return null;

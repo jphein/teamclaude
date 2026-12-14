@@ -11,6 +11,10 @@
 // prompt.
 
 import { spawn } from 'node:child_process';
+import { lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import { envVar } from './brand.js';
 import { sanitizeText } from './safe-text.js';
@@ -78,25 +82,202 @@ export function isRemoteSession(env = process.env, platform = process.platform) 
  * @param {string} url
  */
 export function openBrowser(url) {
+  const o = opener();
+  const href = checkedHref(url, o.report);
+  if (href) launch(o, href);
+}
+
+/**
+ * Open `url` in the default browser without putting it on the opener's
+ * command line.
+ *
+ * Any account on the machine can read a process's arguments (`ps`,
+ * /proc/<pid>/cmdline), and the opener and the browser it starts both carry
+ * the link there. That matters for a link that is itself a credential:
+ * callback.net's approval link carries the poll token that claims the sign-in
+ * (security scan 12-11 F20). So the link goes into a page only this user can
+ * read, in a directory only this user can enter, and the opener is handed the
+ * page's path; the page sends the browser on to the link. A browser follows
+ * that redirect itself; an opener or browser set up to hand http links to some
+ * other program would put the link on that program's command line, which is
+ * outside what this can control. A browser that cannot read the page (one
+ * confined away from that directory) shows an error instead; the link is never
+ * passed to the opener as a fallback, and the caller has put it on the screen.
+ *
+ * POSIX only. On Windows the file modes below do not make a file private (its
+ * ACL is inherited), so nothing is opened there and the person opens the
+ * printed link by hand.
+ *
+ * The page is needed only until the browser has read it, so it goes
+ * `ttlMs` after it is opened (a minute), when the returned function is
+ * called, or at a normal exit, whichever comes first. Signals are left alone:
+ * the process ends on them as it always has, and a page left behind that way
+ * stays readable by this user only and is swept by the next call once it is
+ * older than the poll token's lifetime (STALE_PAGE_MS).
+ *
+ * Both happen only in a parent no other user can rename or replace entries in
+ * (see safeParent); in any other, nothing is opened and the person opens the
+ * printed link by hand.
+ *
+ * Best effort, like openBrowser: a failure costs a console line.
+ *
+ * @param {string} url
+ * @param {{ dir?: string, ttlMs?: number }} [opts]  where the page's directory is made (default: privatePageDir()),
+ *   and how long the page is kept (default PAGE_TTL_MS)
+ * @returns {() => void}  removes the page; call it once the link has done its work (safe to call twice)
+ */
+export function openBrowserPrivately(url, { dir, ttlMs = PAGE_TTL_MS } = {}) {
+  const o = opener();
+  const href = checkedHref(url, o.report);
+  if (!href) return () => {};
+  if (o.win) {
+    o.report('on Windows this link is not handed to a browser, as nothing here can keep it private');
+    return () => {};
+  }
+  const parent = safeParent(dir ?? privatePageDir());
+  if (!parent) {
+    o.report('the link is not handed to a browser: the directory for its page is one other users can change');
+    return () => {};
+  }
+  sweepStalePages(parent);
+  let d = '';
+  /** @type {NodeJS.Timeout | null} */
+  let timer = null;
+  const remove = () => {
+    process.off('exit', remove);
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (!d) return;
+    const gone = d;
+    d = '';
+    try { rmSync(gone, { recursive: true, force: true }); } catch { /* best effort */ }
+  };
+  try {
+    // mkdtemp makes the directory 0700 whatever the umask; the page is 0600.
+    d = mkdtempSync(join(parent, PAGE_PREFIX));
+    const page = join(d, 'open.html');
+    writeFileSync(page, redirectPage(href), { mode: 0o600, flag: 'wx' });
+    process.once('exit', remove);
+    timer = setTimeout(remove, ttlMs);
+    timer.unref();
+    launch(o, pathToFileURL(page).href);
+  } catch (err) {
+    o.report(err instanceof Error ? err.message : String(err));
+    remove();
+  }
+  return remove;
+}
+
+/**
+ * `dir`'s real path when no other user can rename, remove or replace an entry anywhere along it, else null: every
+ * directory from it up to / is owned by root or by this user, and is not writable by group or others unless it has
+ * the sticky bit (as /tmp does, where only an entry's owner can rename or remove it). The page's directory is made
+ * there, and leftovers are swept there, so nobody can slip their own directory in under our name, or swap a live
+ * page in for a stale one between the sweep's check and its removal.
+ * @param {string} dir
+ * @returns {string|null}
+ */
+export function safeParent(dir) {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  let real;
+  try { real = realpathSync(dir); } catch { return null; }
+  if (uid == null) return real;   // no uids (not POSIX); callers on Windows have returned already
+  for (let p = real; ; p = dirname(p)) {
+    let s;
+    try { s = lstatSync(p); } catch { return null; }
+    if (!s.isDirectory() || (s.uid !== 0 && s.uid !== uid)) return null;
+    if ((s.mode & 0o022) !== 0 && (s.mode & 0o1000) === 0) return null;
+    if (dirname(p) === p) return real;
+  }
+}
+
+/** How long a page is kept: long enough for a browser to start and read it. */
+export const PAGE_TTL_MS = 60_000;
+/** A leftover page older than this holds a poll token past its lifetime (15 minutes) and is swept. */
+export const STALE_PAGE_MS = 15 * 60_000;
+const PAGE_PREFIX = 'teamclaude-open-';
+
+/**
+ * Remove this user's leftover page directories in `parent` older than STALE_PAGE_MS: ones a process that ended on a
+ * signal left behind. Only directories named like ours and owned by this user; a link or anything else is left alone.
+ * @param {string} parent @param {number} [now]
+ */
+export function sweepStalePages(parent, now = Date.now()) {
+  // Only where no one else can swap an entry between the check below and the removal.
+  const safe = safeParent(parent);
+  if (!safe) return;
+  parent = safe;
+  let names;
+  try { names = readdirSync(parent); } catch { return; }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  for (const name of names) {
+    if (!name.startsWith(PAGE_PREFIX)) continue;
+    const path = join(parent, name);
+    try {
+      const st = lstatSync(path);
+      if (!st.isDirectory() || (uid != null && st.uid !== uid) || now - st.mtimeMs < STALE_PAGE_MS) continue;
+      rmSync(path, { recursive: true, force: true });
+    } catch { /* gone already, or not ours to read */ }
+  }
+}
+
+/**
+ * Where openBrowserPrivately makes its page's directory: $XDG_RUNTIME_DIR when
+ * it is a directory of this user's that no one else may enter, else the
+ * system's temporary directory (the page's own directory is 0700 there).
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function privatePageDir(env = process.env) {
+  const run = env.XDG_RUNTIME_DIR;
+  if (run) {
+    try {
+      const s = statSync(run);
+      const mine = typeof process.getuid !== 'function' || s.uid === process.getuid();
+      if (s.isDirectory() && mine && (s.mode & 0o077) === 0) return run;
+    } catch { /* not there: the temp dir */ }
+  }
+  return tmpdir();
+}
+
+/** @param {string} href  already re-serialized by checkedHref */
+function redirectPage(href) {
+  const attr = href.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/'/g, '&#39;');
+  return '<!doctype html>\n<meta charset="utf-8">\n<meta name="referrer" content="no-referrer">\n'
+    + `<meta http-equiv="refresh" content="0;url=${attr}">\n<title>TeamClaude sign-in</title>\n`
+    + `<p><a href="${attr}" rel="noreferrer">Continue to sign in</a></p>\n`;
+}
+
+function opener() {
   const win = process.platform === 'win32';
-  const opener = process.platform === 'darwin' ? 'open' : win ? 'start' : 'xdg-open';
-  const report = (/** @type {string} */ why) => console.error(`Could not open a browser (${opener}): ${why}. Open the link by hand instead.`);
-  // The callback.net verification link comes from that server, not from us.
-  // Re-serialized through URL, a quote or space in it is percent-encoded and
-  // cannot break out of cmd's quoting below; anything but http(s) is refused.
-  let href;
+  const cmd = process.platform === 'darwin' ? 'open' : win ? 'start' : 'xdg-open';
+  const report = (/** @type {string} */ why) => console.error(`Could not open a browser (${cmd}): ${why}. Open the link by hand instead.`);
+  return { win, cmd, report };
+}
+
+/**
+ * The link re-serialized through URL, or null (reported) when it is not http(s).
+ * The callback.net verification link comes from that server, not from us.
+ * Re-serialized, a quote or space in it is percent-encoded and cannot break
+ * out of cmd's quoting in launch(); anything but http(s) is refused.
+ * @param {string} url @param {(why: string) => void} report
+ */
+function checkedHref(url, report) {
   try {
     const u = new URL(url);
     if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error(`refusing a ${u.protocol} link`);
-    href = u.href;
+    return u.href;
   } catch (err) {
     report(err instanceof Error ? err.message : String(err));
-    return;
+    return null;
   }
+}
+
+/** @param {ReturnType<typeof opener>} o @param {string} target  an http(s) or file: URL */
+function launch({ win, cmd, report }, target) {
   try {
     // `start` reads its first quoted argument as a window title, and cmd would
     // split an unquoted URL at `&`.
-    const child = spawn(opener, win ? ['""', `"${href}"`] : [href], { stdio: 'ignore', shell: win, detached: !win });
+    const child = spawn(cmd, win ? ['""', `"${target}"`] : [target], { stdio: 'ignore', shell: win, detached: !win });
     child.on('error', err => report(err.message));
     child.on('exit', code => { if (code) report(`exit code ${code}`); });
     child.unref();

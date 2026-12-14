@@ -27,7 +27,7 @@ import { createReauthManager } from './reauth.js';
 import { createAddAccountManager } from './add-account.js';
 import { resolveAccounts } from './resolve-accounts.js';
 import { loginCodex, startCodexLogin } from './codex-auth.js';
-import { isRemoteSession, openBrowser, PANEL_LOGIN_TIMEOUT_MS } from './login-flow.js';
+import { isRemoteSession, openBrowser, openBrowserPrivately, PANEL_LOGIN_TIMEOUT_MS } from './login-flow.js';
 import { providerOf } from './provider.js';
 import { syncAccountsFromDisk } from './sync-accounts.js';
 import { publicSettings, saveSettings } from './settings.js';
@@ -2937,6 +2937,7 @@ async function callbackCommand() {
       process.exit(1);
     }
     let token;
+    let closePage = () => {};
     try {
       token = await loginCallback({
         onUrl: (url, { lifetimeSeconds }) => {
@@ -2946,14 +2947,18 @@ async function callbackCommand() {
           console.log('');
           console.log(`Waiting for approval (the link is good for ${Math.round(lifetimeSeconds / 60)} minutes; Ctrl-C to cancel)...`);
           // The URL is on the screen either way; over SSH a browser opened
-          // here is one nobody would see.
-          if (!args.includes('--no-browser') && !isRemoteSession()) openBrowser(url);
+          // here is one nobody would see. Not on the opener's command line:
+          // the link carries the poll token, which alone claims the sign-in,
+          // and any local account can read a command line (scan F20).
+          if (!args.includes('--no-browser') && !isRemoteSession()) closePage = openBrowserPrivately(url);
         },
       });
     } catch (/** @type {any} */ err) {
+      closePage();
       console.error(`callback.net sign-in failed: ${sanitizeText(err?.message || err)}`);
       process.exit(1);
     }
+    closePage();
     await saveCallbackToken(token);
     const me = await callbackWhoami().catch(() => null);
     console.log(`Signed in to callback.net${me ? ` as ${describeCallbackUser(me)}` : ''}`);

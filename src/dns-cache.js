@@ -22,6 +22,14 @@
 import dns from 'node:dns';
 
 const DNS_TTL = 300_000; // 300s — well above the ~32s record TTL, for resilience
+// Bounds (security scan 12-11 F4): blind-tunnel CONNECTs put tenant-chosen names through this cache, so a
+// wildcard zone could add an entry per request for the life of the process. The cache is an LRU of at most
+// MAX_ENTRIES names (a hit moves the name to the young end, so the hosts in use, api.anthropic.com first, stay);
+// each keeps at most MAX_IPS addresses; and an entry past its expiry by more than STALE_GRACE is no longer served
+// stale, only dropped.
+export const MAX_ENTRIES = 4096;
+export const MAX_IPS = 16;
+export const STALE_GRACE = 24 * 3600_000;
 
 // Cache entries are [{ address, family }]: A records from c-ares are family 4;
 // the getaddrinfo fallback may hand back both families (a dual-stack
@@ -49,6 +57,9 @@ export function makeCachedLookup({
   fallbackLookup = dns.lookup,
   ttlMs = DNS_TTL,
   now = () => Date.now(),
+  maxEntries = MAX_ENTRIES,
+  maxIps = MAX_IPS,
+  staleGraceMs = STALE_GRACE,
 } = {}) {
   /** @type {Map<string, { ips: Entry[], expires: number }>} */
   const cache = new Map();    // hostname → { ips, expires }
@@ -66,7 +77,10 @@ export function makeCachedLookup({
     if (typeof cb !== 'function') throw new TypeError('cachedLookup: callback required');
 
     const entry = cache.get(hostname);
-    if (entry && entry.expires > now()) return deliver(opts, cb, entry.ips);
+    if (entry && entry.expires > now()) {
+      cache.delete(hostname); cache.set(hostname, entry);   // the young end of the LRU
+      return deliver(opts, cb, entry.ips);
+    }
 
     const waiters = inflight.get(hostname);
     if (waiters) { waiters.push([opts, cb]); return; } // join the in-flight query
@@ -78,8 +92,11 @@ export function makeCachedLookup({
     /** @param {Entry[]} entries */
     const settle = (entries) => {
       inflight.delete(hostname);
-      cache.set(hostname, { ips: entries, expires: now() + ttlMs });
-      for (const [o, c] of queue) deliver(o, c, entries);
+      const ips = entries.slice(0, Math.max(1, maxIps));   // IPv4 first, so the dial order is kept
+      cache.delete(hostname);
+      cache.set(hostname, { ips, expires: now() + ttlMs });
+      while (cache.size > maxEntries) cache.delete(/** @type {string} */ (cache.keys().next().value));   // the oldest
+      for (const [o, c] of queue) deliver(o, c, ips);
     };
     /** @param {Error} err */
     const failAll = (err) => {
@@ -107,7 +124,8 @@ export function makeCachedLookup({
 
       // Serve stale rather than fail if we ever resolved this host: the
       // last-known-good IP outlives any resolver blip.
-      const stale = cache.get(hostname);
+      let stale = cache.get(hostname);
+      if (stale && now() - stale.expires > staleGraceMs) { cache.delete(hostname); stale = undefined; }
       if (stale) {
         inflight.delete(hostname);
         for (const [o, c] of queue) deliver(o, c, stale.ips);

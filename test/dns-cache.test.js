@@ -217,3 +217,54 @@ test('an AAAA-only host resolves through the AAAA answer alone', () => {
   aaaa.calls[0].cb(null, ['fd00::9']);
   assert.equal(addr, 'fd00::9'); assert.equal(fam, 6);
 });
+
+// ---------- security scan 12-11 F4: the cache is bounded (tenant-chosen CONNECT names went in forever)
+test('F4: at most maxEntries names; the least recently used goes first, so a host in use is kept', () => {
+  /** @type {string[]} */ const asked = [];
+  const lookup = makeCachedLookup({ resolve4: (h, cb) => { asked.push(h); cb(null, ['10.0.0.1']); }, resolve6: noV6, maxEntries: 3 });
+  for (const h of ['api.anthropic.com', 'a.x', 'b.x']) lookup(h, {}, () => {});
+  lookup('api.anthropic.com', {}, () => {});           // a hit: young again
+  for (const h of ['c.x', 'd.x']) lookup(h, {}, () => {}); // evicts a.x, then b.x
+  asked.length = 0;
+  lookup('api.anthropic.com', {}, () => {});
+  assert.deepEqual(asked, [], 'the host in use is still cached');
+  lookup('a.x', {}, () => {});
+  assert.deepEqual(asked, ['a.x'], 'the oldest unused name was evicted and is asked again');
+});
+
+test('F4: 10,000 distinct names leave at most maxEntries entries (a wildcard-zone flood)', () => {
+  /** @type {string[]} */ const asked = [];
+  const lookup = makeCachedLookup({ resolve4: (h, cb) => { asked.push(h); cb(null, ['10.0.0.1']); }, resolve6: noV6, maxEntries: 100 });
+  for (let i = 0; i < 10_000; i++) lookup('r' + i + '.x.attacker.example', {}, () => {});
+  asked.length = 0;
+  for (let i = 9_900; i < 10_000; i++) lookup('r' + i + '.x.attacker.example', {}, () => {});
+  assert.equal(asked.length, 0, 'the newest 100 are cached');
+  lookup('r0.x.attacker.example', {}, () => {});
+  assert.equal(asked.length, 1, 'the first one is long gone');
+});
+
+test('F4: at most maxIps addresses are kept per name, IPv4 first', () => {
+  const many = Array.from({ length: 500 }, (_, i) => '10.0.' + (i >> 8) + '.' + (i & 255));
+  const lookup = makeCachedLookup({ resolve4: (h, cb) => cb(null, many), resolve6: (h, cb) => cb(null, ['::1']), maxIps: 16 });
+  let out;
+  lookup('fat.x', { all: true }, (e, a) => { out = a; });
+  assert.equal(out.length, 16);
+  assert.equal(out[0].address, '10.0.0.0');
+  assert.ok(out.every((/** @type {any} */ a) => a.family === 4));
+});
+
+test('F4: serve-stale still answers within the grace; past it the entry is dropped and the error surfaces', () => {
+  let t = 0; let fail = false;
+  const lookup = makeCachedLookup({
+    resolve4: (h, cb) => fail ? cb(Object.assign(new Error('ESERVFAIL'), { code: 'ESERVFAIL' })) : cb(null, ['1.2.3.4']),
+    resolve6: noV6, fallbackLookup: (h, o, cb) => cb(Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' })),
+    now: () => t, ttlMs: 1000, staleGraceMs: 10_000,
+  });
+  lookup('api.x', {}, () => {});
+  fail = true; t = 5_000;
+  let a1; lookup('api.x', {}, (e, a) => { a1 = e ? e.code : a; });
+  assert.equal(a1, '1.2.3.4', 'stale within the grace (the load-bearing serve-stale)');
+  t = 20_000;
+  let a2; lookup('api.x', {}, (e, a) => { a2 = e ? e.code : a; });
+  assert.equal(a2, 'ENOTFOUND', 'past the grace: not served, the resolver error surfaces');
+});

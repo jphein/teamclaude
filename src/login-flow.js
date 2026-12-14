@@ -11,7 +11,7 @@
 // prompt.
 
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -108,19 +108,21 @@ export function openBrowser(url) {
  * ACL is inherited), so nothing is opened there and the person opens the
  * printed link by hand.
  *
- * The page goes when the returned function is called, at a normal exit, or on
- * SIGINT/SIGTERM/SIGHUP (removed; then, when nothing else listens for that
- * signal, raised again so the process ends as it would have; a listener of
- * the caller's own gets the one delivery). A process killed outright leaves
- * it behind, still readable by this user only.
+ * The page is needed only until the browser has read it, so it goes
+ * `ttlMs` after it is opened (a minute), when the returned function is
+ * called, or at a normal exit, whichever comes first. Signals are left alone:
+ * the process ends on them as it always has, and a page left behind that way
+ * stays readable by this user only and is swept by the next call once it is
+ * older than the poll token's lifetime (STALE_PAGE_MS).
  *
  * Best effort, like openBrowser: a failure costs a console line.
  *
  * @param {string} url
- * @param {{ dir?: string }} [opts]  where the page's directory is made (default: privatePageDir())
+ * @param {{ dir?: string, ttlMs?: number }} [opts]  where the page's directory is made (default: privatePageDir()),
+ *   and how long the page is kept (default PAGE_TTL_MS)
  * @returns {() => void}  removes the page; call it once the link has done its work (safe to call twice)
  */
-export function openBrowserPrivately(url, { dir } = {}) {
+export function openBrowserPrivately(url, { dir, ttlMs = PAGE_TTL_MS } = {}) {
   const o = opener();
   const href = checkedHref(url, o.report);
   if (!href) return () => {};
@@ -128,19 +130,14 @@ export function openBrowserPrivately(url, { dir } = {}) {
     o.report('on Windows this link is not handed to a browser, as nothing here can keep it private');
     return () => {};
   }
+  const parent = dir ?? privatePageDir();
+  sweepStalePages(parent);
   let d = '';
-  const SIGNALS = /** @type {const} */ (['SIGINT', 'SIGTERM', 'SIGHUP']);
-  /** @param {NodeJS.Signals} sig */
-  const onSignal = (sig) => {
-    remove();
-    // This runs first (prepended), so every other listener for this delivery, a once-listener included, is still
-    // registered and counted here. With any, that listener owns what the signal means; with none, Node's default
-    // (ending the process) is what this listener displaced, so the signal is raised again for it.
-    if (process.listenerCount(sig) === 0) process.kill(process.pid, sig);
-  };
+  /** @type {NodeJS.Timeout | null} */
+  let timer = null;
   const remove = () => {
     process.off('exit', remove);
-    for (const s of SIGNALS) process.off(s, onSignal);
+    if (timer) { clearTimeout(timer); timer = null; }
     if (!d) return;
     const gone = d;
     d = '';
@@ -148,17 +145,44 @@ export function openBrowserPrivately(url, { dir } = {}) {
   };
   try {
     // mkdtemp makes the directory 0700 whatever the umask; the page is 0600.
-    d = mkdtempSync(join(dir ?? privatePageDir(), 'teamclaude-open-'));
+    d = mkdtempSync(join(parent, PAGE_PREFIX));
     const page = join(d, 'open.html');
     writeFileSync(page, redirectPage(href), { mode: 0o600, flag: 'wx' });
     process.once('exit', remove);
-    for (const s of SIGNALS) process.prependOnceListener(s, onSignal);
+    timer = setTimeout(remove, ttlMs);
+    timer.unref();
     launch(o, pathToFileURL(page).href);
   } catch (err) {
     o.report(err instanceof Error ? err.message : String(err));
     remove();
   }
   return remove;
+}
+
+/** How long a page is kept: long enough for a browser to start and read it. */
+export const PAGE_TTL_MS = 60_000;
+/** A leftover page older than this holds a poll token past its lifetime (15 minutes) and is swept. */
+export const STALE_PAGE_MS = 15 * 60_000;
+const PAGE_PREFIX = 'teamclaude-open-';
+
+/**
+ * Remove this user's leftover page directories in `parent` older than STALE_PAGE_MS: ones a process that ended on a
+ * signal left behind. Only directories named like ours and owned by this user; a link or anything else is left alone.
+ * @param {string} parent @param {number} [now]
+ */
+export function sweepStalePages(parent, now = Date.now()) {
+  let names;
+  try { names = readdirSync(parent); } catch { return; }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  for (const name of names) {
+    if (!name.startsWith(PAGE_PREFIX)) continue;
+    const path = join(parent, name);
+    try {
+      const st = lstatSync(path);
+      if (!st.isDirectory() || (uid != null && st.uid !== uid) || now - st.mtimeMs < STALE_PAGE_MS) continue;
+      rmSync(path, { recursive: true, force: true });
+    } catch { /* gone already, or not ours to read */ }
+  }
 }
 
 /**

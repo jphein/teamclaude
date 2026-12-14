@@ -44,6 +44,7 @@ import { atomicConfigUpdate } from './config.js';
 import { removeAccountGuarded, RemovalError } from './account-removal.js';
 import { ConfigOpError, QUOTA_BUCKETS, setAccountThreshold, setBucketThresholds, thresholdRatio, thresholdTable } from './config-ops.js';
 import { envVar, legacyControlUrl } from './brand.js';
+import { parseRequestJson } from './request-json.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
 
@@ -3772,7 +3773,7 @@ async function maybeFailover(req, res, body, ctx, accountManager, { immediate })
   // out of quota, exhausted, capped, rejected or errored all mean a long outage.
   const allQuota = live.length > 0 && live.every((/** @type {any} */ a) => a.unavailable && a.unavailable !== 'throttled');
   let maxTokens;
-  try { maxTokens = JSON.parse(body.toString('utf8')).max_tokens; } catch { /* not JSON: eligibility refuses it */ }
+  try { maxTokens = parseRequestJson(body).max_tokens; } catch { /* not JSON: eligibility refuses it */ }
   const el = failoverEligibility({
     policy: ctx.failover, state: ctx.failoverState, method: req.method, url: req.url, provider: ctx.provider,
     pinned: ctx.pinnedIndex != null, allQuota: allQuota || immediate, unservableMs, bodyBytes: body.length, maxTokens: Number(maxTokens) || 0,
@@ -6098,7 +6099,7 @@ export function requestThread(body) {
   if (!Buffer.isBuffer(body) || !body.includes(THREAD_MARKER)) return null;
   if (!body.includes(CONTINUE_MARKER)) return { continues: null };
   try {
-    const thread = JSON.parse(body.toString('utf8'))?.thread;
+    const thread = parseRequestJson(body)?.thread;
     if (!thread || typeof thread !== 'object') return null;
     const continues = thread.type === 'continue' && typeof thread.previous_message_id === 'string';
     return { continues: continues ? thread.previous_message_id : null };
@@ -6175,7 +6176,7 @@ export function refusesThreadContinue(body, account, url, configuredUpstream = n
   // covered too; the default is Anthropic's own host, which is exempt.
   if (pointsAtAnthropic(upstreamFor(account, configuredUpstream))) return false;
   try {
-    return JSON.parse(body.toString('utf8'))?.thread?.type === 'continue';
+    return parseRequestJson(body)?.thread?.type === 'continue';
   } catch {
     return false; // not JSON we can reason about — never break it
   }
@@ -6186,7 +6187,7 @@ export function refusesThreadContinue(body, account, url, configuredUpstream = n
 // non-messages endpoints pass through untouched. Exported for tests.
 export function stripBodyFields(body, fields) {
   try {
-    const obj = JSON.parse(body.toString('utf8'));
+    const obj = parseRequestJson(body);
     let changed = false;
     for (const f of fields) {
       if (Object.prototype.hasOwnProperty.call(obj, f)) { delete obj[f]; changed = true; }
@@ -6202,7 +6203,7 @@ export function stripBodyFields(body, fields) {
 // Exported for tests.
 export function rewriteModel(body, modelMap) {
   try {
-    const obj = JSON.parse(body.toString('utf8'));
+    const obj = parseRequestJson(body);
     // Own keys only: the map is a plain object, so a model named
     // "constructor" or "toString" would otherwise look up a prototype
     // function, which JSON.stringify then drops — the request goes upstream

@@ -20,6 +20,7 @@
 // re-serialization cost on the hot path.
 
 import { isMessagesRequest, isPlainObject } from './cache-control-sanitize.js';
+import { parseRequestJson } from './request-json.js';
 
 const TYPE_PREFIX = 'content.';
 
@@ -60,7 +61,7 @@ export function sanitizeContentBlocks(body, url, contentType, types) {
 
   let payload;
   try {
-    payload = JSON.parse(body.toString('utf8'));
+    payload = parseRequestJson(body);
   } catch {
     return body; // not JSON we can reason about — never break it
   }

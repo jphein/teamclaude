@@ -23,6 +23,7 @@
 // instance, so the forwarder's `sendBody !== body` check keeps it a no-op with
 // zero re-serialization cost on the hot path.
 
+import { parseRequestJson } from './request-json.js';
 const MESSAGES_PATH = '/v1/messages';
 
 // Every cache_control-bearing body contains this exact JSON substring. Without
@@ -91,7 +92,7 @@ export function sanitizeCacheControl(body, url, contentType, subfields) {
 
   let payload;
   try {
-    payload = JSON.parse(body.toString('utf8'));
+    payload = parseRequestJson(body);
   } catch {
     return body; // not JSON we can reason about — never break it
   }

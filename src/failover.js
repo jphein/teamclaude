@@ -18,6 +18,7 @@
 // Visibility: x-teamclaude-failover response header, the local model's own
 // name in the response, a log line per request, and `failover` in status.
 
+import { parseRequestJson } from './request-json.js';
 /** @param {any} config */
 export function failoverPolicy(config) {
   const f = config?.failover;
@@ -227,7 +228,7 @@ export function isClaudeCode(userAgent, claudeCodeSession) {
  */
 export function bodyForFailover(body, model, contextTokens = 131072, inputTokens = null) {
   let obj;
-  try { obj = JSON.parse(body.toString('utf8')); } catch { return null; }
+  try { obj = parseRequestJson(body); } catch { return null; }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
   obj.model = model;
   const room = contextTokens - (inputTokens ?? estimateInputTokens(body.length));

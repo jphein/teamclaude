@@ -84,7 +84,8 @@ test('F5 r1: odd and even backslash runs split right before a quote inside a cou
   for (const run of [1, 2, 3, 4]) {
     // the string holds `run` backslashes then a quote: odd escapes it (string continues), even closes it
     const inner = run % 2 === 1 ? '\\'.repeat(run) + '"]]]x' : '\\'.repeat(run);
-    const body = '{"messages":' + deep(n) + '"' + inner + '"' + close(n) + ',"output_config":{"effort":"low"},"model":"m"}';
+    const body = '{"messages":' + deep(n) + '"' + inner + '"' + close(n) + ',"output_config":{"effort":"low"},'
+      + '"tools":[{"type":"advisor_20260301","model":"adv-m"}],"model":"m"}';
     const buf = Buffer.from(body);
     const cut = buf.indexOf('\\'.repeat(run)) + run;   // split between the backslashes and the quote
     for (const mk of [() => new NestedFieldFinder('output_config', 'effort'), () => new TopLevelFieldFinder('model'), () => new AdvisorModelFinder()]) {
@@ -98,5 +99,10 @@ test('F5 r1: odd and even backslash runs split right before a quote inside a cou
     const top = new TopLevelFieldFinder('model');
     top.push(buf.subarray(0, cut)); top.push(buf.subarray(cut));
     assert.equal(top.value, 'm', 'run ' + run);
+    const adv = new AdvisorModelFinder();
+    adv.push(buf.subarray(0, cut)); adv.push(buf.subarray(cut));
+    assert.equal(adv.value, 'adv-m', 'run ' + run);
+    const advWhole = new AdvisorModelFinder(); advWhole.push(buf);
+    assert.equal(advWhole.value, 'adv-m', 'run ' + run + ' whole');
   }
 });

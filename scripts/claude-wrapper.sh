@@ -14,7 +14,16 @@
 #
 #   TEAMCLAUDE_ALLOW_DIRECT=1  proxy down: run on this host's own login anyway
 #   TEAMCLAUDE_BYPASS=1        skip the proxy even when it is up
-# Both say so on stderr. Test knobs: TEAMCLAUDE_PROXY_PORT (default 3456),
+# Both say so on stderr.
+#
+# The host's model (claude-code-switcher, row 1c891223): `cc opus|sonnet|haiku`
+# writes one line to ~/.config/claude-code/model on this host, never to the
+# tracked ~/.claude/settings.json. When ANTHROPIC_MODEL is unset the wrapper
+# exports that line, which outranks settings.json; --model and /model still
+# win. The rule is cc's own (_cc_model_id_ok): an alphanumeric, then
+# [A-Za-z0-9._:@/-], then at most one [1m] suffix, at most 128 in all;
+# anything else is ignored.
+# Test knobs: TEAMCLAUDE_PROXY_PORT (default 3456),
 # TEAMCLAUDE_REAL_CLAUDE (default: where ~/.local/bin/claude points).
 # Source of truth: jphein/teamclaude scripts/claude-wrapper.sh.
 PORT=${TEAMCLAUDE_PROXY_PORT:-3456}
@@ -42,5 +51,9 @@ elif [ "$TEAMCLAUDE_ALLOW_DIRECT" = 1 ]; then
 else
   echo "[claude] teamclaude proxy :$PORT down; set TEAMCLAUDE_ALLOW_DIRECT=1 to run on the seat" >&2
   exit 69
+fi
+if [ -z "${ANTHROPIC_MODEL+x}" ]; then
+  _cc_m=$(head -n 1 "$HOME/.config/claude-code/model" 2>/dev/null); _cc_b=${_cc_m%\[1m\]}
+  case $_cc_b in ""|[!A-Za-z0-9]*|*[!A-Za-z0-9._:@/-]*) ;; *) if [ ${#_cc_m} -le 128 ]; then export ANTHROPIC_MODEL="$_cc_m"; fi ;; esac
 fi
 exec "$REAL" "$@"

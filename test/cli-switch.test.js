@@ -210,7 +210,7 @@ test('a down server exits 1 with the same hint as status', async () => {
   for (const cliArgs of [['switch'], ['switch', 'alice@example.com']]) {
     const res = await runCli(configPath, cliArgs);
     assert.equal(res.code, 1, cliArgs.join(' '));
-    assert.match(res.stderr, new RegExp(`Cannot connect to proxy at localhost:${port}`));
+    assert.match(res.stderr, new RegExp(`Cannot connect to proxy at http://127\\.0\\.0\\.1:${port}`));
     assert.match(res.stderr, /Is the server running\?/);
   }
 });

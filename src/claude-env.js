@@ -1,3 +1,4 @@
+import { urlHost } from './bind-host.js';
 // Percent-encode an account name (or key) for a URL, leaving ONLY the unreserved
 // set. encodeURIComponent alone is not enough here: it passes `( ) ' ! *`
 // through untouched, and these lines are emitted as unquoted shell `export`
@@ -109,13 +110,14 @@ const SHELL_PROXY_VARS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy'
 /**
  * @param {unknown} value
  * @param {number} port
+ * @param {string} [selfHost] where this proxy is dialled (bind-host.js clientDialHost)
  */
-function pointsAtLoopback(value, port) {
+function pointsAtLoopback(value, port, selfHost = '127.0.0.1') {
   if (!value) return false;
   try {
     const url = new URL(String(value));
     const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-    return ['127.0.0.1', 'localhost', '::1'].includes(host) && Number(url.port || 80) === port;
+    return ['127.0.0.1', 'localhost', '::1', selfHost.toLowerCase()].includes(host) && Number(url.port || 80) === port;
   } catch {
     return false;
   }
@@ -129,11 +131,12 @@ function pointsAtLoopback(value, port) {
  *
  * @param {unknown} port
  * @param {NodeJS.ProcessEnv} [env]
+ * @param {string} [selfHost] where this proxy is dialled (bind-host.js clientDialHost)
  * @returns {string[]}
  */
-export function clearSelfProxyEnvLines(port, env = process.env) {
+export function clearSelfProxyEnvLines(port, env = process.env, selfHost = '127.0.0.1') {
   const checkedPort = validPort(port);
-  return SHELL_PROXY_VARS.filter(name => pointsAtLoopback(env[name], checkedPort)).map(name => `unset ${name}`);
+  return SHELL_PROXY_VARS.filter(name => pointsAtLoopback(env[name], checkedPort, selfHost)).map(name => `unset ${name}`);
 }
 
 // Build the shell `export` lines that point Claude Code — or any tool that
@@ -168,8 +171,10 @@ export function clearSelfProxyEnvLines(port, env = process.env) {
  * @param {string|null} [opts.account]
  * @param {string} [opts.proxyApiKey]
  * @param {string|null} [opts.inheritedNoProxy]
+ * @param {string} [opts.host] where the proxy is dialled (bind-host.js clientDialHost); the key or Claude Code's own
+ *   login rides on these URLs, so never a loopback port the proxy may not hold (security scan 12-11 F13)
  */
-export function buildClaudeEnvLines({ port, useMitm = true, caPath = null, holdSeconds = 0, account = null, proxyApiKey = '', inheritedNoProxy = null }) {
+export function buildClaudeEnvLines({ port, useMitm = true, caPath = null, holdSeconds = 0, account = null, proxyApiKey = '', inheritedNoProxy = null, host = '127.0.0.1' }) {
   const lines = [];
   const pin = (account || '').trim();
   // The port is interpolated unquoted into URLs the shell evals, so it has to
@@ -178,7 +183,7 @@ export function buildClaudeEnvLines({ port, useMitm = true, caPath = null, holdS
 
   if (useMitm) {
     const userinfo = pin ? `${encodePinComponent(pin)}:${encodePinComponent(proxyApiKey || '')}@` : '';
-    const proxyUrl = `http://${userinfo}127.0.0.1:${port}`;
+    const proxyUrl = `http://${userinfo}${urlHost(host)}:${port}`;
     const noProxy = mergeNoProxy(inheritedNoProxy);
     lines.push(
       `export HTTPS_PROXY=${proxyUrl}`,
@@ -197,7 +202,7 @@ export function buildClaudeEnvLines({ port, useMitm = true, caPath = null, holdS
     lines.push('unset ANTHROPIC_BASE_URL');
   } else {
     const prefix = pin ? `/tc-acct/${encodePinComponent(pin)}` : '';
-    lines.push(`export ANTHROPIC_BASE_URL=http://localhost:${port}${prefix}`);
+    lines.push(`export ANTHROPIC_BASE_URL=http://${urlHost(host)}:${port}${prefix}`);
   }
 
   // The pin is now carried by the routing itself; keep it out of the child.

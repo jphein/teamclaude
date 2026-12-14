@@ -38,8 +38,8 @@ test('a port that is not an integer in 1..65535 is refused, not emitted', () => 
 });
 
 test('a numeric string port is accepted as the number it spells', () => {
-  assert.deepEqual(buildClaudeEnvLines({ port: '8080', useMitm: false }), ['export ANTHROPIC_BASE_URL=http://localhost:8080']);
-  assert.deepEqual(buildClaudeEnvLines({ port: 65535, useMitm: false }), ['export ANTHROPIC_BASE_URL=http://localhost:65535']);
+  assert.deepEqual(buildClaudeEnvLines({ port: '8080', useMitm: false }), ['export ANTHROPIC_BASE_URL=http://127.0.0.1:8080']);
+  assert.deepEqual(buildClaudeEnvLines({ port: 65535, useMitm: false }), ['export ANTHROPIC_BASE_URL=http://127.0.0.1:65535']);
 });
 
 test('MITM mode without a caPath omits NODE_EXTRA_CA_CERTS (never emits an empty value)', () => {
@@ -50,7 +50,7 @@ test('MITM mode without a caPath omits NODE_EXTRA_CA_CERTS (never emits an empty
 
 test('--no-mitm (base-URL) mode emits only ANTHROPIC_BASE_URL, no proxy/cert vars', () => {
   const lines = buildClaudeEnvLines({ port: 8080, useMitm: false });
-  assert.deepEqual(lines, ['export ANTHROPIC_BASE_URL=http://localhost:8080']);
+  assert.deepEqual(lines, ['export ANTHROPIC_BASE_URL=http://127.0.0.1:8080']);
 });
 
 test('no ANTHROPIC_API_KEY is ever emitted (loopback is auth-exempt; keeps subscription mode)', () => {
@@ -84,7 +84,7 @@ test('an account pin rides in the proxy userinfo under MITM', () => {
 test('an account pin becomes a /tc-acct/ prefix under --no-mitm', () => {
   const lines = buildClaudeEnvLines({ port: 8080, useMitm: false, account: 'work (Acme)' });
   assert.deepEqual(lines, [
-    'export ANTHROPIC_BASE_URL=http://localhost:8080/tc-acct/work%20%28Acme%29',
+    'export ANTHROPIC_BASE_URL=http://127.0.0.1:8080/tc-acct/work%20%28Acme%29',
     'unset TC_ACCT',
   ]);
 });
@@ -100,7 +100,7 @@ test('an email-style account name is encoded in the proxy URL', () => {
 test('no pin leaves the environment exactly as before', () => {
   assert.deepEqual(
     buildClaudeEnvLines({ port: 8080, useMitm: false }),
-    ['export ANTHROPIC_BASE_URL=http://localhost:8080'],
+    ['export ANTHROPIC_BASE_URL=http://127.0.0.1:8080'],
   );
   const mitm = buildClaudeEnvLines({ port: 3456, caPath: '/x' });
   assert.ok(mitm.includes('export HTTPS_PROXY=http://127.0.0.1:3456'));
@@ -166,7 +166,7 @@ test('an inherited NO_PROXY is shell-quoted: a space, a quote and a $ survive ev
 
 test('base-URL mode still emits no NO_PROXY, inherited or not', () => {
   const lines = buildClaudeEnvLines({ port: 3456, useMitm: false, inheritedNoProxy: '.test' });
-  assert.deepEqual(lines, ['export ANTHROPIC_BASE_URL=http://localhost:3456']);
+  assert.deepEqual(lines, ['export ANTHROPIC_BASE_URL=http://127.0.0.1:3456']);
 });
 
 // ── client mode ──────────────────────────────────────────────

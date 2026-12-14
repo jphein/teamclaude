@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { dialAddress } from './bind-host.js';
+import { dialAddress, resolveClientDialHost, urlHost } from './bind-host.js';
 import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createWriteStream } from 'node:fs';
@@ -1128,7 +1128,7 @@ async function serverCommand() {
   // logged, never minted over. Skipped when something already listens on the
   // port: this start is about to fail, and the server holding the port
   // presents the chain on disk.
-  if (!(await isProxyUp(port).catch(() => true))) {
+  if (!(await isProxyUp(port, (await resolveClientDialHost(bindHost))).catch(() => true))) {
     await ensureCerts(mitmHosts(config)).catch((err) => console.error(`[TeamClaude] Could not renew the MITM certificate: ${err.message}`));
   }
   // The request ledger (row ea2a3877): one durable JSONL record per finished request, beside the config
@@ -1758,7 +1758,8 @@ async function envCommand() {
   // Probed first: while a proxy runs, the stored chain is the one it presents,
   // so it is kept even when it falls short (clientCa only reads). A port that is
   // not a port reads as down here and is refused below.
-  const proxyUp = await isProxyUp(port).catch(() => false);
+  const selfHost = (await selfDialHost(config));
+  const proxyUp = await isProxyUp(port, selfHost).catch(() => false);
   // The leaf has to name every host MITM will intercept, or the CONNECT for
   // a second provider fails the handshake instead of being served.
   // Read-only, whatever the port says (row be9d3488): env never mints or renews; the proxy does, at its start.
@@ -1774,7 +1775,7 @@ async function envCommand() {
   try {
     lines = buildClaudeEnvLines({
       port, useMitm, caPath, holdSeconds: config.holdSeconds,
-      account, proxyApiKey: config.proxy?.apiKey || '',
+      account, proxyApiKey: config.proxy?.apiKey || '', host: selfHost,
       // The shell doing the eval keeps its own NO_PROXY entries; re-running is
       // idempotent, since the merged value is what it will have next time.
       // `noProxy` in the config adds operator-fixed bypasses (e.g. a homelab's
@@ -1783,7 +1784,7 @@ async function envCommand() {
     });
     // Base-URL mode takes the proxy back OUT of a shell an earlier MITM eval
     // put it into; only this proxy's own loopback address is unset.
-    if (!useMitm) lines.push(...clearSelfProxyEnvLines(port));
+    if (!useMitm) lines.push(...clearSelfProxyEnvLines(port, process.env, selfHost));
   } catch (err) {
     // A bad proxy.port. Nothing reaches stdout: the shell is eval'ing it.
     process.stderr.write(`teamclaude env: ${err.message} (in ${getConfigPath()})\n`);
@@ -1792,7 +1793,7 @@ async function envCommand() {
   process.stdout.write(`${lines.join('\n')}\n`);
 
   const mode = useMitm ? 'MITM forward-proxy' : 'base-URL';
-  process.stderr.write(`# TeamClaude env: ${mode} mode, localhost:${port}\n`);
+  process.stderr.write(`# TeamClaude env: ${mode} mode, ${urlHost(selfHost)}:${port}\n`);
   if (account) {
     process.stderr.write(`# pinned to account "${account}" (TC_ACCT)\n`);
     // Warn, don't fail: the account list can change before the shell is used,
@@ -1855,8 +1856,11 @@ async function runCommand() {
   // Legacy: a caller-supplied ANTHROPIC_BASE_URL of http://<this proxy>/tc-acct/…
   // also pins (shipped in 1.1.10). TC_ACCT is the supported way now — it works in
   // MITM mode too, and keeps the pin out of the API path.
-  const pinnedBase = isLocalAccountPin(process.env.ANTHROPIC_BASE_URL, port);
-  if (await isProxyUp(port)) {
+  // Where this proxy is reached (security scan 12-11 F13): the key, or Claude Code's own login in base-URL mode,
+  // rides on these URLs, so never a loopback port the proxy may not hold.
+  const selfHost = (await selfDialHost(config));
+  const pinnedBase = isLocalAccountPin(process.env.ANTHROPIC_BASE_URL, port, selfHost);
+  if (await isProxyUp(port, selfHost)) {
     if (useMitm) {
       // Route ALL of claude's traffic through us as an HTTPS forward proxy, so
       // even hardcoded api.anthropic.com endpoints (e.g. the design MCP) get the
@@ -1873,7 +1877,7 @@ async function runCommand() {
       const userinfo = tcAcct
         ? `${encodePinComponent(tcAcct)}:${encodePinComponent(config.proxy?.apiKey || '')}@`
         : '';
-      const proxyUrl = `http://${userinfo}127.0.0.1:${port}`;
+      const proxyUrl = `http://${userinfo}${urlHost(selfHost)}:${port}`;
       env.HTTPS_PROXY = env.HTTP_PROXY = env.https_proxy = env.http_proxy = proxyUrl;
       // Keep the operator's own NO_PROXY and add ours — see mergeNoProxy. Both
       // spellings are read: a tool that set only one still meant it.
@@ -1897,10 +1901,10 @@ async function runCommand() {
       // the caller hand-write one. Otherwise an existing /tc-acct/ base URL
       // pointing at this proxy is preserved for configs written against 1.1.10.
       if (tcAcct) {
-        env.ANTHROPIC_BASE_URL = `http://localhost:${port}/tc-acct/${encodePinComponent(tcAcct)}`;
+        env.ANTHROPIC_BASE_URL = `http://${urlHost(selfHost)}:${port}/tc-acct/${encodePinComponent(tcAcct)}`;
         console.error(`[TeamClaude] Pinned to account "${tcAcct}" (TC_ACCT)`);
       } else if (!pinnedBase) {
-        env.ANTHROPIC_BASE_URL = `http://localhost:${port}`;
+        env.ANTHROPIC_BASE_URL = `http://${urlHost(selfHost)}:${port}`;
       }
     }
   } else if (autoFallback) {
@@ -1980,7 +1984,7 @@ function writeStdout(text) {
 
 async function statusCommand() {
   const config = await loadOrCreateConfig();
-  const url = `http://localhost:${config.proxy.port}/teamclaude/status`;
+  const url = `${(await selfBaseUrl(config))}/teamclaude/status`;
   const json = args.includes('--json');
   const colorArg = argValue('--color') || args.find(arg => arg.startsWith('--color='))?.slice('--color='.length);
   const color = colorArg === 'always'
@@ -2005,12 +2009,12 @@ async function statusCommand() {
     await writeStdout(`${renderStatus(data, { color })}\n`);
   } catch (err) {
     if (err?.name === 'TimeoutError') {
-      console.error(`Proxy at localhost:${config.proxy.port} did not answer status within ${timeoutMs}ms.`);
+      console.error(`Proxy at ${(await selfBaseUrl(config))} did not answer status within ${timeoutMs}ms.`);
       console.error('The process may be overloaded or its event loop may be stalled.');
       console.error(`Check the service log: ${logPath()}`);
       process.exit(1);
     }
-    console.error('Cannot connect to proxy at localhost:' + config.proxy.port);
+    console.error('Cannot connect to proxy at ' + (await selfBaseUrl(config)));
     console.error('Is the server running? Start with: teamclaude server');
     if (err?.message) console.error(`Details: ${err.message}`);
     process.exit(1);
@@ -2027,7 +2031,7 @@ async function resetsCommand() {
   const config = await loadOrCreateConfig();
   if (args[1] === 'redeem') { await resetsRedeemCommand(config); return; }
   const qs = [args.includes('--probe') && 'probe=1', args.includes('--dry-run') && 'dryRun=1'].filter(Boolean).join('&');
-  const url = `http://localhost:${config.proxy.port}/teamclaude/resets${qs ? `?${qs}` : ''}`;
+  const url = `${(await selfBaseUrl(config))}/teamclaude/resets${qs ? `?${qs}` : ''}`;
   /** @type {any} */
   let data;
   try {
@@ -2035,7 +2039,7 @@ async function resetsCommand() {
     data = await res.json();
     if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
   } catch (/** @type {any} */ err) {
-    console.error(`Cannot read seat resets from the proxy at localhost:${config.proxy.port}: ${err?.message || err}`);
+    console.error(`Cannot read seat resets from the proxy at ${(await selfBaseUrl(config))}: ${err?.message || err}`);
     process.exit(1);
   }
   if (args.includes('--json')) { await writeStdout(`${JSON.stringify(data, null, 2)}\n`); return; }
@@ -2071,7 +2075,7 @@ async function resetsRedeemCommand(config) {
   /** @type {any} */
   let data;
   try {
-    const res = await fetch(`http://localhost:${config.proxy.port}/teamclaude/resets/redeem`, {
+    const res = await fetch(`${(await selfBaseUrl(config))}/teamclaude/resets/redeem`, {
       method: 'POST',
       headers: { 'x-api-key': config.proxy.apiKey, 'Content-Type': 'application/json' },
       body: JSON.stringify({ seat, dryRun, fiveHour, ...(breakHold ? { breakHold: true } : {}) }),
@@ -2080,7 +2084,7 @@ async function resetsRedeemCommand(config) {
     data = await res.json();
     if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
   } catch (/** @type {any} */ err) {
-    console.error(`Cannot reach the proxy at localhost:${config.proxy.port}: ${err?.message || err}. If a spend was sent, it may still have gone through: read \`teamclaude resets --probe\` before trying again.`);
+    console.error(`Cannot reach the proxy at ${(await selfBaseUrl(config))}: ${err?.message || err}. If a spend was sent, it may still have gone through: read \`teamclaude resets --probe\` before trying again.`);
     process.exit(1);
   }
   if (args.includes('--json')) { await writeStdout(`${JSON.stringify(data, null, 2)}\n`); }
@@ -2109,7 +2113,7 @@ async function attachCommand() {
   // "not running" for a server that is plainly up is the worst of the answers.
   // A wildcard bind is not an address to dial, so dial this machine instead.
   const bound = envVar('HOST') || config.proxy.host || '127.0.0.1';
-  const host = (bound === '0.0.0.0' || bound === '::') ? '127.0.0.1' : bound;
+  const host = await resolveClientDialHost(bound);
 
   // Checked before connecting: the dashboard needs raw-mode input, and failing
   // on that after a successful poll would be a confusing order to report it in.
@@ -2146,9 +2150,9 @@ async function dashboardCommand() {
   const config = await loadOrCreateConfig();
   const port = config.proxy.port;
   const bound = envVar('HOST') || config.proxy.host || '127.0.0.1';
-  const host = (bound === '0.0.0.0' || bound === '::') ? '127.0.0.1' : bound;
-  const dashboardUrl = `http://${host}:${port}/teamclaude/dashboard`;
-  if (!(await isProxyUp(port))) {
+  const host = await resolveClientDialHost(bound);
+  const dashboardUrl = `http://${urlHost(host)}:${port}/teamclaude/dashboard`;
+  if (!(await isProxyUp(port, host))) {
     console.error(`[TeamClaude] Proxy not running on port ${port}.`);
     console.error('Start it with: teamclaude server   (or: teamclaude service install)');
     process.exit(1);
@@ -2177,7 +2181,6 @@ async function dashboardCommand() {
  */
 async function seatCommand() {
   const config = await loadOrCreateConfig();
-  const port = config.proxy.port;
   const headers = { 'x-api-key': config.proxy.apiKey, 'Content-Type': 'application/json' };
   let sub = args[1];
   // 'seat use --clear' is an alias of 'seat clear' (with nothing else after it: a name and --clear together is a mistake)
@@ -2196,10 +2199,10 @@ async function seatCommand() {
         minutes = Number(args[i + 1]);
         if (!Number.isInteger(minutes) || minutes < 1 || minutes > 720) { console.error('--for takes whole minutes from 1 to 720'); process.exit(2); }
       }
-      const res = await fetch(`http://localhost:${port}/teamclaude/seat`, { method: 'POST', headers, body: JSON.stringify({ account: name, minutes }) });
+      const res = await fetch(`${(await selfBaseUrl(config))}/teamclaude/seat`, { method: 'POST', headers, body: JSON.stringify({ account: name, minutes }) });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        console.error(typeof data.error === 'string' ? data.error : `Seat override failed: unexpected reply from localhost:${port} (HTTP ${res.status}); an older server answers this way, so restart it.`);
+        console.error(typeof data.error === 'string' ? data.error : `Seat override failed: unexpected reply from ${(await selfBaseUrl(config))} (HTTP ${res.status}); an older server answers this way, so restart it.`);
         if (data.accounts?.length) { console.error('Known accounts:'); for (const n of data.accounts) console.error(`  ${n}`); }
         process.exit(1);
       }
@@ -2208,21 +2211,21 @@ async function seatCommand() {
       return;
     }
     if (sub === 'clear') {
-      const res = await fetch(`http://localhost:${port}/teamclaude/seat`, { method: 'POST', headers, body: JSON.stringify({ clear: true }) });
+      const res = await fetch(`${(await selfBaseUrl(config))}/teamclaude/seat`, { method: 'POST', headers, body: JSON.stringify({ clear: true }) });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { console.error(typeof data.error === 'string' ? data.error : `Clearing failed (HTTP ${res.status}).`); process.exit(1); }
       console.log(data.cleared ? 'Seat override ended; rotation resumes.' : 'No seat override was in effect.');
       return;
     }
     if (sub !== undefined) { console.error('Usage: teamclaude seat [use <name> [--for <minutes>] | clear]'); process.exit(2); }
-    const res = await fetch(`http://localhost:${port}/teamclaude/status`, { headers });
+    const res = await fetch(`${(await selfBaseUrl(config))}/teamclaude/status`, { headers });
     const data = res.ok ? await res.json().catch(() => null) : null;
-    if (!data) { console.error(`Unexpected reply from localhost:${port} (HTTP ${res.status}).`); process.exit(1); }
+    if (!data) { console.error(`Unexpected reply from ${(await selfBaseUrl(config))} (HTTP ${res.status}).`); process.exit(1); }
     const o = data.seatOverride;
     if (!o) { console.log('No seat override: rotation picks the seat.'); return; }
     console.log(`Seat override: "${o.account}" until ${hm(o.until)} (${o.minutesLeft} min left), ${o.inEffect ? 'in effect' : `not in effect now (${o.reason})`}`);
   } catch (/** @type {any} */ err) {
-    console.error('Cannot connect to proxy at localhost:' + port);
+    console.error('Cannot connect to proxy at ' + (await selfBaseUrl(config)));
     console.error('Is the server running? Start with: teamclaude server');
     if (err?.message) console.error(`Details: ${err.message}`);
     process.exit(1);
@@ -2231,24 +2234,23 @@ async function seatCommand() {
 
 async function switchCommand() {
   const config = await loadOrCreateConfig();
-  const port = config.proxy.port;
   const headers = { 'x-api-key': config.proxy.apiKey };
   const name = args[1] && !args[1].startsWith('-') ? args[1] : null;
 
   if (args.includes('--session')) {
-    await switchSessionCommand(port, headers, name);
+    await switchSessionCommand((await selfBaseUrl(config)), headers, name);
     return;
   }
 
   try {
     if (!name) {
-      const res = await fetch(`http://localhost:${port}/teamclaude/status`, { headers });
+      const res = await fetch(`${(await selfBaseUrl(config))}/teamclaude/status`, { headers });
       // Something answered on the port. Whether it is our proxy is a separate
       // question, and getting it wrong would blame a down server for a reply we
       // simply could not read — or report an unreadable reply as an empty fleet.
       const data = res.ok ? await res.json().catch(() => null) : null;
       if (!data || !Array.isArray(data.accounts)) {
-        console.error(`Unexpected reply from localhost:${port} (HTTP ${res.status}) — no account list in it.`);
+        console.error(`Unexpected reply from ${(await selfBaseUrl(config))} (HTTP ${res.status}) — no account list in it.`);
         console.error('Something is listening there, but it does not answer like this teamclaude version.');
         process.exit(1);
       }
@@ -2267,7 +2269,7 @@ async function switchCommand() {
       return;
     }
 
-    const res = await fetch(`http://localhost:${port}/teamclaude/switch`, {
+    const res = await fetch(`${(await selfBaseUrl(config))}/teamclaude/switch`, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ account: name }),
@@ -2278,7 +2280,7 @@ async function switchCommand() {
       // forwards the request upstream instead, and Anthropic's error is an
       // object — printing that raw gives the user "[object Object]".
       const detail = typeof data.error === 'string' ? data.error : null;
-      console.error(detail || `Switch failed: unexpected reply from localhost:${port} (HTTP ${res.status}).`);
+      console.error(detail || `Switch failed: unexpected reply from ${(await selfBaseUrl(config))} (HTTP ${res.status}).`);
       if (!detail) console.error('An older server without this endpoint answers this way; restart it to pick up the new version.');
       if (data.accounts?.length) {
         console.error('Known accounts:');
@@ -2298,7 +2300,7 @@ async function switchCommand() {
       console.log(`This moved every session that is not pinned. To move only this one: teamclaude switch ${/^[\w.@+-]+$/.test(name) ? name : JSON.stringify(name)} --session`);
     }
   } catch (err) {
-    console.error('Cannot connect to proxy at localhost:' + port);
+    console.error('Cannot connect to proxy at ' + (await selfBaseUrl(config)));
     console.error('Is the server running? Start with: teamclaude server');
     if (err?.message) console.error(`Details: ${err.message}`);
     process.exit(1);
@@ -2310,11 +2312,11 @@ async function switchCommand() {
  * account, leaving the rest of the fleet alone (#543). `--clear` drops the pin.
  * The id defaults to $CLAUDE_CODE_SESSION_ID, which Claude Code exports to the
  * commands it runs, so from inside a session the flag alone names it.
- * @param {number} port
+ * @param {string} base  the proxy's base URL for this machine (selfBaseUrl)
  * @param {Record<string, string>} headers
  * @param {string|null} name
  */
-async function switchSessionCommand(port, headers, name) {
+async function switchSessionCommand(base, headers, name) {
   const at = args.indexOf('--session');
   const given = args[at + 1] && !args[at + 1].startsWith('-') ? args[at + 1] : null;
   const sessionId = given || process.env.CLAUDE_CODE_SESSION_ID || null;
@@ -2330,13 +2332,13 @@ async function switchSessionCommand(port, headers, name) {
   const shown = sessionId.slice(0, 8);
   let res;
   try {
-    res = await fetch(`http://localhost:${port}/teamclaude/session-pin`, {
+    res = await fetch(`${base}/teamclaude/session-pin`, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ sessionId, account: clear ? null : name }),
     });
   } catch (/** @type {any} */ err) {
-    console.error('Cannot connect to proxy at localhost:' + port);
+    console.error('Cannot connect to proxy at ' + base);
     console.error('Is the server running? Start with: teamclaude server');
     if (err?.message) console.error(`Details: ${err.message}`);
     process.exit(1);
@@ -2344,7 +2346,7 @@ async function switchSessionCommand(port, headers, name) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const detail = typeof data.error === 'string' ? data.error : null;
-    console.error(detail || `Session pin failed: unexpected reply from localhost:${port} (HTTP ${res.status}).`);
+    console.error(detail || `Session pin failed: unexpected reply from ${base} (HTTP ${res.status}).`);
     if (!detail) console.error('An older server without this endpoint answers this way; restart it to pick up the new version.');
     if (data.accounts?.length) {
       console.error('Known accounts:');
@@ -2983,7 +2985,7 @@ async function callbackCommand() {
     // what triggers it. Without a server there is nothing to reconcile yet;
     // the next start does the pass.
     const config = await loadOrCreateConfig();
-    if (!await isProxyUp(config.proxy.port)) {
+    if (!await isProxyUp(config.proxy.port, (await selfDialHost(config)))) {
       console.error('No server is running; it syncs with callback.net when it starts, on every reload, and daily.');
       process.exit(1);
     }
@@ -2994,7 +2996,7 @@ async function callbackCommand() {
     let status = null;
     for (let i = 0; i < 20 && !status?.callbackSync?.lastSyncAt && !status?.callbackSync?.lastError; i++) {
       await new Promise(resolve => setTimeout(resolve, 500));
-      status = await fetch(`http://localhost:${config.proxy.port}/teamclaude/status`, { headers: { 'x-api-key': config.proxy.apiKey }, signal: AbortSignal.timeout(5_000) })
+      status = await fetch(`${(await selfBaseUrl(config))}/teamclaude/status`, { headers: { 'x-api-key': config.proxy.apiKey }, signal: AbortSignal.timeout(5_000) })
         .then(r => r.json()).catch(() => null);
     }
     const s = status?.callbackSync;
@@ -3697,12 +3699,12 @@ async function persistMintedAccountIds(config) {
 // Is `url` a /tc-acct/<name> account pin aimed at OUR proxy? Parsed rather than
 // prefix-matched so every local spelling counts (localhost, 127.0.0.1, [::1]),
 // while a pin URL for a different host/port is not ours to honour.
-function isLocalAccountPin(url, port) {
+function isLocalAccountPin(url, port, selfHost = '127.0.0.1') {
   if (!url) return false;
   let u;
   try { u = new URL(url); } catch { return false; }
   const host = u.hostname.replace(/^\[|\]$/g, '');
-  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === selfHost;
   // An omitted port means the scheme default, which still matches a proxy that
   // happens to run on 80/443.
   const urlPort = u.port || (u.protocol === 'https:' ? '443' : '80');
@@ -3774,7 +3776,7 @@ async function notifyRunningServer(config) {
   const port = config?.proxy?.port;
   if (!port) return;
   try {
-    const res = await fetch(`http://localhost:${port}/teamclaude/reload`, {
+    const res = await fetch(`${(await selfBaseUrl(config))}/teamclaude/reload`, {
       method: 'POST',
       headers: { 'x-api-key': config.proxy?.apiKey || '' },
     });
@@ -3792,9 +3794,32 @@ async function notifyRunningServer(config) {
 // Quick liveness probe: is something listening on the local proxy port?
 // A successful TCP connect is enough (the proxy is local). Times out fast so a
 // down proxy doesn't add noticeable latency to `claude` launches via the alias.
-function isProxyUp(port, timeout = 600) {
+/**
+ * Where a client command on this machine reaches the proxy this config describes (security scan 12-11 F13).
+ * @param {any} config
+ * @returns {Promise<string>}
+ */
+async function selfDialHost(config) {
+  return resolveClientDialHost(envVar('HOST') || config?.proxy?.host || '127.0.0.1');
+}
+
+/**
+ * Base URL a client command on this machine uses for the proxy's own routes; the x-api-key rides on these requests.
+ * @param {any} config
+ * @returns {Promise<string>}
+ */
+async function selfBaseUrl(config) {
+  return `http://${urlHost(await selfDialHost(config))}:${config?.proxy?.port}`;
+}
+
+/**
+ * @param {number} port
+ * @param {string} [host] where to probe: (await selfDialHost(config)), never a bare 127.0.0.1 the proxy may not hold
+ * @param {number} [timeout]
+ */
+function isProxyUp(port, host = '127.0.0.1', timeout = 600) {
   return new Promise(resolve => {
-    const socket = net.connect({ host: '127.0.0.1', port });
+    const socket = net.connect({ host, port });
     const done = up => { socket.destroy(); resolve(up); };
     socket.setTimeout(timeout);
     socket.once('connect', () => done(true));

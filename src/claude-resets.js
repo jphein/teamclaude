@@ -28,7 +28,7 @@ import { randomUUID } from 'node:crypto';
 import { atWall } from './reset-rules.js';
 
 import { USAGE_URL, OAUTH_USAGE_BETA, USAGE_USER_AGENT, normalizeUsagePayload } from './oauth.js';
-import { isClaudeSeat } from './provider.js';
+import { isClaudeSeat, issuedByAnthropic } from './provider.js';
 import { safeLine } from './safe-text.js';
 import { proxyFetch } from './upstream-fetch.js';
 
@@ -133,6 +133,9 @@ export function claimableGrant(status, now = Date.now()) {
  * @param {{ fetchImpl?: Function, timeoutMs?: number }} [opts]
  */
 export async function fetchClaudeResetStatus(account, { fetchImpl = proxyFetch, timeoutMs = 10_000 } = {}) {
+  // the sink refuses a non-seat itself, whatever its caller checked (scan F2, xreview PR 139 r1): a backend's
+  // key (oauth + upstream) never becomes a Bearer to Anthropic
+  if (!issuedByAnthropic(account)) return { error: 'not an Anthropic credential' };
   if (!account?.credential) return { error: 'no credential' };
   try {
     const res = await fetchImpl(USAGE_URL, { headers: headers(account), signal: AbortSignal.timeout(timeoutMs), routing: account.routing ?? null });
@@ -153,6 +156,7 @@ export async function fetchClaudeResetStatus(account, { fetchImpl = proxyFetch, 
  * @param {{ fetchImpl?: Function, timeoutMs?: number }} [opts]
  */
 export async function claimClaudeReset(account, { grantId, requestId }, { fetchImpl = proxyFetch, timeoutMs = 20_000 } = {}) {
+  if (!issuedByAnthropic(account)) return { error: 'not an Anthropic credential' };   // as fetchClaudeResetStatus (scan F2)
   if (!account?.credential || !account?.orgUuid) return { error: 'missing Claude account identity' };
   if (!GRANT_ID.test(grantId) || !/^[A-Za-z0-9_-]{1,64}$/.test(requestId)) return { error: 'malformed grant or request id' };
   try {

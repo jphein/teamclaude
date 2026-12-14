@@ -77,7 +77,18 @@ export function providerOf(account) {
  * @param {Record<string, any>|null|undefined} account
  */
 export function isClaudeSeat(account) {
-  return !!account && account.type === 'oauth' && providerOf(account) === DEFAULT_PROVIDER && !account.upstream;
+  return !!account && account.type === 'oauth' && issuedByAnthropic(account);
+}
+
+/**
+ * Whether an account's credential was issued by Anthropic: provider anthropic and no `upstream`. The boundary
+ * for every sink that puts the credential on an Anthropic host (claude-resets' fetchClaudeResetStatus and
+ * claimClaudeReset check it themselves, whatever their caller checked: xreview PR 139 r1).
+ *
+ * @param {Record<string, any>|null|undefined} account
+ */
+export function issuedByAnthropic(account) {
+  return !!account && providerOf(account) === DEFAULT_PROVIDER && !account.upstream;
 }
 
 /**

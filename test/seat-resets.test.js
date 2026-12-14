@@ -402,3 +402,14 @@ test('ResetsProbe: an oauth account with an upstream (DeepSeek, Z.ai, NanoGPT) i
   const rows = seatRows({ accounts, ledger: null, probe: p, staggerSeats: [], poolWeeklyRemaining: 1, now: NOW, dryRun: true });
   assert.deepEqual(rows.map((/** @type {any} */ r) => r.name), ['seat'], 'a backend is not a seat row either');
 });
+
+test('ResetsProbe policy (pinned, xreview PR 139 r1): a disabled seat is skipped; a seat with no credential is still offered (the sink answers "no credential")', async () => {
+  /** @type {string[]} */ const calls = [];
+  const p = new ResetsProbe({
+    accounts: () => [{ name: 'off', type: 'oauth', credential: 't', disabled: true }, { name: 'nocred', type: 'oauth' }],
+    fetchStatus: async (/** @type {any} */ acc) => { calls.push(acc.name); return { error: 'no credential' }; },
+    now: () => NOW,
+  });
+  await p.probe({ force: true });
+  assert.deepEqual(calls, ['nocred']);
+});

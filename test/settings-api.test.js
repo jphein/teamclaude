@@ -191,8 +191,10 @@ test('POST: with no keys configured, a rebinding page is refused', async () => {
   const rebind = { host: 'attacker.example', 'sec-fetch-site': 'same-origin' };
   const post = await request(open, { method: 'POST', from: '127.0.0.1', headers: rebind, body: SAVE });
   assert.equal(post.status, 403);
+  // Since scan F16 the page cannot even read the settings: the Host check refuses it before the route.
   const get = await request(open, { from: '127.0.0.1', headers: rebind });
-  assert.equal(get.body?.canEdit, false);
+  assert.equal(get.status, 403);
+  assert.equal(get.body?.canEdit, undefined);
   // A caller on another host is not admin either, with no key to prove itself.
   assert.equal((await request(open, { method: 'POST', from: REMOTE, headers: { host: '10.0.6.145:3456' }, body: SAVE })).status, 403);
   assert.equal(saves.length, 0);

@@ -959,7 +959,13 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // held to two more conditions. Both target the same actor: a web page in
       // the operator's browser, whose requests are loopback-sourced too. A
       // caller that presented a valid key has proven itself and skips both.
-      if (!auth.ok) {
+      // With no key configured at all, the key gate admits every caller, a
+      // rebound page included, so nobody has proven anything: the same two
+      // conditions hold, the Host one for a loopback caller (security scan
+      // 12-11 F16). On a LAN bind with no key, the LAN is trusted by that
+      // choice, and its callers name the machine however they reach it.
+      const openGate = auth.ok && !sso && !(/** @type {any} */ (req).tcScoped) && resolveClientAuth(config.proxy, undefined).ok;
+      if (!auth.ok || openGate) {
         // Cross-origin, for every method and path this time. The control-plane
         // gate above covers its mutations, but the same no-cors trick reaches
         // POST /v1/messages, where the proxy injects a fleet credential (a quota
@@ -980,7 +986,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         // far as the browser can tell, and it can read the answers. What it
         // cannot forge is the Host header, which the browser derives from its
         // own URL bar — so a key-less loopback request must name this machine.
-        if (!isLocalHostHeader(req.headers.host ?? req.headers[':authority'], boundHost())) {
+        if ((!auth.ok || isLoopbackAddr(req.socket?.remoteAddress)) && !isLocalHostHeader(req.headers.host ?? req.headers[':authority'], boundHost())) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             type: 'error',
@@ -3259,7 +3265,18 @@ export function relayStream(req, res, upstream, sx, stripOverage = false) {
  */
 export function resolveUpgradeAuth(req, socket, proxyConfig, boundHost = null) {
   const auth = resolveClientAuth(proxyConfig, req?.headers?.['x-api-key']);
-  if (auth.ok) return auth;
+  // With no key configured the key gate admits everybody, a rebound page
+  // included (security scan 12-11 F16): every caller is then held to the
+  // Origin check, and a loopback caller to the Host one too, as on the
+  // request path. A LAN bind with no key trusts the LAN, not the pages its
+  // users' browsers open. Nothing the proxy serves opens a WebSocket, so a
+  // handshake carrying any Origin but this machine's loopback names is a
+  // page's, and is refused: matching Host and Origin prove nothing, since a
+  // rebound name (attacker.example → the LAN address) sends both.
+  const open = auth.ok && resolveClientAuth(proxyConfig, undefined).ok;
+  if (auth.ok && !open) return auth;
+  const loopback = isLoopbackAddr(socket?.remoteAddress);
+  const refused = { ok: false, client: null };
   // Loopback is exempt from the key requirement, exactly as the HTTP and
   // CONNECT gates are — with the request path's two conditions on top, for
   // the same actor: a web page in the operator's browser. A page can open a
@@ -3267,15 +3284,15 @@ export function resolveUpgradeAuth(req, socket, proxyConfig, boundHost = null) {
   // loopback-sourced too. What it cannot forge is `Origin`, which a browser
   // sets on every handshake and a CLI never sends, nor `Host`, which a
   // rebound name (attacker.example → 127.0.0.1) leaves naming the attacker.
-  if (!loopbackExempt(req?.headers, socket, proxyConfig)) return auth;
+  if (!open && !loopbackExempt(req?.headers, socket, proxyConfig)) return auth;
   const bindHost = boundHost || proxyConfig?.host;
   const origin = req?.headers?.origin;
   if (origin) {
     let originHost;
-    try { originHost = new URL(origin).host; } catch { return auth; }
-    if (!isLocalHostHeader(originHost, bindHost)) return auth;
+    try { originHost = new URL(origin).host; } catch { return refused; }
+    if (!isLocalHostHeader(originHost, bindHost)) return refused;
   }
-  if (!isLocalHostHeader(req?.headers?.host, bindHost)) return auth;
+  if ((!open || loopback) && !isLocalHostHeader(req?.headers?.host, bindHost)) return refused;
   return { ok: true, client: null };
 }
 

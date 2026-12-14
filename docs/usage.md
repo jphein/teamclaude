@@ -330,7 +330,7 @@ Beside it, each card has an **enable** / **disable** button (`POST /teamclaude/d
 
 The page knows which controls to hide from `caller` in `/teamclaude/status`: `{ "kind": "operator" | "client", "client": <client-key name or null>, "refused": [<paths>] }`. `refused` lists the control endpoints this key would get a 403 from, read from the same table the server's check uses, so the page and the server cannot disagree; it is empty for the shared proxy key and for a key-less loopback caller.
 
-The page's live activity feed (`GET /teamclaude/activity`, a server-sent event stream) is capped: at most 32 streams open at once, and at most 8 per caller, where each client key is a caller and the shared key, SSO and key-less loopback are one caller together. Past either limit the answer is `503` with `Retry-After: 30`. A reader that stops reading is dropped once 256 KiB of events are waiting for it, which frees its slot. Eight tabs of the dashboard open for one key is the most that key gets.
+The page's live activity feed (`GET /teamclaude/activity`, a server-sent event stream) is capped: at most 32 streams open at once, and at most 8 per caller, where each client key is a caller and the shared key, SSO and key-less loopback are one caller together. Past either limit the answer is `503` with `Retry-After: 30`. A reader that stops reading is dropped once 256 KiB of events are waiting for it (checked after each event, the replay of recent events included, so it can overshoot by one event), which frees its slot. Eight tabs of the dashboard open for one key is the most that key gets.
 
 
 ```

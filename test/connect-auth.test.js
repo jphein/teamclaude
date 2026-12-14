@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { connectAuthorized } from '../src/mitm.js';
 import { safeKeyEqual, isLoopbackAddr } from '../src/server.js';
+import { loopbackSocket } from './helpers/loopback-socket.js';
 
 // The CONNECT auth gate is the fix for the unauthenticated-MITM token-theft /
 // open-relay hole: without it, a remote client can CONNECT api.anthropic.com and
@@ -14,10 +15,14 @@ test('no proxy key configured → CONNECT is open (matches the HTTP path)', () =
   assert.equal(connectAuthorized(req(), sock('203.0.113.9'), null), true);
 });
 
-test('loopback clients are exempt even when a key is set', () => {
-  for (const a of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) {
-    assert.equal(connectAuthorized(req(), sock(a), 'secret'), true, a);
+test('loopback clients of this user are exempt even when a key is set', async () => {
+  // Real connections from this process: the gate asks the kernel who holds the other end (scan F15).
+  for (const [dial, bind] of [['127.0.0.1', '127.0.0.1'], ['::1', '::1'], ['127.0.0.1', '::']]) {
+    const s = await loopbackSocket(dial, bind);
+    try { assert.equal(connectAuthorized(req(), s, 'secret'), true, s.remoteAddress); } finally { s.done(); }
   }
+  // A loopback address alone, with no connection behind it the kernel knows, is not enough where it can tell.
+  if (process.platform === 'linux') assert.equal(connectAuthorized(req(), sock('127.0.0.1'), 'secret'), false);
 });
 
 test('a remote client with no Proxy-Authorization is denied', () => {

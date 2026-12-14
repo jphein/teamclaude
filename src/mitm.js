@@ -23,7 +23,7 @@ import http2 from 'node:http2';
 import { getConfigPath } from './config.js';
 import { cachedLookup } from './dns-cache.js';
 import { generateCertChain } from './x509.js';
-import { createProxyRequestListener, resolveClientAuth, loopbackExempt, relayUpgrade, resolveAccountPin, normalizePin, describeConnectError, KEEP_ALIVE_TIMEOUT_MS, shouldStripOverageHeaders } from './server.js';
+import { createProxyRequestListener, resolveClientAuth, loopbackExempt, loopbackSettling, relayUpgrade, resolveAccountPin, normalizePin, describeConnectError, KEEP_ALIVE_TIMEOUT_MS, shouldStripOverageHeaders } from './server.js';
 
 /** The most terminating h2/TLS servers the per-pin MITM map keeps (security scan 12-11 F9); the oldest goes first. */
 export const MAX_MITM_SERVERS = 256;
@@ -1049,8 +1049,23 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
     return p;
   };
 
+  // Who holds a key-less loopback caller's end is read off the event loop first (F15); the CONNECT waits for it.
+  /**
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:net').Socket} clientSocket
+   * @param {Buffer} head
+   */
   const onConnect = (req, clientSocket, head) => {
     clientSocket.on('error', () => {});
+    const settling = connectLoopbackSettling(req, clientSocket, /** @type {any} */ (config).proxy);
+    if (settling) {
+      settling.then(() => { if (!clientSocket.destroyed) onConnectJudged(req, clientSocket, head); })
+        .catch(() => { clientSocket.destroy(); });
+      return;
+    }
+    onConnectJudged(req, clientSocket, head);
+  };
+  const onConnectJudged = (req, clientSocket, head) => {
 
     // Auth gate — mirror the HTTP path: loopback is exempt, everything else must
     // present the proxy apiKey (or a clientKeys entry) via Proxy-Authorization.
@@ -1354,6 +1369,20 @@ export function proxyAuthorizationAuth(headers, proxyConfig) {
  * Returns { ok, client }.
  * @returns {{ ok: boolean, client: string|null }}
  */
+/**
+ * What onConnect awaits before resolveConnectAuth may ask loopbackExempt: null when no key is configured (the gate is
+ * open and never asks) or a configured key was presented.
+ * @param {any} req
+ * @param {any} socket
+ * @param {Record<string, any>|undefined} proxyConfig
+ * @returns {Promise<void>|null}
+ */
+export function connectLoopbackSettling(req, socket, proxyConfig) {
+  const hasKeys = !!(proxyConfig?.apiKey || (Array.isArray(proxyConfig?.clientKeys) && proxyConfig.clientKeys.length));
+  if (!hasKeys) return null;
+  return loopbackSettling(req?.headers, socket, proxyConfig, proxyAuthorizationAuth(req?.headers, proxyConfig).ok);
+}
+
 export function resolveConnectAuth(req, socket, proxyConfig) {
   const hasKeys = !!(proxyConfig?.apiKey || (Array.isArray(proxyConfig?.clientKeys) && proxyConfig.clientKeys.length));
   if (!hasKeys) return { ok: true, client: null };
@@ -1362,7 +1391,7 @@ export function resolveConnectAuth(req, socket, proxyConfig) {
   // still names it (matching the HTTP gate, where a local caller with a client
   // key is attributed like any other). Same exemption as the other two gates,
   // so a forwarded request or `trustLoopback: false` closes it here too.
-  if (!auth.ok && loopbackExempt(req?.headers, socket?.remoteAddress, proxyConfig)) return { ok: true, client: null };
+  if (!auth.ok && loopbackExempt(req?.headers, socket, proxyConfig)) return { ok: true, client: null };
   return auth;
 }
 

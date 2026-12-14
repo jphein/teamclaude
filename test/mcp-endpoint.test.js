@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, keylessMcpRefusal } from '../src/server.js';
+import { loopbackSocket } from './helpers/loopback-socket.js';
 
 // The MCP endpoint is one more control-plane route, so it has to sit behind
 // every gate the others sit behind — and, unlike them, it is off until the
@@ -184,19 +185,25 @@ test('with no key configured at all, the Host header still has to name this mach
 test('with no key configured at all, only this machine is served', async () => {
   const localHost = { host: 'localhost:3456' };
   for (const remote of ['192.168.1.20', '::ffff:10.0.0.5', '203.0.113.7', undefined]) {
-    assert.match(keylessMcpRefusal(localHost, remote, { mcp: 'full', host: '0.0.0.0' }), /no proxy key configured/, String(remote));
+    assert.match(keylessMcpRefusal(localHost, { remoteAddress: remote }, { mcp: 'full', host: '0.0.0.0' }), /no proxy key configured/, String(remote));
   }
-  for (const remote of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) {
-    assert.equal(keylessMcpRefusal(localHost, remote, { mcp: 'full' }), null, remote);
-  }
+  // Real connections from this process on each loopback form, IPv4-mapped on a dual-stack bind.
+  const socks = [await loopbackSocket('127.0.0.1'), await loopbackSocket('::1'), await loopbackSocket('127.0.0.1', '::')];
+  const local = socks[0];
+  try {
+    for (const s of socks) assert.equal(keylessMcpRefusal(localHost, s, { mcp: 'full' }), null, s.remoteAddress);
+    assert.equal(socks[2].remoteAddress, '::ffff:127.0.0.1');
   // A reverse proxy on this host makes every caller loopback-sourced.
-  assert.match(keylessMcpRefusal({ ...localHost, 'x-real-ip': '203.0.113.7' }, '127.0.0.1', { mcp: 'full' }), /no proxy key configured/);
+  assert.match(keylessMcpRefusal({ ...localHost, 'x-real-ip': '203.0.113.7' }, local, { mcp: 'full' }), /no proxy key configured/);
   // With the exemption switched off there is nothing left to tell callers apart by.
-  assert.match(keylessMcpRefusal(localHost, '127.0.0.1', { mcp: 'full', trustLoopback: false }), /no proxy key configured/);
+  assert.match(keylessMcpRefusal(localHost, local, { mcp: 'full', trustLoopback: false }), /no proxy key configured/);
   // An entry with no name is not a usable key, so this config is key-less too.
-  assert.match(keylessMcpRefusal(localHost, '203.0.113.7', { mcp: 'full', clientKeys: [{ key: 'orphan' }] }), /no proxy key configured/);
+  assert.match(keylessMcpRefusal(localHost, { remoteAddress: '203.0.113.7' }, { mcp: 'full', clientKeys: [{ key: 'orphan' }] }), /no proxy key configured/);
   // Once a key exists the key gate has decided, and this check stands aside.
-  assert.equal(keylessMcpRefusal(localHost, '203.0.113.7', { ...KEYED, mcp: 'full' }), null);
+  assert.equal(keylessMcpRefusal(localHost, { remoteAddress: '203.0.113.7' }, { ...KEYED, mcp: 'full' }), null);
+  } finally {
+    for (const s of socks) s.done();
+  }
 
   await withServer({ mcp: 'full' }, async ({ port }) => {
     for (const header of ['X-Forwarded-For', 'X-Real-IP', 'Forwarded']) {

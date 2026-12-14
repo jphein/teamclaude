@@ -412,6 +412,7 @@ export class TopLevelFieldFinder {
     this.readingScalar = false; this.scalar = true; this.done = true;
   }
 
+  /** @param {number} b */
   #byte(b) {
     if (this.readingScalar) {
       const scalarByte = (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a)
@@ -572,9 +573,9 @@ export class NestedFieldFinder {
   }
 
   /** @param {number} b */
-  /** @param {number} b */
   #keep(b) { if (this.buf.length < MAX_TOKEN_BYTES) this.buf.push(b); else this.over = true; }
 
+  /** @param {number} b */
   #byte(b) {
     if (this.inStr) {
       if (this.esc) { this.esc = false; if (this.reading) this.#keep(b); return; }
@@ -713,6 +714,7 @@ export class AdvisorModelFinder {
   /** @param {number} b */
   #keep(b) { if (this.buf.length < MAX_TOKEN_BYTES) this.buf.push(b); else this.over = true; }
 
+  /** @param {number} b */
   #byte(b) {
     if (this.inStr) {
       if (this.esc) { this.esc = false; if (this.reading) this.#keep(b); return; }

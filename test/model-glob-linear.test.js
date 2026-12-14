@@ -25,7 +25,8 @@ test('F12: the same answer as the regex on generated globs and model ids', () =>
     let model = parts.map((p) => p + word(Math.floor(r() * 3))).join('');
     if (r() < 0.3) model = word(Math.floor(r() * 8));
     if (r() < 0.2) model = model.toUpperCase();
-    const want = ref(glob, model);
+    // A pattern with a line terminator matches nothing (xreview PR 149 r1); everywhere else, the regex's answer.
+    const want = /[\n\r\u2028\u2029]/.test(glob) ? false : ref(glob, model);
     assert.equal(modelGlobMatches(glob, model), want, JSON.stringify({ glob, model }));
     if (want) matched++;
   }
@@ -44,6 +45,40 @@ test('F12: the operator globs in use answer as before', () => {
   }
   assert.equal(modelGlobMatches(1, 'x'), false);
   assert.equal(modelGlobMatches('*', null), false);
+});
+
+test('F12: a pattern holding a line terminator matches nothing, so the regex never runs on client text', () => {
+  const model = '\n' + 'fable'.repeat(200_000) + '\u2028';
+  const t0 = process.hrtime.bigint();
+  assert.equal(modelGlobMatches('*\n*fable*', model), false);
+  assert.equal(modelGlobMatches('*\n*fable*', '\nfable'), false);   // the regex said true: the one deliberate difference
+  assert.equal(modelGlobMatches('a\u2028b', 'a\u2028b'), false);
+  assert.ok(Number(process.hrtime.bigint() - t0) / 1e6 < 250);
+});
+
+// Median of five runs, in ms.
+function timed(fn) {
+  const runs = [];
+  for (let i = 0; i < 5; i++) { const t0 = process.hrtime.bigint(); fn(); runs.push(Number(process.hrtime.bigint() - t0) / 1e6); }
+  return runs.sort((x, y) => x - y)[2];
+}
+
+test('F12: middle-piece search grows linearly with the model (8x the input, far under 64x the time)', () => {
+  const cases = [
+    ['*a*b*c*d*e*', (n) => 'x'.repeat(n) + 'abcde', true],               // success after a long scan
+    ['*a*b*c*d*e*', (n) => 'abcd'.repeat(n), false],                     // every piece but the last found, then a full scan
+    ['*fable*fable*x*', (n) => 'fable'.repeat(n), false],                 // repeated near-matches, no line terminator
+    ['claude-*-5*fab*', (n) => 'claude-' + 'fa'.repeat(n) + '-5fab', true],
+  ];
+  for (const [glob, make, want] of cases) {
+    const small = make(50_000); const big = make(400_000);
+    assert.equal(modelGlobMatches(glob, small), want, glob);
+    assert.equal(modelGlobMatches(glob, big), want, glob);
+    const ts = timed(() => modelGlobMatches(glob, small));
+    const tb = timed(() => modelGlobMatches(glob, big));
+    assert.ok(tb < 250, glob + ' took ' + tb + ' ms');
+    assert.ok(tb < Math.max(ts, 0.5) * 24, glob + ' grew ' + (tb / ts).toFixed(1) + 'x for 8x the input');
+  }
 });
 
 test('F12: the adversarial model id is answered at once (the regex takes seconds on it)', () => {

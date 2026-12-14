@@ -318,9 +318,11 @@ export const WEEKLY_BUCKET_KEYS = Object.freeze(
 // Matched without a regex (security scan 12-11 F12): `^piece.*piece$` with the i flag
 // backtracks in time O(k·n) on a client's model id of k pattern repeats ending in
 // a line terminator, on the event loop, once per pattern per account. The answer
-// is the regex's own, in linear time: each code unit compared as the i flag
-// compares it (foldUnit), and `*` covering any run that holds no line
-// terminator, which `.` does not match.
+// is the regex's own, each code unit compared as the i flag compares it
+// (foldUnit) and `*` covering any run that holds no line terminator, which `.`
+// does not match; a pattern with a line terminator in it matches nothing. The
+// work is O(model × pattern): one fold, one scan for a line terminator, and one
+// indexOf per middle piece from where the last one ended.
 /**
  * @param {unknown} glob
  * @param {unknown} model
@@ -328,14 +330,13 @@ export const WEEKLY_BUCKET_KEYS = Object.freeze(
  */
 export function modelGlobMatches(glob, model) {
   if (typeof glob !== 'string' || typeof model !== 'string') return false;
+  // A pattern holding a line terminator matches nothing (xreview PR 149 r1). The regex answered such a pattern, but only
+  // by backtracking on the client's text after the literal terminator (`*\n*fable*`), and no model id has a line
+  // terminator in it: this is the one place the answer differs from the regex's, on purpose.
+  if (LINE_TERMINATOR_RE.test(glob)) return false;
   const pieces = glob.split('*').map(foldString);
   const m = foldString(model);
   if (pieces.length === 1) return m === pieces[0];
-  // A literal line terminator in the pattern is operator-written and never seen in practice; the regex keeps the
-  // answer exact there, and the pattern, not the client, decides whether it can backtrack.
-  if (pieces.some((piece) => LINE_TERMINATOR_RE.test(piece))) {
-    return new RegExp('^' + glob.split('*').map(escapeRegExp).join('.*') + '$', 'i').test(model);
-  }
   const head = pieces[0];
   const tail = pieces[pieces.length - 1];
   if (m.length < head.length + tail.length || !m.startsWith(head) || !m.endsWith(tail)) return false;
@@ -377,10 +378,6 @@ function foldString(s) {
 }
 
 const FOLD_RUN_RE = /[\x00-\x7f]+|[^\x00-\x7f]/g;
-
-function escapeRegExp(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
 
 // Do two model globs describe any model in common? Used to tell whether a route
 // is fully shadowed by the blocklist. Exact glob intersection is not decidable

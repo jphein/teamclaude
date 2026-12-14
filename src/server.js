@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { ensureCerts, createConnectHandler, mitmHosts, proxyAuthorizationAuth, describeCa } from './mitm.js';
 import { resolveSigil } from './version-sigil.js';
-import { loopbackPeerIsUs } from './loopback-peer.js';
+import { loopbackPeerIsUs, settleLoopbackPeer } from './loopback-peer.js';
 import { patchAccountUuid } from './account-uuid-rewrite.js';
 import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
@@ -376,6 +376,36 @@ export function loopbackExempt(headers, socket, proxyConfig) {
   if (!isLoopbackAddr(socket?.remoteAddress)) return false;
   if (isForwardedRequest(headers)) return false;
   return loopbackPeerIsUs(socket);
+}
+
+/**
+ * What a gate awaits before it may ask loopbackExempt: who holds the caller's end is read from the machine's TCP table
+ * on the thread pool (loopback-peer.js), and loopbackExempt answers only from what that found. Null when there is
+ * nothing to wait for: a key decided, the exemption cannot apply (trustLoopback off, not loopback, forwarded), or the
+ * connection is already judged. A caller that does not wait is answered "not us" (F15).
+ * @param {Record<string, any>|undefined} headers
+ * @param {any} socket  our end of the caller's connection
+ * @param {Record<string, any>|undefined} proxyConfig
+ * @param {boolean} keyDecided  a configured key was presented and is valid
+ * @returns {Promise<void>|null}
+ */
+export function loopbackSettling(headers, socket, proxyConfig, keyDecided) {
+  if (keyDecided) return null;
+  if (proxyConfig?.trustLoopback === false) return null;
+  if (!isLoopbackAddr(socket?.remoteAddress)) return null;
+  if (isForwardedRequest(headers)) return null;
+  return settleLoopbackPeer(socket);
+}
+
+/**
+ * Whether `key` is a configured key that the key gate accepts: with no key configured at all, nothing is.
+ * @param {Record<string, any>|undefined} proxyConfig
+ * @param {unknown} key  the header as received
+ * @returns {boolean}
+ */
+export function configuredKeyPresented(proxyConfig, key) {
+  if (typeof key !== 'string') return false;
+  return !resolveClientAuth(proxyConfig, undefined).ok && resolveClientAuth(proxyConfig, key).ok;
 }
 
 /**
@@ -818,7 +848,10 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // applies to a running server, matching how eventLogging/blockedModels
       // are read live further down the pipeline.
       const clientKey = req.headers['x-api-key'];
-      // Asked only where a key did not decide: each first answer is a scan of the machine's TCP table (F15).
+      // Who holds a key-less loopback caller's end is read off the event loop, before any gate below asks; a caller
+      // with a configured key never causes the read (F15).
+      const settling = loopbackSettling(req.headers, req.socket, config.proxy, configuredKeyPresented(config.proxy, clientKey));
+      if (settling) await settling;
       /** @type {boolean|undefined} */
       let isLocalAnswer;
       const isLocal = () => (isLocalAnswer ??= loopbackExempt(req.headers, req.socket, config.proxy));
@@ -1874,8 +1907,22 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   // Guarded like requestHandler and the connect handler are: this process
   // exits on any uncaught throw (see crash-log.js), and a listener handed a raw
   // socket has nothing else standing between a bad handshake and that exit.
-  server.on('upgrade', (req, socket, head) => {
+  server.on('upgrade', (req, socket, head) => onUpgrade(req, socket, head, false));
+  /**
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:stream').Duplex} socket
+   * @param {Buffer} head
+   * @param {boolean} settled  who holds a key-less loopback caller's end has been read
+   */
+  function onUpgrade(req, socket, head, settled) {
     try {
+      // Who holds a key-less loopback caller's end is read off the event loop first (F15); the handshake waits for
+      // it, and comes back here, inside this guard, once it is known.
+      const settling = settled ? null : loopbackSettling(req.headers, socket, config.proxy, configuredKeyPresented(config.proxy, req.headers['x-api-key']));
+      if (settling) {
+        settling.then(() => { if (!socket.destroyed) onUpgrade(req, socket, head, true); });
+        return;
+      }
       // The upgrade handshake never reaches requestHandler, so it does not
       // inherit the key gate above — it has to ask for itself. Without this a
       // WebSocket handshake is an unauthenticated relay to `upstream`: the
@@ -1906,7 +1953,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       try { socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch { /* already gone */ }
       socket.destroy();
     }
-  });
+  }
 
   return server;
 }

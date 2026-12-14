@@ -94,47 +94,117 @@ let tableBuffer;
 const TCP_ESTABLISHED = '01';
 
 /**
- * The uid that owns the client's end of a TCP connection this process accepted on loopback, or null when it cannot be
- * told: no /proc/net/tcp on this platform, a table past MAX_TABLE_BYTES, a socket without addresses, or no row for the
- * client's end that is ESTABLISHED and held open by a process (inode not 0). A closing or orphaned socket (a client
+ * The uid that owns the client's end of each TCP connection this process accepted on loopback, or null where it cannot
+ * be told: no /proc/net/tcp on this platform, a table past MAX_TABLE_BYTES, a socket without addresses, or no row for
+ * the client's end that is ESTABLISHED and held open by a process (inode not 0). A closing or orphaned socket (a client
  * that sent its request and closed at once; TIME_WAIT) is listed with uid 0 whoever owned it, so its uid means nothing
- * and it is never read as root's (xreview PR 153 r1).
- * @param {{ remoteAddress?: string, remotePort?: number, localAddress?: string, localPort?: number }|null|undefined} socket  our end
- * @param {{ read?: (p: string) => string|null, endian?: 'LE'|'BE' }} [opts]  for tests
- * @returns {number|null}
+ * and it is never read as root's (xreview PR 153 r1). Each table is read once and passed over once for the whole
+ * batch, so judging many connections costs one walk, not one each.
+ * @param {Array<{ remoteAddress?: string, remotePort?: number, localAddress?: string, localPort?: number }>} sockets  our ends
+ * @param {{ read?: (p: string) => string|null, endian?: 'LE'|'BE' }} [opts]  read: a table's text, null past the cap; a throw skips it
+ * @returns {Map<object, number|null>}
  */
-export function loopbackPeerUid(socket, { read = (p) => readCapped(p), endian = os.endianness() } = {}) {
-  const peer = addressKey(socket?.remoteAddress || '');
-  const self = addressKey(socket?.localAddress || '');
-  const peerPort = socket?.remotePort;
-  const selfPort = socket?.localPort;
-  if (!peer || !self || !peerPort || !selfPort) return null;
-  const p = encodeProcAddress(peer, endian);
-  const s = encodeProcAddress(self, endian);
-  if (!p || !s) return null;
-  // The client's end: its local side is our remote, its remote side is our local. Its row is found by that text,
-  // not by parsing every row, so a table another account has filled costs one native search.
-  /** @type {Array<[string, string|null]>} */
-  const wanted = [
-    ['/proc/net/tcp', p.v4 && s.v4 ? ` ${p.v4}:${procPort(peerPort)} ${s.v4}:${procPort(selfPort)} ` : null],
-    ['/proc/net/tcp6', ` ${p.v6}:${procPort(peerPort)} ${s.v6}:${procPort(selfPort)} `],
-  ];
-  for (const [table, needle] of wanted) {
-    if (!needle) continue;
+export function loopbackPeerUids(sockets, { read = (p) => readCapped(p), endian = os.endianness() } = {}) {
+  /** @type {Map<object, number|null>} */
+  const out = new Map();
+  /** @type {Record<string, Map<string, object[]>>} the client end's row text (" local rem "), per table */
+  const wanted = { '/proc/net/tcp': new Map(), '/proc/net/tcp6': new Map() };
+  const want = (/** @type {string} */ table, /** @type {string} */ key, /** @type {object} */ sock) => {
+    const list = wanted[table].get(key);
+    if (list) list.push(sock); else wanted[table].set(key, [sock]);
+  };
+  for (const socket of sockets) {
+    out.set(socket, null);
+    const peer = addressKey(socket?.remoteAddress || '');
+    const self = addressKey(socket?.localAddress || '');
+    const peerPort = socket?.remotePort;
+    const selfPort = socket?.localPort;
+    if (!peer || !self || !peerPort || !selfPort) continue;
+    const p = encodeProcAddress(peer, endian);
+    const s = encodeProcAddress(self, endian);
+    if (!p || !s) continue;
+    // The client's end: its local side is our remote, its remote side is our local.
+    if (p.v4 && s.v4) want('/proc/net/tcp', ` ${p.v4}:${procPort(peerPort)} ${s.v4}:${procPort(selfPort)} `, socket);
+    want('/proc/net/tcp6', ` ${p.v6}:${procPort(peerPort)} ${s.v6}:${procPort(selfPort)} `, socket);
+  }
+  /** @type {Set<object>} answered, or past the cap: no later table changes them */
+  const settled = new Set();
+  for (const table of ['/proc/net/tcp', '/proc/net/tcp6']) {
+    const keys = wanted[table];
+    if (!keys.size) continue;
     let text;
     try { text = read(table); } catch { continue; }
-    if (text === null) return null;
-    for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + 1)) {
+    if (text === null) { for (const list of keys.values()) for (const sock of list) settled.add(sock); continue; }
+    // sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode
+    for (let at = text.indexOf('\n') + 1; at > 0 && at < text.length;) {
       const end = text.indexOf('\n', at);
-      // sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode
-      const f = text.slice(text.lastIndexOf('\n', at) + 1, end === -1 ? undefined : end).trim().split(/\s+/);
+      const line = text.slice(at, end === -1 ? undefined : end);
+      at = end === -1 ? 0 : end + 1;
+      const colon = line.indexOf(': ');
+      if (colon === -1) continue;
+      const s1 = line.indexOf(' ', colon + 2);
+      const s2 = s1 === -1 ? -1 : line.indexOf(' ', s1 + 1);
+      if (s2 === -1) continue;
+      const list = keys.get(line.slice(colon + 1, s2 + 1));
+      if (!list) continue;
+      const f = line.trim().split(/\s+/);
       // Only a live socket a process holds: a closing or TIME_WAIT row (one may linger beside a new one) says uid 0.
       if (f.length < 10 || f[3] !== TCP_ESTABLISHED || f[9] === '0') continue;
       const uid = Number(f[7]);
-      if (Number.isInteger(uid)) return uid;
+      if (!Number.isInteger(uid)) continue;
+      for (const sock of list) if (!settled.has(sock)) { out.set(sock, uid); settled.add(sock); }
     }
   }
-  return null;
+  return out;
+}
+
+/**
+ * loopbackPeerUids for one socket.
+ * @param {{ remoteAddress?: string, remotePort?: number, localAddress?: string, localPort?: number }|null|undefined} socket  our end
+ * @param {{ read?: (p: string) => string|null, endian?: 'LE'|'BE' }} [opts]
+ * @returns {number|null}
+ */
+export function loopbackPeerUid(socket, opts) {
+  if (!socket) return null;
+  return loopbackPeerUids([socket], opts).get(socket) ?? null;
+}
+
+/**
+ * readCapped on the thread pool: the kernel's walk of the table happens there, not on the event loop. Answers the bytes
+ * (undecoded: the caller decodes them on its own clock), or null when the file is longer than `max`.
+ * @param {string} p
+ * @param {number} [max]
+ * @returns {Promise<Buffer|null>}
+ */
+export async function readCappedAsync(p, max = MAX_TABLE_BYTES) {
+  const fh = await fs.promises.open(p, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(max + 1);
+    let n = 0;
+    for (;;) {
+      if (n > max) break;
+      const { bytesRead } = await fh.read(buf, n, max + 1 - n, null);
+      if (bytesRead === 0) break;
+      n += bytesRead;
+    }
+    return n > max ? null : buf.subarray(0, n);
+  } finally {
+    await fh.close();
+  }
+}
+
+/**
+ * Both tables, read one after the other on the thread pool: a table that cannot be read is left out (skipped), one past
+ * the cap is null.
+ * @returns {Promise<Record<string, Buffer|null>>}
+ */
+export async function readTablesAsync() {
+  /** @type {Record<string, Buffer|null>} */
+  const out = {};
+  for (const table of ['/proc/net/tcp', '/proc/net/tcp6']) {
+    try { out[table] = await readCappedAsync(table); } catch { /* unreadable: skipped */ }
+  }
+  return out;
 }
 
 /** @type {boolean|undefined} */
@@ -150,64 +220,122 @@ export function canTellLoopbackPeer() {
   return procNetReadable;
 }
 
-const verdicts = new WeakMap();
-let lookups = 0;
 /**
- * How many table lookups this process has made: a caller with a key never causes one.
- * @returns {number}
+ * The share of the event loop the search of the tables may take. The walk itself is on the thread pool; what stays on
+ * the loop is decoding and one pass over each table (measured: about 5 ms for a full 2 MB table). After each pass the
+ * next waits SEARCH_SHARE's worth (at least MIN_GAP_MS), so another local account that floods the proxy with fresh
+ * key-less connections and fills the table slows these answers, never the proxy: everyone waiting is answered by the
+ * next pass, nobody is refused for the rate (xreview PR 153 r2, and CI on its fix: a budget that refused let a busy
+ * machine refuse the user's own clients).
  */
-export function loopbackLookupCount() { return lookups; }
+export const SEARCH_SHARE = 0.05;
+export const MIN_GAP_MS = 5;
 
 /**
- * The event-loop time table reads may take: each one is a kernel walk of every TCP socket on the machine (measured
- * 2026-12-14: 3 ms at 100 connections, 11 ms at 2,000, 25 ms at 4,500), run synchronously, and another local account
- * can open fresh key-less connections as fast as it likes and fill the table. So each read is charged the time it
- * took, against LOOKUP_MS_PER_SECOND (5% of the loop) with LOOKUP_BURST_MS in hand; once that is spent a key-less
- * loopback caller is refused (it can present the key) until it refills. Callers with a key never reach the lookup.
+ * Who holds the other end of loopback connections, judged off the event loop.
+ * settle(socket): null when there is nothing to ask (the platform cannot tell, or the connection is already judged);
+ * else a promise, never rejected, that resolves once the next pass over the tables has judged it.
+ * isUs(socket): this user or root, from what settle found; a connection nobody settled, or whose end was not found, is
+ * not (where the platform cannot tell: yes, the address alone, as docs/configuration.md says). A found owner is kept
+ * per connection, since a keep-alive socket's owner is fixed; a "not found" is not.
+ * @param {{ uid?: number, canTell?: () => boolean, readTables?: () => Promise<Record<string, Buffer|string|null>>, endian?: 'LE'|'BE', now?: () => number, share?: number, minGapMs?: number }} [opts]  for tests
  */
-export const LOOKUP_BURST_MS = 250;
-export const LOOKUP_MS_PER_SECOND = 50;
-/**
- * A budget of blocking time: `burstMs` in hand, refilled at `msPerSecond`. allows(now) says whether any is left;
- * charge(ms, now) spends what a read took (which may overdraw it by one read). A clock that steps back refills nothing.
- * @param {number} burstMs
- * @param {number} msPerSecond
- * @returns {{ allows: (now?: number) => boolean, charge: (ms: number, now?: number) => void }}
- */
-export function timeBudget(burstMs, msPerSecond) {
-  let left = burstMs;
-  let refilledAt = -Infinity;
-  const refill = (/** @type {number} */ now) => {
-    const elapsed = refilledAt === -Infinity ? Infinity : Math.max(0, now - refilledAt);
-    left = Math.min(burstMs, left + (elapsed / 1000) * msPerSecond);
-    refilledAt = Math.max(refilledAt, now);
+export function createPeerJudge({
+  uid = typeof process.getuid === 'function' ? process.getuid() : undefined,
+  canTell = canTellLoopbackPeer,
+  readTables = readTablesAsync,
+  endian = os.endianness(),
+  now = () => performance.now(),
+  share = SEARCH_SHARE,
+  minGapMs = MIN_GAP_MS,
+} = {}) {
+  /** @type {WeakMap<object, boolean>} */
+  const verdicts = new WeakMap();
+  /** @type {Map<object, Array<() => void>>} */
+  const waiting = new Map();
+  let running = false;
+  /** @type {ReturnType<typeof setTimeout>|null} */
+  let timer = null;
+  let nextAt = -Infinity;
+  const stats = { passes: 0, judged: 0, searchMs: 0 };
+  const blind = () => uid === undefined || !canTell();
+
+  const kick = () => {
+    if (running || timer) return;
+    timer = setTimeout(pass, Math.max(0, nextAt - now()));
   };
+  const pass = async () => {
+    timer = null;
+    running = true;
+    const batch = [...waiting.keys()];
+    /** @type {Record<string, Buffer|string|null>} */
+    let raw = {};
+    try { raw = await readTables(); } catch { /* nothing read: nobody found */ }
+    const started = now();
+    /** @type {Map<object, number|null>} */
+    let owners = new Map();
+    try {
+      /** @type {Record<string, string|null>} */
+      const texts = {};
+      for (const [table, b] of Object.entries(raw)) texts[table] = b === null ? null : String(b);
+      owners = loopbackPeerUids(batch, {
+        read: (t) => { if (!(t in texts)) throw new Error('unreadable'); return texts[t]; },
+        endian,
+      });
+    } catch { /* nobody found */ }
+    const searchMs = now() - started;
+    stats.passes++;
+    stats.judged += batch.length;
+    stats.searchMs += searchMs;
+    for (const sock of batch) {
+      const owner = owners.get(sock) ?? null;
+      if (owner !== null) verdicts.set(sock, owner === uid || owner === 0);
+      const done = waiting.get(sock) || [];
+      waiting.delete(sock);
+      for (const d of done) d();
+    }
+    nextAt = now() + Math.max(minGapMs, searchMs * (1 / share - 1));
+    running = false;
+    if (waiting.size) kick();
+  };
+
   return {
-    allows(now = Date.now()) { refill(now); return left > 0; },
-    charge(ms, now = Date.now()) { refill(now); left -= ms; },
+    /** @param {any} socket @returns {Promise<void>|null} */
+    settle(socket) {
+      if (blind() || !socket || typeof socket !== 'object' || verdicts.has(socket)) return null;
+      return new Promise((resolve) => {
+        const list = waiting.get(socket);
+        if (list) list.push(resolve); else waiting.set(socket, [resolve]);
+        kick();
+      });
+    },
+    /** @param {any} socket @returns {boolean} */
+    isUs(socket) {
+      if (blind()) return true;
+      return !!socket && typeof socket === 'object' && verdicts.get(socket) === true;
+    },
+    stats,
   };
 }
-export const lookupBudget = timeBudget(LOOKUP_BURST_MS, LOOKUP_MS_PER_SECOND);
+
+const judge = createPeerJudge();
 
 /**
- * Whether the client's end of a loopback connection belongs to this user or root. Where the platform cannot tell
- * (no /proc/net/tcp: macOS, Windows), the answer is yes, as before: the address alone, which docs/configuration.md
- * says. Where it can and the end is not found, or the lookup is over its rate, no. A found owner is cached per
- * connection, since a keep-alive socket's owner is fixed; a "not found" is not, so a refusal for the budget is not kept.
- * @param {any} socket  our end of the connection
- * @param {{ uid?: number, lookup?: typeof loopbackPeerUid, canTell?: () => boolean, budget?: { allows: () => boolean, charge: (ms: number) => void } }} [opts]
+ * Ask, off the event loop, who holds the client's end of this loopback connection (see createPeerJudge).
+ * @param {any} socket  our end
+ * @returns {Promise<void>|null}
+ */
+export function settleLoopbackPeer(socket) { return judge.settle(socket); }
+
+/**
+ * Whether the client's end of a loopback connection belongs to this user or root, as settleLoopbackPeer found it.
+ * @param {any} socket  our end
  * @returns {boolean}
  */
-export function loopbackPeerIsUs(socket, { uid = typeof process.getuid === 'function' ? process.getuid() : undefined, lookup = loopbackPeerUid, canTell = canTellLoopbackPeer, budget = lookupBudget } = {}) {
-  if (uid === undefined || !canTell()) return true;
-  if (socket && typeof socket === 'object' && verdicts.has(socket)) return verdicts.get(socket);
-  if (!budget.allows()) return false;
-  lookups++;
-  const started = performance.now();
-  let owner;
-  try { owner = lookup(socket); } finally { budget.charge(performance.now() - started); }
-  if (owner === null) return false;
-  const ok = owner === uid || owner === 0;
-  if (socket && typeof socket === 'object') verdicts.set(socket, ok);
-  return ok;
-}
+export function loopbackPeerIsUs(socket) { return judge.isUs(socket); }
+
+/**
+ * How many connections this process has had judged: a caller with a key never causes one.
+ * @returns {number}
+ */
+export function loopbackLookupCount() { return judge.stats.judged; }

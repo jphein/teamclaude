@@ -11,7 +11,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
-import { addressKey, decodeProcAddress, loopbackPeerIsUs, loopbackPeerUid, readCapped, timeBudget, LOOKUP_BURST_MS, LOOKUP_MS_PER_SECOND, encodeProcAddress, loopbackLookupCount, MAX_TABLE_BYTES } from '../src/loopback-peer.js';
+import { addressKey, decodeProcAddress, loopbackPeerIsUs, loopbackPeerUid, loopbackPeerUids, readCapped, readCappedAsync, readTablesAsync, createPeerJudge, SEARCH_SHARE, encodeProcAddress, loopbackLookupCount, MAX_TABLE_BYTES } from '../src/loopback-peer.js';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { loopbackSocket } from './helpers/loopback-socket.js';
 
 test('F15: addresses as /proc/net/tcp writes them decode to the form a socket reports', () => {
@@ -63,53 +64,105 @@ test('F15 r1: a closing, orphaned or TIME_WAIT end is never read as root\'s', ()
   assert.equal(loopbackPeerUid(ours, { read: () => null, endian: 'LE' }), null, 'a table past the cap: cannot tell');
 });
 
-test('F15 r1: table reads are capped in size and in rate', () => {
+test('F15 r1: table reads are capped in size, on the thread pool too', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tc-f15-'));
   try {
     writeFileSync(join(dir, 'small'), 'x'.repeat(100));
     writeFileSync(join(dir, 'big'), 'x'.repeat(101));
     assert.equal(readCapped(join(dir, 'small'), 100), 'x'.repeat(100));
     assert.equal(readCapped(join(dir, 'big'), 100), null);
+    assert.equal(String(await readCappedAsync(join(dir, 'small'), 100)), 'x'.repeat(100));
+    assert.equal(await readCappedAsync(join(dir, 'big'), 100), null);
   } finally { rmSync(dir, { recursive: true, force: true }); }
-  // The time budget: the burst in hand, spent by what reads take, then refilled at the rate.
-  const b = timeBudget(LOOKUP_BURST_MS, LOOKUP_MS_PER_SECOND);
-  const t0 = 1e12;
+  if (existsSync('/proc/net/tcp')) assert.match(String(await readCappedAsync('/proc/net/tcp')), /local_address/, 'a /proc file, whose size reads as 0');
+});
+
+/** A stand-in for our end of connection n (remote port 0xA000 + n), and the table row its client end would have. */
+const end = (n) => ({ localAddress: '127.0.0.1', localPort: 0x0d80, remoteAddress: '127.0.0.1', remotePort: 0xa000 + n });
+const rowFor = (n, uid, st = '01', inode = 77) => `  ${n}: 0100007F:${(0xa000 + n).toString(16).toUpperCase()} 0100007F:0D80 ${st} 00000000:00000000 00:00000000 00000000 ${uid}        0 ${inode} 1`;
+const table = (rows) => `${TCP.split('\n')[0]}\n${rows.join('\n')}\n`;
+
+test('F15 r3: the tables are read on the thread pool: the event loop turns while a read is in flight', { skip: !existsSync('/proc/net/tcp') }, async () => {
+  let turned = false;
+  setImmediate(() => { turned = true; });
+  const tables = await readTablesAsync();
+  assert.equal(turned, true, 'a read done on the loop would have finished before the loop turned');
+  assert.match(String(tables['/proc/net/tcp']), /local_address/);
+});
+
+test('F15 r3: many connections are judged by one pass over each table, and nothing is answered before it', async () => {
   let reads = 0;
-  while (b.allows(t0) && reads < 1000) { b.charge(30, t0); reads++; }
-  assert.equal(reads, Math.ceil(LOOKUP_BURST_MS / 30), '30 ms reads: the burst buys its worth and one overdraw');
-  assert.equal(b.allows(t0 - 60_000), false, 'a clock stepping back refills nothing');
-  const payback = 1000 * (reads * 30 - LOOKUP_BURST_MS) / LOOKUP_MS_PER_SECOND;
-  assert.ok(payback > 0);
-  assert.equal(b.allows(t0 + payback - 1), false, 'the overdraw is paid back first');
-  assert.equal(b.allows(t0 + payback + 1), true);
-  // Over the budget: refused, and the refusal is not kept for the connection; a throwing lookup is still charged.
-  const s = {};
-  const base = { uid: 1000, lookup: () => 1000, canTell: () => true };
-  assert.equal(loopbackPeerIsUs(s, { ...base, budget: { allows: () => false, charge: () => {} } }), false);
-  let charged = 0;
-  assert.equal(loopbackPeerIsUs(s, { ...base, budget: { allows: () => true, charge: (ms) => { charged += ms; } } }), true);
-  assert.ok(charged > 0);
-  charged = 0;
-  assert.throws(() => loopbackPeerIsUs({}, { ...base, lookup: () => { throw new Error('boom'); }, budget: { allows: () => true, charge: (ms) => { charged += ms; } } }));
-  assert.ok(charged > 0, 'charged even when the read throws');
+  const rows = [];
+  for (let n = 1; n <= 50; n++) rows.push(rowFor(n, n % 2 ? 1000 : 1001));
+  const judge = createPeerJudge({ uid: 1000, canTell: () => true, endian: 'LE', readTables: async () => { reads++; return { '/proc/net/tcp': table(rows), '/proc/net/tcp6': null }; } });
+  const socks = rows.map((_, i) => end(i + 1));
+  assert.equal(judge.isUs(socks[0]), false, 'not settled yet: not us');
+  await Promise.all(socks.map(x => judge.settle(x)));
+  assert.equal(reads, 1, 'one read for all fifty');
+  assert.equal(judge.stats.passes, 1);
+  for (let n = 1; n <= 50; n++) assert.equal(judge.isUs(socks[n - 1]), n % 2 === 1, `connection ${n}`);
+  assert.equal(judge.settle(socks[0]), null, 'judged: nothing more to ask');
+  assert.equal(judge.settle(socks[1]), null, 'another user\'s is judged too');
+  // The batch matcher answers each socket alone as it does in a batch.
+  const alone = loopbackPeerUids([end(3)], { read: (q) => (q === '/proc/net/tcp' ? table(rows) : null), endian: 'LE' });
+  assert.equal(alone.get(end(3)), undefined, 'keyed by the object');
+  assert.equal(loopbackPeerUid(end(3), { read: (q) => (q === '/proc/net/tcp' ? table(rows) : null), endian: 'LE' }), 1000);
 });
 
-test('F15: the exemption is this user\'s and root\'s; an unknown end is refused; a platform that cannot tell keeps the address', () => {
-  const socket = () => ({});
-  const is = (owner, opts = {}) => loopbackPeerIsUs(socket(), { uid: 1000, lookup: () => owner, canTell: () => true, ...opts });
-  assert.equal(is(1000), true);
-  assert.equal(is(0), true, 'root can read the config and its key anyway');
-  assert.equal(is(1001), false);
-  assert.equal(is(null), false, 'not found: refused');
-  assert.equal(is(1001, { canTell: () => false }), true, 'no /proc/net/tcp: the address alone, as documented');
+test('F15 r3: passes are paced to keep the search within its share of the loop; callers wait, nobody is refused', async () => {
+  let clock = 0;
+  const judge = createPeerJudge({
+    uid: 1000, canTell: () => true, endian: 'LE', minGapMs: 5,
+    // Every reading of the clock moves it 10 ms on: the search between two readings "takes" 10 ms.
+    now: () => (clock += 10),
+    readTables: async () => ({ '/proc/net/tcp': table([rowFor(1, 1000), rowFor(2, 1000)]) }),
+  });
+  const [one, two] = [end(1), end(2)];
+  await judge.settle(one);
+  const t0 = performance.now();
+  await judge.settle(two);
+  const waited = performance.now() - t0;
+  // 10 ms of search buys 10 * (1 / share - 1) ms of rest before the next pass.
+  const rest = 10 * (1 / SEARCH_SHARE - 1);
+  assert.ok(waited >= rest - 40, `waited ${waited.toFixed(0)} ms; the pace asks about ${rest}`);
+  assert.equal(judge.isUs(two), true, 'answered after the wait, not refused');
+});
+
+test('F15 r3: a read that fails answers "not us" and is not kept; a blind platform keeps the address', async () => {
+  let fail = true;
+  const judge = createPeerJudge({ uid: 1000, canTell: () => true, endian: 'LE', minGapMs: 0, readTables: async () => { if (fail) throw new Error('EMFILE'); return { '/proc/net/tcp': table([rowFor(1, 1000)]) }; } });
+  const one = end(1);
+  await judge.settle(one);
+  assert.equal(judge.isUs(one), false);
+  fail = false;
+  const again = judge.settle(one);
+  assert.ok(again, 'not kept: asked again');
+  await again;
+  assert.equal(judge.isUs(one), true);
+  const blind = createPeerJudge({ uid: 1000, canTell: () => false });
+  assert.equal(blind.settle(end(1)), null);
+  assert.equal(blind.isUs(end(1)), true, 'no /proc/net/tcp: the address alone, as documented');
+});
+test('F15: the exemption is this user\'s and root\'s; an unknown end is refused; a platform that cannot tell keeps the address', async () => {
+  const verdict = async (owner, row = owner === null ? [] : [rowFor(1, owner)]) => {
+    const judge = createPeerJudge({ uid: 1000, canTell: () => true, endian: 'LE', readTables: async () => ({ '/proc/net/tcp': table(row) }) });
+    const one = end(1);
+    await judge.settle(one);
+    return judge.isUs(one);
+  };
+  assert.equal(await verdict(1000), true);
+  assert.equal(await verdict(0), true, 'root can read the config and its key anyway');
+  assert.equal(await verdict(1001), false);
+  assert.equal(await verdict(null), false, 'not found: refused');
+  assert.equal(await verdict(0, [rowFor(1, 0, '06', 0)]), false, 'a TIME_WAIT row is not root\'s');
   // One lookup per connection.
-  const s = {};
-  let calls = 0;
-  const opts = { uid: 1000, lookup: () => { calls++; return 1000; }, canTell: () => true };
-  loopbackPeerIsUs(s, opts); loopbackPeerIsUs(s, opts);
-  assert.equal(calls, 1);
+  let reads = 0;
+  const judge = createPeerJudge({ uid: 1000, canTell: () => true, endian: 'LE', readTables: async () => { reads++; return { '/proc/net/tcp': table([rowFor(1, 1000)]) }; } });
+  const one = end(1);
+  await judge.settle(one);
+  assert.equal(judge.settle(one), null);
+  assert.equal(reads, 1);
 });
-
 test('F15: on this machine the kernel names this process as the other end, on each loopback form', { skip: !existsSync('/proc/net/tcp') }, async () => {
   for (const [dial, bind] of [['127.0.0.1', '127.0.0.1'], ['::1', '::1'], ['127.0.0.1', '::']]) {
     const s = await loopbackSocket(dial, bind);
@@ -264,45 +317,75 @@ test('F15 r1: a caller with the key never makes the proxy read the socket table'
   } finally { p.close(); }
 });
 
-test('F15 r2: with the real table filled by many connections, lookups block the loop at most their budget', { skip: !existsSync('/proc/net/tcp'), timeout: 60_000 }, async (t) => {
-  // Fill the table: 1,000 loopback connections (2,000 rows), each a fresh key-less caller to the server. They are
-  // reset, not closed, at the end: a close leaves a TIME_WAIT row per connection for a minute, and runs back to back
-  // would push the table past MAX_TABLE_BYTES, where every lookup on the machine is refused.
+test('F15 r3: with the real table filled by many connections, a burst of fresh key-less callers is all served and the loop stays free', { skip: !existsSync('/proc/net/tcp'), timeout: 90_000 }, async (t) => {
+  // CI on r2 (a budget of blocking time that refused once spent): a busy machine refused the user's own clients.
+  // Fill the table: 1,000 loopback connections (2,000 rows). They are reset, not closed, at the end: a close leaves a
+  // TIME_WAIT row per connection for a minute, and runs back to back would push the table past MAX_TABLE_BYTES.
   if (readCapped('/proc/net/tcp') === null) { t.skip('this machine\'s table is already past MAX_TABLE_BYTES'); return; }
   const srv = net.createServer(() => {});
   await new Promise(r => srv.listen(0, '127.0.0.1', r));
-  const port = srv.address().port;
   const accepted = [];
-  srv.on('connection', s => accepted.push(s));
+  srv.on('connection', x => accepted.push(x));
   const clients = [];
+  const p = await pooledProxy();
+  const lag = monitorEventLoopDelay({ resolution: 5 });
   try {
     for (let i = 0; i < 1000; i++) {
       try {
-        clients.push(await new Promise((res, rej) => { const c = net.connect(port, '127.0.0.1', () => res(c)); c.on('error', rej); }));
+        clients.push(await new Promise((res, rej) => { const c = net.connect(srv.address().port, '127.0.0.1', () => res(c)); c.on('error', rej); }));
       } catch (e) { if (e.code === 'EMFILE' || e.code === 'ENFILE') break; throw e; }
     }
     if (clients.length < 500) { t.skip(`only ${clients.length} connections fit under this descriptor limit`); return; }
-    while (accepted.length < clients.length) await new Promise(r => setImmediate(r));
-    const budget = timeBudget(LOOKUP_BURST_MS, LOOKUP_MS_PER_SECOND);
-    let blocked = 0;
-    let longest = 0;
-    let answered = 0;
-    const lookup = (sock) => { const a = performance.now(); try { return loopbackPeerUid(sock); } finally { const d = performance.now() - a; blocked += d; longest = Math.max(longest, d); } };
-    const start = performance.now();
-    // Every accepted socket is a new connection to judge, as fast as the loop can go, for 1.5 s.
-    for (let i = 0; performance.now() - start < 1500; i++) {
-      if (loopbackPeerIsUs(accepted[i % accepted.length], { uid: process.getuid(), lookup, canTell: () => true, budget })) answered++;
-      if (i % 50 === 0) await new Promise(r => setImmediate(r));
-    }
-    const wall = performance.now() - start;
-    // The burst, the refill over the run, and one overdraw (the read that was allowed with a little left).
-    const allowed = LOOKUP_BURST_MS + (wall / 1000) * LOOKUP_MS_PER_SECOND + longest;
-    assert.ok(answered > 0, 'some lookups ran (positive control)');
-    assert.ok(blocked <= allowed, `blocked ${blocked.toFixed(0)} ms in ${wall.toFixed(0)} ms; the budget allows ${allowed.toFixed(0)}`);
-    assert.ok(blocked / wall < 0.35, `${(100 * blocked / wall).toFixed(0)}% of the loop`);
+    const before = loopbackLookupCount();
+    lag.enable();
+    // 120 key-less requests, each on a fresh connection, all at once.
+    const statuses = await Promise.all(Array.from({ length: 120 }, () => new Promise((resolve, reject) => {
+      const r = http.request({ host: '127.0.0.1', port: p.port, path: '/v1/messages', method: 'POST', agent: false, headers: { 'content-type': 'application/json' } }, (res) => { res.resume(); resolve(res.statusCode); });
+      r.on('error', reject);
+      r.end(BODY);
+    })));
+    lag.disable();
+    assert.deepEqual([...new Set(statuses)], [200], 'every one of this user\'s callers served');
+    assert.equal(loopbackLookupCount() - before, 120, 'each judged once');
+    const worst = lag.max / 1e6;
+    assert.ok(worst < 250, `the loop stalled ${worst.toFixed(0)} ms at worst`);
   } finally {
+    lag.disable();
     for (const c of clients) c.resetAndDestroy();
     for (const a of accepted) a.resetAndDestroy();
     srv.close();
+    p.close();
   }
 });
+
+/** RFC 6455's sample handshake nonce, built from its text. */
+const WS_NONCE = Buffer.from('the sample nonce').toString('base64');
+
+/** The first line the proxy answers on a raw connection that sends `text`, or '' when it closes without one. */
+function firstLine(port, text) {
+  return new Promise((resolve) => {
+    const c = net.connect(port, '127.0.0.1', () => c.write(text));
+    let buf = '';
+    const done = (v) => { c.destroy(); resolve(v); };
+    c.on('data', d => { buf += d; if (buf.includes('\r\n')) done(buf.split('\r\n')[0]); });
+    c.on('error', () => done(buf.split('\r\n')[0]));
+    c.on('close', () => done(buf.split('\r\n')[0]));
+    setTimeout(() => done(buf.split('\r\n')[0]), 8000);
+  });
+}
+
+test('F15 r3: the CONNECT and WebSocket gates wait for the verdict: this user, key-less from loopback, gets past both', { skip: !existsSync('/proc/net/tcp'), timeout: 30_000 }, async () => {
+  const p = await pooledProxy();
+  try {
+    const connect = await firstLine(p.port, 'CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n');
+    assert.doesNotMatch(connect, / 407 /, `CONNECT: ${connect}`);
+    const upgrade = await firstLine(p.port, `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${p.port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${WS_NONCE}\r\n\r\n`);
+    assert.doesNotMatch(upgrade, / 401 /, `upgrade: ${upgrade}`);
+    // Positive control: the same two from a forwarded caller, which the exemption never covers, are refused.
+    const fwd = await firstLine(p.port, 'CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n');
+    assert.match(fwd, / 407 /);
+    const fwdUp = await firstLine(p.port, `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${p.port}\r\nX-Forwarded-For: 203.0.113.7\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${WS_NONCE}\r\n\r\n`);
+    assert.match(fwdUp, / 401 /);
+  } finally { p.close(); }
+});
+

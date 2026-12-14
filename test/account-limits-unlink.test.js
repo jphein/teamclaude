@@ -216,8 +216,9 @@ test('while an unlink is saving, the account takes no other change (an enable ca
     const holder = atomicConfigUpdate(async () => { await gate; });
     const unlink = post(port, { name: 'a', remove: true, confirm: 'a' });
     try {
-      // Let the unlink reach the lock.
-      for (let i = 0; i < 50 && !am.accounts[0].disabled; i++) await new Promise(r => setImmediate(r));
+      // Let the unlink reach the lock. A key-less loopback request is admitted only after a read of the socket table
+      // on the thread pool (F15), which takes more than a few turns of the loop: wait on the clock.
+      for (let i = 0; i < 400 && !am.accounts[0].disabled; i++) await new Promise(r => setTimeout(r, 5));
       assert.equal(am.accounts[0].disabled, true, 'paused while the write is pending');
       const enable = await post(port, { name: 'a', disabled: false });
       assert.equal(enable.status, 409);

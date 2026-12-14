@@ -696,6 +696,17 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   // shows live traffic even when the process is a TTY-less daemon.
   const activityBuf = [];
   const activityClients = new Set();
+  // Subscribers are capped (security scan 12-11 F22): without it, any key holder
+  // could open thousands of streams, stop reading, and make every event buffer
+  // once per stream. At most this many in all, and this many per caller (a
+  // client key; the operator's key, SSO and key-less loopback are one caller).
+  // A stalled reader is dropped once it is this far behind: an event is a few
+  // hundred bytes, so one this far back is not coming back.
+  const activityMaxSubscribers = /** @type {any} */ (hooks).activityMaxSubscribers ?? 32;
+  const activityMaxPerCaller = /** @type {any} */ (hooks).activityMaxPerCaller ?? 8;
+  const activityMaxBuffered = /** @type {any} */ (hooks).activityMaxBuffered ?? 256 * 1024;
+  /** @type {Map<string, number>} */
+  const activityByCaller = new Map();
   const reqStartTimes = new Map();
   function emitActivity(event) {
     const e = { ...event, ts: Date.now() };
@@ -707,7 +718,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // drop a subscriber that has stopped reading instead of buffering for it.
       if (sub.writableEnded || sub.destroyed) { activityClients.delete(sub); continue; }
       try { sub.write(msg); } catch { activityClients.delete(sub); continue; }
-      if (sub.writableLength > logMaxBuffered) { activityClients.delete(sub); sub.destroy(); }
+      if (sub.writableLength > activityMaxBuffered) { activityClients.delete(sub); sub.destroy(); }
     }
   }
 
@@ -1356,13 +1367,30 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // GET /teamclaude/activity — SSE stream of request lifecycle + control
       // events. Replays recent terminal events so a fresh page isn't blank.
       if (req.method === 'GET' && req.url === '/teamclaude/activity') {
+        const caller = req.tcClient ? `client:${req.tcClient}` : 'operator';
+        const mine = activityByCaller.get(caller) ?? 0;
+        if (activityClients.size >= activityMaxSubscribers || mine >= activityMaxPerCaller) {
+          res.setHeader('Retry-After', '30');
+          json(res, 503, { error: activityClients.size >= activityMaxSubscribers ? 'too many activity streams are open' : 'this key has too many activity streams open' });
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive' });
+        res.flushHeaders();   // open now, even with nothing to replay
         const replay = new Set(['req_end', 'switched', 'threshold']);
         for (const e of activityBuf.filter(ev => replay.has(ev.type)).slice(-100)) {
           res.write(`data: ${JSON.stringify(e)}\n\n`);
         }
         activityClients.add(res);
-        req.on('close', () => activityClients.delete(res));
+        activityByCaller.set(caller, mine + 1);
+        let counted = true;
+        // Uncounted once, whichever way it ends (the client goes, or emitActivity drops a stalled reader).
+        res.once('close', () => {
+          activityClients.delete(res);
+          if (!counted) return;
+          counted = false;
+          const n = (activityByCaller.get(caller) ?? 1) - 1;
+          if (n > 0) activityByCaller.set(caller, n); else activityByCaller.delete(caller);
+        });
         return;
       }
 

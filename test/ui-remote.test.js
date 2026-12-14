@@ -52,6 +52,9 @@ function request(server, { method = 'GET', url, headers = {}, body = '', from = 
     write(c) { this.chunks += c; done(); return true; },
     end(c) { if (c) this.chunks += c; this.writableEnded = true; done(); },
     on() { return this; },
+    once() { return this; },
+    setHeader(k, v) { this.headers[k] = v; },
+    flushHeaders() {},
   };
   server.emit('request', req, res);
   return finished.then(() => { req.emit('close'); return res; });

@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
+import { performance } from 'node:perf_hooks';
 
 /**
  * A socket address as one comparable string: IPv4 as its IPv4-mapped IPv6 form, every IPv6 as a URL writes it.
@@ -158,48 +159,53 @@ let lookups = 0;
 export function loopbackLookupCount() { return lookups; }
 
 /**
- * A token bucket for table reads: each one is a scan of every TCP socket on the machine, run on the event loop, and
- * another local account can open fresh key-less connections as fast as it likes. Past the rate, a key-less loopback
- * caller is refused (it can present the key); callers with a key never reach the lookup.
+ * The event-loop time table reads may take: each one is a kernel walk of every TCP socket on the machine (measured
+ * 2026-12-14: 3 ms at 100 connections, 11 ms at 2,000, 25 ms at 4,500), run synchronously, and another local account
+ * can open fresh key-less connections as fast as it likes and fill the table. So each read is charged the time it
+ * took, against LOOKUP_MS_PER_SECOND (5% of the loop) with LOOKUP_BURST_MS in hand; once that is spent a key-less
+ * loopback caller is refused (it can present the key) until it refills. Callers with a key never reach the lookup.
  */
-export const LOOKUP_BURST = 200;
-export const LOOKUPS_PER_SECOND = 100;
+export const LOOKUP_BURST_MS = 250;
+export const LOOKUP_MS_PER_SECOND = 50;
 /**
- * A bucket of `burst` tokens refilled at `perSecond`; take(now) spends one, or answers false when none is left. A clock
- * that steps back refills nothing.
- * @param {number} burst
- * @param {number} perSecond
- * @returns {(now?: number) => boolean}
+ * A budget of blocking time: `burstMs` in hand, refilled at `msPerSecond`. allows(now) says whether any is left;
+ * charge(ms, now) spends what a read took (which may overdraw it by one read). A clock that steps back refills nothing.
+ * @param {number} burstMs
+ * @param {number} msPerSecond
+ * @returns {{ allows: (now?: number) => boolean, charge: (ms: number, now?: number) => void }}
  */
-export function tokenBucket(burst, perSecond) {
-  let tokens = burst;
+export function timeBudget(burstMs, msPerSecond) {
+  let left = burstMs;
   let refilledAt = -Infinity;
-  return (now = Date.now()) => {
+  const refill = (/** @type {number} */ now) => {
     const elapsed = refilledAt === -Infinity ? Infinity : Math.max(0, now - refilledAt);
-    tokens = Math.min(burst, tokens + (elapsed / 1000) * perSecond);
+    left = Math.min(burstMs, left + (elapsed / 1000) * msPerSecond);
     refilledAt = Math.max(refilledAt, now);
-    if (tokens < 1) return false;
-    tokens -= 1;
-    return true;
+  };
+  return {
+    allows(now = Date.now()) { refill(now); return left > 0; },
+    charge(ms, now = Date.now()) { refill(now); left -= ms; },
   };
 }
-export const takeLookupToken = tokenBucket(LOOKUP_BURST, LOOKUPS_PER_SECOND);
+export const lookupBudget = timeBudget(LOOKUP_BURST_MS, LOOKUP_MS_PER_SECOND);
 
 /**
  * Whether the client's end of a loopback connection belongs to this user or root. Where the platform cannot tell
  * (no /proc/net/tcp: macOS, Windows), the answer is yes, as before: the address alone, which docs/configuration.md
  * says. Where it can and the end is not found, or the lookup is over its rate, no. A found owner is cached per
- * connection, since a keep-alive socket's owner is fixed; a "not found" is not, so a refusal for the rate is not kept.
+ * connection, since a keep-alive socket's owner is fixed; a "not found" is not, so a refusal for the budget is not kept.
  * @param {any} socket  our end of the connection
- * @param {{ uid?: number, lookup?: typeof loopbackPeerUid, canTell?: () => boolean, take?: () => boolean }} [opts]
+ * @param {{ uid?: number, lookup?: typeof loopbackPeerUid, canTell?: () => boolean, budget?: { allows: () => boolean, charge: (ms: number) => void } }} [opts]
  * @returns {boolean}
  */
-export function loopbackPeerIsUs(socket, { uid = typeof process.getuid === 'function' ? process.getuid() : undefined, lookup = loopbackPeerUid, canTell = canTellLoopbackPeer, take = takeLookupToken } = {}) {
+export function loopbackPeerIsUs(socket, { uid = typeof process.getuid === 'function' ? process.getuid() : undefined, lookup = loopbackPeerUid, canTell = canTellLoopbackPeer, budget = lookupBudget } = {}) {
   if (uid === undefined || !canTell()) return true;
   if (socket && typeof socket === 'object' && verdicts.has(socket)) return verdicts.get(socket);
-  if (!take()) return false;
+  if (!budget.allows()) return false;
   lookups++;
-  const owner = lookup(socket);
+  const started = performance.now();
+  let owner;
+  try { owner = lookup(socket); } finally { budget.charge(performance.now() - started); }
   if (owner === null) return false;
   const ok = owner === uid || owner === 0;
   if (socket && typeof socket === 'object') verdicts.set(socket, ok);

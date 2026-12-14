@@ -1,5 +1,7 @@
 // Security scan 12-11 F15: a key-less loopback caller is the operator only when the kernel says its end of the
 // connection belongs to this user (or root). Any local account can reach 127.0.0.1; on the VM there are two.
+import net from 'node:net';
+import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -9,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
-import { addressKey, decodeProcAddress, loopbackPeerIsUs, loopbackPeerUid, readCapped, tokenBucket, LOOKUP_BURST, LOOKUPS_PER_SECOND, encodeProcAddress, loopbackLookupCount, MAX_TABLE_BYTES } from '../src/loopback-peer.js';
+import { addressKey, decodeProcAddress, loopbackPeerIsUs, loopbackPeerUid, readCapped, timeBudget, LOOKUP_BURST_MS, LOOKUP_MS_PER_SECOND, encodeProcAddress, loopbackLookupCount, MAX_TABLE_BYTES } from '../src/loopback-peer.js';
 import { loopbackSocket } from './helpers/loopback-socket.js';
 
 test('F15: addresses as /proc/net/tcp writes them decode to the form a socket reports', () => {
@@ -69,20 +71,27 @@ test('F15 r1: table reads are capped in size and in rate', () => {
     assert.equal(readCapped(join(dir, 'small'), 100), 'x'.repeat(100));
     assert.equal(readCapped(join(dir, 'big'), 100), null);
   } finally { rmSync(dir, { recursive: true, force: true }); }
-  // The bucket: a burst, then the rate.
-  const take = tokenBucket(LOOKUP_BURST, LOOKUPS_PER_SECOND);
+  // The time budget: the burst in hand, spent by what reads take, then refilled at the rate.
+  const b = timeBudget(LOOKUP_BURST_MS, LOOKUP_MS_PER_SECOND);
   const t0 = 1e12;
-  let granted = 0;
-  for (let i = 0; i < LOOKUP_BURST * 3; i++) if (take(t0)) granted++;
-  assert.equal(granted, LOOKUP_BURST);
-  assert.equal(take(t0 - 60_000), false, 'a clock stepping back refills nothing');
-  assert.equal(take(t0 + 1000 / LOOKUPS_PER_SECOND), true, 'one more after one interval');
-  assert.equal(take(t0 + 1000 / LOOKUPS_PER_SECOND), false);
-  // Over the rate: refused, and the refusal is not kept for the connection.
+  let reads = 0;
+  while (b.allows(t0) && reads < 1000) { b.charge(30, t0); reads++; }
+  assert.equal(reads, Math.ceil(LOOKUP_BURST_MS / 30), '30 ms reads: the burst buys its worth and one overdraw');
+  assert.equal(b.allows(t0 - 60_000), false, 'a clock stepping back refills nothing');
+  const payback = 1000 * (reads * 30 - LOOKUP_BURST_MS) / LOOKUP_MS_PER_SECOND;
+  assert.ok(payback > 0);
+  assert.equal(b.allows(t0 + payback - 1), false, 'the overdraw is paid back first');
+  assert.equal(b.allows(t0 + payback + 1), true);
+  // Over the budget: refused, and the refusal is not kept for the connection; a throwing lookup is still charged.
   const s = {};
   const base = { uid: 1000, lookup: () => 1000, canTell: () => true };
-  assert.equal(loopbackPeerIsUs(s, { ...base, take: () => false }), false);
-  assert.equal(loopbackPeerIsUs(s, { ...base, take: () => true }), true);
+  assert.equal(loopbackPeerIsUs(s, { ...base, budget: { allows: () => false, charge: () => {} } }), false);
+  let charged = 0;
+  assert.equal(loopbackPeerIsUs(s, { ...base, budget: { allows: () => true, charge: (ms) => { charged += ms; } } }), true);
+  assert.ok(charged > 0);
+  charged = 0;
+  assert.throws(() => loopbackPeerIsUs({}, { ...base, lookup: () => { throw new Error('boom'); }, budget: { allows: () => true, charge: (ms) => { charged += ms; } } }));
+  assert.ok(charged > 0, 'charged even when the read throws');
 });
 
 test('F15: the exemption is this user\'s and root\'s; an unknown end is refused; a platform that cannot tell keeps the address', () => {
@@ -253,4 +262,47 @@ test('F15 r1: a caller with the key never makes the proxy read the socket table'
     });
     assert.equal(loopbackLookupCount(), before + 1);
   } finally { p.close(); }
+});
+
+test('F15 r2: with the real table filled by many connections, lookups block the loop at most their budget', { skip: !existsSync('/proc/net/tcp'), timeout: 60_000 }, async (t) => {
+  // Fill the table: 1,000 loopback connections (2,000 rows), each a fresh key-less caller to the server. They are
+  // reset, not closed, at the end: a close leaves a TIME_WAIT row per connection for a minute, and runs back to back
+  // would push the table past MAX_TABLE_BYTES, where every lookup on the machine is refused.
+  if (readCapped('/proc/net/tcp') === null) { t.skip('this machine\'s table is already past MAX_TABLE_BYTES'); return; }
+  const srv = net.createServer(() => {});
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const accepted = [];
+  srv.on('connection', s => accepted.push(s));
+  const clients = [];
+  try {
+    for (let i = 0; i < 1000; i++) {
+      try {
+        clients.push(await new Promise((res, rej) => { const c = net.connect(port, '127.0.0.1', () => res(c)); c.on('error', rej); }));
+      } catch (e) { if (e.code === 'EMFILE' || e.code === 'ENFILE') break; throw e; }
+    }
+    if (clients.length < 500) { t.skip(`only ${clients.length} connections fit under this descriptor limit`); return; }
+    while (accepted.length < clients.length) await new Promise(r => setImmediate(r));
+    const budget = timeBudget(LOOKUP_BURST_MS, LOOKUP_MS_PER_SECOND);
+    let blocked = 0;
+    let longest = 0;
+    let answered = 0;
+    const lookup = (sock) => { const a = performance.now(); try { return loopbackPeerUid(sock); } finally { const d = performance.now() - a; blocked += d; longest = Math.max(longest, d); } };
+    const start = performance.now();
+    // Every accepted socket is a new connection to judge, as fast as the loop can go, for 1.5 s.
+    for (let i = 0; performance.now() - start < 1500; i++) {
+      if (loopbackPeerIsUs(accepted[i % accepted.length], { uid: process.getuid(), lookup, canTell: () => true, budget })) answered++;
+      if (i % 50 === 0) await new Promise(r => setImmediate(r));
+    }
+    const wall = performance.now() - start;
+    // The burst, the refill over the run, and one overdraw (the read that was allowed with a little left).
+    const allowed = LOOKUP_BURST_MS + (wall / 1000) * LOOKUP_MS_PER_SECOND + longest;
+    assert.ok(answered > 0, 'some lookups ran (positive control)');
+    assert.ok(blocked <= allowed, `blocked ${blocked.toFixed(0)} ms in ${wall.toFixed(0)} ms; the budget allows ${allowed.toFixed(0)}`);
+    assert.ok(blocked / wall < 0.35, `${(100 * blocked / wall).toFixed(0)}% of the loop`);
+  } finally {
+    for (const c of clients) c.resetAndDestroy();
+    for (const a of accepted) a.resetAndDestroy();
+    srv.close();
+  }
 });

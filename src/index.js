@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { dialAddress } from './bind-host.js';
 import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createWriteStream } from 'node:fs';
@@ -1270,6 +1271,8 @@ async function serverCommand() {
     onExhaustion: !!config.warmOnExhaustion && !config.warmupStagger,
     transport: config.warmTransport || 'direct',
     port,
+    // The address the socket holds, read at each warm-up (security scan 12-11 F13).
+    host: () => dialAddress(server.address()),
     apiKey: config.proxy?.apiKey,
   });
   warmer.start();

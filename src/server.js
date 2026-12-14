@@ -34,6 +34,7 @@ import { tunnelTls } from './sx.js';
 import { createEgressGuard } from './egress-guard.js';
 import { isRoutingFailure, describeRouting } from './account-routing.js';
 import { safeLine } from './safe-text.js';
+import { bodyBudget, holdFor, resolveBodyBudgetBytes } from './body-budget.js';
 import { forwardRefusal, guardedLookup, FORBIDDEN_FORWARD } from './forward-target.js';
 import { renderDashboardHtml, dashboardCsp, injectUiHelpers, uiCsp } from './dashboard.js';
 import { createUsageRecorder, resolveUsageDimensions, usageDimensionHeaderNames } from './client-usage.js';
@@ -2565,7 +2566,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       }
       // Client token refresh: pass through untouched (the proxy manages its own
       // tokens via ensureTokenFresh; rewriting client refreshes would conflict).
-      if (req.method === 'POST' && req.url === '/v1/oauth/token') { await relayRaw(req, res, upstream, sx, resolveMaxBodyBytes(config), shouldStripOverageHeaders(config)); return; }
+      if (req.method === 'POST' && req.url === '/v1/oauth/token') { await relayRaw(req, res, upstream, sx, resolveMaxBodyBytes(config), shouldStripOverageHeaders(config), bodyHold(req, res, req.tcClient ?? forcedClient ?? null, config)); return; }
       // Account pin: a request to `/tc-acct/<name-or-index>/...` (e.g. via
       // ANTHROPIC_BASE_URL=http://host:port/tc-acct/deepseek) is forced onto that
       // one account, bypassing rotation. Used by the keep-warm scheduler and for
@@ -2703,6 +2704,9 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       const bodyChunks = [];
       const modelFinder = new TopLevelFieldFinder('model');
       const maxBodyBytes = resolveMaxBodyBytes(config);
+      // Every buffering request draws on one shared budget (security scan 12-11 F19): the cap above bounds one body,
+      // this bounds them all, and one client's share of them. Given back when the response closes.
+      const hold = bodyHold(req, res, req.tcClient ?? forcedClient ?? null, config);
       let bodyBytes = 0;
       for await (const chunk of req) {
         bodyBytes += chunk.length;
@@ -2713,6 +2717,12 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
           await refuseOversizedBody(req, res);
           openEntry = null;   // this path owns the close below; the outer catch must not repeat it
           if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: '(too large)', status: 413, model: modelFinder.done ? modelFinder.value : null, sessionId, pinned: pinnedIndex != null });
+          return;
+        }
+        if (!hold.take(chunk.length)) {
+          await refuseBodyBudget(req, res);
+          openEntry = null;   // as above: this path owns the close
+          if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: '(busy)', status: 503, model: modelFinder.done ? modelFinder.value : null, sessionId, pinned: pinnedIndex != null });
           return;
         }
         bodyChunks.push(chunk);
@@ -3464,6 +3474,49 @@ function refuseOffOrigin(req, res) {
   res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Request target must be a path on the upstream' } }));
 }
 
+/**
+ * This request's hold on the shared body budget, given back when its response closes (however it closes).
+ * @param {any} req
+ * @param {any} res
+ * @param {string|null} client  the authenticating key's name; null for the shared key and key-less callers
+ * @param {any} config
+ */
+function bodyHold(req, res, client, config) {
+  const hold = holdFor(bodyBudget, client, () => resolveBodyBudgetBytes(config));
+  res.once('close', () => hold.release());
+  return hold;
+}
+
+/** @type {Map<string|null, number>} */
+const bodyBudgetNoted = new Map();
+
+/**
+ * Over the shared body budget: answer 503 with Retry-After (an overloaded_error, which clients retry) and stop
+ * reading. Logged once a minute per client.
+ * @param {any} req
+ * @param {any} res
+ */
+async function refuseBodyBudget(req, res) {
+  const client = req.tcClient ?? null;
+  const now = Date.now();
+  if (now - (bodyBudgetNoted.get(client) ?? 0) >= 60_000) {
+    bodyBudgetNoted.set(client, now);
+    const { bytes, clients } = bodyBudget.stats();
+    console.error(`[TeamClaude] Request body refused (503): the buffered-body budget is spent (${bytes} bytes held by ${clients} client${clients === 1 ? '' : 's'}; client ${safeLine(String(client ?? '(shared key)'))})`);
+  }
+  if (!res.headersSent) {
+    res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '1' });
+    await new Promise((resolve) => {
+      res.once('close', resolve);
+      res.end(JSON.stringify({
+        type: 'error',
+        error: { type: 'overloaded_error', message: 'The proxy is holding as many request bodies as it may; retry shortly' },
+      }), resolve);
+    });
+  }
+  req.destroy();
+}
+
 async function refuseOversizedBody(req, res) {
   if (!res.headersSent) {
     res.writeHead(413, { 'Content-Type': 'application/json' });
@@ -3485,16 +3538,18 @@ async function refuseOversizedBody(req, res) {
  * connection-specific and stale framing headers (transfer-encoding,
  * connection, content-encoding, content-length) are dropped, and so is the
  * per-org billing family when `stripOverage` is set (see isOverageHeader).
+ * @param {ReturnType<typeof holdFor>|null} [hold]  this request's hold on the shared body budget (security scan F19)
  */
-export async function relayRaw(req, res, upstream, sx, maxBodyBytes = DEFAULT_MAX_BODY_BYTES, stripOverage = false) {
+export async function relayRaw(req, res, upstream, sx, maxBodyBytes = DEFAULT_MAX_BODY_BYTES, stripOverage = false, hold = null) {
   if (!upgradeTarget(upstream, req.url)) { refuseOffOrigin(req, res); return; }
   const bodyChunks = [];
   let bodyBytes = 0;
   for await (const chunk of req) {
     bodyBytes += chunk.length;
-    // Same cap as the forward path: this buffers too, and a token exchange is
-    // a few hundred bytes.
+    // Same cap and the same shared budget as the forward path: this buffers
+    // too, and a token exchange is a few hundred bytes.
     if (bodyBytes > maxBodyBytes) { await refuseOversizedBody(req, res); return; }
+    if (hold && !hold.take(chunk.length)) { await refuseBodyBudget(req, res); return; }
     bodyChunks.push(chunk);
   }
   const body = Buffer.concat(bodyChunks);

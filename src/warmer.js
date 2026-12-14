@@ -36,6 +36,7 @@
 // end of one (2026-09-21: two accounts sat cold for 12 h with only the
 // exhaustion trigger).
 
+import { dialHost, urlHost } from './bind-host.js';
 import { spawn } from 'node:child_process';
 import { encodePinComponent } from './claude-env.js';
 
@@ -75,6 +76,7 @@ export class Warmer {
    * @param {'direct'|'claude'} [opts.transport]
    * @param {typeof fetch} [opts.fetchFn]
    * @param {number} [opts.port]
+   * @param {string} [opts.host] the server's bind host; dialled as bind-host.js says (127.0.0.1 for a wildcard)
    * @param {string|null} [opts.apiKey]
    * @param {string} [opts.model]
    * @param {string} [opts.prompt]
@@ -91,6 +93,7 @@ export class Warmer {
     onExhaustion = false,
     transport = 'direct',
     port,
+    host = '127.0.0.1',
     apiKey = null,
     model = 'haiku',
     prompt = 'hi',
@@ -118,6 +121,7 @@ export class Warmer {
     this.suspendSweeps = false;
     this.transport = transport === 'claude' ? 'claude' : 'direct';
     this.port = port;
+    this.host = dialHost(host);
     this.apiKey = apiKey;
     this.model = model;
     this.prompt = prompt;
@@ -508,7 +512,9 @@ export class Warmer {
     const identity = account.accountUuid && account.orgUuid
       ? `${account.accountUuid}/${account.orgUuid}`
       : account.accountUuid || account.name;
-    return `http://127.0.0.1:${this.port}/tc-acct/${encodePinComponent(identity)}`;
+    // The address the server bound (bind-host.js, security scan 12-11 F13): the key rides on this request, and
+    // 127.0.0.1:<port> belongs to whoever took it when the server is bound to one specific address.
+    return `http://${urlHost(this.host)}:${this.port}/tc-acct/${encodePinComponent(identity)}`;
   }
 
   /** The direct-transport request for one account. Pure so tests can assert
@@ -533,7 +539,7 @@ export class Warmer {
 
   /** POST the minimal message to the pinned proxy path. Resolves with the HTTP
    *  status; rejects on a network error, abort or timeout. Node's fetch ignores
-   *  HTTP(S)_PROXY, so this always reaches our own loopback listener. */
+   *  HTTP(S)_PROXY, so this always reaches our own listener, where it is bound. */
   async _directWarm(account, signal) {
     const spec = this._directSpec(account);
     const timeout = AbortSignal.timeout(this.timeoutMs);

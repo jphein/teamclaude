@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { dialHost } from './bind-host.js';
 import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createWriteStream } from 'node:fs';
@@ -1270,6 +1271,7 @@ async function serverCommand() {
     onExhaustion: !!config.warmOnExhaustion && !config.warmupStagger,
     transport: config.warmTransport || 'direct',
     port,
+    host: bindHost,
     apiKey: config.proxy?.apiKey,
   });
   warmer.start();
@@ -2106,7 +2108,7 @@ async function attachCommand() {
   // "not running" for a server that is plainly up is the worst of the answers.
   // A wildcard bind is not an address to dial, so dial this machine instead.
   const bound = envVar('HOST') || config.proxy.host || '127.0.0.1';
-  const host = (bound === '0.0.0.0' || bound === '::') ? '127.0.0.1' : bound;
+  const host = dialHost(bound);
 
   // Checked before connecting: the dashboard needs raw-mode input, and failing
   // on that after a successful poll would be a confusing order to report it in.
@@ -2143,7 +2145,7 @@ async function dashboardCommand() {
   const config = await loadOrCreateConfig();
   const port = config.proxy.port;
   const bound = envVar('HOST') || config.proxy.host || '127.0.0.1';
-  const host = (bound === '0.0.0.0' || bound === '::') ? '127.0.0.1' : bound;
+  const host = dialHost(bound);
   const dashboardUrl = `http://${host}:${port}/teamclaude/dashboard`;
   if (!(await isProxyUp(port))) {
     console.error(`[TeamClaude] Proxy not running on port ${port}.`);

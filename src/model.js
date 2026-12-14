@@ -314,11 +314,69 @@ export const WEEKLY_BUCKET_KEYS = Object.freeze(
 // run of characters, including none); every other character is literal. The
 // comparison is case-insensitive. Used by configurable routes so a pattern like
 // `*fable*` or `claude-opus-*` selects the models a route handles.
+//
+// Matched without a regex (security scan 12-11 F12): `^piece.*piece$` with the i flag
+// backtracks in time O(k·n) on a client's model id of k pattern repeats ending in
+// a line terminator, on the event loop, once per pattern per account. The answer
+// is the regex's own, in linear time: each code unit compared as the i flag
+// compares it (foldUnit), and `*` covering any run that holds no line
+// terminator, which `.` does not match.
+/**
+ * @param {unknown} glob
+ * @param {unknown} model
+ * @returns {boolean}
+ */
 export function modelGlobMatches(glob, model) {
   if (typeof glob !== 'string' || typeof model !== 'string') return false;
-  const re = '^' + glob.split('*').map(escapeRegExp).join('.*') + '$';
-  return new RegExp(re, 'i').test(model);
+  const pieces = glob.split('*').map(foldString);
+  const m = foldString(model);
+  if (pieces.length === 1) return m === pieces[0];
+  // A literal line terminator in the pattern is operator-written and never seen in practice; the regex keeps the
+  // answer exact there, and the pattern, not the client, decides whether it can backtrack.
+  if (pieces.some((piece) => LINE_TERMINATOR_RE.test(piece))) {
+    return new RegExp('^' + glob.split('*').map(escapeRegExp).join('.*') + '$', 'i').test(model);
+  }
+  const head = pieces[0];
+  const tail = pieces[pieces.length - 1];
+  if (m.length < head.length + tail.length || !m.startsWith(head) || !m.endsWith(tail)) return false;
+  // Everything between head and tail is stars and middle pieces, and no piece holds a line terminator, so a line
+  // terminator anywhere there would sit under a star.
+  const end = m.length - tail.length;
+  if (LINE_TERMINATOR_RE.test(m.slice(head.length, end))) return false;
+  let at = head.length;
+  for (let i = 1; i < pieces.length - 1; i++) {
+    const found = m.indexOf(pieces[i], at);
+    if (found < 0 || found + pieces[i].length > end) return false;
+    at = found + pieces[i].length;
+  }
+  return true;
 }
+
+const LINE_TERMINATOR_RE = /[\n\r\u2028\u2029]/;
+
+/**
+ * One UTF-16 code unit as a regex with the i flag (and no u flag) compares it: ECMA-262 Canonicalize, upper case
+ * when that is a single unit, except that nothing outside ASCII folds into ASCII.
+ * @param {string} c  one code unit
+ * @returns {string}
+ */
+function foldUnit(c) {
+  const u = c.toUpperCase();
+  if (u.length !== 1) return c;
+  if (c.charCodeAt(0) >= 128 && u.charCodeAt(0) < 128) return c;
+  return u;
+}
+
+/**
+ * @param {string} s
+ * @returns {string}
+ */
+function foldString(s) {
+  // A run of ASCII folds by toUpperCase alone, unit for unit; only the units outside it need the per-unit rule.
+  return s.replace(FOLD_RUN_RE, (run) => (run.charCodeAt(0) < 128 ? run.toUpperCase() : foldUnit(run)));
+}
+
+const FOLD_RUN_RE = /[\x00-\x7f]+|[^\x00-\x7f]/g;
 
 function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

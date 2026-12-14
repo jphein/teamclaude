@@ -266,7 +266,10 @@ test('a 429 with a retry-after header is still treated as a throttle', async () 
   const proxyPort = await listen(proxy);
   try {
     const p = post(proxyPort);
-    await new Promise(r => setTimeout(r, 150));
+    // Polled, not a fixed sleep: a key-less loopback request first waits for its peer's owner to be looked up
+    // (security scan F15), which under a loaded full-suite run took longer than the 150 ms this used to allow.
+    const deadline = Date.now() + 3000;
+    while (!paused(am, 0) && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
     assert.equal(paused(am, 0), true, 'a throttle pauses the account');
     await p;
   } finally { proxy.close(); upstream.close(); }

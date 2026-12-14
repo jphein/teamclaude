@@ -386,7 +386,7 @@ Disable it with `TEAMCLAUDE_DISABLE_AUTOUPDATE=1` or `"autoUpdate": false` in th
 Log request/response details to a directory, one file per logged request:
 
 ```bash
-teamclaude server --log-to /tmp/requests
+teamclaude server --log-to ~/teamclaude-requests
 ```
 
 Bodies are truncated past a size cap, and files older than the retention window are deleted — see [`logLevel`, `logMaxBodyBytes` and `logRetentionHours`](configuration.md#fields) to widen or disable them. The first start after upgrading sweeps whatever in that directory is already older than the window.

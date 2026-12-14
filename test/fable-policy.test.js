@@ -240,19 +240,24 @@ test('duplicate "model" keys cannot smuggle Fable past the check, in either orde
     for (const raw of [`{"model":"${OPUS}","model":"${FABLE}","messages":[]}`, `{"model":"${FABLE}","model":"${OPUS}","messages":[]}`]) {
       const res = await t.postRaw('k-fam', raw);
       await res.text();
-      assert.equal(res.status, 200, raw);
+      // Refused before any policy runs (scan F21): the proxy and the API could read two different models.
+      assert.equal(res.status, 400, raw);
     }
     noFableUpstream(t);
+    assert.equal(t.raws.length, 0, 'nothing went upstream');
   } finally { t.close(); }
 });
 
 test('an escaped Fable id and a batch item\'s nested model are rewritten too', async () => {
   const t = await setup();
   try {
-    await (await t.postRaw('k-fam', `{"model":"claude-fabl\\u0065-5","messages":[]}`)).text();
+    const escaped = await t.postRaw('k-fam', `{"model":"claude-fabl\\u0065-5","messages":[]}`);
+    await escaped.text();
+    assert.equal(escaped.status, 400, 'an escaped top-level model is refused outright (scan F21)');
     await (await t.postRaw('k-fam', JSON.stringify({ requests: [{ custom_id: 'x', params: { model: FABLE, messages: [] } }] }))).text();
     noFableUpstream(t);
-    assert.equal(JSON.parse(t.raws[1].raw).requests[0].params.model, OPUS);
+    assert.equal(t.raws.length, 1);
+    assert.equal(JSON.parse(t.raws[0].raw).requests[0].params.model, OPUS);
   } finally { t.close(); }
 });
 

@@ -530,6 +530,99 @@ export class TopLevelFieldFinder {
   }
 }
 
+/**
+ * Whether a JSON body's top-level `field` could be read two ways (security scan 12-11 F21).
+ *
+ * TopLevelFieldFinder reads raw bytes and stops at the first key spelled
+ * exactly `field`. A full JSON parser, upstream's included, decodes escapes and
+ * commonly keeps the LAST of two equal keys. Where the two could disagree, a
+ * request could be judged as one model (routes, caps, family buckets) and
+ * served as another. This scans the whole body (structure only, one integer of
+ * depth, no buffering beyond one key) and says why they could disagree:
+ *   'repeated'       two top-level keys that decode to `field`
+ *   'escaped-key'    a top-level key that decodes to `field` but is not spelled so
+ *   'escaped-value'  the field's string value holds a backslash escape
+ * or null when they cannot: at most one plain key, and a value with no escape.
+ * A body whose root is not an object answers null.
+ *
+ * @param {Buffer} buf
+ * @param {string} field
+ * @returns {null | 'repeated' | 'escaped-key' | 'escaped-value'}
+ */
+export function topLevelFieldAmbiguity(buf, field) {
+  const plain = Buffer.from(field, 'utf8');
+  const n = buf.length;
+  let i = 0;
+  if (n >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) i = 3;          // a BOM
+  while (i < n && (buf[i] === 0x20 || buf[i] === 0x09 || buf[i] === 0x0a || buf[i] === 0x0d)) i++;
+  if (i >= n || buf[i] !== 0x7b) return null;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  let awaitingKey = false;
+  let reading = 0;            // 1: a root key, 2: the value of a matching root key
+  let start = 0;
+  let escaped = false;
+  let matched = false;        // the root key just read decodes to `field`
+  let count = 0;
+  for (; i < n; i++) {
+    if (inStr && reading === 0) {
+      // A string nobody reads (most of a body): jump to its closing quote, one
+      // not preceded by an odd run of backslashes.
+      let q = buf.indexOf(0x22, i);
+      for (;;) {
+        if (q < 0) return null;
+        let k = q - 1;
+        while (k >= i && buf[k] === 0x5c) k--;
+        if ((q - 1 - k) % 2 === 0) break;
+        q = buf.indexOf(0x22, q + 1);
+      }
+      i = q;
+      inStr = false;
+      continue;
+    }
+    const b = buf[i];
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (b === 0x5c) { esc = true; escaped = true; continue; }
+      if (b !== 0x22) continue;
+      inStr = false;
+      if (reading === 1) {
+        const raw = buf.subarray(start, i);
+        if (!escaped) matched = raw.equals(plain);
+        else if (raw.length > MAX_TOKEN_BYTES) matched = false;
+        else { try { matched = JSON.parse(`"${raw.toString('utf8')}"`) === field; } catch { matched = false; } }
+        if (matched) {
+          if (escaped) return 'escaped-key';
+          if (++count > 1) return 'repeated';
+        }
+      } else if (reading === 2 && escaped) {
+        return 'escaped-value';
+      }
+      reading = 0;
+      continue;
+    }
+    switch (b) {
+      case 0x22:
+        inStr = true; escaped = false; start = i + 1;
+        reading = depth === 1 && awaitingKey ? 1 : depth === 1 && matched ? 2 : 0;
+        break;
+      case 0x7b: case 0x5b:
+        depth++;
+        if (depth === 1) awaitingKey = true;
+        break;
+      case 0x7d: case 0x5d:
+        depth--;
+        if (depth === 0) return null;
+        break;
+      case 0x3a: if (depth === 1) awaitingKey = false; break;
+      case 0x2c: if (depth === 1) { awaitingKey = true; matched = false; } break;
+      default: break;
+    }
+  }
+  return null;
+}
+
 // Whether a JSON request body asks for a streamed reply: its top-level
 // `stream` field is the literal `true`. Same finder as the model, so a
 // `"stream": true` inside conversation text is never mistaken for the field.

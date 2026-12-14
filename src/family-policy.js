@@ -217,12 +217,13 @@ export function rewriteFamilyBody(family, body, to, contentEncoding = null, maxB
  * @param {Buffer} body @param {string} enc @param {number} maxBytes */
 /**
  * The request's top-level model as upstream will read it (security scan 12-11 F21): a compressed body is read
- * decoded (bounded by `maxBytes`), and a body whose model could be read two ways says so instead.
+ * decoded (bounded by `maxBytes`), and a body whose model could be read two ways says so instead, as does a compressed
+ * body this cannot decode ('undecodable').
  *
  * @param {Buffer} body
  * @param {string|string[]|null|undefined} contentEncoding
  * @param {number} maxBytes
- * @returns {{ ambiguity: null | 'repeated' | 'escaped-key' | 'escaped-value', decoded: boolean, model: string|null }}
+ * @returns {{ ambiguity: null | 'repeated' | 'escaped-key' | 'escaped-value' | 'undecodable', decoded: boolean, model: string|null }}
  */
 export function requestModelAsRead(body, contentEncoding, maxBytes) {
   const enc = String(Array.isArray(contentEncoding) ? contentEncoding.join(',') : contentEncoding ?? '').trim().toLowerCase();
@@ -230,8 +231,9 @@ export function requestModelAsRead(body, contentEncoding, maxBytes) {
   let decoded = false;
   if (enc && enc !== 'identity') {
     const d = decodeBody(body, enc, maxBytes);
-    // Undecodable here is undecodable upstream too: it answers that, and no model is judged.
-    if (!d) return { ambiguity: null, decoded: false, model: null };
+    // Not decodable here (an encoding this does not know, corrupt, or past maxBytes once decoded): the model it asks
+    // for is unknown, and upstream may still decode it, so the caller refuses it rather than route it blind.
+    if (!d) return { ambiguity: 'undecodable', decoded: false, model: null };
     raw = d;
     decoded = true;
   }

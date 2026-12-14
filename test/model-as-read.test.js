@@ -5,7 +5,7 @@ import http from 'node:http';
 import zlib from 'node:zlib';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
-import { topLevelFieldAmbiguity } from '../src/model.js';
+import { topLevelFieldAmbiguity, parseRequestModel } from '../src/model.js';
 import { requestModelAsRead } from '../src/family-policy.js';
 
 const listen = (s) => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
@@ -32,19 +32,27 @@ test('F21: a top-level model that could be read two ways is named; anything else
   assert.equal(amb('not json'), null);
 });
 
-test('F21: a compressed body is read decoded; an undecodable one names no model', () => {
+test('F21: a compressed body is read decoded; an undecodable one says so', () => {
   assert.deepEqual(requestModelAsRead(zlib.gzipSync('{"model":"claude-sonnet-5"}'), 'gzip', 1e6), { ambiguity: null, decoded: true, model: 'claude-sonnet-5' });
   assert.deepEqual(requestModelAsRead(zlib.brotliCompressSync('{"model":"a","model":"b"}'), 'br', 1e6), { ambiguity: 'repeated', decoded: true, model: null });
-  assert.deepEqual(requestModelAsRead(Buffer.from('junk'), 'gzip', 1e6), { ambiguity: null, decoded: false, model: null });
+  assert.deepEqual(requestModelAsRead(Buffer.from('junk'), 'gzip', 1e6), { ambiguity: 'undecodable', decoded: false, model: null });
+  assert.equal(requestModelAsRead(Buffer.from('{"model":"a"}'), 'compress', 1e6).ambiguity, 'undecodable', 'an encoding not known here');
+  const bomb = zlib.gzipSync(Buffer.concat([Buffer.from('{' + ' '.repeat(2e6)), Buffer.from('"model":"claude-sonnet-5"}')]));
+  assert.ok(bomb.length < 1e5);
+  assert.equal(requestModelAsRead(bomb, 'gzip', 1e6).ambiguity, 'undecodable', 'past the limit once decoded');
   assert.deepEqual(requestModelAsRead(Buffer.from('{"model":"a"}'), null, 1e6), { ambiguity: null, decoded: false, model: null });
 });
 
 /** Two accounts; "*sonnet*" is routed to b alone. The upstream records which key served each request. */
-async function routedProxy(t) {
+async function routedProxy(t, proxyOpts = {}) {
   const served = [];
   const upstream = http.createServer(async (req, res) => {
-    for await (const c of req) void c;
-    served.push(req.headers['x-api-key']);
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    let raw = Buffer.concat(chunks);
+    if (req.headers['content-encoding'] === 'gzip') raw = zlib.gunzipSync(raw);
+    // What an API would serve: the model JSON.parse reads from the decoded body.
+    served.push(`${req.headers['x-api-key']}:${JSON.parse(String(raw)).model}`);
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ type: 'message', content: [], usage: { input_tokens: 1, output_tokens: 1 } }));
   });
@@ -53,7 +61,7 @@ async function routedProxy(t) {
     { name: 'a', type: 'api_key', apiKey: 'sk-A', priority: 1 },
     { name: 'b', type: 'api_key', apiKey: 'sk-B', priority: 10 },
   ], 0.98, { routes: [{ name: 'sonnet', match: ['*sonnet*'], accounts: ['b'] }] });
-  const proxy = createProxyServer(am, { proxy: { apiKey: 'op-key', trustLoopback: false }, upstream: `http://127.0.0.1:${up}` });
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'op-key', trustLoopback: false, ...proxyOpts }, upstream: `http://127.0.0.1:${up}` });
   const port = await listen(proxy);
   t.after(() => { proxy.close(); upstream.close(); });
   const post = (raw, headers = {}) => new Promise((resolve, reject) => {
@@ -84,7 +92,7 @@ test('F21: a repeated, escaped-key or escaped-value model is refused before any 
     assert.deepEqual(p.served, [], 'nothing went upstream');
     const ok = await p.post(`{"model":"claude-sonnet-5",${msg}}`);
     assert.equal(ok.status, 200);
-    assert.deepEqual(p.served, ['sk-B'], 'a plain sonnet request follows its route');
+    assert.deepEqual(p.served, ['sk-B:claude-sonnet-5'], 'a plain sonnet request follows its route');
   } finally {
     console.log = realLog;
   }
@@ -99,8 +107,70 @@ test('F21: a compressed request is routed by the model it decodes to', async (t)
     assert.equal(r.status, 200, r.body);
     const o = await p.post(zlib.gzipSync(`{"model":"claude-opus-5",${msg}}`), { 'content-encoding': 'gzip' });
     assert.equal(o.status, 200, o.body);
-    assert.deepEqual(p.served, ['sk-B', 'sk-A'], 'sonnet on its route; opus on a, the first by priority');
+    assert.deepEqual(p.served, ['sk-B:claude-sonnet-5', 'sk-A:claude-opus-5'], 'sonnet on its route; opus on a, the first by priority');
   } finally {
     console.log = realLog;
+  }
+});
+
+test('F21 r1: a compressed body that cannot be decoded is refused, never routed on its compressed bytes', async (t) => {
+  const p = await routedProxy(t, { maxBodyBytes: 1e6 });
+  const realLog = console.log;
+  console.log = () => {};
+  try {
+    // Compressed bytes that happen to read as an opus request to a raw scanner, but decode to nothing.
+    const junk = await p.post(Buffer.from(`{"model":"claude-opus-5",${msg}}`), { 'content-encoding': 'gzip' });
+    assert.equal(junk.status, 415, junk.body);
+    const unknown = await p.post(Buffer.from(`{"model":"claude-opus-5",${msg}}`), { 'content-encoding': 'compress' });
+    assert.equal(unknown.status, 415, unknown.body);
+    // Small on the wire, past the limit once decoded: whitespace, then a sonnet model.
+    const bomb = zlib.gzipSync(Buffer.concat([Buffer.from('{' + ' '.repeat(2e6)), Buffer.from(`"model":"claude-sonnet-5",${msg}}`)]));
+    const b = await p.post(bomb, { 'content-encoding': 'gzip' });
+    assert.equal(b.status, 415, b.body);
+    assert.match(JSON.parse(b.body).error.message, /could not decode/);
+    assert.deepEqual(p.served, [], 'nothing went upstream');
+  } finally {
+    console.log = realLog;
+  }
+});
+
+// A small seeded generator of valid JSON: nested containers, strings with quotes, backslash runs and "model" text.
+function rng(seed) { return () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }; }
+function gen(r, depth) {
+  const pick = (a) => a[Math.floor(r() * a.length)];
+  const str = () => {
+    let s = '';
+    const n = Math.floor(r() * 6);
+    for (let i = 0; i < n; i++) s += pick(['a', 'model', '"', '\\', '\\\\', '\\"', '{', '}', '[', ']', ',', ':', ' ', 'é', ' ']);
+    return s;
+  };
+  const k = r();
+  if (depth > 3 || k < 0.3) return pick([str(), Math.floor(r() * 1000), true, null, -1.5]);
+  if (k < 0.6) return Array.from({ length: Math.floor(r() * 4) }, () => gen(r, depth + 1));
+  const o = {};
+  for (let i = Math.floor(r() * 4); i > 0; i--) o[pick(['model', 'x', str(), 'messages'])] = gen(r, depth + 1);
+  return o;
+}
+
+test('F21 r1: on generated valid JSON the scanner and the routing reader agree with JSON.parse at the top level', () => {
+  const r = rng(12345);
+  const models = ['claude-opus-5', 'claude-sonnet-5', 'claude-fable-5'];
+  for (let i = 0; i < 3000; i++) {
+    const o = gen(r, 1);
+    const top = (o && typeof o === 'object' && !Array.isArray(o)) ? o : { x: o };
+    delete top.model;
+    const m = models[i % 3];
+    // The model at a random position among the other keys, the rest nested and stringly noisy.
+    const keys = Object.keys(top);
+    const at = Math.floor(r() * (keys.length + 1));
+    const parts = keys.map((key) => `${JSON.stringify(key)}:${JSON.stringify(top[key])}`);
+    parts.splice(at, 0, `"model":${JSON.stringify(m)}`);
+    const one = Buffer.from(`{${parts.join(r() < 0.5 ? ',' : ' ,\n ')}}`);
+    assert.equal(JSON.parse(String(one)).model, m);
+    assert.equal(topLevelFieldAmbiguity(one, 'model'), null, String(one));
+    assert.equal(parseRequestModel(one), m, String(one));
+    // The same body with a second top-level model: always named.
+    const two = Buffer.from(`{${[...parts, '"model":"claude-haiku-5"'].join(',')}}`);
+    assert.equal(topLevelFieldAmbiguity(two, 'model'), 'repeated', String(two));
   }
 });

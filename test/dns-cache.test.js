@@ -332,3 +332,16 @@ test('F4 r1: oversized answers are cut on arrival, the getaddrinfo fallback too'
   assert.equal(out.length, 8);
   assert.equal(out[0].address, '10.1.0.0');
 });
+
+test('F4 r2: a cap of 0 or below is not a cap of nothing: good answers are kept, the default bound applies', () => {
+  for (const maxIps of [0, -1, 1.5]) {
+    let fellBack = false;
+    const lookup = makeCachedLookup({
+      resolve4: (h, cb) => cb(null, Array.from({ length: 40 }, (_, i) => '10.2.0.' + i)), resolve6: noV6,
+      fallbackLookup: (h, o, cb) => { fellBack = true; cb(new Error('should not be asked')); }, maxIps,
+    });
+    let out; lookup('z.x', { all: true }, (e, a) => { out = e ? e.message : a; });
+    assert.equal(fellBack, false, 'maxIps ' + maxIps + ': the A answer was used');
+    assert.equal(out.length, 16, 'maxIps ' + maxIps + ': the default 16');
+  }
+});

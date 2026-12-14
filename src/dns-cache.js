@@ -71,6 +71,9 @@ export function makeCachedLookup({
   maxInflight = MAX_INFLIGHT,
   maxWaiters = MAX_WAITERS,
 } = {}) {
+  // one validated cap for every place addresses are kept (xreview PR 141 r2): 0, a negative or a non-integer
+  // would either drop a good answer or keep all of it, so anything but a positive integer means the default
+  const ipCap = Number.isInteger(maxIps) && maxIps > 0 ? maxIps : MAX_IPS;
   /** @type {Map<string, { ips: Entry[], expires: number }>} */
   const cache = new Map();    // hostname → { ips, expires }
   /** @type {Map<string, Array<[LookupOpts, LookupCb]>>} */
@@ -110,7 +113,7 @@ export function makeCachedLookup({
     /** @param {Entry[]} entries */
     const settle = (entries) => {
       inflight.delete(hostname);
-      const ips = entries.slice(0, Math.max(1, maxIps));   // IPv4 first, so the dial order is kept
+      const ips = entries.slice(0, ipCap);   // IPv4 first, so the dial order is kept
       cache.delete(hostname);
       cache.set(hostname, { ips, expires: now() + ttlMs });
       while (cache.size > maxEntries) cache.delete(/** @type {string} */ (cache.keys().next().value));   // the oldest
@@ -161,14 +164,14 @@ export function makeCachedLookup({
         if (fbErr || !addrs || addrs.length === 0) {
           return failAll(fbErr || err);
         }
-        settle(addrs.slice(0, Math.max(1, maxIps)).map((a) => (typeof a === 'string'
+        settle(addrs.slice(0, ipCap).map((a) => (typeof a === 'string'
           ? { address: a, family: familyOf(a) }
           : { address: a.address, family: a.family || familyOf(a.address) })));
       });
     };
     // only maxIps of each family are kept from the moment they arrive (xreview PR 141 r1 #4)
-    resolve4(hostname, (e, ips) => { err4 = e; v4 = (!e && ips) ? ips.slice(0, maxIps) : []; onBoth(); });
-    resolve6(hostname, (e, ips) => { err6 = e; v6 = (!e && ips) ? ips.slice(0, maxIps) : []; onBoth(); });
+    resolve4(hostname, (e, ips) => { err4 = e; v4 = (!e && ips) ? ips.slice(0, ipCap) : []; onBoth(); });
+    resolve6(hostname, (e, ips) => { err6 = e; v6 = (!e && ips) ? ips.slice(0, ipCap) : []; onBoth(); });
   }
   return cachedLookup;
 }

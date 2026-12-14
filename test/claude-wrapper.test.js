@@ -5,7 +5,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, mkdirSync, existsSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -17,7 +17,7 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 
 // The fake claude prints its args and the proxy env it was handed.
 const fake = join(dir, 'fake-claude');
-writeFileSync(fake, '#!/bin/sh\necho "ARGC=$#"\nfor a in "$@"; do echo "ARG=[$a]"; done\necho "HTTPS_PROXY=${HTTPS_PROXY:-unset}"\necho "ALL_PROXY=${ALL_PROXY:-unset}"\necho "CA=${NODE_EXTRA_CA_CERTS:-unset}"\necho "BASE=${ANTHROPIC_BASE_URL:-unset}"\n');
+writeFileSync(fake, '#!/bin/sh\necho "ARGC=$#"\nfor a in "$@"; do echo "ARG=[$a]"; done\necho "HTTPS_PROXY=${HTTPS_PROXY:-unset}"\necho "ALL_PROXY=${ALL_PROXY:-unset}"\necho "CA=${NODE_EXTRA_CA_CERTS:-unset}"\necho "BASE=${ANTHROPIC_BASE_URL:-unset}"\necho "MODEL=${ANTHROPIC_MODEL-unset}"\n');
 chmodSync(fake, 0o755);
 
 const listen = () => new Promise((resolve) => {
@@ -109,4 +109,69 @@ test('a port that is not a number is refused before any shell sees it', () => {
   assert.equal(r.status, 64);
   assert.equal(r.stdout, '', 'the fake claude must not have run');
   assert.match(r.stderr, /TEAMCLAUDE_PROXY_PORT must be a port number/);
+});
+
+// The host's model (claude-code-switcher row 1c891223): cc writes one line to ~/.config/claude-code/model, never to the
+// tracked settings.json; the wrapper exports it as ANTHROPIC_MODEL when that is unset. Only a model id passes.
+const modelDir = join(dir, '.config', 'claude-code');
+const modelFile = join(modelDir, 'model');
+const setModel = (text) => { mkdirSync(modelDir, { recursive: true }); writeFileSync(modelFile, text); };
+
+test('host model file: exported as ANTHROPIC_MODEL on every path (proxy, bypass, allow-direct)', async () => {
+  setModel('claude-opus-5-5\n');
+  try {
+    const srv = await listen();
+    try {
+      for (const extra of [{}, { TEAMCLAUDE_BYPASS: '1' }]) {
+        const r = run(srv.address().port, extra);
+        assert.equal(r.status, 0, r.stderr);
+        assert.match(r.stdout, /^MODEL=claude-opus-5-5$/m);      }
+    } finally { await new Promise((res) => srv.close(res)); }
+    const r = run(await closedPort(), { TEAMCLAUDE_ALLOW_DIRECT: '1' });
+    assert.match(r.stdout, /^MODEL=claude-opus-5-5$/m);
+  } finally { rmSync(modelFile, { force: true }); }
+});
+
+test('host model file: an ANTHROPIC_MODEL already set wins, even an empty one', async () => {
+  setModel('claude-opus-5-5\n');
+  const srv = await listen();
+  try {
+    let r = run(srv.address().port, { ANTHROPIC_MODEL: 'claude-haiku-5-5' });
+    assert.match(r.stdout, /^MODEL=claude-haiku-5-5$/m);
+    r = run(srv.address().port, { ANTHROPIC_MODEL: '' });
+    assert.match(r.stdout, /^MODEL=$/m);
+  } finally { await new Promise((res) => srv.close(res)); rmSync(modelFile, { force: true }); }
+});
+
+test('host model file: every provider id shape passes; no file leaves ANTHROPIC_MODEL unset', async () => {
+  const srv = await listen();
+  try {
+    let r = run(srv.address().port);
+    assert.match(r.stdout, /^MODEL=unset$/m);
+    for (const id of ['us.anthropic.claude-opus-5-5', 'claude-opus-4-5@20251101', 'claude-sonnet-4-5-20250929[1m]', 'deepseek-r1:70b', 'library/qwen3']) {
+      setModel(id + '\n');
+      r = run(srv.address().port);
+      assert.equal(r.status, 0, r.stderr);
+      assert.ok(r.stdout.includes('\nMODEL=' + id + '\n'), id + ': ' + r.stdout);
+    }
+  } finally { await new Promise((res) => srv.close(res)); rmSync(modelFile, { force: true }); }
+});
+
+test('host model file: shell text, spaces, a leading dash or an over-long line are never exported and never run', async () => {
+  const pwned = join(dir, 'PWNED');
+  const srv = await listen();
+  try {
+    const hostile = ['claude-x$(touch ' + pwned + ')', 'claude-x`touch ' + pwned + '`', 'a b', '-rf', 'claude;id',
+      'claude|id', "claude'x", '$HOME', 'x'.repeat(129), '', '[1m]'];
+    for (const bad of hostile) {
+      setModel(bad + '\n');
+      const r = run(srv.address().port);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /^MODEL=unset$/m, JSON.stringify(bad));
+    }
+    setModel('claude-opus-5-5\n$(touch ' + pwned + ')\n');
+    const r = run(srv.address().port);
+    assert.match(r.stdout, /^MODEL=claude-opus-5-5$/m, 'only the first line is read');
+    assert.equal(existsSync(pwned), false, 'no injected command ran');
+  } finally { await new Promise((res) => srv.close(res)); rmSync(modelFile, { force: true }); }
 });

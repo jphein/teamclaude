@@ -257,23 +257,55 @@ test('F20: the page goes in XDG_RUNTIME_DIR only when no one else may enter it',
   }
 });
 
-test('F20 r1: Ctrl-C while the page is up removes it, and the process still ends on the signal', { skip: process.platform === 'win32' && 'POSIX signals' }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-f20-sig-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+/** Run a child that opens a private page into `dir` (with `pre` run first), wait until it is up. */
+async function pageChild(t, dir, pre = '') {
   const bin = mkdtempSync(join(tmpdir(), 'tc-f20-bin-'));
   t.after(() => rmSync(bin, { recursive: true, force: true }));
   writeFileSync(join(bin, 'xdg-open'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   writeFileSync(join(bin, 'open'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   const mod = new URL('../src/login-flow.js', import.meta.url).href;
-  const script = `import(${JSON.stringify(mod)}).then((m) => { m.openBrowserPrivately('https://callback.example/a?redirect_uri=polltoken:p', { dir: ${JSON.stringify(dir)} }); console.log('up'); setInterval(() => {}, 1000); });`;
+  const script = `${pre}\nimport(${JSON.stringify(mod)}).then((m) => { m.openBrowserPrivately('https://callback.example/a?redirect_uri=polltoken:p', { dir: ${JSON.stringify(dir)} }); console.log('up'); setInterval(() => {}, 1000); });`;
   const { spawn } = await import('node:child_process');
   const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, stdio: ['ignore', 'pipe', 'inherit'] });
-  await new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('exit', () => reject(new Error('exited early'))); });
-  assert.equal(readdirSync(dir).length, 1, 'the page is up');
-  const ended = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  let out = '';
+  child.stdout.setEncoding('utf8').on('data', (c) => { out += c; });
+  t.after(() => { if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL'); });
+  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  // Bounded: a child that does not end in time reads as a timeout, never a hung test.
+  const ended = () => Promise.race([exited, new Promise((resolve) => { setTimeout(() => resolve({ code: 'timeout', signal: null }), 10_000).unref(); })]);
+  const end = Date.now() + 10_000;
+  while (!out.includes('up')) {
+    if (Date.now() > end || child.exitCode != null) throw new Error('the child did not come up');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  return { child, ended, out: () => out };
+}
+
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  test(`F20 r1: ${sig} while the page is up removes it, and the process still ends on ${sig}`, { skip: process.platform === 'win32' && 'POSIX signals' }, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'tc-f20-sig-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const { child, ended } = await pageChild(t, dir);
+    assert.equal(readdirSync(dir).length, 1, 'the page is up');
+    child.kill(sig);
+    assert.deepEqual(await ended(), { code: null, signal: sig }, 'still ended by the signal');
+    assert.deepEqual(readdirSync(dir), [], 'and the page went first');
+  });
+}
+
+test('F20 r2: a SIGINT listener of the caller\'s own gets one delivery, not two, and the page still goes', { skip: process.platform === 'win32' && 'POSIX signals' }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tc-f20-sig-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { child, ended, out } = await pageChild(t, dir, "let n = 0; process.on('SIGINT', () => { n++; console.log('handled ' + n); });");
   child.kill('SIGINT');
-  assert.deepEqual(await ended, { code: null, signal: 'SIGINT' }, 'still ended by the signal');
-  assert.deepEqual(readdirSync(dir), [], 'and the page went first');
+  const end = Date.now() + 5000;
+  while (!out().includes('handled 1') && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 300));   // room for a second delivery, were there one
+  assert.equal(out().match(/handled/g)?.length, 1, out());
+  assert.deepEqual(readdirSync(dir), [], 'the page went');
+  assert.equal(child.exitCode, null, 'the caller\'s listener decides; the process is still running');
+  child.kill('SIGTERM');
+  assert.deepEqual(await ended(), { code: null, signal: 'SIGTERM' }, 'and nothing of ours is left listening for TERM');
 });
 
 test('F20 r1: on Windows nothing is opened and no page is written', async (t) => {

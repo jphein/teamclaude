@@ -109,8 +109,10 @@ export function openBrowser(url) {
  * printed link by hand.
  *
  * The page goes when the returned function is called, at a normal exit, or on
- * SIGINT/SIGTERM/SIGHUP (it is removed, then the signal is raised again). A
- * process killed outright leaves it behind, still readable by this user only.
+ * SIGINT/SIGTERM/SIGHUP (removed; then, when nothing else listens for that
+ * signal, raised again so the process ends as it would have; a listener of
+ * the caller's own gets the one delivery). A process killed outright leaves
+ * it behind, still readable by this user only.
  *
  * Best effort, like openBrowser: a failure costs a console line.
  *
@@ -129,7 +131,12 @@ export function openBrowserPrivately(url, { dir } = {}) {
   let d = '';
   const SIGNALS = /** @type {const} */ (['SIGINT', 'SIGTERM', 'SIGHUP']);
   /** @param {NodeJS.Signals} sig */
-  const onSignal = (sig) => { remove(); process.kill(process.pid, sig); };
+  const onSignal = (sig) => {
+    remove();
+    // Another listener got this same delivery and owns what it means; with none, Node's default (ending the
+    // process) is what this listener displaced, so the signal is raised again for it.
+    if (process.listenerCount(sig) === 0) process.kill(process.pid, sig);
+  };
   const remove = () => {
     process.off('exit', remove);
     for (const s of SIGNALS) process.off(s, onSignal);
@@ -144,7 +151,6 @@ export function openBrowserPrivately(url, { dir } = {}) {
     const page = join(d, 'open.html');
     writeFileSync(page, redirectPage(href), { mode: 0o600, flag: 'wx' });
     process.once('exit', remove);
-    // Removed, then raised again: with this listener gone the signal does what it would have.
     for (const s of SIGNALS) process.once(s, onSignal);
     launch(o, pathToFileURL(page).href);
   } catch (err) {

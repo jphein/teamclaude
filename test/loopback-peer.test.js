@@ -11,7 +11,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
-import { addressKey, decodeProcAddress, loopbackPeerIsUs, loopbackPeerUid, loopbackPeerUids, readCapped, readCappedAsync, readTablesAsync, createPeerJudge, SEARCH_SHARE, encodeProcAddress, loopbackLookupCount, MAX_TABLE_BYTES } from '../src/loopback-peer.js';
+import { addressKey, decodeProcAddress, loopbackPeerIsUs, loopbackPeerUid, loopbackPeerUids, readCapped, readCappedAsync, readTablesAsync, createPeerJudge, SEARCH_SHARE, encodeProcAddress, loopbackLookupCount, loopbackPendingCount, loopbackJudgeStats, MAX_TABLE_BYTES } from '../src/loopback-peer.js';
+import { allowLoopbackForward } from '../src/forward-target.js';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { loopbackSocket } from './helpers/loopback-socket.js';
 
@@ -122,10 +123,66 @@ test('F15 r3: passes are paced to keep the search within its share of the loop; 
   const t0 = performance.now();
   await judge.settle(two);
   const waited = performance.now() - t0;
-  // 10 ms of search buys 10 * (1 / share - 1) ms of rest before the next pass.
-  const rest = 10 * (1 / SEARCH_SHARE - 1);
-  assert.ok(waited >= rest - 40, `waited ${waited.toFixed(0)} ms; the pace asks about ${rest}`);
+  // Each pass reads the clock around taking the batch and around the rest of its loop work: 20 ms in all, which buys
+  // 20 * (1 / share - 1) ms of rest before the next pass.
+  const rest = 20 * (1 / SEARCH_SHARE - 1);
+  assert.ok(waited >= rest - 60, `waited ${waited.toFixed(0)} ms; the pace asks about ${rest}`);
   assert.equal(judge.isUs(two), true, 'answered after the wait, not refused');
+});
+
+test('F15 r4: a connection that closes while it waits leaves the queue at once, and is never judged', { timeout: 30_000 }, async () => {
+  let open;
+  const held = new Promise(r => { open = r; });
+  let reads = 0;
+  // The read is held far past anything this test waits, so only a close can answer the waiters.
+  const judge = createPeerJudge({ uid: process.getuid?.() ?? 1000, canTell: () => true, readTimeoutMs: 60_000, readTables: async () => { reads++; await held; return {}; } });
+  const srv = net.createServer();
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const accepted = [];
+  srv.on('connection', x => accepted.push(x));
+  const clients = [];
+  for (let i = 0; i < 200; i++) clients.push(await new Promise(r => { const c = net.connect(srv.address().port, '127.0.0.1', () => r(c)); }));
+  while (accepted.length < 200) await new Promise(r => setImmediate(r));
+  const waits = accepted.map(x => judge.settle(x));
+  assert.equal(judge.pending(), 200);
+  // Churn: every one of them goes away while the read is still held.
+  const t0 = performance.now();
+  for (const x of accepted) x.resetAndDestroy();
+  for (const c of clients) c.resetAndDestroy();
+  await Promise.all(waits);
+  assert.ok(performance.now() - t0 < 1000, 'answered by their close, not by the read');
+  assert.equal(judge.pending(), 0, 'nothing left queued while the read is still held');
+  assert.equal(judge.settle(accepted[0]), null, 'a destroyed connection is not queued');
+  open();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(judge.stats.judged, 0, 'none of them judged');
+  assert.ok(reads <= 1);
+  srv.close();
+});
+
+test('F15 r4: a read that stalls is given up after its timeout, its waiters answered "not us"; the next read works', { timeout: 10_000 }, async () => {
+  let stall = true;
+  const judge = createPeerJudge({ uid: 1000, canTell: () => true, endian: 'LE', readTimeoutMs: 50, minGapMs: 0,
+    readTables: () => (stall ? new Promise(() => {}) : Promise.resolve({ '/proc/net/tcp': table([rowFor(1, 1000)]) })) });
+  const one = end(1);
+  const t0 = performance.now();
+  await judge.settle(one);
+  assert.ok(performance.now() - t0 < 2000);
+  assert.equal(judge.isUs(one), false);
+  stall = false;
+  await judge.settle(one);
+  assert.equal(judge.isUs(one), true);
+});
+
+test('F15 r4: one pass judges at most its batch; the rest are judged by the next', async () => {
+  let reads = 0;
+  const rows = [];
+  for (let n = 1; n <= 25; n++) rows.push(rowFor(n, 1000));
+  const judge = createPeerJudge({ uid: 1000, canTell: () => true, endian: 'LE', batchMax: 10, minGapMs: 0, readTables: async () => { reads++; return { '/proc/net/tcp': table(rows) }; } });
+  const socks = rows.map((_, i) => end(i + 1));
+  await Promise.all(socks.map(x => judge.settle(x)));
+  assert.equal(reads, 3);
+  assert.ok(socks.every(x => judge.isUs(x)));
 });
 
 test('F15 r3: a read that fails answers "not us" and is not kept; a blind platform keeps the address', async () => {
@@ -237,6 +294,11 @@ async function pooledProxy() {
   const am = new AccountManager([{ name: 'pooled', type: 'api_key', apiKey: 'sk-POOLED-SECRET' }], 0.98);
   const proxy = createProxyServer(am, { proxy: { apiKey: 'the-operator-key', host: '127.0.0.1' }, upstream: `http://127.0.0.1:${up}` });
   const port = await listen(proxy);
+  // A WebSocket handshake is answered 101 and then echoed, so a test can see one pass through the proxy.
+  upstream.on('upgrade', (req, socket) => {
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+    socket.on('data', d => socket.write(d));
+  });
   return { seen, port, proxy, close: () => { proxy.close(); upstream.close(); } };
 }
 
@@ -361,31 +423,80 @@ test('F15 r3: with the real table filled by many connections, a burst of fresh k
 /** RFC 6455's sample handshake nonce, built from its text. */
 const WS_NONCE = Buffer.from('the sample nonce').toString('base64');
 
-/** The first line the proxy answers on a raw connection that sends `text`, or '' when it closes without one. */
-function firstLine(port, text) {
+/**
+ * Send `head` on a raw connection to the proxy, read up to the end of its answer's head, then send `ping` and read
+ * until it comes back. Resolves { status, echoed }; status '' when the proxy closed without answering.
+ */
+function throughProxy(port, head, ping = 'ping-F15') {
   return new Promise((resolve) => {
-    const c = net.connect(port, '127.0.0.1', () => c.write(text));
+    const c = net.connect(port, '127.0.0.1', () => c.write(head));
     let buf = '';
-    const done = (v) => { c.destroy(); resolve(v); };
-    c.on('data', d => { buf += d; if (buf.includes('\r\n')) done(buf.split('\r\n')[0]); });
-    c.on('error', () => done(buf.split('\r\n')[0]));
-    c.on('close', () => done(buf.split('\r\n')[0]));
-    setTimeout(() => done(buf.split('\r\n')[0]), 8000);
+    let status = null;
+    const done = (echoed) => { c.destroy(); resolve({ status: status ?? buf.split('\r\n')[0], echoed }); };
+    c.on('data', (d) => {
+      buf += d;
+      if (status === null && buf.includes('\r\n\r\n')) {
+        status = buf.split('\r\n')[0];
+        buf = buf.slice(buf.indexOf('\r\n\r\n') + 4);
+        if (/ (200|101) /.test(status)) c.write(ping); else done(false);
+      }
+      if (status !== null && buf.includes(ping)) done(true);
+    });
+    c.on('error', () => done(false));
+    c.on('close', () => done(false));
+    setTimeout(() => done(false), 8000);
   });
 }
 
-test('F15 r3: the CONNECT and WebSocket gates wait for the verdict: this user, key-less from loopback, gets past both', { skip: !existsSync('/proc/net/tcp'), timeout: 30_000 }, async () => {
+test('F15 r4: the CONNECT and WebSocket gates wait for the verdict, then this user\'s key-less tunnel and upgrade carry traffic', { skip: !existsSync('/proc/net/tcp'), timeout: 30_000 }, async () => {
   const p = await pooledProxy();
+  allowLoopbackForward(p.proxy);
+  // Named localhost: the test upstream is http://127.0.0.1:…, and a CONNECT to the upstream's host is intercepted, not tunnelled.
+  const echo = net.createServer(s => s.on('data', d => s.write(d)));
+  const echoPort = await listen(echo);
+  const ws = (extra = '') => `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${p.port}\r\n${extra}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${WS_NONCE}\r\n\r\n`;
   try {
-    const connect = await firstLine(p.port, 'CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n');
-    assert.doesNotMatch(connect, / 407 /, `CONNECT: ${connect}`);
-    const upgrade = await firstLine(p.port, `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${p.port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${WS_NONCE}\r\n\r\n`);
-    assert.doesNotMatch(upgrade, / 401 /, `upgrade: ${upgrade}`);
-    // Positive control: the same two from a forwarded caller, which the exemption never covers, are refused.
-    const fwd = await firstLine(p.port, 'CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n');
-    assert.match(fwd, / 407 /);
-    const fwdUp = await firstLine(p.port, `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${p.port}\r\nX-Forwarded-For: 203.0.113.7\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${WS_NONCE}\r\n\r\n`);
-    assert.match(fwdUp, / 401 /);
-  } finally { p.close(); }
+    const tunnel = await throughProxy(p.port, `CONNECT localhost:${echoPort} HTTP/1.1\r\nHost: localhost:${echoPort}\r\n\r\n`);
+    assert.match(tunnel.status, /^HTTP\/1\.1 200 /, `CONNECT: ${tunnel.status}`);
+    assert.equal(tunnel.echoed, true, 'bytes went through the tunnel and back');
+    const upgrade = await throughProxy(p.port, ws());
+    assert.match(upgrade.status, /^HTTP\/1\.1 101 /, `upgrade: ${upgrade.status}`);
+    assert.equal(upgrade.echoed, true, 'bytes went through the upgraded connection and back');
+    // Positive controls: the same two from a forwarded caller, which the exemption never covers, are refused.
+    const fwd = await throughProxy(p.port, `CONNECT localhost:${echoPort} HTTP/1.1\r\nHost: localhost:${echoPort}\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n`);
+    assert.match(fwd.status, / 407 /);
+    const fwdUp = await throughProxy(p.port, ws('X-Forwarded-For: 203.0.113.7\r\n'));
+    assert.match(fwdUp.status, / 401 /);
+  } finally { p.close(); echo.close(); }
 });
 
+test('F15 r4: under 3 s of sustained churn of fresh key-less connections, the judging keeps to its share of the loop and the queue drains', { skip: !existsSync('/proc/net/tcp'), timeout: 60_000 }, async () => {
+  if (readCapped('/proc/net/tcp') === null) return;
+  const p = await pooledProxy();
+  const lag = monitorEventLoopDelay({ resolution: 5 });
+  // A fresh connection that sends a key-less request and closes straight away; 20 of them at a time.
+  const churnOne = () => new Promise((resolve) => {
+    const r = http.request({ host: '127.0.0.1', port: p.port, path: '/v1/messages', method: 'POST', agent: false, headers: { 'content-type': 'application/json' } }, (res) => { res.resume(); resolve(); });
+    r.on('error', () => resolve());
+    r.end(BODY);
+    setImmediate(() => { r.destroy(); resolve(); });
+  });
+  try {
+    const before = loopbackJudgeStats();
+    const start = performance.now();
+    const until = start + 3000;
+    let churned = 0;
+    lag.enable();
+    await Promise.all(Array.from({ length: 20 }, async () => { while (performance.now() < until) { await churnOne(); churned++; } }));
+    lag.disable();
+    const wall = performance.now() - start;
+    for (let i = 0; i < 100 && loopbackPendingCount() > 0; i++) await new Promise(r => setTimeout(r, 20));
+    const after = loopbackJudgeStats();
+    const share = (after.loopMs - before.loopMs) / wall;
+    assert.ok(churned > 200, `churned ${churned}`);
+    assert.ok(after.passes > before.passes, 'the churn was judged (positive control)');
+    assert.equal(loopbackPendingCount(), 0, 'nothing left queued');
+    assert.ok(share <= SEARCH_SHARE * 2, `judging took ${(100 * share).toFixed(1)}% of the loop`);
+    assert.ok(lag.max / 1e6 < 250, `the loop stalled ${(lag.max / 1e6).toFixed(0)} ms at worst`);
+  } finally { lag.disable(); p.close(); }
+});

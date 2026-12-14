@@ -221,15 +221,19 @@ export function canTellLoopbackPeer() {
 }
 
 /**
- * The share of the event loop the search of the tables may take. The walk itself is on the thread pool; what stays on
- * the loop is decoding and one pass over each table (measured: about 5 ms for a full 2 MB table). After each pass the
- * next waits SEARCH_SHARE's worth (at least MIN_GAP_MS), so another local account that floods the proxy with fresh
- * key-less connections and fills the table slows these answers, never the proxy: everyone waiting is answered by the
- * next pass, nobody is refused for the rate (xreview PR 153 r2, and CI on its fix: a budget that refused let a busy
- * machine refuse the user's own clients).
+ * The share of the event loop the judging may take. The walk itself is on the thread pool; what stays on the loop is
+ * taking the batch, decoding, one pass over each table (measured: about 5 ms for a full 2 MB table) and answering.
+ * After each pass the next waits SEARCH_SHARE's worth of that (at least MIN_GAP_MS), so another local account that
+ * floods the proxy with fresh key-less connections and fills the table makes key-less callers wait longer while the
+ * judging keeps to its share of the loop: everyone waiting is answered by a pass, nobody is refused for the rate
+ * (xreview PR 153 r2, and CI on its fix: a budget that refused let a busy machine refuse the user's own clients).
  */
 export const SEARCH_SHARE = 0.05;
 export const MIN_GAP_MS = 5;
+/** The most connections one pass judges; the rest wait for the next, so one pass's loop work stays bounded. */
+export const BATCH_MAX = 512;
+/** A read of the tables that has not answered by then counts as failed: its waiters are answered "not us". */
+export const READ_TIMEOUT_MS = 2000;
 
 /**
  * Who holds the other end of loopback connections, judged off the event loop.
@@ -238,7 +242,11 @@ export const MIN_GAP_MS = 5;
  * isUs(socket): this user or root, from what settle found; a connection nobody settled, or whose end was not found, is
  * not (where the platform cannot tell: yes, the address alone, as docs/configuration.md says). A found owner is kept
  * per connection, since a keep-alive socket's owner is fixed; a "not found" is not.
- * @param {{ uid?: number, canTell?: () => boolean, readTables?: () => Promise<Record<string, Buffer|string|null>>, endian?: 'LE'|'BE', now?: () => number, share?: number, minGapMs?: number }} [opts]  for tests
+ * The queue holds only live connections: one that closes while it waits leaves the queue and its waiters are answered
+ * at once (xreview PR 153 r4), so it is bounded by the open connections, not by how many have come and gone. A pass
+ * judges at most BATCH_MAX, and everything it does on the loop (taking the batch, decoding, searching, recording,
+ * answering) is what the pace charges.
+ * @param {{ uid?: number, canTell?: () => boolean, readTables?: () => Promise<Record<string, Buffer|string|null>>, endian?: 'LE'|'BE', now?: () => number, share?: number, minGapMs?: number, batchMax?: number, readTimeoutMs?: number }} [opts]  for tests
  */
 export function createPeerJudge({
   uid = typeof process.getuid === 'function' ? process.getuid() : undefined,
@@ -248,16 +256,26 @@ export function createPeerJudge({
   now = () => performance.now(),
   share = SEARCH_SHARE,
   minGapMs = MIN_GAP_MS,
+  batchMax = BATCH_MAX,
+  readTimeoutMs = READ_TIMEOUT_MS,
 } = {}) {
   /** @type {WeakMap<object, boolean>} */
   const verdicts = new WeakMap();
-  /** @type {Map<object, Array<() => void>>} */
+  /** @type {Map<any, { done: Array<() => void>, onClose: () => void }>} */
   const waiting = new Map();
+  /** Take `sock` out of the queue and answer whoever waits on it. @param {any} sock */
+  const release = (sock) => {
+    const entry = waiting.get(sock);
+    if (!entry) return;
+    waiting.delete(sock);
+    if (typeof sock.removeListener === 'function') sock.removeListener('close', entry.onClose);
+    for (const d of entry.done) d();
+  };
   let running = false;
   /** @type {ReturnType<typeof setTimeout>|null} */
   let timer = null;
   let nextAt = -Infinity;
-  const stats = { passes: 0, judged: 0, searchMs: 0 };
+  const stats = { passes: 0, judged: 0, loopMs: 0 };
   const blind = () => uid === undefined || !canTell();
 
   const kick = () => {
@@ -267,10 +285,24 @@ export function createPeerJudge({
   const pass = async () => {
     timer = null;
     running = true;
-    const batch = [...waiting.keys()];
+    const taking = now();
+    /** @type {any[]} */
+    const batch = [];
+    for (const sock of waiting.keys()) {
+      if (batch.length >= batchMax) break;
+      if (!sock.destroyed) batch.push(sock);
+    }
+    const tookMs = now() - taking;
     /** @type {Record<string, Buffer|string|null>} */
     let raw = {};
-    try { raw = await readTables(); } catch { /* nothing read: nobody found */ }
+    /** @type {ReturnType<typeof setTimeout>|undefined} */
+    let readTimer;
+    try {
+      raw = await Promise.race([
+        readTables(),
+        new Promise((_, reject) => { readTimer = setTimeout(() => reject(new Error('read timed out')), readTimeoutMs); }),
+      ]);
+    } catch { /* nothing read in time: nobody found */ } finally { clearTimeout(readTimer); }
     const started = now();
     /** @type {Map<object, number|null>} */
     let owners = new Map();
@@ -283,18 +315,18 @@ export function createPeerJudge({
         endian,
       });
     } catch { /* nobody found */ }
-    const searchMs = now() - started;
     stats.passes++;
     stats.judged += batch.length;
-    stats.searchMs += searchMs;
     for (const sock of batch) {
       const owner = owners.get(sock) ?? null;
       if (owner !== null) verdicts.set(sock, owner === uid || owner === 0);
-      const done = waiting.get(sock) || [];
-      waiting.delete(sock);
-      for (const d of done) d();
+      release(sock);
     }
-    nextAt = now() + Math.max(minGapMs, searchMs * (1 / share - 1));
+    // Destroyed while queued without a close yet seen: answered now, judged never.
+    for (const sock of [...waiting.keys()]) if (sock.destroyed) release(sock);
+    const loopMs = tookMs + (now() - started);
+    stats.loopMs += loopMs;
+    nextAt = now() + Math.max(minGapMs, loopMs * (1 / share - 1));
     running = false;
     if (waiting.size) kick();
   };
@@ -302,13 +334,18 @@ export function createPeerJudge({
   return {
     /** @param {any} socket @returns {Promise<void>|null} */
     settle(socket) {
-      if (blind() || !socket || typeof socket !== 'object' || verdicts.has(socket)) return null;
+      if (blind() || !socket || typeof socket !== 'object' || socket.destroyed || verdicts.has(socket)) return null;
       return new Promise((resolve) => {
-        const list = waiting.get(socket);
-        if (list) list.push(resolve); else waiting.set(socket, [resolve]);
+        const entry = waiting.get(socket);
+        if (entry) { entry.done.push(resolve); return; }
+        const onClose = () => release(socket);
+        waiting.set(socket, { done: [resolve], onClose });
+        if (typeof socket.once === 'function') socket.once('close', onClose);
         kick();
       });
     },
+    /** How many connections wait to be judged. @returns {number} */
+    pending() { return waiting.size; },
     /** @param {any} socket @returns {boolean} */
     isUs(socket) {
       if (blind()) return true;
@@ -339,3 +376,15 @@ export function loopbackPeerIsUs(socket) { return judge.isUs(socket); }
  * @returns {number}
  */
 export function loopbackLookupCount() { return judge.stats.judged; }
+
+/**
+ * How many connections wait for a pass now.
+ * @returns {number}
+ */
+export function loopbackPendingCount() { return judge.pending(); }
+
+/**
+ * This process's judging so far: passes, connections judged, and loop time spent on them (ms).
+ * @returns {{ passes: number, judged: number, loopMs: number }}
+ */
+export function loopbackJudgeStats() { return { ...judge.stats }; }

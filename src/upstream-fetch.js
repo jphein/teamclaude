@@ -376,24 +376,60 @@ function nodeToWeb(res) {
   });
 }
 
+// Bodies read whole are bounded (security scan 12-11 F7). A non-streaming upstream answer was collected with no
+// limit, so an upstream that answered 200 with a body that never ends (a hostile third-party backend) grew the
+// proxy's memory until the host killed it. Past MAX_RESPONSE_BYTES the read is cancelled (the upstream socket is
+// destroyed) and a TEAMCLAUDE_RESPONSE_TOO_LARGE error is thrown; a declared Content-Length past it is refused
+// before a byte is read. Streaming (SSE) relays are not read whole and are unaffected.
+export const MAX_RESPONSE_BYTES = 256 * 1024 * 1024;
+
+/** @param {number} limit */
+function responseTooLarge(limit) {
+  return Object.assign(new Error(`upstream response body is larger than ${limit} bytes; refused`), { code: 'TEAMCLAUDE_RESPONSE_TOO_LARGE' });
+}
+
+/**
+ * Read a response's whole body as a Buffer, at most `limit` bytes. Works on this module's responses and on a
+ * global fetch Response alike (both expose `body` as a web ReadableStream, and `headers.get`).
+ * @param {{ body: ReadableStream<Uint8Array>|null, headers?: { get(name: string): string|null } }} res
+ * @param {number} [limit]
+ * @returns {Promise<Buffer>}
+ */
+export async function readResponseBytes(res, limit = MAX_RESPONSE_BYTES) {
+  const declared = Number(res.headers?.get?.('content-length'));
+  if (Number.isFinite(declared) && declared > limit) {
+    await res.body?.cancel().catch(() => {});
+    throw responseTooLarge(limit);
+  }
+  if (!res.body) return Buffer.alloc(0);
+  /** @type {Buffer[]} */
+  const chunks = [];
+  let total = 0;
+  const reader = res.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > limit) {
+      await reader.cancel().catch(() => {});
+      throw responseTooLarge(limit);
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, total);
+}
+
 // Wrap a Node IncomingMessage as the subset of a fetch Response that server.js uses.
 function makeResponse(res) {
   const web = nodeToWeb(res); // single web stream — one consumer either way
-  const collect = async () => {
-    const chunks = [];
-    const reader = web.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(Buffer.from(value));
-    }
-    return Buffer.concat(chunks);
-  };
+  const headers = makeHeaders(res.headers);
+  // text()/json()/arrayBuffer() share the bound (F7): no caller reads an unbounded body whole
+  const collect = () => readResponseBytes({ body: web, headers });
   return {
     status: res.statusCode,
     statusText: res.statusMessage || '',
     ok: res.statusCode >= 200 && res.statusCode < 300,
-    headers: makeHeaders(res.headers),
+    headers,
     body: web,
     async json() { return JSON.parse((await collect()).toString('utf8')); },
     async text() { return (await collect()).toString('utf8'); },

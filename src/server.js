@@ -25,7 +25,7 @@ import { isTokenExpired } from './oauth.js';
 import { TopLevelFieldFinder, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
 import { conversationDigest, pinKeyFor } from './conversation.js';
 import { BodyWriter, truncationNote } from './request-log.js';
-import { upstreamFetch, upstreamPoolStatus } from './upstream-fetch.js';
+import { upstreamFetch, upstreamPoolStatus, readResponseBytes } from './upstream-fetch.js';
 import { cachedLookup } from './dns-cache.js';
 import { applyAuthHeaders, upstreamFor, rewritesBody, defaultHeadersTimeoutFor, providerForPath, providerForHost, interceptHostsFor, providerOf, isSubscriptionAccount, canServeProvider, DEFAULT_PROVIDER, PROVIDERS } from './provider.js';
 import { tunnelTls } from './sx.js';
@@ -3399,7 +3399,7 @@ export async function relayRaw(req, res, upstream, sx, maxBodyBytes = DEFAULT_MA
       body: body.length > 0 ? body : undefined,
     }, sx, sx?.useByDefault());
 
-    const responseBody = await upstreamRes.text();
+    const responseBody = (await readResponseBytes(upstreamRes)).toString('utf8');   // bounded (scan F7)
     const responseHeaders = {};
     for (const [key, value] of upstreamRes.headers.entries()) {
       // `.text()` already decompressed the body, so drop content-encoding and
@@ -5553,7 +5553,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       }
       l?.end();
     } else {
-      const buf = Buffer.from(await upstreamRes.arrayBuffer());
+      const buf = await readResponseBytes(upstreamRes);   // bounded (scan F7); a native fetch Response too
       extractUsageFromBody(buf, account.index, accountManager, ctx.onUsage, ctx.pinKey, ctx.model, ctx.onMessage, ctx.onTokens);
       const l = getLog();
       if (l) { l.body('RESPONSE BODY', buf, contentType); l.end(); }

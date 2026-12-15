@@ -63,7 +63,7 @@ import { formatTerminalTitle, titleSequence, TITLE_STACK_PUSH, TITLE_STACK_POP }
 import { getUpstreamProxy, describeProxy, describeSelfProxy, localListener, isSelfProxy } from './upstream-proxy.js';
 import { parseRoutingUrl, routingToUrl, describeRouting, checkRouting } from './account-routing.js';
 import { proxyFetch } from './upstream-fetch.js';
-import { upstreamFor } from './provider.js';
+import { upstreamFor, applyAuthHeaders, providerForHost } from './provider.js';
 import { startEventLoopMonitor } from './event-loop-monitor.js';
 import { envVar } from './brand.js';
 import { resolveSecretArg, fromEnvSpelling, urlHasCredentials, inlineSecretWarning, ArgvSecretError } from './argv-secret.js';
@@ -2432,11 +2432,18 @@ async function accountsCommand() {
   // so a file written before ids existed needs its ids on disk first.
   await persistMintedAccountIds(config);
 
+  // The renewal and the profile read below are Anthropic's endpoints, so only a
+  // Claude login's tokens may go there: a Codex row holds OpenAI's tokens, and a
+  // third-party backend (`upstream`) row holds another API's key. The prober
+  // draws the same line (isAnthropicProbeTarget).
+  const isClaudeLogin = (/** @type {Record<string, any>} */ a) => a.type === 'oauth'
+    && providerOf(a) === 'anthropic' && !a.upstream;
+
   // Refresh expired tokens before fetching profiles. Each call goes by the
   // account's own routing when it has one — this is that account's traffic.
   const refreshed = [];
   await Promise.all(config.accounts.map(async (a) => {
-    if (a.type !== 'oauth' || !a.refreshToken) return;
+    if (!isClaudeLogin(a) || !a.refreshToken) return;
     if (!isTokenExpiringSoon(a.expiresAt)) return;
     try {
       // Through the callback.net lock when signed in there, as the running
@@ -2469,10 +2476,10 @@ async function accountsCommand() {
     });
   }
 
-  // Fetch profiles in parallel for all OAuth accounts
+  // Fetch profiles in parallel for the Claude logins
   const profiles = await Promise.all(
     config.accounts.map(a =>
-      a.type === 'oauth' && a.accessToken ? fetchProfile(a.accessToken, accountRouting(a, localListener(config))) : null
+      isClaudeLogin(a) && a.accessToken ? fetchProfile(a.accessToken, accountRouting(a, localListener(config))) : null
     )
   );
 
@@ -2554,7 +2561,10 @@ async function accountsCommand() {
     // OAuth account
     const hasProfile = p && !p.error;
     const tier = hasProfile ? (p.hasClaudeMax ? 'Max' : p.hasClaudePro ? 'Pro' : 'subscription') : null;
-    const status = hasProfile ? `Claude ${tier}` : `unknown (${p?.error || 'no token'})`;
+    const status = hasProfile ? `Claude ${tier}`
+      : providerOf(a) === 'codex' ? 'Codex'
+      : a.upstream ? 'third-party backend'
+      : `unknown (${p?.error || 'no token'})`;
     const src = a.source ? `, ${a.source}` : '';
     console.log(`  [${i + 1}] ${a.name} (${status}${src})`);
     if (hasProfile && p.email && p.email !== a.name) console.log(`       Email: ${p.email}`);
@@ -2599,18 +2609,40 @@ async function apiCommand() {
     account = resolveAccount(accounts, accountName, argValue('--org'));
     if (!account) { console.error(`Account "${accountName}" not found`); process.exit(1); }
   } else {
-    account = accounts.find(a => a.type === 'oauth') || accounts[0];
+    // A Claude login, or for an absolute URL on a provider's own host that
+    // provider's login: a pick nobody named must not put one provider's token on
+    // another's host.
+    const host = path.startsWith('http') && URL.canParse(path) ? new URL(path).hostname : null;
+    const hostProvider = providerForHost(host);
+    // Fork (W2f r1, r2): an absolute URL on a host no provider owns gets no implicitly
+    // chosen credential, the configured upstream's host included: name the account to
+    // send one there. A path (no host) still goes to the account's own upstream.
+    if (host && !hostProvider) {
+      console.error(`${host} is no provider's host. Name the account with --account to send its credential there.`);
+      process.exit(1);
+    }
+    const wanted = hostProvider || 'anthropic';
+    account = accounts.find(a => a.type === 'oauth' && providerOf(a) === wanted && !a.upstream);
+    // The first account stands in only where its credential goes to its own
+    // host (a path) or to a host no provider owns. On a provider's host with
+    // no login of that provider, it would be another provider's token there.
+    if (!account && hostProvider) {
+      console.error(`No ${hostProvider} login to use on ${host}. Name the account with --account to send its credential there anyway.`);
+      process.exit(1);
+    }
+    account ||= accounts[0];
     if (!account) { console.error('No accounts configured'); process.exit(1); }
   }
 
   const credential = account.accessToken || account.apiKey;
-  const isOAuth = account.type === 'oauth';
-  const upstream = config.upstream || 'https://api.anthropic.com';
+  // The account's own host and header: a Codex login's tokens are OpenAI's and
+  // a backend's key is that API's, and neither belongs at the Anthropic upstream.
+  const upstream = upstreamFor(account, config.upstream);
   const url = path.startsWith('http') ? path : `${upstream}${path}`;
 
-  const headers = isOAuth
-    ? { 'Authorization': `Bearer ${credential}` }
-    : { 'x-api-key': credential };
+  /** @type {Record<string, string>} */
+  const headers = {};
+  applyAuthHeaders(headers, { ...account, credential });
 
   const fetchOpts = { method, headers };
   if (data) {

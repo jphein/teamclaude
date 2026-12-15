@@ -188,7 +188,7 @@ export const FIELDS = [
   { key: 'proxy.apiKey', group: 'Proxy & access', label: 'Proxy key (admin)', type: 'secret', apply: 'hot', def: null, danger: true,
     help: 'The shared key clients present. It also unlocks this Settings view. Write-only; cannot be cleared here.' },
   { key: 'proxy.clientKeys', group: 'Proxy & access', label: 'Client keys', type: 'secretList', apply: 'hot', def: [], danger: true,
-    help: 'Per-client keys ({ name, key }); usage is booked per name. Keys are write-only; a masked key means keep it.' },
+    help: 'Per-client keys ({ name, key }); usage is booked per name. Keys are write-only; a masked key means keep it. Add "scope": "inference" in the config file for a key that may reach the model API only (every /teamclaude/ route refused); saving here keeps a key\'s scope.' },
   { key: 'proxy.scopedKeys', group: 'Proxy & access', label: 'Scoped keys', type: 'secretList', apply: 'hot', def: [], danger: true,
     help: 'Keys that open only the routes they list ({ name, key, allow: ["GET /teamclaude/quota", "GET /teamclaude/resets", "POST /teamclaude/resets/redeem"] }); any other route, the model API and CONNECT are refused. A spend with one must repeat the seat in "confirm". Keys are write-only.' },
   { key: 'proxy.trustLoopback', group: 'Proxy & access', label: 'Trust loopback', type: 'bool', apply: 'restart', def: true, danger: true,
@@ -393,7 +393,7 @@ function maskUrlCredentials(v) {
 /** @param {Field} f @param {any} v */
 function displayValue(f, v) {
   if (f.type === 'secret') return v ? MASK : null;   // any shape: only set / not set
-  if (f.type === 'secretList') return Array.isArray(v) ? v.map((e) => ({ name: typeof e?.name === 'string' ? e.name : '', key: e?.key ? MASK : '', ...(Array.isArray(e?.allow) ? { allow: [...e.allow] } : {}) })) : [];
+  if (f.type === 'secretList') return Array.isArray(v) ? v.map((e) => ({ name: typeof e?.name === 'string' ? e.name : '', key: e?.key ? MASK : '', ...(Array.isArray(e?.allow) ? { allow: [...e.allow] } : {}), ...(e?.scope !== undefined ? { scope: e.scope } : {}) })) : [];
   if (f.credUrl) return maskUrlCredentials(v);
   return v;
 }
@@ -504,7 +504,7 @@ function normalise(f, v) {
     if (v === '') v = null;
     else if (f.allowFalse && v.toLowerCase() === 'false') v = false;
   }
-  if (f.type === 'secretList' && Array.isArray(v)) v = v.map((e) => (isObj(e) ? { name: typeof e.name === 'string' ? e.name.trim() : e.name, key: e.key, ...(Object.hasOwn(e, 'allow') ? { allow: e.allow } : {}) } : e));
+  if (f.type === 'secretList' && Array.isArray(v)) v = v.map((e) => (isObj(e) ? { name: typeof e.name === 'string' ? e.name.trim() : e.name, key: e.key, ...(Object.hasOwn(e, 'allow') ? { allow: e.allow } : {}), ...(Object.hasOwn(e, 'scope') ? { scope: e.scope } : {}) } : e));
   if (v === null && f.clearToDefault) v = f.def;
   return v;
 }
@@ -525,6 +525,7 @@ function problemFor(f, v, cfg) {
     case 'secretList':
       if (!Array.isArray(v) || !v.every((/** @type {any} */ e) => isObj(e) && typeof e.name === 'string' && e.name.trim() && typeof e.key === 'string' && e.key)) return 'must be a list of { name, key }';
       if (!v.every((/** @type {any} */ e) => e.allow === undefined || (Array.isArray(e.allow) && e.allow.every((/** @type {any} */ r) => typeof r === 'string')))) return 'allow must be a list of "METHOD /path" routes';
+      if (!v.every((/** @type {any} */ e) => e.scope === undefined || e.scope === 'full' || e.scope === 'inference')) return 'scope must be "inference" or "full" (or left out)';
       if (new Set(v.map((/** @type {any} */ e) => e.name)).size !== v.length) return 'each name may appear once';
       // Client keys are matched first, so one equal to the shared key would turn
       // the admin into that client and lock the Settings view.
@@ -616,6 +617,11 @@ export function applySettingsChanges(config, changes) {
     if (f.type === 'secretList' && Array.isArray(v)) {
       const old = new Map((getPath(config, key) || []).map((/** @type {any} */ e) => [e?.name, e?.key]));
       v = v.map((/** @type {any} */ e) => (isObj(e) && e.key === MASK ? { ...e, key: old.get(e.name) } : e));
+      // A client key's `scope` (19a8fb9) narrows it to the model API. An editor that sends the
+      // entry without the field (an older dashboard, a hand-built call) must not widen the key,
+      // so a name that had a scope keeps it; changing a scope means sending the field.
+      const oldScope = new Map((getPath(config, key) || []).filter((/** @type {any} */ e) => e?.scope !== undefined).map((/** @type {any} */ e) => [e?.name, e.scope]));
+      v = v.map((/** @type {any} */ e) => (isObj(e) && !Object.hasOwn(e, 'scope') && oldScope.has(e.name) ? { ...e, scope: oldScope.get(e.name) } : e));
       const lost = v.filter((/** @type {any} */ e) => isObj(e) && !e.key).map((/** @type {any} */ e) => e.name);
       if (lost.length) { problems.push(`${key}: no stored key for ${lost.join(', ')}; type a key`); continue; }
     }

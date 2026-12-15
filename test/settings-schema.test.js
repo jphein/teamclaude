@@ -317,6 +317,24 @@ test('client keys: duplicate names are refused, extra properties are dropped', (
   assert.deepEqual(c.proxy.clientKeys, [{ name: 'x', key: 'k1' }, { name: 'y', key: 'k2' }, { name: 'z', key: 'k3' }]);
 });
 
+// Fork (W2f, 19a8fb9): a client key's scope narrows it to the model API. Saving the list from the
+// dashboard must never widen it: the field is shown, carried, validated, and kept when left out.
+test('client keys: an inference scope survives a dashboard save and cannot be dropped by omission', () => {
+  const c = { proxy: { clientKeys: [{ name: 'agent', key: 'k1', scope: 'inference' }, { name: 'laptop', key: 'k2' }] }, accounts: [] };
+  const shown = publicSettings(c).fields.find(f => f.key === 'proxy.clientKeys').value;
+  assert.deepEqual(shown, [{ name: 'agent', key: MASK, scope: 'inference' }, { name: 'laptop', key: MASK }]);
+  // What the dashboard sends back after adding a row: every shown field carried.
+  applySettingsChanges(c, { set: { 'proxy.clientKeys': [...shown, { name: 'phone', key: 'k3' }] } });
+  assert.deepEqual(c.proxy.clientKeys, [{ name: 'agent', key: 'k1', scope: 'inference' }, { name: 'laptop', key: 'k2' }, { name: 'phone', key: 'k3' }]);
+  // An editor that sends only { name, key } keeps the scope by name, even with a new key typed.
+  applySettingsChanges(c, { set: { 'proxy.clientKeys': [{ name: 'agent', key: 'k1b' }, { name: 'laptop', key: MASK }, { name: 'phone', key: MASK }] } });
+  assert.deepEqual(c.proxy.clientKeys[0], { name: 'agent', key: 'k1b', scope: 'inference' });
+  // Sending the field changes it; an unknown value is refused here (a config-file typo still narrows).
+  applySettingsChanges(c, { set: { 'proxy.clientKeys': [{ name: 'agent', key: MASK, scope: 'full' }, { name: 'laptop', key: MASK, scope: 'inference' }, { name: 'phone', key: MASK }] } });
+  assert.deepEqual(c.proxy.clientKeys.map(e => e.scope), ['full', 'inference', undefined]);
+  assert.throws(() => applySettingsChanges(c, { set: { 'proxy.clientKeys': [{ name: 'agent', key: MASK, scope: 'admin' }, { name: 'laptop', key: MASK }, { name: 'phone', key: MASK }] } }), /scope must be "inference" or "full"/);
+});
+
 test('an account change without an id matches nothing', () => {
   const c = { accounts: [{ name: 'legacy', priority: 0 }] };
   assert.throws(() => applySettingsChanges(c, { accounts: [{ disabled: true }] }), /not found/);

@@ -2075,8 +2075,16 @@
           const nm = el('input', { type: 'text', placeholder: 'client name', disabled: dis }); nm.value = e?.name ?? '';
           const k = el('input', { type: 'password', autocomplete: 'new-password', placeholder: 'key', disabled: dis }); k.value = e?.key ?? '';
           const rm = el('button', { class: 'btn-ghost', text: '✕', title: 'Remove this client key', disabled: dis });
-          const row = el('div', { class: 'ck' }, [nm, k, rm]);
-          const entry = { nm, k, row };
+          // Fields this editor has no input for (a scoped key's `allow`, a client key's `scope`)
+          // ride along unchanged, so saving the list never widens a key by dropping them.
+          const extra = {};
+          if (Array.isArray(e?.allow)) extra.allow = [...e.allow];
+          if (e?.scope !== undefined) extra.scope = e.scope;
+          const cells = [nm, k];
+          if (extra.scope === 'inference') cells.push(el('span', { class: 'dim', text: 'inference only', title: 'scope "inference": the model API only, no control routes' }));
+          cells.push(rm);
+          const row = el('div', { class: 'ck' }, cells);
+          const entry = { nm, k, row, extra };
           rm.addEventListener('click', () => { rows.splice(rows.indexOf(entry), 1); row.remove(); onChange(); });
           for (const x of [nm, k]) x.addEventListener('input', onChange);
           rows.push(entry); input.insertBefore(row, addBtn);
@@ -2085,7 +2093,7 @@
         addBtn.addEventListener('click', () => { addRow(null); onChange(); });
         input.appendChild(addBtn);
         for (const e of (value || [])) addRow(e);
-        read = () => rows.map(r => ({ name: r.nm.value.trim(), key: r.k.value }));
+        read = () => rows.map(r => ({ ...r.extra, name: r.nm.value.trim(), key: r.k.value }));
         break;
       }
       default:

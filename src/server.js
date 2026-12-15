@@ -5,7 +5,7 @@ import { FableStats } from './fable-policy.js';
 import { TunnelStats } from './tunnel-stats.js';
 import { FAMILIES, familyPolicy, rewriteFamilyBody, familyModelIn, isFamilyModel, clientAllowed, FamilyStats, isFamilyRefusal, requestModelAsRead } from './family-policy.js';
 import https from 'node:https';
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createUiTicketStore } from './ui-ticket.js';
 import { createSsoGate, stripFrontProxyHeaders } from './sso.js';
 import { ssoForbiddenChanges, SSO_EDITABLE, SSO_EDITABLE_ACCOUNT } from './settings.js';
@@ -56,6 +56,16 @@ export const HOP_BY_HOP_HEADERS = new Set([
   'host', 'connection', 'keep-alive', 'transfer-encoding',
   'te', 'trailer', 'upgrade', 'proxy-authorization', 'proxy-authenticate',
 ]);
+
+// Headers added by a reverse proxy in front of teamclaude (Caddy, nginx,
+// Envoy, Tailscale Serve). They describe the inbound hop to this proxy and are
+// consumed here (e.g. isForwardedRequest); forwarding them upstream leaks the
+// operator's internal hostname and client/LAN IP to external providers and
+// undercuts per-account egress routing.
+/** @param {string} name */
+export function isProxyForwardedHeader(name) {
+  return name.startsWith('x-forwarded-') || name === 'x-real-ip' || name === 'forwarded' || name === 'via';
+}
 // Path prefix for the deprecated URL-based account pin (superseded by TC_ACCT).
 const PIN_PREFIX = '/tc-acct/';
 // How long a failed /ui page read is held before the next attempt.
@@ -135,6 +145,8 @@ function resolveHeaderless429RetryDelayMs() {
 }
 const OAUTH_ENTITLEMENT_ERROR_CODE = 'oauth_not_allowed_for_organization';
 const OAUTH_VERIFICATION_ERROR_CODE = 'verification_required';
+// A token missing a scope the endpoint needs (see isOAuthScopeInsufficient).
+const OAUTH_SCOPE_ERROR_CODE = 'oauth_scope_insufficient';
 const ERROR_BODY_INSPECTION_LIMIT = 64 * 1024;
 // How long an idle keep-alive connection is held open.
 //
@@ -159,12 +171,41 @@ const RESET_CLEARS = new Set(['quota', 'throttled']);
 // behind upstream's own `rejected` verdict.
 const CLAUDE_RESET_CLEARS = new Set(['quota', 'throttled', 'upstream-rejected']);
 
+/**
+ * The structured `error.details.error_code` of an upstream error body, or null.
+ * @param {Uint8Array} body
+ */
+function upstreamErrorCode(body) {
+  try {
+    return JSON.parse(Buffer.from(body).toString('utf8'))?.error?.details?.error_code ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** Classify only the structured organization-policy denial observed upstream.
  * Message text and generic permission errors are deliberately not enough. */
 export function isOAuthEntitlementDenied(body) {
+  return upstreamErrorCode(body) === OAUTH_ENTITLEMENT_ERROR_CODE;
+}
+
+/** A 403 about the token's scopes, not the account: a `claude setup-token`
+ * token carries user:inference only, and Claude Code's bootstrap, settings and
+ * connector-registry calls need user:profile, so every such account draws one.
+ * @param {Uint8Array} body */
+export function isOAuthScopeInsufficient(body) {
+  return upstreamErrorCode(body) === OAUTH_SCOPE_ERROR_CODE;
+}
+
+/** A 401 about the token's scopes, not the credential: "OAuth token lacks a
+ * scope this endpoint accepts". Upstream gives that one as `error.reason`,
+ * not in `error.details` (#795); the 403's `error.details.error_code` is
+ * accepted too, so either shape is read the same.
+ * @param {Uint8Array} body */
+export function isOAuthScope401(body) {
   try {
-    const parsed = JSON.parse(Buffer.from(body).toString('utf8'));
-    return parsed?.error?.details?.error_code === OAUTH_ENTITLEMENT_ERROR_CODE;
+    const error = JSON.parse(Buffer.from(body).toString('utf8'))?.error;
+    return error?.reason === OAUTH_SCOPE_ERROR_CODE || error?.details?.error_code === OAUTH_SCOPE_ERROR_CODE;
   } catch {
     return false;
   }
@@ -498,6 +539,20 @@ export function keylessMcpRefusal(headers, socket, proxyConfig, boundHost = null
 // Config arrays already checked for shape, so the warnings below fire once per
 // loaded list (a reload hands over a new array) rather than once per request.
 const checkedClientKeys = new WeakSet();
+// A clientKeys `scope`: absent (or "full") is every API route; "inference" is
+// the data plane only. Any other value cannot be read as "full", so it is
+// treated as "inference": a typo narrows a key, and the entry stays usable.
+// Dropping it instead would empty the list, and an empty list admits everyone.
+/** @param {unknown} scope */
+function knownClientKeyScope(scope) {
+  return scope === undefined || scope === 'full' || scope === 'inference';
+}
+
+/** @param {unknown} scope */
+function inferenceOnlyScope(scope) {
+  return scope !== undefined && scope !== 'full';
+}
+
 function usableClientKeys(clientKeys) {
   if (!checkedClientKeys.has(clientKeys)) {
     checkedClientKeys.add(clientKeys);
@@ -506,8 +561,13 @@ function usableClientKeys(clientKeys) {
       const name = typeof entry?.name === 'string' ? entry.name.trim() : '';
       if (!name || !entry?.key) {
         console.error('[TeamClaude] proxy.clientKeys: an entry without a name and a key is ignored (usage is attributed by name)');
-      } else if (seen.has(name)) {
-        console.error(`[TeamClaude] proxy.clientKeys: duplicate name "${name}" — its keys share one usage counter`);
+      } else {
+        if (!knownClientKeyScope(entry.scope)) {
+          console.error(`[TeamClaude] proxy.clientKeys: "${name}" has an unrecognised scope and is treated as inference-only; use "inference", "full", or leave scope out`);
+        }
+        if (seen.has(name)) {
+          console.error(`[TeamClaude] proxy.clientKeys: duplicate name "${name}" — its keys share one usage counter`);
+        }
       }
       seen.add(name);
     }
@@ -543,6 +603,12 @@ export function scopedKeyFor(proxyConfig, presented) {
   return null;
 }
 
+/**
+ * The identity a presented key authenticates as. `scope` is present only as
+ * "inference", for a clientKeys entry whose scope is anything other than
+ * absent or "full"; every other success has no scope field, so the result for
+ * existing keys is unchanged.
+ */
 export function resolveClientAuth(proxyConfig, presented) {
   // A scoped key is never a full credential, whatever entry point asks (CONNECT, WebSocket upgrade,
   // Proxy-Authorization), even if the same string were also configured as a client or shared key.
@@ -552,6 +618,7 @@ export function resolveClientAuth(proxyConfig, presented) {
   if (!shared && clientKeys.length === 0) return { ok: true, client: null };
   for (const entry of clientKeys) {
     if (safeKeyEqual(presented, entry.key)) {
+      if (inferenceOnlyScope(entry.scope)) return { ok: true, client: entry.name.trim(), scope: 'inference' };
       return { ok: true, client: entry.name.trim() };
     }
   }
@@ -636,6 +703,20 @@ function viaWhom(req) {
   return 'via UI';
 }
 
+// What an inference-scoped key is refused: every route under the control
+// prefixes. The wildcard is what callerView reports for it.
+const INFERENCE_REFUSED_PATHS = ['/teamclaude/*'];
+
+// Whether a classified path belongs to the control plane, under either prefix.
+// Both the 404 catch-all and the inference-scope refusal ask this of
+// classificationPath(req.url), so an encoded spelling or the /teamrouter alias
+// is judged the same way everywhere.
+/** @param {string} path */
+function isControlPath(path) {
+  return path === '/teamclaude' || path.startsWith('/teamclaude/')
+    || path === '/teamrouter' || path.startsWith('/teamrouter/');
+}
+
 /**
  * The caller of /teamclaude/status as the control plane sees it, so the
  * dashboard can hide the controls this key would be refused instead of letting
@@ -643,13 +724,19 @@ function viaWhom(req) {
  * above, so the page and the gate cannot disagree. A key-less loopback caller
  * and the shared proxy.apiKey are the operator; only a client key is refused.
  *
+ * An inference-scoped key is refused every control route, so its `refused` is
+ * the one wildcard entry for the whole /teamclaude/ prefix rather than a list
+ * that could fall behind the routes.
+ *
  * @param {string|null|undefined} client  the client-key name, or null
  * @param {string|null} [sso]  the user a dashboard SSO sign-in named (sso.js), when that admitted the request
- * @returns {{ kind: 'operator'|'client', client: string|null, refused: string[], sso?: string }}
+ * @param {string|null|undefined} [scope]  the key's scope from resolveClientAuth
+ * @returns {{ kind: 'operator'|'client', client: string|null, refused: string[], sso?: string, scope?: 'inference' }}
  */
-export function callerView(client, sso = null) {
+export function callerView(client, sso = null, scope = undefined) {
   if (sso) return { kind: 'operator', client: null, refused: [...SSO_REFUSED_PATHS.keys()], sso };
   if (!client) return { kind: 'operator', client: null, refused: [] };
+  if (scope === 'inference') return { kind: 'client', client, scope, refused: [...INFERENCE_REFUSED_PATHS] };
   return { kind: 'client', client, refused: [...CLIENT_KEY_REFUSED_PATHS.keys()] };
 }
 
@@ -980,6 +1067,18 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         return;
       }
 
+      // An inference-scoped client key (proxy.clientKeys[].scope) is one of the
+      // operator's own agents or machines that should reach the model API and
+      // nothing else, so every control route is refused to it, before anything
+      // runs. Classified like the 404 catch-all below, so an encoded spelling or
+      // the /teamrouter alias is refused too. The dashboard page is served above
+      // the gate, and the data plane is not a control route, so both stay open.
+      if (auth.scope === 'inference' && isControlPath(classificationPath(req.url || ''))) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'a client key scoped to inference cannot reach the control plane' }));
+        return;
+      }
+
       // A client key (proxy.clientKeys) names a tenant of the proxy, not its
       // operator: it may spend quota under its own name, read status and nudge
       // the running fleet (switch, reload — runtime-only and older than client
@@ -1067,7 +1166,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         const fable = familyStatus(config, 'fable', familyStats.fable);
         const mythos = familyStatus(config, 'mythos', familyStats.mythos);
         const failover = failoverState.snapshot(failoverPolicy(config));
-        res.end(JSON.stringify({ ...extra, ...status, caller: callerView(req.tcClient, sso), fable, mythos, failover, tunnels: tunnelStats.snapshot(), upstreamPool: upstreamPoolStatus(), mitm: { servedCa: servedMitmCa } }, null, 2));
+        res.end(JSON.stringify({ ...extra, ...status, caller: callerView(req.tcClient, sso, auth.scope), fable, mythos, failover, tunnels: tunnelStats.snapshot(), upstreamPool: upstreamPoolStatus(), mitm: { servedCa: servedMitmCa } }, null, 2));
         return;
       }
 
@@ -1917,8 +2016,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       const controlPath = classificationPath(req.url);
       // Both prefixes: an encoded spelling of the new one (`/%74eamrouter/`)
       // escapes the rewrite above and must not reach the forwarder either.
-      if (controlPath === '/teamclaude' || controlPath.startsWith('/teamclaude/')
-        || controlPath === '/teamrouter' || controlPath.startsWith('/teamrouter/')) {
+      if (isControlPath(controlPath)) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'unknown teamclaude control route (check the path and the method)' }));
         return;
@@ -2332,6 +2430,60 @@ export function relayHttpForward(req, res, stripOverage = false, /** @type {Reco
 }
 
 /**
+ * The proxy's own keys: proxy.apiKey and every usable client key. Only entries auth
+ * would accept (usableClientKeys): an unusable one (no name, say) is not a key of
+ * ours, and a one-letter value from it would otherwise match header names like x-api-key.
+ * @param {any} proxyConfig
+ * @returns {string[]}
+ */
+function proxyKeysOf(proxyConfig) {
+  return [proxyConfig?.apiKey, ...(Array.isArray(proxyConfig?.clientKeys) ? usableClientKeys(proxyConfig.clientKeys).map((/** @type {any} */ e) => e?.key) : [])]
+    .filter((k) => typeof k === 'string' && k.length > 0);
+}
+
+/**
+ * Whether a header value carries one of `keys`: in plain text or in a decoded
+ * `Basic <payload>` (base64 or base64url). Any element of an array value condemns
+ * the whole header.
+ * @param {unknown} value
+ * @param {string[]} keys
+ */
+function carriesAnyKey(value, keys) {
+  if (keys.length === 0) return false;
+  /** @param {string} s */
+  const decodedBasics = (s) => [...s.matchAll(/basic\s+([A-Za-z0-9+/_=-]+)/gi)]
+    .map((m) => Buffer.from(m[1], 'base64').toString('utf8'));
+  const values = Array.isArray(value) ? value : [value];
+  return values.some((one) => {
+    const s = String(one ?? '');
+    return [s, ...decodedBasics(s)].some((text) => keys.some((k) => text.includes(k)));
+  });
+}
+
+/**
+ * Whether an `authorization` value presents one of `keys` as its credential: a Bearer token
+ * equal to a key, or a Basic user or password equal to one. Exact, not a substring test, so a
+ * client login that merely contains a short key's letters is still the client's.
+ * @param {unknown} value
+ * @param {string[]} keys
+ */
+function presentsProxyKey(value, keys) {
+  if (keys.length === 0) return false;
+  const values = Array.isArray(value) ? value : [value];
+  return values.some((one) => {
+    const s = String(one ?? '').trim();
+    const bearer = s.match(/^Bearer\s+(\S+)$/i);
+    if (bearer) return keys.some((k) => safeKeyEqual(bearer[1], k));
+    const basic = s.match(/^Basic\s+([A-Za-z0-9+/_=-]+)$/i);
+    if (!basic) return false;
+    const decoded = Buffer.from(basic[1], 'base64').toString('utf8');
+    const i = decoded.indexOf(':');
+    const parts = i < 0 ? [decoded] : [decoded.slice(0, i), decoded.slice(i + 1)];
+    return parts.some((part) => keys.some((k) => safeKeyEqual(part, k)));
+  });
+}
+
+/**
  * The headers a plain-HTTP forward sends to its third-party target.
  *
  * Dropped: hop-by-hop and proxy-control headers (`host` is reset from the
@@ -2373,27 +2525,9 @@ export function relayHttpForward(req, res, stripOverage = false, /** @type {Reco
  * @returns {import('node:http').OutgoingHttpHeaders}
  */
 export function forwardHeaders(incoming, proxyConfig) {
-  // Only entries auth would accept (usableClientKeys): an unusable one — no
-  // name, say — is not a key of ours, and a one-letter value from it would
-  // otherwise match header names like x-api-key.
-  const keys = [proxyConfig?.apiKey, ...(Array.isArray(proxyConfig?.clientKeys) ? usableClientKeys(proxyConfig.clientKeys).map((/** @type {any} */ e) => e?.key) : [])]
-    .filter((k) => typeof k === 'string' && k.length > 0);
-  // Every `Basic <payload>` in a value, decoded (base64 or base64url), so a key
-  // inside one is visible to the containment check below.
-  /** @param {string} s */
-  const decodedBasics = (s) => [...s.matchAll(/basic\s+([A-Za-z0-9+/_=-]+)/gi)]
-    .map((m) => Buffer.from(m[1], 'base64').toString('utf8'));
-  // Any element of an array value containing a proxy key — in plain text or
-  // in a decoded Basic payload — condemns the whole header.
+  const keys = proxyKeysOf(proxyConfig);
   /** @param {unknown} value */
-  const carriesProxyKey = (value) => {
-    if (keys.length === 0) return false;
-    const values = Array.isArray(value) ? value : [value];
-    return values.some((one) => {
-      const s = String(one ?? '');
-      return [s, ...decodedBasics(s)].some((text) => keys.some((k) => text.includes(k)));
-    });
-  };
+  const carriesProxyKey = (value) => carriesAnyKey(value, keys);
   // Headers the client's own Connection header nominates are hop-by-hop too.
   const nominated = new Set(String(incoming?.connection ?? '').split(',').map((t) => t.trim().toLowerCase()).filter(Boolean));
   // The operator's usage-dimension labels (project, branch, …) are for this
@@ -2403,7 +2537,7 @@ export function forwardHeaders(incoming, proxyConfig) {
   const headers = {};
   for (const [key, value] of Object.entries(incoming || {})) {
     const lk = key.toLowerCase();
-    if (lk.startsWith(':') || HOP_BY_HOP_HEADERS.has(lk) || lk === 'proxy-connection' || nominated.has(lk) || labels.has(lk)) continue;
+    if (lk.startsWith(':') || HOP_BY_HOP_HEADERS.has(lk) || isProxyForwardedHeader(lk) || lk === 'proxy-connection' || nominated.has(lk) || labels.has(lk)) continue;
     // x-api-key is not dropped by name: an unrelated application's own key
     // must still reach its API (upstream, 2026-10). One of OUR keys in it — or
     // anywhere — is caught by carriesProxyKey below.
@@ -2475,7 +2609,21 @@ export function forwardHeaders(incoming, proxyConfig) {
 // does not take `/v1/sessionsX`. The entry without that slash, the collection
 // itself, matches as well, since a session is created with a bare
 // POST /v1/sessions (classificationPath has already dropped any `?beta=true`).
-const CLIENT_CREDENTIAL_PATHS = ['/api/auth/trusted_devices/', '/v1/code/', '/api/oauth/','/api/frame/', '/api/artifacts/', '/v1/pages/', '/v1/privacy-consents/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/'];
+const CLIENT_CREDENTIAL_PATHS = ['/api/auth/trusted_devices/', '/v1/code/', '/api/oauth/','/api/frame/', '/api/artifacts/', '/v1/pages/', '/v1/privacy-consents/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/',
+  // WebFetch's domain check (upstream f17ea4f #661): anonymous, so relayed as sent, never on a pooled seat.
+  '/api/web/domain_info/'];
+
+// Claude Code's bootstrap, policy limits, privacy (grove) and fast-mode (penguin) settings,
+// feature-flag evaluation and the MCP registry belong to the client login as well (upstream
+// 5040639 #635): inference-only upstreams do not serve them, and a rotated answer is another
+// seat's. Fork: relayed on the client's credential only when the client sent its own Bearer.
+// A no-login lane host (a placeholder API key, no login of its own) has nothing to relay them
+// on, so those calls keep the pooled seat that answers them today instead of leaving with no
+// credential at all.
+const CLIENT_CONTROL_PATHS = [
+  '/api/claude_cli/', '/api/claude_code/policy_limits/', '/api/claude_code_grove/', '/api/claude_code_penguin_mode/',
+  '/api/eval/', '/api/eval-authed/', '/mcp-registry/v0/servers/',
+];
 
 /**
  * Whether a classified path is on the client's own identity plane: below an
@@ -2484,6 +2632,38 @@ const CLIENT_CREDENTIAL_PATHS = ['/api/auth/trusted_devices/', '/v1/code/', '/ap
  */
 function isClientCredentialPath(path) {
   return CLIENT_CREDENTIAL_PATHS.some((p) => path.startsWith(p) || path === p.slice(0, -1));
+}
+
+/**
+ * Whether a classified path is one of Claude Code's own control-plane calls (CLIENT_CONTROL_PATHS),
+ * matched the same way as the identity plane.
+ * @param {string} path
+ */
+function isClientControlPath(path) {
+  return CLIENT_CONTROL_PATHS.some((p) => path.startsWith(p) || path === p.slice(0, -1));
+}
+
+/**
+ * Whether the client sent a login of its own to relay on: a Bearer that is not one of
+ * the proxy's own keys (a client whose auth token is the proxy key has no login here).
+ * @param {any} req @param {any} [proxyConfig]
+ */
+function hasOwnBearer(req, proxyConfig = null) {
+  const auth = req.headers?.authorization;
+  return /^Bearer \S/i.test(String(auth || '')) && !presentsProxyKey(auth, proxyKeysOf(proxyConfig));
+}
+
+/**
+ * The control-plane calls a client with no login of its own may still have answered by a
+ * pooled seat (fork, W2f): reads only. GET and HEAD anywhere on CLIENT_CONTROL_PATHS, and the
+ * feature-flag evaluation, which Claude Code sends as a POST but which only reads flags. A
+ * write (a settings PUT or POST under grove or penguin mode, say) is never made on a seat's
+ * behalf: without the client's own login it goes out as sent, with no credential, as upstream does.
+ * @param {string|undefined} method @param {string} path
+ */
+function pooledControlRead(method, path) {
+  if (method === 'GET' || method === 'HEAD') return true;
+  return method === 'POST' && ['/api/eval/', '/api/eval-authed/'].some((p) => path.startsWith(p) || path === p.slice(0, -1));
 }
 
 /**
@@ -2592,6 +2772,30 @@ export function clientSessionId(headers) {
  *   onRequestEnd?: (id: number, info: Record<string, any>) => void,
  * } & Record<string, any>} ActivityHooks
  */
+// The header a caller reads its own request id from, and the one the proxy echoes
+// back on every response from the forwarding listener. The echoed value is the
+// caller's when it is a plain token, and a fresh UUID otherwise. It is for
+// correlation only: never identity, never a dedup key, never a routing input.
+export const CORRELATION_HEADER = 'x-teamclaude-request-id';
+const CALLER_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/**
+ * @param {Record<string, any>|null|undefined} headers
+ * @returns {string}
+ */
+export function callerRequestId(headers) {
+  // Node joins a repeated header with ", ", so a duplicate fails the pattern on
+  // its own. The typeof check covers any value that is not a single string.
+  const value = headers?.['x-request-id'];
+  return typeof value === 'string' && CALLER_REQUEST_ID.test(value) ? value : randomUUID();
+}
+
+// Shared by every listener in the process, not kept per listener: the activity
+// hooks key their rows by this id, and the MITM builds one listener per cached
+// (pin, client) server, so a per-listener counter would hand out the same id to
+// two requests that are in flight at once.
+let lastRequestId = 0;
+
 /**
  * @param {Object} opts
  * @param {Object} opts.accountManager
@@ -2613,8 +2817,13 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
   // built on its own (tests, embedders) keeps a private one.
   const familyStats = familyStatsOn(hooks);
   const failoverState = /** @type {any} */ (hooks).failoverState ||= new FailoverState();
-  let counter = 0;
   return async (req, res) => {
+    // Set before anything else, so every response from this listener carries the
+    // id, the refusals below included. setHeader rather than an object in a later
+    // writeHead: Node merges it into that head. A response's own x-request-id is a
+    // different header and is left alone.
+    const callerId = callerRequestId(req.headers);
+    res.setHeader(CORRELATION_HEADER, callerId);
     // The activity entry this request opened, while it is still open. Every
     // consumer holds the row until it is told the request ended, so exactly one
     // path must close it. Each closing site clears this first, which is how the
@@ -2630,9 +2839,9 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // `*@evil.example/v1/messages` (which Node's parser accepts) would make
       // the account's credential travel to evil.example (security scan F1).
       if (!isOriginForm(req.url)) {
-        const reqId = ++counter;
+        const reqId = ++lastRequestId;
         const sessionId = req.headers['x-claude-code-session-id'] || null;
-        hooks.onRequestEnd?.(reqId, { method: req.method, path: safeLine(req.url), account: '(refused: request target is not a path)', status: 400, model: null, sessionId, pinned: false });
+        hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: safeLine(req.url), account: '(refused: request target is not a path)', status: 400, model: null, sessionId, pinned: false });
         console.error(`[TeamClaude] refused a request target that is not a path: ${JSON.stringify(safeLine(req.url, 128))}`);
         res.writeHead(400, { 'Content-Type': 'application/json', 'x-should-retry': 'false' });
         res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Request target must be a path beginning with a single /' } }));
@@ -2640,9 +2849,9 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         return;
       }
       if (hasDotSegment(req.url)) {
-        const reqId = ++counter;
+        const reqId = ++lastRequestId;
         const sessionId = req.headers['x-claude-code-session-id'] || null;
-        hooks.onRequestEnd?.(reqId, { method: req.method, path: safeLine(req.url), account: '(refused: dot-segment in path)', status: 400, model: null, sessionId, pinned: false });
+        hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: safeLine(req.url), account: '(refused: dot-segment in path)', status: 400, model: null, sessionId, pinned: false });
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Request path must not contain dot-segments' } }));
         recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
@@ -2716,9 +2925,9 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
           // Client-supplied and already percent-decoded, so this is the one
           // value on the path that can carry raw control bytes.
           const shown = safeLine(token ?? raw);
-          const reqId = ++counter;
+          const reqId = ++lastRequestId;
           const sessionId = clientSessionId(req.headers);
-          if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: `(unknown pin: "${shown}")`, status: 404, model: null, sessionId, pinned: false });
+          if (!hideActivity) hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: `(unknown pin: "${shown}")`, status: 404, model: null, sessionId, pinned: false });
           res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: `Unknown account pin "${shown}"` } }));
           recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
@@ -2756,10 +2965,15 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // either pool, and goes to that host as sent (#492). Before the identity
       // plane below, which is Anthropic's.
       const passthrough = clientPassthroughOrigin({ authority: requestAuthority(req), url: req.url, config, accounts: /** @type {any} */ (accountManager).accounts });
-      if (passthrough) { await relayStream(req, res, passthrough, sx, shouldStripOverageHeaders(config)); return; }
+      if (passthrough) { await relayStream(req, res, passthrough, sx, shouldStripOverageHeaders(config), /** @type {any} */ (config).proxy); return; }
 
       const classifiedPath = classificationPath(req.url);
-      if (isClientCredentialPath(classifiedPath)) { await relayStream(req, res, upstream, sx, shouldStripOverageHeaders(config)); return; }
+      // A control-plane call goes on the client's own login when it sent one; without one, only a
+      // read may still be answered by a pooled seat (pooledControlRead), and anything else goes
+      // out as sent, with no credential, as upstream sends every one of them.
+      const controlRelay = isClientControlPath(classifiedPath)
+        && (hasOwnBearer(req, /** @type {any} */ (config).proxy) || !pooledControlRead(req.method, classifiedPath));
+      if (isClientCredentialPath(classifiedPath) || controlRelay) { await relayStream(req, res, upstream, sx, shouldStripOverageHeaders(config), /** @type {any} */ (config).proxy); return; }
 
       // MITM-mode pin. A CONNECT carrying `Proxy-Authorization: Basic <acct>:…`
       // has no URL to hang a `/tc-acct/` prefix on — the path inside the tunnel
@@ -2770,9 +2984,9 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       if (pinnedIndex == null && forcedPin != null) {
         pinnedIndex = resolveAccountPin(accountManager, forcedPin);
         if (pinnedIndex == null) {
-          const reqId = ++counter;
+          const reqId = ++lastRequestId;
           const sessionId = clientSessionId(req.headers);
-          if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: `(unknown pin: "${safeLine(forcedPin)}")`, status: 404, model: null, sessionId, pinned: false });
+          if (!hideActivity) hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: `(unknown pin: "${safeLine(forcedPin)}")`, status: 404, model: null, sessionId, pinned: false });
           res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: `Unknown account pin "${forcedPin}" (from TC_ACCT)` } }));
           recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
@@ -2792,8 +3006,8 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         if (sessionPin != null) {
           pinnedIndex = resolveAccountPin(accountManager, sessionPin);
           if (pinnedIndex == null) {
-            const reqId = ++counter;
-            if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: `(unknown pin: "${safeLine(sessionPin)}")`, status: 404, model: null, sessionId, pinned: false });
+            const reqId = ++lastRequestId;
+            if (!hideActivity) hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: `(unknown pin: "${safeLine(sessionPin)}")`, status: 404, model: null, sessionId, pinned: false });
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: `Unknown account pin "${sessionPin}" (session pin; clear it with: teamclaude switch --session --clear)` } }));
             recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
@@ -2802,7 +3016,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         }
       }
 
-      const reqId = ++counter;
+      const reqId = ++lastRequestId;
       // Claude Code tags each session's requests with this header (present on
       // /v1/messages and count_tokens). Read from headers up front so it drives
       // session-aware routing (issue #109) and colors the TUI activity stream.
@@ -2814,7 +3028,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         // close. The cost of this order is one spurious close if the hook threw
         // before registering anything, which every consumer already tolerates.
         openEntry = { reqId, sessionId };
-        hooks.onRequestStart?.(reqId, { method: req.method, path: req.url, sessionId, pinned: pinnedIndex != null, client: req.tcClient ?? forcedClient ?? null });
+        hooks.onRequestStart?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, sessionId, pinned: pinnedIndex != null, client: req.tcClient ?? forcedClient ?? null });
       }
 
       // Buffer request body (needed to resend on a different account after a 429).
@@ -2836,13 +3050,13 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         if (bodyBytes > maxBodyBytes) {
           await refuseOversizedBody(req, res);
           openEntry = null;   // this path owns the close below; the outer catch must not repeat it
-          if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: '(too large)', status: 413, model: modelFinder.done ? modelFinder.value : null, sessionId, pinned: pinnedIndex != null });
+          if (!hideActivity) hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: '(too large)', status: 413, model: modelFinder.done ? modelFinder.value : null, sessionId, pinned: pinnedIndex != null });
           return;
         }
         if (!hold.take(chunk.length)) {
           await refuseBodyBudget(req, res);
           openEntry = null;   // as above: this path owns the close
-          if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: '(busy)', status: 503, model: modelFinder.done ? modelFinder.value : null, sessionId, pinned: pinnedIndex != null });
+          if (!hideActivity) hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: '(busy)', status: 503, model: modelFinder.done ? modelFinder.value : null, sessionId, pinned: pinnedIndex != null });
           return;
         }
         bodyChunks.push(chunk);
@@ -2879,7 +3093,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
           }
           recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
           openEntry = null;
-          if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: undecodable ? '(undecodable body)' : '(ambiguous model)', status, model: null, sessionId, pinned: pinnedIndex != null });
+          if (!hideActivity) hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: undecodable ? '(undecodable body)' : '(ambiguous model)', status, model: null, sessionId, pinned: pinnedIndex != null });
           return;
         }
         // From here a compressed body's model is the decoded one, never the finder's reading of compressed bytes.
@@ -2947,7 +3161,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
           }
           recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
           openEntry = null;
-          /** @type {any} */ (hooks).onRequestEnd?.(reqId, { method: req.method, path: req.url, account: `(${fam} policy)`, status: 415, model, sessionId });
+          /** @type {any} */ (hooks).onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: `(${fam} policy)`, status: 415, model, sessionId });
           return;
         }
         if (out.changed) {
@@ -2957,7 +3171,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
             await refuseBodyBudget(req, res);
             recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
             openEntry = null;
-            if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: '(busy)', status: 503, model, sessionId, pinned: pinnedIndex != null });
+            if (!hideActivity) hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: '(busy)', status: 503, model, sessionId, pinned: pinnedIndex != null });
             return;
           }
           if (out.dropEncoding) familyDropEncoding = true;
@@ -2992,7 +3206,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
             await refuseBodyBudget(req, res);
             recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
             openEntry = null;
-            if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: '(busy)', status: 503, model, sessionId, pinned: pinnedIndex != null });
+            if (!hideActivity) hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: '(busy)', status: 503, model, sessionId, pinned: pinnedIndex != null });
             return;
           }
           if (fixed.droppedThinking) console.log('[TeamClaude] Failover repair: thinking off for this turn (the last assistant tool_use came from the local model and has no thinking block)');
@@ -3038,7 +3252,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         }
         recordEarlyOutcome(accountManager, { pinKey }, req.url, true);
         openEntry = null;   // this path owns the close below; the outer catch must not repeat it
-        hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: '(blocked)', status: 400, model, effort, sessionId });
+        hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: '(blocked)', status: 400, model, effort, sessionId });
         return;
       }
 
@@ -3067,7 +3281,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // stripOverage and synthesizeQuota are sampled once here, at dispatch:
       // retries and holds of this request keep them, and a reload applies to
       // subsequent requests.
-      const ctx = { startedAt: Date.now(), tokens: /** @type {Record<string, number>|null} */ (null), onTokens: /** @type {(u: Record<string, any>) => void} */ ((u) => addTokens(ctx, u)), account: null, status: null, tried: new Set(), reauthed: new Set(), failover, failoverState, families, familyDropEncoding, familyCap, sessionId, model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config) };
+      const ctx = { startedAt: Date.now(), tokens: /** @type {Record<string, number>|null} */ (null), onTokens: /** @type {(u: Record<string, any>) => void} */ ((u) => addTokens(ctx, u)), account: null, callerRequestId: callerId, status: null, attempt: 0, proxyConfig: /** @type {any} */ (config).proxy, tried: new Set(), reauthed: new Set(), failover, failoverState, families, familyDropEncoding, familyCap, sessionId, model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config) };
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -3133,7 +3347,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
             reportFailure('[TeamClaude] request ledger failed:', ledgerErr);
           }
         }
-        if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: ctx.account, status: ctx.status, model: ctx.model, effort, sessionId, pinned: ctx.pinnedIndex != null, client });
+        if (!hideActivity) hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: ctx.account, status: ctx.status, model: ctx.model, effort, sessionId, pinned: ctx.pinnedIndex != null, client, attempts: ctx.attempt || 0 });
       }
     } catch (err) {
       // A client that hangs up mid-upload (Ctrl+C in Claude Code) is not a
@@ -3168,6 +3382,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         // must not cost the socket its answer below either.
         try {
           hooks.onRequestEnd?.(entry.reqId, {
+            callerRequestId: callerId,
             method: req.method, path: req.url, account: null, status,
             model: null, sessionId: entry.sessionId, pinned: false,
           });
@@ -3353,27 +3568,46 @@ function sxAgent(sx, targetHost) {
 }
 
 /**
+ * The client's request headers as they go upstream on its OWN credential.
+ * @param {import('node:http').IncomingHttpHeaders} reqHeaders
+ * @param {Set<string>|null} [strip] further names to drop (usage dimensions)
+ * @param {any} [proxyConfig] the proxy section, whose keys never leave (fork, W2f r1)
+ */
+function clientCredentialHeaders(reqHeaders, strip = null, proxyConfig = null) {
+  const keys = proxyKeysOf(proxyConfig);
+  /** @type {import('node:http').OutgoingHttpHeaders} */
+  const headers = {};
+  for (const [key, value] of Object.entries(reqHeaders)) {
+    const lk = key.toLowerCase();
+    if (lk.startsWith(':') || HOP_BY_HOP_HEADERS.has(lk) || isProxyForwardedHeader(lk) || lk === 'accept-encoding') continue;
+    // The client's identity on this path is its bearer; x-api-key is how it
+    // authenticated to THIS proxy, so relaying it would hand the operator's
+    // proxy key to upstream.
+    if (lk === 'x-api-key') continue;
+    // Nor an `authorization` that presents one of the proxy's keys: a client that set
+    // its auth token to the proxy key (base-URL mode, admitted on loopback) sends it
+    // there, and this path relays that header as the client's own.
+    if (lk === 'authorization' && presentsProxyKey(value, keys)) continue;
+    if (strip?.has(lk)) continue;
+    headers[key] = value;
+  }
+  return headers;
+}
+
+/**
  * Relay a request to upstream with the client's OWN headers intact (including
  * its authorization) — used for Remote Control (/v1/code/*), whose event
  * stream is a long-poll: the client keeps the request open indefinitely and
  * the upstream may withhold response headers for minutes between events. No
  * buffering, no timeout, no reconstruction — just pipe bytes both ways as they
  * arrive, exactly like a transparent proxy would.
+ * @param {any} req @param {any} res @param {string} upstream @param {any} sx
+ * @param {boolean} [stripOverage] @param {any} [proxyConfig] the proxy section, whose keys never leave
  */
-export function relayStream(req, res, upstream, sx, stripOverage = false) {
+export function relayStream(req, res, upstream, sx, stripOverage = false, proxyConfig = null) {
   const target = upgradeTarget(upstream, req.url);
   if (!target) { refuseOffOrigin(req, res); return; }
-  /** @type {import('node:http').OutgoingHttpHeaders} */
-  const headers = {};
-  for (const [key, value] of Object.entries(req.headers)) {
-    const lk = key.toLowerCase();
-    if (lk.startsWith(':') || HOP_BY_HOP_HEADERS.has(lk) || lk === 'accept-encoding') continue;
-    // The client's identity on this path is its bearer; x-api-key is how it
-    // authenticated to THIS proxy, so relaying it would hand the operator's
-    // proxy key to upstream.
-    if (lk === 'x-api-key') continue;
-    headers[key] = value;
-  }
+  const headers = clientCredentialHeaders(req.headers, null, proxyConfig);
 
   const useProxy = !!(sx?.useByDefault() && sx.isProvisioned());
   const agent = useProxy ? sxAgent(sx, target.hostname) : undefined;
@@ -3387,6 +3621,7 @@ export function relayStream(req, res, upstream, sx, stripOverage = false) {
     const responseHeaders = {};
     for (const [key, value] of Object.entries(upstreamRes.headers)) {
       if (CONNECTION_SPECIFIC_HEADERS.has(key) || key === 'content-encoding' || key === 'content-length') continue;
+      if (key === CORRELATION_HEADER) continue;
       if (stripOverage && isOverageHeader(key)) continue;
       responseHeaders[key] = value;
     }
@@ -3551,7 +3786,7 @@ export function relayUpgrade(req, socket, head, upstream, sx, { client = null, c
     // the handshake. Only 'host' (the client transport reconstructs it from
     // `target`), h2 pseudo-headers and the proxy's own x-api-key (the client's
     // credential to us, not to upstream) are dropped.
-    if (lk.startsWith(':') || lk === 'host' || lk === 'x-api-key') continue;
+    if (lk.startsWith(':') || lk === 'host' || lk === 'x-api-key' || isProxyForwardedHeader(lk)) continue;
     headers[key] = value;
   }
 
@@ -3746,6 +3981,7 @@ export async function relayRaw(req, res, upstream, sx, maxBodyBytes = DEFAULT_MA
       // a gzip'd upstream response reaches the client mis-framed / truncated.
       if (key === 'transfer-encoding' || key === 'connection' ||
           key === 'content-encoding' || key === 'content-length') continue;
+      if (key === CORRELATION_HEADER) continue;
       if (stripOverage && isOverageHeader(key)) continue;
       responseHeaders[key] = value;
     }
@@ -4822,6 +5058,62 @@ async function familyFallback(req, res, body, accountManager, upstream, retryCou
   return false;
 }
 
+/**
+ * A GET the pooled token was not scoped for, sent once on the client's own
+ * credential (the scope branch of forwardRequest). It takes the forward path's
+ * transport, not relayStream's: the admission gate, the fleet upstream proxy,
+ * this attempt's sx route and the default headers deadline all apply, since
+ * this is an ordinary request and not a Remote Control long-poll. The body is
+ * buffered the way the forward path buffers a non-streaming answer.
+ * @param {any} req
+ * @param {any} res
+ * @param {string} upstream
+ * @param {any} sx
+ * @param {boolean} route
+ * @param {Record<string, any>} ctx
+ */
+async function relayOnClientCredential(req, res, upstream, sx, route, ctx) {
+  try {
+    const target = upgradeTarget(upstream, req.url);
+    if (!target) { ctx.status = 400; refuseOffOrigin(req, res); return; }
+    // One more upstream send of this request, counted like every other (f3babcc).
+    ctx.attempt = (ctx.attempt || 0) + 1;
+    const upstreamRes = await upstreamFetch(target.href, {
+      method: 'GET',
+      headers: clientCredentialHeaders(req.headers, ctx.stripHeaders, ctx.proxyConfig),
+      signal: ctx.signal,
+      redirect: 'manual',
+    }, sx, route);
+    /** @type {Record<string, string>} */
+    const responseHeaders = {};
+    for (const [key, value] of upstreamRes.headers.entries()) {
+      if (CONNECTION_SPECIFIC_HEADERS.has(key) || key === 'content-encoding' || key === 'content-length') continue;
+      // The listener already set this request's correlation id; upstream's must not replace it.
+      if (key === CORRELATION_HEADER) continue;
+      if (ctx.stripOverage === true && isOverageHeader(key)) continue;
+      responseHeaders[key] = value;
+    }
+    const buf = Buffer.from(await upstreamRes.arrayBuffer());
+    ctx.status = upstreamRes.status;
+    res.writeHead(upstreamRes.status, responseHeaders);
+    res.end(buf);
+  } catch (err) {
+    const code = /** @type {{ code?: string }|null} */ (err)?.code;
+    if (code === 'TEAMCLAUDE_CLIENT_GONE') { ctx.abandoned = true; ctx.status = 499; return; }
+    const overloaded = code === 'TEAMCLAUDE_UPSTREAM_OVERLOADED';
+    console.error('[TeamClaude] Client-credential relay error:', describeConnectError(err));
+    ctx.status = overloaded ? 503 : 502;
+    if (!res.headersSent && !clientGone(res)) {
+      res.writeHead(ctx.status, overloaded
+        ? { 'Content-Type': 'application/json', 'Retry-After': '1' }
+        : { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(overloaded
+        ? { type: 'error', error: { type: 'overloaded_error', message: 'Proxy upstream queue is full; retry shortly.' } }
+        : { type: 'error', error: { type: 'proxy_error', message: 'Upstream unreachable' } }));
+    }
+  }
+}
+
 export async function forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, useSx) {
   const maxRetries = accountManager.accounts.length;
   // Draining for a restart (src/drain.js): open streams finish, a NEW request is turned away with a
@@ -5124,7 +5416,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // HTTP/2 pseudo-headers (:method, :path, :authority, :scheme) live in
     // req.headers on the h2 server path; fetch rejects `:`-prefixed names.
     if (lk.startsWith(':')) continue;
-    if (HOP_BY_HOP_HEADERS.has(lk)) continue;
+    if (HOP_BY_HOP_HEADERS.has(lk) || isProxyForwardedHeader(lk)) continue;
     // Both credential headers are dropped, not just the one the account will
     // set: applyAuthHeaders overwrites `authorization` only for bearer-token
     // accounts, so on an API-key account the CLIENT's own
@@ -5219,6 +5511,8 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // request head+body are written once, just before the response is logged.
   let log = null;
   let reqLogged = false;
+  // This call's upstream attempt, set where it is sent (see below).
+  let attempt = 0;
   const getLog = () => (logDir && ctx.logLevel !== 'off'
     ? (log ||= openRequestLog(logDir, reqId, { level: ctx.logLevel, maxBodyBytes: ctx.logMaxBodyBytes }))
     : null);
@@ -5229,7 +5523,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     const safeHeaders = { ...headers };
     if (safeHeaders['x-api-key']) safeHeaders['x-api-key'] = String(safeHeaders['x-api-key']).slice(0, 15) + '...';
     if (safeHeaders['authorization']) safeHeaders['authorization'] = String(safeHeaders['authorization']).slice(0, 20) + '...';
-    l.write(`=== REQUEST (account: ${account.name}, retry: ${retryCount}) ===\n${method} ${upstreamUrl}\n${formatHeaders(safeHeaders)}`);
+    // Each attempt writes its own log, so the header is what ties a file to its
+    // request and says which hop of it this was. The caller id is client input.
+    const caller = ctx.callerRequestId ? safeLine(ctx.callerRequestId) : '-';
+    l.write(`=== REQUEST (account: ${account.name}, retry: ${retryCount}, attempt: ${attempt}, request: ${reqId}, caller: ${caller}) ===\n${method} ${upstreamUrl}\n${formatHeaders(safeHeaders)}`);
     // The body that went upstream, not the one the client sent: they differ
     // exactly when the proxy rewrote it (tool-pair sanitising, account_uuid,
     // modelMap, cache_control strip), which is the first thing to check when
@@ -5271,6 +5568,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       ctx.tried.add(account.index);
       return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
     }
+    // One attempt per upstream send, counted here: after admission, so a queued
+    // wait is not an attempt, and past every refusal above that sends nothing. A
+    // failover, a 429 retry and a stream-failure hop each pass through here again.
+    attempt = ctx.attempt = (ctx.attempt || 0) + 1;
     /** @type {any} */
     let upstreamRes;
     let admittedLoad = 0;
@@ -5748,6 +6049,24 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // account left, the no-account branch reports a proxy error instead.
     if (upstreamRes.status === 403 && !res.headersSent) {
       const responseBody = await readErrorBody(upstreamRes.body);
+      // Except a scope 403: the account is fine, its token just cannot reach
+      // this endpoint. A `claude setup-token` token is inference-only, so
+      // Claude Code's bootstrap, settings and connector-registry calls draw one
+      // on every such account. Failing over walked the whole fleet for each of
+      // them and moved the shared cursor every time, taking running sessions
+      // off the account they were on. Those calls are the client's own, like
+      // the identity plane, so they go out once more on the client's own
+      // credential. GET only: those calls are, and a completion never is, so
+      // the client's login is never spent on inference. A pin keeps its
+      // account for every request, as before.
+      if (req.method === 'GET' && ctx.pinnedIndex == null
+          && account.type === 'oauth' && providerOf(account) === DEFAULT_PROVIDER && !account.upstream
+          && responseBody != null && isOAuthScopeInsufficient(responseBody)
+          && hasOwnBearer(req, ctx.proxyConfig)) {
+        ctx.account = '(client credential)';
+        await relayOnClientCredential(req, res, upstream, sx, route, ctx);
+        return;
+      }
       const entitlementDenied = account.type === 'oauth'
         && responseBody != null
         && isOAuthEntitlementDenied(responseBody);
@@ -5802,19 +6121,51 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // news — the forced refresh is suppressed for a short floor after a
     // successful one (the refresh-storm guard), so the retry may have gone out
     // on the same token — and a later request gets to try the refresh again.
+    //
+    // Except a scope 401 ("OAuth token lacks a scope this endpoint accepts",
+    // `error.reason: oauth_scope_insufficient`). It says the token cannot reach
+    // this endpoint, not that the token is dead: an inference-only long-lived
+    // token draws one on a client call such as /v1/privacy-consents/checkup,
+    // and the same call on every other such account draws the same answer.
+    // Taking each account out of rotation for it emptied the whole pool on one
+    // background request, every six hours (#795). So the account stays in
+    // rotation and the request does not walk the fleet. An unpinned GET goes
+    // out once more on the client's own credential, as a scope 403 does (see
+    // the 403 branch above); anything else gets the 401 as upstream sent it,
+    // since no other account would answer it differently.
+    //
+    // The body is read, bounded, for that check and so the log can say why
+    // upstream refused: without it a token benched here leaves nothing to tell
+    // a dead token from a refusal about something else.
     if (upstreamRes.status === 401 && !res.headersSent) {
-      await upstreamRes.body?.cancel();
-      if (account.type !== 'oauth' || !account.refreshToken) {
-        accountManager.markCredentialRejected(account.index, account.type !== 'oauth'
-          ? 'upstream rejected its API key (401)'
-          : 'upstream rejected its token (401) and it has no refresh token');
+      const responseBody = await readErrorBody(upstreamRes.body);
+      const upstreamMessage = responseBody != null ? upstreamErrorMessage(responseBody) : null;
+      const said = upstreamMessage ? ` (upstream: ${upstreamMessage})` : '';
+      // Fork (W2f r1): a native Anthropic login only. Another provider's or a backend's 401
+      // keeps its own handling, whatever its body says.
+      if (account.type === 'oauth' && providerOf(account) === DEFAULT_PROVIDER && !account.upstream
+          && responseBody != null && isOAuthScope401(responseBody)) {
+        console.error(`[TeamClaude] 401 on "${safeLine(account.name, 64)}" for ${safeLine(String(req.url || '').split('?')[0], 120)}: its token lacks a scope this endpoint accepts; the account stays in rotation${said}`);
+        if (req.method === 'GET' && ctx.pinnedIndex == null && hasOwnBearer(req, ctx.proxyConfig)) {
+          ctx.account = '(client credential)';
+          await relayOnClientCredential(req, res, upstream, sx, route, ctx);
+          return;
+        }
+        // Relayed below like any other answer, from the bytes already read.
+        upstreamRes = new globalThis.Response(responseBody, { status: upstreamRes.status, headers: upstreamRes.headers });
+      } else {
+        if (account.type !== 'oauth' || !account.refreshToken) {
+          accountManager.markCredentialRejected(account.index, account.type !== 'oauth'
+            ? 'upstream rejected its API key (401)'
+            : 'upstream rejected its token (401) and it has no refresh token');
+        }
+        (ctx.credentialRejected ??= new Set()).add(account.name);
+        (ctx.rejectedStatus ??= new Map()).set(account.name, 401);
+        ctx.tried.add(account.index);
+        console.error(`[TeamClaude] 401 on "${safeLine(account.name, 64)}"; failing over to another account${said}`);
+        if (clientGone(res)) { ctx.abandoned = true; return; }
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
       }
-      (ctx.credentialRejected ??= new Set()).add(account.name);
-      (ctx.rejectedStatus ??= new Map()).set(account.name, 401);
-      ctx.tried.add(account.index);
-      console.error(`[TeamClaude] 401 on "${safeLine(account.name, 64)}"; failing over to another account`);
-      if (clientGone(res)) { ctx.abandoned = true; return; }
-      return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
 
     // The ChatGPT backend answers a Codex Responses stream with no Content-Type
@@ -5880,6 +6231,8 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     const responseHeaders = {};
     for (const [key, value] of upstreamRes.headers.entries()) {
       if (CONNECTION_SPECIFIC_HEADERS.has(key)) continue;
+      // Ours, set before this head (see the listener): an upstream copy would win the merge.
+      if (key === CORRELATION_HEADER) continue;
       // Strip content-encoding/content-length since fetch may auto-decompress
       if (key === 'content-encoding' || key === 'content-length') continue;
       // Per-org billing state, dropped when stripOverageHeaders is on (see

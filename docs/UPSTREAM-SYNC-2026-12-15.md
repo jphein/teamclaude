@@ -51,7 +51,7 @@ security-scan fixes F1-F42 (PRs 136-175). Owner of every row: the teamclaude lan
 - **W2c hold, drain and failover** (due Mon 12-21): `1a36775`, `143b514`, `96e1255`, `a4d02eb`, `ff1f490`, `3254a28`
 - **W2d bounds and Hardening** (due Tue 12-22): `607ecd2`, `f3e6742`, `76293c2`, `f20abf7`, `b0ee7ba`, `bddaaab`, `1d0cabc`, `f7ef17a`, `905fa4f`
 - **W2e MITM leaf naming** (due Tue 12-22): `b266547`, `8d52fb0`
-- **W2f control plane, client keys, credential confinement** (due Wed 12-23): `19a8fb9`, `186ba30`, `5040639`, `80719eb`, `f3babcc`, `f17ea4f`, `2b9a169`, `c6601fd`, then `fa6b673` (from W2b; needs `186ba30`)
+- **W2f control plane, client keys, credential confinement** (due Wed 12-23): `19a8fb9`, `186ba30`, `5040639`, `80719eb`, `f3babcc`, `f17ea4f`, `2b9a169`, `c6601fd`, then `fa6b673` (from W2b; needs `186ba30`). One PR (PR 180). Deviation: `5040639` relays the control-plane calls on the client's credential only when the client sent its own Bearer; serialhub, gpu0 and gpu1 have no login, so their calls keep a pooled seat (see its row)
 - **W2g quota, family buckets, resets** (due Wed 12-23): `62b4980`, `ac2a42f`, `9b546ec`, `76ec879`, `7386a9b`, `73d3e14`, `d230e1d`
 - **W2h probe** (due Wed 12-23): none left; `9563ecc` and `3ff61c2` moved to W2b (PR 179)
 - **W2i config writers and removal** (due Wed 12-23): `ff5d2c4`, `e73b898`, `51eeb84`, `6b21b3c`
@@ -107,7 +107,7 @@ security-scan fixes F1-F42 (PRs 136-175). Owner of every row: the teamclaude lan
 | `be15033` fix(tui): the ⊘ tag names the spent weekly, not a family (#637) | 11-15 | EMPTY | HAVE | taken 2026-11-15 (W1), fork ac43bdb |
 | `2571d0b` fix(logs): name the quota bucket that fired in the near-quota lines (#639) | 11-15 | CONFLICT | HAVE | fork #65 near-quota lines already name the tripped bucket |
 | `5988d9b` fix(sx): an unacceptable SX_API_BASE is refused, not replaced by api.sx.org (#632) | 11-15 | EMPTY | HAVE | taken 2026-11-15 (W1), fork cad83a4 |
-| `5040639` fix(server): keep client control-plane calls out of account rotation (#635) | 11-15 | CONFLICT | W2 | client control-plane calls kept out of account rotation |
+| `5040639` fix(server): keep client control-plane calls out of account rotation (#635) | 11-15 | CONFLICT | W2 | client control-plane calls kept out of account rotation; fork (PR 180): relayed only with the client's own Bearer, since the lane hosts have no login and a pooled seat answers their bootstrap today |
 | `6ee695b` fix(service): wait for launchd to release the old agent before loading the new one (#630) | 11-15 | EMPTY | HAVE | taken 2026-11-15 (W1), fork 72ae968 |
 | `3a5bb67` feat(quota): show an API-key account's prepaid credit, from the Admin API cost report or a local estimate (#649) | 11-15 | CONFLICT | SKIP | API-key prepaid credit display |
 | `5c64bd9` feat(routing): a pin may list API-key accounts and move along it on a billing refusal (#645) | 11-15 | CONFLICT | SKIP | pins over API-key accounts |

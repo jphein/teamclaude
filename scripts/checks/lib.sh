@@ -35,3 +35,26 @@ check_emit() { # name status fact next
   exit 0
 }
 check_now() { date +%H:%M; }
+
+# A Flow row's text: one line of printable ASCII, at most 300 bytes. Flow (plan.realm.watch flow.py LINE_MAX) refuses
+# a line over 300 characters or with a control character, and a check that keeps offering such a row never files it
+# (security-scan, 2026-12-15). Any byte outside printable ASCII becomes '?' first, a control character or part of a
+# multibyte one, so bytes equal characters and no cut splits a character. Over 300: the first 205 and the last 90
+# (where the instruction is), joined by " ... ". Flow collapses runs of spaces, which only shortens it.
+check_flow_row() {
+  local LC_ALL=C t
+  t=$(printf '%s' "$1" | tr -c '\040-\176' '?')
+  if [ "${#t}" -le 300 ]; then printf '%s' "$t"; else printf '%s ... %s' "${t:0:205}" "${t: -90}"; fi
+}
+
+# check_flow_reason <exit status> <stderr>: what a refused `flow order` may say on a published CHECK line. Flow's stderr
+# is not published as it is (xreview teamclaude PR 174 r1: it could carry a URL, a token or the row's own text); only
+# its known refusals are named, the rest by exit status.
+check_flow_reason() {
+  local l; l=$(head -n 1 <<<"$2")
+  if [[ "$l" =~ ^flow:\ (what|lane)\ (is\ [0-9]{1,7}\ characters,\ over\ [0-9]{1,4}|has\ a\ control\ character|is\ empty) ]]; then
+    printf '%s' "${BASH_REMATCH[0]}"
+  elif [[ "$l" == "flow: cannot reach "* ]]; then printf 'flow: cannot reach the Flow server'
+  elif [[ "$l" == "flow: no key"* ]]; then printf 'flow: no key'
+  else printf 'flow exit %s' "${1//[!0-9]/}"; fi
+}

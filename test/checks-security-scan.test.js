@@ -74,10 +74,13 @@ function scanFixtures(over = {}) {
   for (const [k, v] of Object.entries(files)) if (v !== null) writeFileSync(join(fx, k), v);
   return fx;
 }
-function scan(fx, { repo = scanRepo(), state = fresh(), flowFails = false, env = {} } = {}) {
+function scan(fx, { repo = scanRepo(), state = fresh(), flowFails = false, flowAsServer = false, env = {} } = {}) {
   const rows = join(state, 'rows.txt');
   const flow = join(state, 'flow.sh');
-  writeFileSync(flow, flowFails ? '#!/bin/sh\nexit 1\n' : `#!/bin/sh\nprintf '%s\\n' "$1" >> '${rows}'\n`);
+  // flowAsServer: the Flow server's own refusal of a line over 300 characters (plan.realm.watch flow.py LINE_MAX), its
+  // message on stderr and exit 22 as flow prints it; anything shorter is filed
+  const asServer = `#!/bin/bash\nn=\${#1}\nif [ "$n" -gt 300 ]; then echo "flow: what is $n characters, over 300: one line, the rest goes in the PR or the card" >&2; exit 22; fi\nprintf '%s\\n' "$1" >> '${rows}'\n`;
+  writeFileSync(flow, flowFails ? '#!/bin/sh\nexit 1\n' : flowAsServer ? asServer : `#!/bin/sh\nprintf '%s\\n' "$1" >> '${rows}'\n`);
   chmodSync(flow, 0o755);
   const tmpdir = join(state, 'tmp'); mkdirSync(tmpdir, { recursive: true });   // the check's own TMPDIR: a leak shows
   const r = run('security-scan.sh', { TMPDIR: tmpdir, CHECK_STATE_DIR: state, CHECK_SCAN_FIXTURES: fx, CHECK_SCAN_FLOW: flow, CHECK_SCAN_TC_REPO: repo.tc,
@@ -585,6 +588,95 @@ test('security-scan: every compose service needs exactly one pin and a running c
   assert.match(r.line, /^CHECK security-scan fail · .*forge services \(db litellm\) NOT all on their pins: db=not-running/, r.line);
   r = scan(scanFixtures({ 'compose.yaml': `${COMPOSE.replace('networks:', '  web:\n    image: nginx:latest\nnetworks:')}`, 'docker.txt': `${DOCKER}/forge-web-1 web sha256:${PIN('6')} nginx@sha256:${PIN('6')}\n` }));
   assert.match(r.line, /forge services \(db litellm web\) NOT all on their pins: web=unpinned .*forge-web-1\(web\)=6666/, r.line);
+});
+
+// 2026-12-15: the image-pin row was ~380 characters (four digests) and Flow refuses a line over 300, so it was never
+// filed and the line said only "1 rows could not be filed". Rows are bounded now, and a refusal names flow's reason.
+const WRONG = `/forge-litellm-1 litellm sha256:${PIN('9')} ghcr.io/berriai/litellm-non_root@sha256:${PIN('c')}\n/forge-db-1 db sha256:${PIN('8')} postgres@sha256:${PIN('d')}\n`;
+test('security-scan: a long row is bounded to Flow\'s 300 characters, keeping its head and its instruction, and is filed', () => {
+  const r = scan(scanFixtures({ 'docker.txt': WRONG }), { flowAsServer: true });
+  assert.match(r.line, /NOT all on their pins: forge-litellm-1\(litellm\)=9{64} forge-db-1\(db\)=8{64}/, r.line);
+  assert.doesNotMatch(r.line, /could not be filed/, r.line);
+  assert.equal(r.rows.length, 1, r.line);
+  const row = r.rows[0];
+  assert.ok(row.length <= 300, `${row.length} characters`);
+  assert.ok(row.length > 280, 'a bounded row uses its room');
+  assert.match(row, /^security-scan: ubox0 forge services \(db litellm\) are not each running their own pinned digest/);
+  assert.match(row, / \.\.\. .*: find who pulled or stopped them; redeploy the pinned digests$/, 'the instruction survives the cut');
+  // a short row is filed as it was
+  const leak = JSON.stringify([{ RuleID: 'generic-api-key', File: 'src/x.js', StartLine: 3, Commit: SHA('d'), Fingerprint: `${SHA('d')}:src/x.js:generic-api-key:3`, Secret: 'REDACTED', Match: 'k = REDACTED' }]);
+  const short = scan(scanFixtures({ 'gitleaks-teamclaude.json': `${leak}\n#RC 1\n` }), { flowAsServer: true });
+  assert.equal(short.rows.length, 1, short.line);
+  assert.doesNotMatch(short.rows[0], / \.\.\. /);
+});
+
+test('security-scan: a row Flow refuses names flow\'s reason on the line', () => {
+  const state = fresh();
+  const flow = join(state, 'refuse.sh');
+  writeFileSync(flow, '#!/bin/sh\necho "flow: what has a control character" >&2\nexit 22\n'); chmodSync(flow, 0o755);
+  const r = scan(scanFixtures({ 'docker.txt': WRONG }), { state, env: { CHECK_SCAN_FLOW: flow } });
+  assert.match(r.line, /1 rows could not be filed \(flow: what has a control character; retried next run; this one cannot be a row\)/, r.line);
+  // a refusal with nothing known on stderr is named by its exit status
+  const quiet = scan(scanFixtures({ 'docker.txt': WRONG }), { flowFails: true });
+  assert.match(quiet.line, /1 rows could not be filed \(flow exit 1; retried next run; this one cannot be a row\)/, quiet.line);
+  // xreview #174 r1: flow's stderr is published only when it is a known refusal; a URL, a token or the row's own text
+  // never reaches the line, whatever is on stdout too
+  const loud = join(state, 'loud.sh');
+  writeFileSync(loud, '#!/bin/sh\necho "row 1 filed"\necho "flow: cannot reach https://u:tok-SECRET-1@plan.example/api/flow: refused" >&2\necho "Traceback: tok-SECRET-2" >&2\nexit 3\n'); chmodSync(loud, 0o755);
+  const l = scan(scanFixtures({ 'docker.txt': WRONG }), { state: fresh(), env: { CHECK_SCAN_FLOW: loud } });
+  assert.match(l.line, /1 rows could not be filed \(flow: cannot reach the Flow server; retried next run/, l.line);
+  assert.doesNotMatch(l.line, /SECRET|plan\.example|Traceback|row 1 filed/, l.line);
+  const odd = join(state, 'odd.sh');
+  writeFileSync(odd, '#!/bin/sh\necho "flow: server said: Bearer tok-SECRET-3" >&2\nexit 22\n'); chmodSync(odd, 0o755);
+  const o = scan(scanFixtures({ 'docker.txt': WRONG }), { state: fresh(), env: { CHECK_SCAN_FLOW: odd } });
+  assert.match(o.line, /1 rows could not be filed \(flow exit 22; retried next run/, o.line);
+  assert.doesNotMatch(o.line, /SECRET|Bearer/, o.line);
+});
+
+test('security-scan: a bounded row, once filed, is not filed again on the next run', () => {
+  const state = fresh(); const fx = scanFixtures({ 'docker.txt': WRONG });
+  const first = scan(fx, { state, flowAsServer: true });
+  assert.equal(first.rows.length, 1, first.line);
+  const second = scan(fx, { state, flowAsServer: true });
+  assert.equal(second.rows.length, 1, 'the same finding was filed twice');
+});
+
+// lib.sh's two Flow helpers, sourced on their own (xreview #174 r1: boundaries, encoding, the allowlist)
+const LIB = join(CHECKS, 'lib.sh');
+const sh = (fn, ...args) => {
+  const r = spawnSync('bash', ['-c', `. "$0"; ${fn} "$@"`, LIB, ...args], { encoding: 'buffer', env: { PATH: process.env.PATH, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' } });
+  assert.equal(r.status, 0, r.stderr.toString());
+  return r.stdout;
+};
+test('check_flow_row: at most 300 bytes of printable ASCII; 300 kept as is, 301 cut to head ... tail; no character split', () => {
+  for (const n of [1, 299, 300]) assert.equal(sh('check_flow_row', 'a'.repeat(n)).toString(), 'a'.repeat(n), String(n));
+  for (const n of [301, 1000]) {
+    const t = `${'h'.repeat(205)}${'m'.repeat(n - 295)}${'t'.repeat(90)}`;
+    const out = sh('check_flow_row', t).toString();
+    assert.equal(out.length, 300, String(n));
+    assert.equal(out, `${'h'.repeat(205)} ... ${'t'.repeat(90)}`, String(n));
+  }
+  // multibyte: each byte of a non-ASCII character becomes '?', so a cut can never split one and the bytes are ASCII
+  const out = sh('check_flow_row', 'é'.repeat(151));   // 302 bytes in UTF-8
+  assert.ok(out.length <= 300, `${out.length} bytes`);
+  assert.ok(out.every((b) => b >= 0x20 && b <= 0x7e), 'a byte outside printable ASCII');
+  assert.equal(sh('check_flow_row', 'a\tb\nc\u0001d').toString(), 'a?b?c?d', 'control characters, which Flow refuses');
+  assert.equal(sh('check_flow_row', 'run; then: $HOME "x" \'y\' `z`').toString(), 'run; then: $HOME "x" \'y\' `z`', 'printable ASCII is kept as it is');
+});
+test('check_flow_reason: only flow\'s known refusals are named; anything else is its exit status', () => {
+  const cases = [
+    ['22', 'flow: what is 380 characters, over 300: one line, the rest goes in the PR or the card', 'flow: what is 380 characters, over 300'],
+    ['22', 'flow: what has a control character', 'flow: what has a control character'],
+    ['22', 'flow: lane is empty', 'flow: lane is empty'],
+    ['3', 'flow: cannot reach https://u:tok@host/api: refused', 'flow: cannot reach the Flow server'],
+    ['1', 'flow: no key: set ASK_KEY or create data/ask.key', 'flow: no key'],
+    ['22', 'flow: what is 380 characters, over 300 tok-SECRET', 'flow: what is 380 characters, over 300'],
+    ['22', 'flow: server said Bearer tok-SECRET', 'flow exit 22'],
+    ['4', '', 'flow exit 4'],
+    ['1;rm', 'x', 'flow exit 1'],
+  ];
+  for (const [rc, err, want] of cases) assert.equal(sh('check_flow_reason', rc, err).toString(), want, err);
+  assert.equal(sh('check_flow_reason', '22', 'Traceback\nflow: what has a control character').toString(), 'flow exit 22', 'the first line decides');
 });
 
 test('security-scan [stub docker]: each container must run its OWN service\'s pinned digest; a commented service line parses; another service\'s pin is not enough', () => {

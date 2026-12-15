@@ -123,8 +123,6 @@
     "gpt-5.3-chat": "gpt-chat-latest",
     "gpt-5.3-codex": "gpt-5.3-codex",
     "gpt-5.3-codex-1": "gpt-5.3-codex",
-    "o1": "o1",
-    "o4-mini": "o4-mini",
     "text-embedding-3-small": "text-embedding-3-small",
     "gpt-audio-mini": "gpt-audio-mini",
     "gpt-image-1.5": "gpt-image-1.5"
@@ -279,14 +277,14 @@
       "tier": "free credits",
       "policy": "vendor-direct",
       "vault": "NVIDIA API key (palace-nemotron)",
-      "instrument": "two output tokens from nemotron-3.5-bolt-e4b",
+      "instrument": "two output tokens from nemotron-3-nano-omni-30b-a3b-reasoning (2026-12-15: nemotron-3.5-bolt-e4b, still in /v1/models, answers 400 to a valid key)",
       "probe": {
         "url": "https://integrate.api.nvidia.com/v1/chat/completions",
         "header": "Authorization",
         "scheme": "Bearer ",
         "expect": "choices",
         "body": {
-          "model": "nvidia/nemotron-3.5-bolt-e4b",
+          "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
           "max_tokens": 2,
           "messages": [
             {
@@ -309,14 +307,14 @@
       "tier": "free credits",
       "policy": "vendor-direct",
       "vault": "nvidia build api key (nightshift-palace-nemotron-2)",
-      "instrument": "two output tokens from nemotron-3.5-bolt-e4b",
+      "instrument": "two output tokens from nemotron-3-nano-omni-30b-a3b-reasoning (2026-12-15: nemotron-3.5-bolt-e4b, still in /v1/models, answers 400 to a valid key)",
       "probe": {
         "url": "https://integrate.api.nvidia.com/v1/chat/completions",
         "header": "Authorization",
         "scheme": "Bearer ",
         "expect": "choices",
         "body": {
-          "model": "nvidia/nemotron-3.5-bolt-e4b",
+          "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
           "max_tokens": 2,
           "messages": [
             {
@@ -515,14 +513,7 @@
       ]
     }
   },
-  "accepted": [
-    { "id": "foundry/o1", "until": "2026-12-08T12:00:00-08:00", "code": "other", "row": "d0b8aa46" },
-    { "id": "foundry:o1", "until": "2026-12-08T12:00:00-08:00", "code": "other", "row": "d0b8aa46" },
-    { "id": "foundry/o4-mini", "until": "2026-12-08T12:00:00-08:00", "code": "other", "row": "d0b8aa46" },
-    { "id": "foundry:o4-mini", "until": "2026-12-08T12:00:00-08:00", "code": "other", "row": "d0b8aa46" },
-    { "id": "nebius/qwen3-235b-a22b", "until": "2026-12-08T12:00:00-08:00", "code": "upstream-deprecated", "row": "d0b8aa46" },
-    { "id": "nebius/glm-5.3", "until": "2026-12-08T12:00:00-08:00", "code": "upstream-deprecated", "row": "d0b8aa46" }
-  ],
+  "accepted": [],
   "vendorsWithoutKey": [
     {
       "vendor": "Deepgram",

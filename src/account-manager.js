@@ -4807,7 +4807,11 @@ export class AccountManager {
     const weeklyVal = this._governingWeekly(account, model);
     const weeklyBucket = this._weeklyBucketFor(model);
     if (weeklyVal != null && weeklyVal >= this.thresholdFor(weeklyBucket, account)) {
-      return { bucket: weeklyBucket === 'unified7d' ? '7-day' : `7-day (${weeklyBucket})`, key: weeklyBucket, used: weeklyVal };
+      // The key names the reading that tripped: the shared weekly when it is the higher one
+      // (it governs a family too), the family's own bucket otherwise (xreview PR 181 r1).
+      const key = weeklyBucket !== 'unified7d' && q.unified7d != null && q.unified7d >= (q[weeklyBucket] ?? -Infinity)
+        ? 'unified7d' : weeklyBucket;
+      return { bucket: weeklyBucket === 'unified7d' ? '7-day' : `7-day (${weeklyBucket})`, key, used: weeklyVal };
     }
 
     // Standard quotas (API key accounts)

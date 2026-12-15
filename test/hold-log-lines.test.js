@@ -37,6 +37,26 @@ test('"marking active" names the quota that still bars the account after its hol
   assert.ok(line.includes(`(still barred by its unified5h quota until ${new Date(reset).toISOString()})`), line);
 });
 
+// Fork (xreview PR 181 r1): a family request barred by the SHARED weekly names the shared
+// bucket and its reset, not the family's own unspent bucket.
+test('"marking active" names the shared weekly when it, not the family bucket, bars the account', async () => {
+  const am = new AccountManager(accounts(), 0.98);
+  const a = am.accounts[0];
+  const sharedReset = Date.now() + 30 * HOUR;
+  const familyReset = Date.now() + 90 * HOUR;
+  Object.assign(a.quota, { unified5h: 0.1, unified7d: 1, unified7dReset: sharedReset, unified7dSonnet: 0.2, unified7dSonnetReset: familyReset });
+  assert.equal(am._nearQuotaBucket(a, 'claude-sonnet-4-5'), 'unified7d');
+  a.status = 'throttled';
+  a.rateLimitedUntil = Date.now() - 1;
+  const lines = await captureLog(() => am.unavailableReason(a, 'claude-sonnet-4-5'));
+  const line = lines.find(l => l.includes('rate limit expired'));
+  assert.ok(line?.includes(`(still barred by its unified7d quota until ${new Date(sharedReset).toISOString()})`), line);
+
+  // And the family bucket when it is the higher reading.
+  Object.assign(a.quota, { unified7d: 0.3, unified7dSonnet: 1 });
+  assert.equal(am._nearQuotaBucket(a, 'claude-sonnet-4-5'), 'unified7dSonnet');
+});
+
 test('"marking active" stays plain when nothing bars the account', async () => {
   const am = new AccountManager(accounts(), 0.98);
   const a = am.accounts[0];

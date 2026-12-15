@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { ReadableStream } from 'node:stream/web';
 import { Writable } from 'node:stream';
 import { TextEncoder, TextDecoder } from 'node:util';
-import { upstreamFetch, DEFAULT_HEADERS_TIMEOUT_MS } from '../src/upstream-fetch.js';
+import { upstreamFetch, resolveHeadersTimeout, DEFAULT_HEADERS_TIMEOUT_MS } from '../src/upstream-fetch.js';
 import { readWithIdleTimeout, streamResponse } from '../src/server.js';
 
 // A client that leaves while the upstream is silent used to hold the pending
@@ -218,5 +218,49 @@ test('the env override beats the caller default', async (t) => {
   } finally {
     if (prev === undefined) delete process.env.TEAMCLAUDE_UPSTREAM_HEADERS_TIMEOUT_MS;
     else process.env.TEAMCLAUDE_UPSTREAM_HEADERS_TIMEOUT_MS = prev;
+  }
+});
+
+// Upstream 76293c2. setTimeout keeps its delay in a signed 32-bit integer and
+// fires a larger one after 1 ms, so a headers-timeout setting meant as
+// "practically never" cut the wait for every head at about 1 ms. It is read as
+// the longest delay a timer holds instead. Asserted on the value, which is what
+// the head timer is armed with.
+test('a headers-timeout setting past the timer range is read as the longest timer, not as 1 ms', () => {
+  const HEAD = 'TEAMCLAUDE_UPSTREAM_HEADERS_TIMEOUT_MS';
+  const saved = process.env[HEAD];
+  try {
+    process.env[HEAD] = '99999999999';
+    assert.equal(resolveHeadersTimeout(null), 2 ** 31 - 1);
+    assert.equal(resolveHeadersTimeout(null, 300_000), 2 ** 31 - 1, "over a caller's default too");
+    process.env[HEAD] = 'Infinity';
+    assert.equal(resolveHeadersTimeout(null), 2 ** 31 - 1);
+    process.env[HEAD] = String(2 ** 31);
+    assert.equal(resolveHeadersTimeout(null), 2 ** 31 - 1, 'one past it is read as it');
+    process.env[HEAD] = String(2 ** 31 - 1);
+    assert.equal(resolveHeadersTimeout(null), 2 ** 31 - 1, 'the longest timer itself is kept');
+    process.env[HEAD] = '5000';
+    assert.equal(resolveHeadersTimeout(null), 5000, 'control: a setting in range is taken as given');
+  } finally {
+    if (saved === undefined) delete process.env[HEAD]; else process.env[HEAD] = saved;
+  }
+});
+
+// W2d xreview r1: the per-call value and the caller's default reach the same
+// timer, so they are held to the same range.
+test('a per-call headers timeout or caller default past the timer range is read as the longest timer', () => {
+  const HEAD = 'TEAMCLAUDE_UPSTREAM_HEADERS_TIMEOUT_MS';
+  const saved = process.env[HEAD];
+  try {
+    delete process.env[HEAD];
+    assert.equal(resolveHeadersTimeout(99_999_999_999), 2 ** 31 - 1, 'per-call');
+    assert.equal(resolveHeadersTimeout(2 ** 31), 2 ** 31 - 1, 'per-call, one past');
+    assert.equal(resolveHeadersTimeout(null, 99_999_999_999), 2 ** 31 - 1, "caller's default");
+    assert.equal(resolveHeadersTimeout(2 ** 31 - 1), 2 ** 31 - 1, 'the longest timer itself is kept');
+    assert.equal(resolveHeadersTimeout(5000), 5000, 'control: a per-call value in range is taken as given');
+    assert.equal(resolveHeadersTimeout(null, 300_000), 300_000, "control: a caller's default in range is taken as given");
+    assert.equal(resolveHeadersTimeout(null), 120_000, 'control: the built-in default');
+  } finally {
+    if (saved === undefined) delete process.env[HEAD]; else process.env[HEAD] = saved;
   }
 });

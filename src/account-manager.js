@@ -214,6 +214,19 @@ const RESET_FIELD_MAX_AHEAD = Object.freeze({
   unified7dFableReset: RESET_MAX_AHEAD_MS.weekly,
 });
 
+// Whether a tokens or requests `limit` can be stored: a positive finite number.
+// It is the divisor of every standard-quota reading (1 - remaining / limit: the
+// cap, the switch threshold, probe ranking, status, the dashboard, the TUI). A
+// limit of 0 made that NaN or -Infinity, and every comparison against NaN is
+// false, so a tripped cap let go and the account never read as near its quota.
+// A negative one read as over 100% used. A digit string past the largest
+// double parses to Infinity: no double holds that number, and Infinity /
+// Infinity is NaN. quota-summary.js already reads a limit <= 0 as no reading.
+/** @param {unknown} value @returns {value is number} */
+function isPositiveLimit(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
 // An RFC 3339 reset header, stripped and bounded, or null when it does not
 // name a moment in time.
 function resetTimestamp(value) {
@@ -452,6 +465,82 @@ export function accountSwitchThreshold(acct) {
     console.log(`[TeamClaude] Account "${safeLine(acct?.name, 64)}": ignoring ${safeLine(rejected.join(', '), 160)} — a switch threshold must be a number above 0 and at most 1 (0.98 means 98%)`);
   }
   return value;
+}
+
+/** @typedef {{ enabled: boolean, startConc: number, stepConc: number, stepMs: number, windowMs: number, pollMs: number }} StormRamp */
+
+// Storm control's defaults (see the constructor, where the ramp is built).
+/** @type {Readonly<StormRamp>} */
+const RAMP_DEFAULTS = Object.freeze({
+  enabled: true,
+  startConc: 1,       // concurrent requests allowed at the instant of a switch
+  stepConc: 1,        // cap increase per stepMs
+  stepMs: 250,        // → +stepConc every 250ms (default ramps ~4 req/s)
+  windowMs: 30_000,   // after this, pacing stops entirely (cap = Infinity)
+  pollMs: 50,         // how often a waiting request re-checks the cap
+});
+
+// pollMs is a timer delay, so it is held to whole milliseconds a timer keeps,
+// from a chosen floor. Node waits no less than 1 ms, so a pollMs of 0 is a
+// 1 ms loop; above that a waiting request re-checks about as often as asked
+// (an awaited loop over 200 ms measured 161 re-checks at 1 ms, 81 at 2 and 32
+// at 5). The floor of 5 holds each waiting request to some 200 re-checks a
+// second, and is the shortest poll the test suite has always run with.
+// admit() waits `pollMs * 4` during a pause, and a delay past 2147483647 ms
+// overflows to 1 ms with a warning each time.
+const POLL_MS_MIN = 5;
+const POLL_MS_MAX = Math.floor(2_147_483_647 / 4);
+
+/**
+ * The storm-control settings admit() will pace by: the config's `stormRamp`
+ * over the defaults, with every value that cannot be used dropped back to its
+ * default and one line telling the operator what was dropped.
+ *
+ * Nothing downstream refuses a bad value, it misbehaves quietly instead: a
+ * quoted "1" makes the cap a string, which reads "10", "11", "12" where it
+ * should read 1, 2, 3, so a herd lands ten at a time; a startConc and
+ * stepConc of 0 hold every request off a just-switched account for the whole
+ * window; a pollMs of 0 makes each waiting request a 1 ms timer loop, and one
+ * too large for a timer does the same with a warning per loop; and a window
+ * of 1e999 (JSON for Infinity) with a cap that never grows holds them for
+ * good, which breaks admit()'s promise that a request is always admitted
+ * eventually. Each number therefore has to be finite and above 0, pollMs a
+ * whole number from the floor POLL_MS_MIN to POLL_MS_MAX, and a field that is
+ * not a setting at all (a typo) is named rather than ignored. `enabled` is
+ * read for its truth, as it always was, so a 0, null or "" keeps storm
+ * control off, but a value that is not true or false is named.
+ * @param {unknown} raw
+ * @returns {StormRamp}
+ */
+export function stormRampSettings(raw) {
+  /** @type {StormRamp} */
+  const ramp = { ...RAMP_DEFAULTS };
+  if (raw == null) return ramp;
+  // As read from the config: a string quoted, an array or object as JSON.
+  const shown = (/** @type {unknown} */ v) => (typeof v === 'string' || (v !== null && typeof v === 'object') ? JSON.stringify(v) : String(v));
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    console.log(`[TeamClaude] stormRamp: ignoring ${safeLine(shown(raw), 40)} — it must be an object, such as {"enabled": false}; storm control keeps its defaults`);
+    return ramp;
+  }
+  const rejected = [];
+  let notBoolean = null;
+  for (const [field, value] of Object.entries(raw)) {
+    if (!Object.hasOwn(RAMP_DEFAULTS, field)) {
+      rejected.push(`${field} (not a setting)`);
+    } else if (field === 'enabled') {
+      ramp.enabled = !!value;
+      if (typeof value !== 'boolean') notBoolean = `enabled ${shown(value)} is not true or false, so it is read as ${ramp.enabled}`;
+    } else if (field === 'pollMs' ? Number.isInteger(value) && value >= POLL_MS_MIN && value <= POLL_MS_MAX : Number.isFinite(value) && value > 0) {
+      /** @type {Record<string, any>} */ (ramp)[field] = value;
+    } else {
+      rejected.push(`${field} ${shown(value)}`);
+    }
+  }
+  const said = [];
+  if (rejected.length) said.push(`ignoring ${rejected.join(', ')} — numbers must be finite and above 0, and pollMs whole milliseconds from ${POLL_MS_MIN} to ${POLL_MS_MAX}; the defaults stand in`);
+  if (notBoolean) said.push(notBoolean);
+  if (said.length) console.log(`[TeamClaude] stormRamp: ${safeLine(said.join('; '), 300)}`);
+  return ramp;
 }
 
 /**
@@ -765,7 +854,7 @@ export class AccountManager {
    * @param {number} [opts.statusStaleMs]
    * @param {number} [opts.forcedRefreshFloorMs]
    * @param {Array<Object>} [opts.routes]
-   * @param {Object} [opts.ramp]
+   * @param {Object} [opts.ramp]  the config's `stormRamp`, checked by stormRampSettings
    * @param {boolean|string} [opts.distributeSessions]
    * @param {Object} [opts.adaptive]
    * @param {Object} [opts.sessionTracker]
@@ -899,16 +988,10 @@ export class AccountManager {
     // hit it at once and instantly throttle it — cascading down the fleet
     // (issue #84). admit() caps concurrent requests to a just-switched account
     // and ramps the cap up over a short window, so the first few reveal whether
-    // it's also near-exhausted before the whole herd commits.
-    this.ramp = {
-      enabled: true,
-      startConc: 1,       // concurrent requests allowed at the instant of a switch
-      stepConc: 1,        // cap increase per stepMs
-      stepMs: 250,        // → +stepConc every 250ms (default ramps ~4 req/s)
-      windowMs: 30_000,   // after this, pacing stops entirely (cap = Infinity)
-      pollMs: 50,         // how often a waiting request re-checks the cap
-      ...ramp,
-    };
+    // it's also near-exhausted before the whole herd commits. The settings are
+    // fixed here, and stormRampSettings is the one way in: a config reload does
+    // not re-read them.
+    this.ramp = stormRampSettings(ramp);
     // When every account reads as over-quota we would otherwise refuse locally
     // forever (a stale cached utilization is never re-validated because no
     // request is ever sent). Instead, allow one real upstream probe at most this
@@ -1270,9 +1353,10 @@ export class AccountManager {
    * Reserve a concurrency slot on `account` before sending upstream. Waits while
    * the account is in a rate-limit pause (a 429's retry-after window) and while
    * it is over its current ramp cap. Fail-open: returns true once a slot is taken
-   * (always eventually — the pause ends and the ramp cap grows), or false if
-   * `isAborted()` reports the client went away while waiting. Pair every `true`
-   * with a `release(index)`.
+   * (always eventually — the pause ends, and the ramp cap starts above 0, grows
+   * and lifts once the window is over; stormRampSettings keeps every number it
+   * is built from finite and above 0), or false if `isAborted()` reports the
+   * client went away while waiting. Pair every `true` with a `release(index)`.
    */
   async admit(index, isAborted) {
     const account = this.accounts[index];
@@ -4949,6 +5033,13 @@ export class AccountManager {
       // Nor one sitting out a 401: an old quota window that has since rolled
       // would otherwise name it the soonest to reset and send it the request.
       if (this._credentialHeld(account)) continue;
+      // Nor one sitting out an entitlement or routing cooldown, which the probe
+      // skips too (_isProbeable). unavailableReason reports either before the
+      // lines that clear a lapsed 429 hold, so a hold that has ended stays on
+      // the account and reads here as the soonest reset: the request would go
+      // to an account upstream refused minutes ago, or whose proxy could not be
+      // reached seconds ago - and clear its hold on the way.
+      if (this._entitlementDenied(account) || this._routingDown(account)) continue;
       // A routed/owned model must not fall back to an ineligible account —
       // neither the executor's nor an advisor's.
       if (model && !this._routeAllows(account, model)) continue;
@@ -5196,17 +5287,33 @@ export class AccountManager {
     const requestsRemaining = parseInt(headers['anthropic-ratelimit-requests-remaining'], 10);
     const requestsReset = headers['anthropic-ratelimit-requests-reset'];
 
-    if (!isNaN(tokensLimit)) account.quota.tokensLimit = tokensLimit;
-    if (!isNaN(tokensRemaining)) account.quota.tokensRemaining = tokensRemaining;
-    if (!isNaN(requestsLimit)) account.quota.requestsLimit = requestsLimit;
-    if (!isNaN(requestsRemaining)) account.quota.requestsRemaining = requestsRemaining;
+    // A limit header that is not a positive number (isPositiveLimit), one that
+    // does not parse included, makes the response no reading for that
+    // dimension: neither the limit, nor the remaining, nor the reset sent with
+    // it is stored, so the pair already held stays whole and its own reset
+    // does not move the clock. Read against the limit already held, the new
+    // remaining could lift a cap that had tripped: 900 of 1,000 used, then
+    // "limit 0, remaining 950", read as 5%; and its reset could end the pair
+    // early (a time already past) or keep it, persisted, until the year 9999.
+    // `resetsAt` is shared, so a valid reading of the other dimension in the
+    // same response still sets it, as a response without this dimension's
+    // headers always could. A response with no limit header updates its
+    // remaining and reset as before.
+    const tokensRead = headers['anthropic-ratelimit-tokens-limit'] == null || isPositiveLimit(tokensLimit);
+    const requestsRead = headers['anthropic-ratelimit-requests-limit'] == null || isPositiveLimit(requestsLimit);
+    if (isPositiveLimit(tokensLimit)) account.quota.tokensLimit = tokensLimit;
+    if (tokensRead && !isNaN(tokensRemaining)) account.quota.tokensRemaining = tokensRemaining;
+    if (isPositiveLimit(requestsLimit)) account.quota.requestsLimit = requestsLimit;
+    if (requestsRead && !isNaN(requestsRemaining)) account.quota.requestsRemaining = requestsRemaining;
 
     // Kept as the RFC 3339 string upstream sent (status renders it), but only
     // one that parses: _clearExpiredQuotas compares `new Date(resetsAt)`, and an
     // unparseable value would never compare true and never clear.
     // Held to the weekly bound as well (security scan F29): one further out would bar an API-key seat whose
-    // remaining count reads 0 until then, with no response to correct it.
-    const resetsAt = this._boundedResetsAt(tokensReset) ?? this._boundedResetsAt(requestsReset);
+    // remaining count reads 0 until then, with no response to correct it. A refused dimension's reset is
+    // skipped too (see tokensRead above).
+    const resetsAt = (tokensRead ? this._boundedResetsAt(tokensReset) : null)
+      ?? (requestsRead ? this._boundedResetsAt(requestsReset) : null);
     if (resetsAt != null) account.quota.resetsAt = resetsAt;
 
     this._observeBurnRate(account, observed);
@@ -6004,7 +6111,16 @@ export class AccountManager {
         console.error(`[TeamClaude] Token refresh failed for "${safeLine(account.name, 64)}": ${err.message}`);
         // Why, until a refresh succeeds: what the client is told when this
         // account then fails its request (the coordinator's reason, a 429).
-        account._lastRefreshFailure = { at: Date.now(), reason: safeLine(String(err?.message || err), 300), status: err?.status };
+        // Only while the account still holds the refresh token that was sent,
+        // or when the failure leaves a hold that governs tokens that arrived
+        // meanwhile too: a 429 (the hold on renewals below) or a routing
+        // failure (markRoutingFailed, out of rotation). Any other failure of
+        // the old token is not theirs, and their clients would be told the old
+        // token's reason: the request in flight among them, which is answered
+        // from this when the tokens that arrived have expired too.
+        if (account.refreshToken === sent || err?.status === 429 || isRoutingFailure(err)) {
+          account._lastRefreshFailure = { at: Date.now(), reason: safeLine(String(err?.message || err), 300), status: err?.status };
+        }
         // The refresh never reached the token endpoint: the account's own
         // routing proxy is down. The forward that follows would fail the same
         // way, so hold the account out of rotation now rather than after it.
@@ -6158,7 +6274,11 @@ export class AccountManager {
   }
 
   /**
-   * Update a specific account's OAuth tokens (e.g. after intercepting a token refresh).
+   * Update a specific account's OAuth tokens with ones from elsewhere: a
+   * reload that found them changed on disk (which is how a `teamclaude login`
+   * or `import` reaches the running proxy), or a token taken from callback.net.
+   * Of the token fields it writes only those it is given: one left out keeps
+   * the account's own, except the expiry, which goes with the access token.
    * @param {number} accountIndex
    * @param {{ accessToken?: string, refreshToken?: string, expiresAt?: number }} tokens
    */
@@ -6166,9 +6286,14 @@ export class AccountManager {
     const account = this.accounts[accountIndex];
     if (!account || account.type !== 'oauth') return;
 
-    account.credential = accessToken;
+    if (accessToken) account.credential = accessToken;
     if (refreshToken) account.refreshToken = refreshToken;
-    account.expiresAt = expiresAt;
+    // An expiry describes the access token it comes with: given an access
+    // token without one, the account has no known expiry, as a restart from
+    // the same entry would read it. Keeping the one it had could renew the
+    // token on another token's schedule, with whatever refresh token the
+    // account still holds.
+    if (accessToken || expiresAt) account.expiresAt = expiresAt;
     // Tokens from elsewhere (the store, a reload from disk) were not minted here.
     account._minted = false;
     // A failed renewal of the tokens these replace no longer explains anything.
@@ -6186,8 +6311,10 @@ export class AccountManager {
       account.rateLimitedUntil = null;
     }
     console.log(`[TeamClaude] Updated tokens for account "${safeLine(account.name, 64)}"`);
+    // What the account now holds, not what came in: the listener writes these
+    // onto the account's config row, and a field left out would blank it there.
     this._onTokenRefresh?.(accountIndex, {
-      accessToken,
+      accessToken: account.credential,
       refreshToken: account.refreshToken,
       expiresAt: account.expiresAt,
     });
@@ -6401,6 +6528,19 @@ export class AccountManager {
           continue;
         }
         /** @type {any} */ (account.quota)[f] = value;
+      }
+      // A state file written before updateQuota refused a limit that is not a
+      // positive number can still hold one, and restoring it would hand the
+      // NaN back to every reader. Such a pair was one refused reading, so it
+      // is dropped whole, as updateQuota now drops one; the shared resetsAt
+      // saved beside it is kept.
+      if (account.quota.tokensLimit != null && !isPositiveLimit(account.quota.tokensLimit)) {
+        account.quota.tokensLimit = null;
+        account.quota.tokensRemaining = null;
+      }
+      if (account.quota.requestsLimit != null && !isPositiveLimit(account.quota.requestsLimit)) {
+        account.quota.requestsLimit = null;
+        account.quota.requestsRemaining = null;
       }
       for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro']) {
         if (match.profile?.[field] != null) account[field] = match.profile[field];

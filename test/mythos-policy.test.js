@@ -123,7 +123,7 @@ async function setup({ mythos = { allow: ['jp-92'] }, fable, refuse = [], refuse
   const port = await listen(proxy);
   return {
     am, seen, logs,
-    post: (key, model, extra = {}) => fetch(`http://127.0.0.1:${port}/v1/messages`, {
+    post: (key, model, extra = {}, path = '/v1/messages') => fetch(`http://127.0.0.1:${port}${path}`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': key },
       body: JSON.stringify({ model, max_tokens: 5, messages: [{ role: 'user', content: 'hi' }], ...extra }),
     }),
@@ -193,6 +193,20 @@ test('Mythos at capacity (529) for an allowed client is retried once as Opus; fa
     await res.text();
     assert.ok(!models(u.seen).includes(OPUS), `no Opus fallback: ${u.seen}`);
   } finally { u.close(); }
+});
+
+// Fork, with upstream b0ee7ba (a pinned request never fails over): the 529
+// capacity fallback runs ahead of the 5xx hop, and for a pinned request it
+// changes the model, never the account.
+test('a pinned Mythos 529 falls back to Opus on the pinned account, never on its sibling', async () => {
+  const t = await setup({ mythos529: true });
+  try {
+    const res = await t.post('k-92', MYTHOS, {}, '/tc-acct/a/v1/messages');
+    await res.text();
+    assert.ok(t.seen.length > 0 && t.seen.every((x) => x.startsWith('a:')), `only the pinned account is tried: ${t.seen}`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(models(t.seen), [MYTHOS, OPUS]);
+  } finally { t.close(); }
 });
 
 test('a 403 Mythos refusal benches that exact model on that account and the request moves to another account', async () => {

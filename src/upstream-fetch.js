@@ -117,15 +117,25 @@ const USE_GLOBAL_FETCH = /^(1|true|yes|on)$/i.test(envVar('UPSTREAM_GLOBAL_FETCH
 // operator's fleet-wide override), then the caller's default, then this one.
 export const DEFAULT_HEADERS_TIMEOUT_MS = 120_000;
 
+// The longest delay setTimeout keeps: it holds the delay in a signed 32-bit
+// integer and fires one past it after 1 ms, so an operator's setting meant as
+// "practically never" cut every wait for a head at about 1 ms. A larger
+// setting is read as this (about 24.8 days). Upstream 76293c2.
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 /**
  * @param {number|null|undefined} perCall
  * @param {number|null|undefined} [fallbackMs]
  * @returns {number}
  */
-function resolveHeadersTimeout(perCall, fallbackMs) {
-  if (perCall != null) return perCall;
+export function resolveHeadersTimeout(perCall, fallbackMs) {
+  // Every source is held to the timer range, not only the operator's setting:
+  // no caller passes a per-call value or a default past it today, and this
+  // keeps one that does from becoming a 1 ms wait. A per-call value at or
+  // below the range is returned as given.
+  if (perCall != null) return perCall > MAX_TIMER_MS ? MAX_TIMER_MS : perCall;
   const env = Number(envVar('UPSTREAM_HEADERS_TIMEOUT_MS'));
-  return env > 0 ? env : positiveInt(fallbackMs, DEFAULT_HEADERS_TIMEOUT_MS);
+  return Math.min(env > 0 ? env : positiveInt(fallbackMs, DEFAULT_HEADERS_TIMEOUT_MS), MAX_TIMER_MS);
 }
 
 function headersTimeoutError(ms) {
@@ -350,7 +360,7 @@ function sendNodeRequest(u, opts, timeoutMs, { transport, agent }, release) {
 // fires after 'end'), which crashes the process. The `closed` guard makes close
 // idempotent; backpressure via pause/resume so a slow consumer doesn't buffer the
 // whole (possibly minutes-long) stream in memory.
-function nodeToWeb(res) {
+export function nodeToWeb(res) {
   let closed = false;
   const close = (controller) => {
     if (closed) return;
@@ -396,14 +406,42 @@ function responseTooLarge(limit) {
 }
 
 /**
+ * One read, or the body cancelled and a transient TEAMCLAUDE_BODY_TIMEOUT if no chunk arrives within `ms`.
+ * @param {ReadableStreamDefaultReader<Uint8Array>} reader
+ * @param {number} ms
+ * @returns {Promise<ReadableStreamReadResult<Uint8Array>>}
+ */
+async function readWithin(reader, ms) {
+  /** @type {ReturnType<typeof setTimeout>|undefined} */
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(Object.assign(new Error(`upstream body idle for ${ms}ms`), { code: 'TEAMCLAUDE_BODY_TIMEOUT', transient: true }));
+    }, ms);
+  });
+  try {
+    return await Promise.race([reader.read(), timeout]);
+  } catch (err) {
+    reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Read a response's whole body as a Buffer, at most `limit` bytes. Works on this module's responses and on a
  * global fetch Response alike (both expose `body` as a web ReadableStream, and `headers.get`).
  * @param {{ body: ReadableStream<Uint8Array>|null, status?: number, headers?: { get(name: string): string|null } }} res
  * @param {number} [limit]
- * @param {{ method?: string }} [request] the request's method, so a HEAD answer is known to be bodyless
+ * @param {{ method?: string, idleMs?: number }} [request] the request's method, so a HEAD answer is known to be
+ *   bodyless; and `idleMs`, the longest the body may go without a byte (upstream 607ecd2): past it the body is
+ *   cancelled, which drops the upstream connection, and the read rejects with the transient TEAMCLAUDE_BODY_TIMEOUT a
+ *   quiet stream raises. A held answer has no other reader, so without it a silent upstream kept the request, its
+ *   socket and its admission permit for as long as it kept the connection open. Unset or 0: untimed.
  * @returns {Promise<Buffer>}
  */
-export async function readResponseBytes(res, limit = MAX_RESPONSE_BYTES, { method } = {}) {
+export async function readResponseBytes(res, limit = MAX_RESPONSE_BYTES, { method, idleMs = 0 } = {}) {
   const status = Number(res.status);
   const bodyless = String(method || '').toUpperCase() === 'HEAD' || status === 204 || status === 304 || (status >= 100 && status < 200);
   const declared = bodyless ? NaN : Number(res.headers?.get?.('content-length'));
@@ -416,8 +454,9 @@ export async function readResponseBytes(res, limit = MAX_RESPONSE_BYTES, { metho
   const chunks = [];
   let total = 0;
   const reader = res.body.getReader();
+  const idle = Number.isFinite(idleMs) && idleMs > 0 ? Math.min(idleMs, MAX_TIMER_MS) : 0;
   for (;;) {
-    const { done, value } = await reader.read();
+    const { done, value } = idle ? await readWithin(reader, idle) : await reader.read();
     if (done) break;
     total += value.length;
     if (total > limit) {

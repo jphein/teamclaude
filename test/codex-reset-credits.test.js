@@ -135,6 +135,28 @@ test('consumeResetCredit posts the idempotency key and the chosen credit', async
   assert.equal(result.windowsReset, 2);
 });
 
+// Security scan 12-11 F31: both calls carry the account's credential, so both leave through its own egress.
+test('F31: the detail read and the consume both pass the account\'s routing; none is null', async () => {
+  const routing = { proxy: 'http://exit-a.example:3128' };
+  /** @type {any[]} */
+  const seen = [];
+  const fetchImpl = async (/** @type {string} */ url, /** @type {any} */ options) => {
+    seen.push(options);
+    return { ok: true, json: async () => (url.endsWith('/consume') ? { code: 'reset', windows_reset: 1 } : { credits: [], available_count: 0 }) };
+  };
+  const account = { credential: 'secret', accountId: 'acct-1', routing };
+  await fetchResetCreditDetails(account, { fetchImpl });
+  await consumeResetCredit(account, { redeemRequestId: 'uuid-1' }, { fetchImpl });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].routing, routing, 'the detail read');
+  assert.equal(seen[1].routing, routing, 'the consume');
+  seen.length = 0;
+  const plain = { credential: 'secret', accountId: 'acct-1' };
+  await fetchResetCreditDetails(plain, { fetchImpl });
+  await consumeResetCredit(plain, { redeemRequestId: 'uuid-2' }, { fetchImpl });
+  assert.deepEqual(seen.map(o => o.routing), [null, null]);
+});
+
 // The trap this endpoint sets: a refusal is an HTTP 200 whose body says `code`.
 // Reading the status instead would report a credit as spent when none was.
 test('a declined redemption is a 200 and is classified on the body, not the status', async () => {

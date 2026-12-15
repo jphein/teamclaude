@@ -66,6 +66,7 @@ import { proxyFetch } from './upstream-fetch.js';
 import { upstreamFor } from './provider.js';
 import { startEventLoopMonitor } from './event-loop-monitor.js';
 import { envVar } from './brand.js';
+import { resolveSecretArg, fromEnvSpelling, urlHasCredentials, inlineSecretWarning, ArgvSecretError } from './argv-secret.js';
 import { loginCallback, loadCallbackToken, saveCallbackToken, callbackWhoami, logoutCallback, callbackClientId, getCallbackAuthPath } from './callback-auth.js';
 import { CredentialSync, refreshOutsideProxy } from './credential-sync.js';
 
@@ -170,6 +171,8 @@ const DISTRIBUTE_USAGE = 'Usage: teamclaude distribute <on|off|adaptive|load>';
 const ROUTING_USAGE = [
   'Usage: teamclaude routing <account-name|email> [--check]      (show the account\'s routing; --check tests it)',
   '       teamclaude routing <account-name|email> <url>          (set it; --no-check skips the proxy test)',
+  '       teamclaude routing <account-name|email> env:NAME       (the URL from an environment variable: a password',
+  '                                                               in argv is readable by other local users)',
   '       teamclaude routing <account-name|email> none           (clear it)',
   '',
   'One account\'s own egress proxy: EVERY connection made for that account —',
@@ -1360,10 +1363,20 @@ async function importCommand() {
 
   let creds;
   if (jsonStr) {
-    // Accept raw JSON: --json '{"claudeAiOauth":{"accessToken":"...","refreshToken":"...","expiresAt":...}}'
-    // or flat: --json '{"accessToken":"...","refreshToken":"...","expiresAt":...}'
+    // The tokens, as {"claudeAiOauth":{"accessToken":…,"refreshToken":…,"expiresAt":…}} or flat. `--json -` reads
+    // them from stdin and `--json env:NAME` from the environment; an inline value sits in this process's argv, which
+    // other local users can read, so it still works but warns (security scan 12-11 F34).
+    let text;
     try {
-      const raw = JSON.parse(jsonStr);
+      const got = await resolveSecretArg(jsonStr);
+      if (got.inline) console.error(inlineSecretWarning('--json', '--json - (stdin, e.g. < creds.json) or --json env:NAME'));
+      text = got.value;
+    } catch (/** @type {any} */ err) {
+      console.error(`--json: ${err instanceof ArgvSecretError ? err.message : err?.message || err}`);
+      process.exit(1);
+    }
+    try {
+      const raw = JSON.parse(text);
       const data = raw.claudeAiOauth || raw;
       if (!data.accessToken) {
         console.error('JSON must contain "accessToken" (directly or under "claudeAiOauth")');
@@ -1416,8 +1429,19 @@ function routingFlag() {
   }
   // Before the parse, which would read a bare word as a proxy HOST named "none".
   if (/^(none|off|-)$/i.test(raw)) return { given: true, routing: null };
+  // env:NAME keeps a proxy password out of argv, which other local users can read (security scan F34). `-` already
+  // means none here, so stdin is not offered.
+  let url = raw;
   try {
-    return { given: true, routing: parseRoutingUrl(raw) };
+    const fromEnv = fromEnvSpelling(raw);
+    if (fromEnv != null) url = fromEnv.trim();
+    else if (urlHasCredentials(raw)) console.error(inlineSecretWarning('--routing', '--routing env:NAME (the URL in an environment variable)'));
+  } catch (/** @type {any} */ err) {
+    console.error(`--routing: ${err.message}`);
+    process.exit(1);
+  }
+  try {
+    return { given: true, routing: parseRoutingUrl(url) };
   } catch (/** @type {any} */ err) {
     console.error(`Invalid --routing value: ${err.message}`);
     process.exit(1);
@@ -3299,7 +3323,10 @@ async function routingCommand() {
   /** @type {import('./account-routing.js').RoutingProxy|null} */
   let routing = null;
   try {
-    routing = parseRoutingUrl(value);
+    // env:NAME keeps a proxy password out of argv (security scan F34); an inline one still works, with a warning.
+    const fromEnv = fromEnvSpelling(value);
+    if (fromEnv == null && urlHasCredentials(value)) console.error(inlineSecretWarning('the routing URL', `'routing ${args[1]} env:NAME' (the URL in an environment variable)`));
+    routing = parseRoutingUrl(fromEnv != null ? fromEnv.trim() : value);
   } catch (/** @type {any} */ err) {
     console.error(err.message);
     console.error('');
@@ -3420,7 +3447,8 @@ Commands:
 Options:
   --name NAME         Set account name (import/login)
   --routing URL       Per-account egress proxy for the account being added
-                      (import/login), e.g. socks5h://alice:s3cret@host:1080 —
+                      (import/login), e.g. socks5h://alice:s3cret@host:1080
+                      (with a password, pass --routing env:NAME instead) —
                       every connection for it tunnels through this proxy, the
                       sign-in included. Signing in again with --name reuses the
                       routing the account already has; --routing none signs in
@@ -3430,8 +3458,11 @@ Options:
   --org NAME|UUID     Disambiguate when an email spans multiple orgs (remove/priority/api)
   --from PATH         Credentials path (import, default: ~/.claude/.credentials.json;
                       on macOS the default falls back to the Keychain)
-  --json JSON         Import from inline JSON (import), e.g.:
-                      --json '{"accessToken":"...","refreshToken":"...","expiresAt":1234}'
+  --json -            Import the tokens as JSON from stdin (import), e.g.
+                      teamclaude import --json - < creds.json, with
+                      {"accessToken":"...","refreshToken":"...","expiresAt":1234};
+                      --json env:NAME reads them from an environment variable.
+                      Never put them inline: argv is readable by other users
   --log-to DIR        Log requests/responses to DIR (server, one file per request)
   --activity-log FILE Append TUI activity lines to FILE (server; works in headless mode too)
   --headless          Run the server without the interactive TUI (for backgrounding)

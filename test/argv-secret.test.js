@@ -1,0 +1,114 @@
+// Security scan 12-11 F34: secrets passed in argv are readable by other local users (/proc/<pid>/cmdline). import
+// --json and the routing URL take `-` (stdin) or `env:NAME` instead; an inline secret still works and warns.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Readable } from 'node:stream';
+import {
+  resolveSecretArg, fromEnvSpelling, readStdinText, urlHasCredentials, inlineSecretWarning, ArgvSecretError, MAX_STDIN_SECRET_BYTES,
+} from '../src/argv-secret.js';
+
+const CLI = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'index.js');
+const stream = (/** @type {string} */ s) => Readable.from([Buffer.from(s)]);
+
+test('F34: - reads stdin, env:NAME the environment; anything else is inline', async () => {
+  assert.deepEqual(await resolveSecretArg('-', { stdin: stream('  {"a":1}\n') }), { value: '{"a":1}', inline: false });
+  assert.deepEqual(await resolveSecretArg('env:TC_X', { env: { TC_X: 'v ' } }), { value: 'v', inline: false });
+  assert.deepEqual(await resolveSecretArg('{"a":1}', { env: {} }), { value: '{"a":1}', inline: true });
+  await assert.rejects(resolveSecretArg('env:TC_MISSING', { env: {} }), ArgvSecretError);
+  assert.equal(fromEnvSpelling('env:not a name', {}), null, 'not the spelling: an inline value');
+});
+
+test('F34: stdin is bounded and never a terminal', async () => {
+  await assert.rejects(readStdinText(Object.assign(stream('x'), { isTTY: true })), /terminal/);
+  await assert.rejects(readStdinText(stream('x'.repeat(10)), 5), /larger than 5 bytes/);
+  assert.ok(MAX_STDIN_SECRET_BYTES >= 64 * 1024);
+});
+
+test('F34: a proxy URL with a user or password is told apart from one without', () => {
+  assert.equal(urlHasCredentials('socks5h://alice:s3cret@proxy:1080'), true);
+  assert.equal(urlHasCredentials('alice:s3cret@proxy:1080'), true);
+  assert.equal(urlHasCredentials('http://proxy:3128'), false);
+  assert.equal(urlHasCredentials('proxy:3128'), false);
+  assert.match(inlineSecretWarning('--json'), /readable by other users.*--json - \(stdin\) or --json env:NAME/);
+});
+
+/** Run the CLI with HOME in a temp dir (nothing real is touched; the network is never reached). */
+function cli(/** @type {string[]} */ argv, /** @type {{input?: string, env?: Record<string,string>}} */ { input, env = {} } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'tc-f34-'));
+  try {
+    const r = spawnSync(process.execPath, [CLI, ...argv], {
+      input, encoding: 'utf8', timeout: 20_000,
+      env: { PATH: process.env.PATH || '', HOME: home, XDG_CONFIG_HOME: join(home, '.config'), TEAMCLAUDE_NO_UPDATE_CHECK: '1', ...env },
+    });
+    return { ...r, home };
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+test('F34: import --json - parses the tokens from stdin and never warns; inline warns', () => {
+  // Not JSON on purpose: the parse error proves which text was read, before any network call.
+  const viaStdin = cli(['import', '--json', '-', '--no-check'], { input: 'not-json-from-stdin' });
+  assert.match(viaStdin.stderr, /Failed to parse --json/);
+  assert.doesNotMatch(viaStdin.stderr, /readable by other users/);
+  const viaEnv = cli(['import', '--json', 'env:TC_TOKENS', '--no-check'], { env: { TC_TOKENS: '{"refreshToken":"x"}' } });
+  assert.match(viaEnv.stderr, /must contain "accessToken"/, 'the environment value was the one parsed');
+  assert.doesNotMatch(viaEnv.stderr, /readable by other users/);
+  const unset = cli(['import', '--json', 'env:TC_UNSET', '--no-check']);
+  assert.match(unset.stderr, /--json: environment variable TC_UNSET is not set/);
+  assert.notEqual(unset.status, 0);
+  const inline = cli(['import', '--json', '{"refreshToken":"x"}', '--no-check']);
+  assert.match(inline.stderr, /Warning: --json on the command line is readable by other users/);
+  assert.match(inline.stderr, /must contain "accessToken"/, 'inline still works');
+});
+
+test('F34: --routing env:NAME reads the URL from the environment; an inline password warns, one without does not', () => {
+  // --no-check skips the proxy test; the not-JSON stdin then stops the import before any network call.
+  const viaEnv = cli(['import', '--routing', 'env:TC_ROUTE', '--no-check', '--json', '-'],
+    { input: 'not-json', env: { TC_ROUTE: 'socks5h://alice:s3cret@127.0.0.1:9' } });
+  assert.doesNotMatch(viaEnv.stderr, /readable by other users/);
+  assert.doesNotMatch(viaEnv.stderr, /Invalid --routing/);
+  assert.match(viaEnv.stderr, /Failed to parse --json/, 'got past the routing');
+  const unset = cli(['import', '--routing', 'env:TC_UNSET', '--no-check', '--json', '-'], { input: 'x' });
+  assert.match(unset.stderr, /--routing: environment variable TC_UNSET is not set/);
+  const inline = cli(['import', '--routing', 'socks5h://alice:s3cret@127.0.0.1:9', '--no-check', '--json', '-'], { input: 'not-json' });
+  assert.match(inline.stderr, /Warning: --routing on the command line is readable by other users/);
+  const plain = cli(['import', '--routing', 'socks5h://127.0.0.1:9', '--no-check', '--json', '-'], { input: 'not-json' });
+  assert.doesNotMatch(plain.stderr, /readable by other users/);
+});
+
+test('F34: `routing <name> env:NAME` stores the URL from the environment; an inline password warns', () => {
+  const home = mkdtempSync(join(tmpdir(), 'tc-f34-'));
+  try {
+    const cfg = join(home, 'config.json');
+    // Port 1: the reload notice after the save reaches no server (nothing listens there).
+    const write = () => writeFileSync(cfg, JSON.stringify({ proxy: { port: 1 }, accounts: [{ name: 'a', type: 'apikey', apiKey: 'k-a' }] }));
+    const run = (/** @type {string[]} */ argv, /** @type {Record<string,string>} */ env = {}) => spawnSync(process.execPath, [CLI, ...argv], {
+      encoding: 'utf8', timeout: 20_000,
+      env: { PATH: process.env.PATH || '', HOME: home, XDG_CONFIG_HOME: join(home, '.config'), TEAMCLAUDE_CONFIG: cfg, ...env },
+    });
+    write();
+    const viaEnv = run(['routing', 'a', 'env:TC_ROUTE', '--no-check'], { TC_ROUTE: 'socks5h://alice:s3cret@127.0.0.1:9' });
+    assert.doesNotMatch(viaEnv.stderr, /readable by other users/);
+    const stored = JSON.parse(readFileSync(cfg, 'utf8')).accounts[0].routing;
+    assert.ok(stored && JSON.stringify(stored).includes('127.0.0.1'), `stored from the environment: ${viaEnv.stderr}`);
+    write();
+    const inline = run(['routing', 'a', 'socks5h://alice:s3cret@127.0.0.1:9', '--no-check']);
+    assert.match(inline.stderr, /Warning: the routing URL on the command line is readable by other users/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('F34: help shows the stdin form and no inline token example', () => {
+  const r = cli(['help']);
+  const text = r.stdout + r.stderr;
+  assert.match(text, /--json -\s+Import the tokens as JSON from stdin/);
+  assert.doesNotMatch(text, /--json '\{"accessToken"/);
+  assert.match(text, /--routing env:NAME/);
+});

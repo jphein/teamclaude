@@ -5,6 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager, boundedReset, isoOrNull, RESET_MAX_AHEAD_MS } from '../src/account-manager.js';
+import { exhaustedDetails } from '../src/server.js';
 
 const H = 3600_000;
 const D = 24 * H;
@@ -117,12 +118,49 @@ test('F29: the sinks render a reset a Date cannot hold as null, even one written
   assert.doesNotThrow(() => am.nextRefresh());
   assert.equal(am.nextRefresh().next_refresh.seat, 'a', 'the poisoned seat is the one selected');
   assert.equal(am.nextRefresh().next_refresh.at, null);
-  // liveSeats renders the soonest reset of a barred seat: bar both, one with a poisoned weekly reset.
-  Object.assign(am.accounts[0].quota, { unified7d: 1, unified7dReset: 1e17 });
-  Object.assign(am.accounts[1].quota, { unified7d: 1, unified7dReset: 1e17 });
+  // liveSeats and liveByModel render the soonest reset of a barred seat. Positive control: both barred on a real
+  // weekly reset render it; then the same with the reset poisoned.
+  Object.assign(am.accounts[0].quota, { unified5h: 0.1, unified5hReset: now + H, unified7d: 1, unified7dReset: now + D });
+  Object.assign(am.accounts[1].quota, { unified5h: 0.1, unified5hReset: now + H, unified7d: 1, unified7dReset: now + D });
+  assert.equal(am.liveSeats().next_reset, new Date(now + D).toISOString());
+  assert.equal(am.liveByModel().live_by_model.opus.next_reset, new Date(now + D).toISOString());
+  am.accounts[0].quota.unified7dReset = 1e17;
+  am.accounts[1].quota.unified7dReset = 1e17;
   assert.doesNotThrow(() => am.liveSeats());
   assert.equal(am.liveSeats().next_reset, null);
+  assert.doesNotThrow(() => am.liveByModel());
+  assert.equal(am.liveByModel().live_by_model.opus.next_reset, null);
   assert.doesNotThrow(() => am.getQuotaSummary());
+});
+
+test('F29: the exhausted reply renders a reset a Date cannot hold as null', () => {
+  const live = [{ disabled: false }];
+  const at = Date.now() + H;
+  assert.equal(exhaustedDetails(live, 60, at).resets_at, new Date(at).toISOString());
+  assert.doesNotThrow(() => exhaustedDetails(live, 60, 1e17));
+  assert.equal(exhaustedDetails(live, 60, 1e17).resets_at, null);
+});
+
+test('F29: the API-key reset (resetsAt) is held to the weekly bound, on write and on restore', () => {
+  const am = new AccountManager([{ name: 'k', type: 'apikey', apiKey: 'k1' }], 0.98);
+  const q = am.accounts[0].quota;
+  const soon = new Date(Date.now() + 60_000).toISOString();
+  am.updateQuota(0, { 'anthropic-ratelimit-tokens-limit': '100', 'anthropic-ratelimit-tokens-remaining': '0', 'anthropic-ratelimit-tokens-reset': soon });
+  assert.equal(q.resetsAt, soon, 'positive control: a reset a minute out is stored');
+  am.updateQuota(0, { 'anthropic-ratelimit-tokens-limit': '100', 'anthropic-ratelimit-tokens-remaining': '0', 'anthropic-ratelimit-tokens-reset': '+275760-09-13T00:00:00.000Z' });
+  assert.equal(q.resetsAt, soon, 'the far one is not stored');
+  assert.equal(q.tokensRemaining, 0, 'the reading is');
+  const fresh = new AccountManager([{ name: 'k', type: 'apikey', apiKey: 'k1' }], 0.98);
+  const saved = am.exportQuotaState();
+  saved[0].quota.resetsAt = '+275760-09-13T00:00:00.000Z';
+  fresh.restoreQuotaState(saved);
+  assert.equal(fresh.accounts[0].quota.resetsAt ?? null, null);
+  saved[0].quota.resetsAt = 'not a date';
+  fresh.restoreQuotaState(saved);
+  assert.equal(fresh.accounts[0].quota.resetsAt ?? null, null);
+  saved[0].quota.resetsAt = soon;
+  fresh.restoreQuotaState(saved);
+  assert.equal(fresh.accounts[0].quota.resetsAt, soon);
 });
 
 const codex = (name) => ({ name, type: 'oauth', provider: 'codex', accessToken: `tok-${name}`, refreshToken: 'r', expiresAt: Date.now() + H });
@@ -141,10 +179,17 @@ test('F29: Codex headers, their model buckets and the Codex usage probe are held
   assert.equal(q.unified5h, 0.1, 'the reading is kept');
   assert.equal(q.unified5hReset, null);
   assert.equal(q.unified7dReset, null);
-  for (const b of Object.values(q.codexModelBuckets || {})) assert.equal(/** @type {any} */ (b).resetAt, null);
-  // A reset within reach is stored as before.
-  am.updateQuota(0, { 'x-codex-primary-used-percent': '11', 'x-codex-primary-window-minutes': '300', 'x-codex-primary-reset-at': String(soon) });
+  assert.ok(q.codexModelBuckets?.bengalfox, `the header bucket was written: ${JSON.stringify(q.codexModelBuckets)}`);
+  assert.equal(q.codexModelBuckets.bengalfox.utilization, 0.3);
+  assert.equal(q.codexModelBuckets.bengalfox.resetAt, null);
+  // A reset within reach is stored as before, on the scalar and on the bucket.
+  am.updateQuota(0, {
+    'x-codex-primary-used-percent': '11', 'x-codex-primary-window-minutes': '300', 'x-codex-primary-reset-at': String(soon),
+    'x-codex-bengalfox-primary-used-percent': '31', 'x-codex-bengalfox-primary-window-minutes': '10080', 'x-codex-bengalfox-primary-reset-at': String(soon),
+    'x-codex-bengalfox-limit-name': 'GPT-5-Codex-Max',
+  });
   assert.equal(q.unified5hReset, soon * 1000);
+  assert.equal(q.codexModelBuckets.bengalfox.resetAt, soon * 1000);
   am.applyCodexUsageData(0, {
     fiveHour: { utilization: 0.1, resetAt: 1e17 },
     sevenDay: { utilization: 0.2, resetAt: now + 9 * D },

@@ -4995,7 +4995,9 @@ export class AccountManager {
     // Kept as the RFC 3339 string upstream sent (status renders it), but only
     // one that parses: _clearExpiredQuotas compares `new Date(resetsAt)`, and an
     // unparseable value would never compare true and never clear.
-    const resetsAt = resetTimestamp(tokensReset) ?? resetTimestamp(requestsReset);
+    // Held to the weekly bound as well (security scan F29): one further out would bar an API-key seat whose
+    // remaining count reads 0 until then, with no response to correct it.
+    const resetsAt = this._boundedResetsAt(resetTimestamp(tokensReset) ?? resetTimestamp(requestsReset));
     if (resetsAt != null) account.quota.resetsAt = resetsAt;
 
     this._observeBurnRate(account, observed);
@@ -6061,6 +6063,17 @@ export class AccountManager {
     return typeof t === 'number' && Number.isFinite(t) ? t : Date.now();
   }
 
+  /**
+   * An RFC 3339 reset (the API-key tokens/requests reset), kept as text, or null when it does not parse or lies
+   * further ahead than RESET_MAX_AHEAD_MS.weekly (F29). A passed one is kept, so expiry clears it.
+   * @param {unknown} text
+   * @returns {string|null}
+   */
+  _boundedResetsAt(text) {
+    const t = resetTimestamp(text);
+    return t != null && boundedReset(Date.parse(t), RESET_MAX_AHEAD_MS.weekly, this._resetNow()) != null ? t : null;
+  }
+
   restoreQuotaState(saved) {
     if (!Array.isArray(saved)) return;
     for (const account of this.accounts) {
@@ -6073,6 +6086,11 @@ export class AccountManager {
         if (f in RESET_FIELD_MAX_AHEAD) {
           const r = boundedReset(match.quota[f], RESET_FIELD_MAX_AHEAD[/** @type {keyof typeof RESET_FIELD_MAX_AHEAD} */ (f)], this._resetNow());
           if (r != null) /** @type {any} */ (account.quota)[f] = r;
+          continue;
+        }
+        if (f === 'resetsAt') {
+          const r = this._boundedResetsAt(match.quota[f]);
+          if (r != null) account.quota.resetsAt = r;
           continue;
         }
         if (f === 'scopedWeekly' && typeof match.quota[f] === 'object') {

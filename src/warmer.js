@@ -66,6 +66,18 @@ export function warmApplicable(/** @type {any} */ account) {
   return account.type === 'oauth' && !account.upstream && providerOf(account) === 'anthropic';
 }
 
+/**
+ * The longest keep-warm interval (7 days, as the setting's max). Node replaces an interval past 2^31-1 ms (~24.8 days)
+ * with 1 ms, which would run a sweep and log a line every millisecond (security scan 12-11 F32), so whatever reaches the
+ * warmer (a hand-edited config, an older one) is clamped here as well; anything not a positive finite number is off.
+ */
+export const MAX_WARMUP_INTERVAL_MS = 7 * 24 * 3600 * 1000;
+
+/** @param {unknown} ms @returns {number} */
+export function clampWarmupInterval(ms) {
+  return typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_WARMUP_INTERVAL_MS) : 0;
+}
+
 export class Warmer {
   /**
    * @param {Object} accountManager
@@ -115,6 +127,7 @@ export class Warmer {
     clearTimeoutFn = clearTimeout,
   } = {}) {
     this.am = accountManager;
+    intervalMs = clampWarmupInterval(intervalMs);
     this.intervalMs = intervalMs;
     this.schedule = schedule;
     this.onExhaustion = onExhaustion;
@@ -225,6 +238,7 @@ export class Warmer {
 
   /** Change interval at runtime (0 = off). Warms once immediately when turned on. */
   reschedule(intervalMs) {
+    intervalMs = clampWarmupInterval(intervalMs);
     const wasOn = !this.schedule && this.intervalMs > 0 && this.timer;
     this._scheduleGeneration += 1;
     this._stopped = false;

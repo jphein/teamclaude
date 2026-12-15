@@ -165,7 +165,8 @@ export const FIELDS = [
   // ── Keep-warm ───────────────────────────────────────────────────────────
   { key: 'warmOnExhaustion', group: 'Keep-warm', label: 'Align 5h windows', type: 'bool', apply: 'hot', def: false,
     help: 'When any account starts or uses up its 5h window, start every cold account\'s window too, so they refresh together.' },
-  { key: 'warmupSeconds', group: 'Keep-warm', label: 'Warm-up interval (s)', type: 'int', apply: 'hot', def: 0, min: 0,
+  // max: Node runs an interval past 2^31-1 ms (~24.8 days) every 1 ms instead (security scan 12-11 F32).
+  { key: 'warmupSeconds', group: 'Keep-warm', label: 'Warm-up interval (s)', type: 'int', apply: 'hot', def: 0, min: 0, max: 7 * 24 * 3600,
     help: 'Start idle accounts\' 5h windows this often. Spends a little quota. 0 = off.',
     check: (v) => (v > 0 && v < 60 ? 'must be 0 (off) or at least 60' : null) },
   { key: 'warmupSchedule', group: 'Keep-warm', label: 'Warm-up schedule', type: 'json', apply: 'hot', def: null,

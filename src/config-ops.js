@@ -20,6 +20,7 @@ export class ConfigOpError extends Error {}
 // setInterval takes a 32-bit signed millisecond delay, so anything past
 // ~2,147,483 s overflows to 1 ms and turns the probe into a storm.
 export const MAX_PROBE_SECONDS = 7 * 24 * 3600;
+export const MAX_WARMUP_SECONDS = 7 * 24 * 3600;
 
 export const ROUTE_COLORS = ['red', 'green', 'yellow', 'blue', 'magenta', 'cyan'];
 
@@ -89,6 +90,8 @@ export function setProbeSeconds(config, seconds) {
 export function setWarmupSeconds(config, seconds) {
   const value = wholeSeconds(seconds, 'The keep-warm interval');
   if (value > 0 && value < 60) throw new ConfigOpError('Minimum keep-warm interval is 60s.');
+  // Node runs an interval past 2^31-1 ms every 1 ms instead: a sweep and a log line a millisecond (security scan F32).
+  if (value > MAX_WARMUP_SECONDS) throw new ConfigOpError(`Maximum keep-warm interval is ${MAX_WARMUP_SECONDS}s (7 days).`);
   config.warmupSeconds = value;
   delete config.warmupSchedule;
 }

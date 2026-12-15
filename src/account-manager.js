@@ -75,6 +75,25 @@ const FORCED_REFRESH_FLOOR_MS = 10_000;
 const REFRESH_429_HOLD_MS = 30_000;
 // How many distinct models an account's recentModels table remembers.
 const MAX_RECENT_MODELS = 8;
+
+/**
+ * Until when (epoch ms) a renewal of the refresh token the account holds now
+ * is held: 0 when no hold applies to that token, and a time already past once
+ * its hold has lapsed, until a renewal succeeds or another hold replaces it, so
+ * a caller compares it with the clock. A 429's hold covers whatever token the
+ * account holds; a kept 400/401/403's covers only the token it was sent with,
+ * so a different one (a sign-in, an import, a token another install renewed
+ * that a sync pass took) is not held by it (upstream 90b8d90). Read at the top
+ * of ensureTokenFresh, before anything is renewed.
+ * @param {Record<string, any>} account
+ */
+export function refreshHeldUntil(account) {
+  const until = account?._refreshHeldUntil;
+  if (!until) return 0;
+  if (account._refreshHeldToken != null && account._refreshHeldToken !== account.refreshToken) return 0;
+  return until;
+}
+
 // The families /teamclaude/quota's live_by_model reports, one entry each (row 5392d858).
 const LIVE_BY_MODEL_FAMILIES = ['opus', 'haiku', 'sonnet', 'fable', 'mythos'];
 // unavailableReason verdicts that no model changes: a seat barred by one of these
@@ -561,6 +580,10 @@ function makeAccount(acct, index, listener = null) {
     // Until when (epoch ms) the token endpoint asked, with a 429, not to be
     // asked again for this account — see ensureTokenFresh.
     _refreshHeldUntil: /** @type {number|null} */ (null),
+    // The refresh token a kept 400/401/403 holds, compared by value as the
+    // dead-token guard is, so a different one is tried at once; null while the
+    // hold is a 429's, which holds them all (upstream 90b8d90).
+    _refreshHeldToken: /** @type {string|null} */ (null),
     // Whether the token it holds was minted by the token endpoint for this
     // process — a renewal here, not one taken from the store. Only such a token
     // is fresh enough to store on callback.net (credential-sync.js). Never
@@ -5714,7 +5737,9 @@ export class AccountManager {
     // (or REFRESH_429_HOLD_MS when it did not say), forced or not. Without this a
     // request with an expired token asks once, its 401 forces another, and its
     // retry a third — every one of them refused, each one making it worse.
-    if (account._refreshHeldUntil && Date.now() < account._refreshHeldUntil) return;
+    // A kept 400/401/403 holds the token it was sent with in the same way, and
+    // no other (see refreshHeldUntil).
+    if (Date.now() < refreshHeldUntil(account)) return;
 
     if (!force && !isTokenExpiringSoon(account.expiresAt)) return;
 
@@ -5790,6 +5815,7 @@ export class AccountManager {
         account._lastRefreshAt = Date.now();
         account._deadRefreshToken = null; // this token works; clear any stale guard
         account._refreshHeldUntil = null;
+        account._refreshHeldToken = null;
         account._lastRefreshFailure = null;
         // Set before the listener runs: it is what lets the sync store them.
         account._minted = minted;
@@ -5814,6 +5840,8 @@ export class AccountManager {
           const holdMs = Number.isFinite(err.retryAfterMs) ? err.retryAfterMs : REFRESH_429_HOLD_MS;
           const until = Date.now() + holdMs;
           account._refreshHeldUntil = until;
+          // Every token's, whatever an earlier kept 4xx held.
+          account._refreshHeldToken = null;
           console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": the token endpoint asked to wait (429); no refresh before ${new Date(until).toISOString()}`);
         }
         // Nor must a 400/401/403 that is not the token endpoint refusing the
@@ -5826,8 +5854,14 @@ export class AccountManager {
         // the account, each one re-sending the refresh token to whatever is
         // answering. Give it the same short hold as a 429 with no Retry-After.
         if (!isAuthRejection && (err.status === 400 || err.status === 401 || err.status === 403)) {
+          // For the token that was SENT alone, keyed as the dead-token guard
+          // below is: a different one, installed while this call was out or
+          // during the hold (a sign-in, an import, a token another install
+          // renewed that a sync pass took), is tried at once, and held in its
+          // turn if it is kept too (upstream 90b8d90).
           account._refreshHeldUntil = Date.now() + REFRESH_429_HOLD_MS;
-          console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": the refresh was refused (${err.status}) without naming the token; keeping the token, no refresh for ${REFRESH_429_HOLD_MS / 1000}s`);
+          account._refreshHeldToken = sent;
+          console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": the refresh was refused (${err.status}) without naming the token, which is not taken for dead; not sending it again for ${REFRESH_429_HOLD_MS / 1000}s`);
         }
         if (isAuthRejection) {
           // Remember WHICH token was rejected so we stop re-sending it (see the

@@ -165,7 +165,9 @@ test('a drained proxy refuses a new request with the draining 503, and undrain l
   });
 });
 
-test('a refused request takes nothing: no account call, no activity row, no egress hold', async () => {
+// The gate also sits above the egress pin in the listener; that ordering is read from the code,
+// not instrumented here.
+test('a refused request takes nothing: no account call, no activity row', async () => {
   const calls = [];
   const hooks = {
     onRequestStart: () => calls.push('onRequestStart'),
@@ -232,8 +234,10 @@ test('a client that hangs up mid-stream is released', async () => {
     assert.equal((await drainStatus(port)).inFlight, 1);
     clientReq.destroy();
     await inflight;
+    assert.equal(await inFlightSettles(port, 0), 0, 'the hang-up alone released it, the upstream still held');
     up.held.shift()(); // the upstream finishing afterwards must not count it twice
-    assert.equal(await inFlightSettles(port, 0), 0, 'the hung-up request left the count');
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal((await drainStatus(port)).inFlight, 0, 'still 0 after the upstream finished');
   });
 });
 
@@ -385,13 +389,19 @@ test('a client key cannot lift an operator drain', async () => {
   });
 });
 
-test('a cross-origin page cannot drain the proxy', async () => {
+test('a cross-origin page cannot drain or undrain the proxy, under either route name', async () => {
+  const crossSite = { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' };
   await withProxy(async ({ port }) => {
-    const res = await send(port, {
-      path: '/teamclaude/drain',
-      headers: { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' },
-    });
-    assert.equal(res.status, 403, res.text);
+    for (const path of ['/teamclaude/drain', '/teamrouter/drain']) {
+      const res = await send(port, { path, headers: crossSite });
+      assert.equal(res.status, 403, `${path}: ${res.text}`);
+    }
     assert.equal((await drainStatus(port)).draining, false);
+    await send(port, { path: '/teamclaude/drain' });
+    for (const path of ['/teamclaude/undrain', '/teamrouter/undrain']) {
+      const res = await send(port, { path, headers: crossSite });
+      assert.equal(res.status, 403, `${path}: ${res.text}`);
+    }
+    assert.equal((await drainStatus(port)).draining, true, 'the operator drain stands');
   });
 });

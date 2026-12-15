@@ -456,22 +456,32 @@ fi
 # An upstream commit joins the baseline only once its row is filed. A blind:* key leaves the filed list on a run
 # where its probe saw again, so the next outage files a new row.
 filed="$DIR/$NAME.filed"; touch "$filed" 2>/dev/null
-nf=0; failed_rows=0; keys=""
+# A Flow row is one line of at most 300 characters (plan.realm.watch flow.py LINE_MAX); a longer one is refused, every
+# run, and the finding never becomes a row (2026-12-15: the image-pin row, ~380 characters with four digests). A long
+# text keeps its head (what) and its tail (the instruction), joined by " ... ". Counted in bytes (LC_ALL=C), which is
+# never fewer than Flow's characters.
+ROW_MAX=300
+bound_row() { local LC_ALL=C t="$1"; if [ "${#t}" -le "$ROW_MAX" ]; then printf '%s' "$t"; else printf '%s ... %s' "${t:0:205}" "${t: -90}"; fi; }
+nf=0; failed_rows=0; keys=""; why=""
 for item in "${finds[@]}"; do
-  key=${item%%$'\t'*}; text=${item#*$'\t'}; keys+="$key"$'\n'
+  key=${item%%$'\t'*}; text=$(bound_row "${item#*$'\t'}"); keys+="$key"$'\n'
   if ! grep -qxF "$key" "$filed" 2>/dev/null; then
-    if [ -n "${CHECK_SCAN_FLOW:-}" ]; then $CHECK_SCAN_FLOW "$text" >/dev/null 2>&1; else flow --who teamclaude order teamclaude "$text" >/dev/null 2>&1; fi \
-      && { printf '%s\n' "$key" >> "$filed"; nf=$((nf + 1)); } || { failed_rows=$((failed_rows + 1)); continue; }
+    # stdout is dropped; stderr is kept, so a refusal names its reason on the CHECK line
+    if err=$( { if [ -n "${CHECK_SCAN_FLOW:-}" ]; then $CHECK_SCAN_FLOW "$text"; else flow --who teamclaude order teamclaude "$text"; fi; } 2>&1 >/dev/null ); then
+      printf '%s\n' "$key" >> "$filed"; nf=$((nf + 1))
+    else
+      failed_rows=$((failed_rows + 1)); [ -n "$why" ] || why=$(head -n 1 <<<"$err" | cut -c1-120 | clean); continue
+    fi
   fi
   case $key in upstream:*) tr ',' '\n' <<<"${key#upstream:}" >> "$base" ;; esac
 done
 grep -v '^blind:' "$filed" > "$filed.tmp" 2>/dev/null; grep '^blind:' "$filed" 2>/dev/null | grep -xF -f <(printf '%s' "$keys" | grep '^blind:') >> "$filed.tmp"
 mv -f "$filed.tmp" "$filed"
-[ "$failed_rows" -gt 0 ] && { bump warn; facts+=("$failed_rows rows could not be filed (retried next run; this one cannot be a row)"); }
+[ "$failed_rows" -gt 0 ] && { bump warn; facts+=("$failed_rows rows could not be filed (${why:+$why; }retried next run; this one cannot be a row)"); }
 # the first upstream baseline: only from a run where every probe saw and every row was filed
 if [ -n "${first_base+x}" ]; then
   if [ "$blind" = 0 ] && [ "$failed_rows" = 0 ]; then printf '%s\n' "$first_base" > "$base"; facts+=("upstream baseline recorded")
   else facts+=("upstream baseline not recorded: the run was incomplete"); fi
 fi
-fact=$(IFS=';'; echo "${facts[*]}" | sed 's/;/; /g')
+fact=$(IFS=';'; echo "${facts[*]}" | sed 's/;/; /g; s/;  /; /g')   # a fact's own '; ' stays single-spaced
 check_emit "$NAME" "$status" "$fact; rows filed $nf, at $(check_now)" "$NEXT"

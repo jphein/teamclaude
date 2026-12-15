@@ -139,6 +139,7 @@ test('F34: a malformed token document is never echoed back', () => {
   const url = cli(['import', '--routing', 'env:TC_ROUTE', '--no-check', '--json', '-'],
     { input: 'x', env: { TC_ROUTE: `ftp://alice:${SENTINEL}@127.0.0.1:9` } });
   assert.match(url.stderr, /unsupported routing protocol|Invalid --routing/);
+  assert.equal(url.status, 1);
   assert.ok(!(url.stdout + url.stderr).includes(SENTINEL), 'a refused routing URL is shown masked');
 });
 

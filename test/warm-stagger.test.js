@@ -88,6 +88,8 @@ function harness(accounts, { now = at('01:00'), thresholds = { default: 0.93, un
     name, type: 'oauth', accessToken: 't-' + name, refreshToken: 'r', expiresAt: now + 48 * H,
   })), thresholds);
   for (const a of am.accounts) a.credential = { accessToken: 't' };
+  // The reset bound reads this clock, not the real one this fake day lies ahead of (security scan F29).
+  /** @type {any} */ (am).resetClock = () => clock;
   /** @type {{name: string, at: number}[]} */
   const touched = [];
   const warmer = {

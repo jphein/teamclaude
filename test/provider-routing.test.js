@@ -58,7 +58,9 @@ test('a config with one provider behaves exactly as before', () => {
 
 // ── Codex quota drives rotation the same way Anthropic's does ────────────────
 
-const codexHeaders = (usedPercent, resetAt = 1900000000) => ({
+// A reset a day ahead: within a weekly window's reach (a reset further out is refused, security scan F29).
+const CODEX_RESET_S = Math.floor(Date.now() / 1000) + 86_400;
+const codexHeaders = (usedPercent, resetAt = CODEX_RESET_S) => ({
   'x-codex-plan-type': 'pro',
   'x-codex-primary-used-percent': String(usedPercent),
   'x-codex-primary-window-minutes': '10080',
@@ -70,7 +72,7 @@ test('Codex headers land in the same quota fields the threshold reads', () => {
   am.updateQuota(0, codexHeaders(42));
   const q = am.accounts[0].quota;
   assert.equal(q.unified7d, 0.42);
-  assert.equal(q.unified7dReset, 1900000000 * 1000);
+  assert.equal(q.unified7dReset, CODEX_RESET_S * 1000);
   assert.equal(q.planType, 'pro');
 });
 

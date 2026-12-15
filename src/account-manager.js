@@ -1960,15 +1960,17 @@ export class AccountManager {
     else if (q.unified5h != null && q.unified5h >= t) why = `5h bucket ${pct(q.unified5h)} >= ${pct(t)}`;
     else if (this._governingWeekly(account, model) >= t) {
       why = `${this._weeklyBucketFor(model)} bucket ${pct(this._governingWeekly(account, model))} >= ${pct(t)}`;
-    } else if (model && !this._routeAllows(account, model)) why = `route/ownership bars model "${model}"`;
+    // The model and advisor model are the caller's, raw: a newline or escape in them would start a forged log line in
+    // the journal (security scan 12-11 F30). Each goes through safeLine, as forWhat below always did.
+    } else if (model && !this._routeAllows(account, model)) why = `route/ownership bars model "${safeLine(model, 64)}"`;
     else if (advisorModel && this._modelWeeklyExhausted(account, advisorModel)) {
-      why = `advisor model "${advisorModel}" bucket ${pct(q[this._weeklyBucketFor(advisorModel)])} >= ${pct(t)}`;
-    } else if (advisorModel && !this._routeAllows(account, advisorModel)) why = `route/ownership bars advisor model "${advisorModel}"`;
+      why = `advisor model "${safeLine(advisorModel, 64)}" bucket ${pct(q[this._weeklyBucketFor(advisorModel)])} >= ${pct(t)}`;
+    } else if (advisorModel && !this._routeAllows(account, advisorModel)) why = `route/ownership bars advisor model "${safeLine(advisorModel, 64)}"`;
     else why = 'no longer eligible';
 
     const forWhat = model ? `model "${safeLine(model, 64)}"` : 'request (model unknown)';
     const adv = advisorModel ? ` advisor "${safeLine(advisorModel, 64)}"` : '';
-    const sid = this._skipLogSessionId ? ` [session ${String(this._skipLogSessionId).slice(0, 8)}]` : '';
+    const sid = this._skipLogSessionId ? ` [session ${safeLine(String(this._skipLogSessionId), 8)}]` : '';
     const tail = detour
       ? ` — ${why}; Diverting this request to "${detour.name}", "${account.name}" stays current`
       : ` — ${why}`;

@@ -18,6 +18,11 @@ import { fetchCodexUsage } from './codex-usage.js';
 // seconds, so the ceiling lives here where the timer is armed.
 export const MAX_PROBE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 
+// How often an account's OAuth profile is read again once its plan is known. A
+// plan that lapses shows there (see AccountManager.applyProfileData), and it
+// changes far more rarely than quota does.
+export const PROFILE_RECHECK_MS = 60 * 60 * 1000;
+
 function clampInterval(ms) {
   return ms > 0 ? Math.min(ms, MAX_PROBE_INTERVAL_MS) : 0;
 }
@@ -51,12 +56,21 @@ export class Prober {
   // notices below are produced later still, by a reload that changes the probe
   // interval, so a captured `console.log` would put them on a terminal the
   // alternate screen has already covered.
-  constructor(accountManager, { intervalMs = 0, probeFn = fetchUsage, codexProbeFn = fetchCodexUsage, profileFn = null, backendFn = fetchBackendQuota, timeoutMs = 10_000, log = (/** @type {string} */ line) => console.log(line) } = {}) {
+  //
+  // `config` is the SHARED config object, not a snapshot: `probeDisabledAccounts`
+  // is read off it per cycle, so a TUI toggle or a reload applies on the next
+  // probe without a reschedule.
+  constructor(accountManager, { intervalMs = 0, probeFn = fetchUsage, codexProbeFn = fetchCodexUsage, profileFn = null, profileIntervalMs = PROFILE_RECHECK_MS, backendFn = fetchBackendQuota, timeoutMs = 10_000, config = null, log = (/** @type {string} */ line) => console.log(line) } = {}) {
     this.am = accountManager;
+    /** @type {{ probeDisabledAccounts?: boolean } | null} */
+    this.config = config;
     this.intervalMs = clampInterval(intervalMs);
     this.probeFn = probeFn;
     this.codexProbeFn = codexProbeFn;
     this.profileFn = profileFn;
+    this.profileIntervalMs = profileIntervalMs;
+    // By account object: names are not unique.
+    this.profileReadAt = new WeakMap();
     this.backendFn = backendFn;
     this.timeoutMs = timeoutMs;
     this.log = log;
@@ -146,11 +160,40 @@ export class Prober {
   // once more, and its access token cannot be trusted either. The manager's
   // dead-token guard is keyed on the token value, so a re-login lifts this skip
   // on its own.
+  //
+  // `probeDisabledAccounts` lifts the first skip, and only that one: the
+  // operator asked for a disabled account's quota to stay current while it is
+  // out of rotation, and accepts the refresh that comes with it. A dead token
+  // stays skipped either way. So does an access token upstream rejected with
+  // nothing to refresh it: new tokens put the account back to 'active'.
   _probeable(account) {
     if (!account?.credential) return false;
-    if (account.disabled) return false;
+    if (account.disabled && this.config?.probeDisabledAccounts !== true) return false;
     if (account._deadRefreshToken && account._deadRefreshToken === account.refreshToken) return false;
+    if (account.status === 'error' && account.errorReason?.code === 'credential_rejected') return false;
     return true;
+  }
+
+  // A 401 on a token with no refresh token behind it: the same verdict a
+  // request routed to it would reach, without waiting for one. An account that
+  // holds a refresh token is left to the refresh.
+  // The 401 is about the credential that was SENT: if a sign-in or an import
+  // replaced it while the read was out, or the account was removed and another
+  // now holds its index, the answer says nothing about what is there now, and
+  // is dropped (xreview PR 179 r1).
+  /** @param {Record<string, any>} account @param {any} reading @param {string} [sent] the credential the read went out with */
+  _checkRejected(account, reading, sent = account.credential) {
+    if (reading?.status !== 401 || account.refreshToken) return false;
+    if (!this._stillHolds(account, sent)) return true;
+    this.am.markCredentialRejected(account.index, 'upstream rejected its token (401) and it has no refresh token');
+    return true;
+  }
+
+  /** Whether the account still holds `sent` and still sits at its index.
+   * @param {Record<string, any>} account @param {string} sent */
+  _stillHolds(account, sent) {
+    const list = this.am.accounts;
+    return account.credential === sent && (!Array.isArray(list) || list[account.index] === account);
   }
 
   async probeAccount(account) {
@@ -162,14 +205,21 @@ export class Prober {
     if (this._isCodexProbeTarget(account)) return this._probeCodex(account, startedAt);
     try {
       await this.am.ensureTokenFresh(account.index);
-      let usage = await this._withTimeout(this.probeFn(account.credential, account.routing ?? null));
-      if (usage?.status === 401) {
-        // Token rejected: force refresh and retry once.
+      let sent = account.credential;
+      let usage = await this._withTimeout(this.probeFn(sent, account.routing ?? null));
+      if (usage?.status === 401 && this._stillHolds(account, sent)) {
+        // Token rejected: force refresh and retry once. Not when the token
+        // was replaced or the account removed while the read was out: the
+        // forced refresh goes by index (xreview PR 179 r2).
         await this.am.ensureTokenFresh(account.index, true);
-        usage = await this._withTimeout(this.probeFn(account.credential, account.routing ?? null));
+        sent = account.credential;
+        usage = await this._withTimeout(this.probeFn(sent, account.routing ?? null));
       }
 
       if (!usage || usage.error) {
+        // A refused usage read can be the lapsed plan itself, or a dead token
+        // the usage endpoint answers 429 instead of 401; the profile says.
+        if (usage && !this._checkRejected(account, usage, sent)) await this._readProfile(account);
         const finishedAt = Date.now();
         this._recordAccount(account, {
           status: usage?.error ? 'error' : 'timeout',
@@ -182,12 +232,7 @@ export class Prober {
       }
 
       this.am.applyUsageData(account.index, usage);
-      const missingTier = !account.rateLimitTier && !account.seatTier
-        && account.hasClaudeMax == null && account.hasClaudePro == null;
-      if (missingTier && this.profileFn) {
-        const profile = await this._withTimeout(this.profileFn(account.credential, account.routing ?? null));
-        this.am.applyProfileData(account.index, profile);
-      }
+      await this._readProfile(account);
       const finishedAt = Date.now();
       this._recordAccount(account, {
         status: 'ok',
@@ -206,6 +251,29 @@ export class Prober {
         durationMs: finishedAt - startedAt,
       });
     }
+  }
+
+  /** @param {Record<string, any>} account */
+  async _readProfile(account) {
+    if (!this.profileFn) return;
+    const missingTier = !account.rateLimitTier && !account.seatTier
+      && account.hasClaudeMax == null && account.hasClaudePro == null;
+    const now = Date.now();
+    if (!missingTier && now - (this.profileReadAt.get(account) ?? -Infinity) < this.profileIntervalMs) return;
+    this.profileReadAt.set(account, now);
+    const sent = account.credential;
+    const profile = await this._withTimeout(this.profileFn(sent, account.routing ?? null));
+    // An answer about a token the account no longer holds, or an account no
+    // longer at its index, is not applied, a 401 included: a lapsed plan would
+    // be noted against the new tokens, or land on the account that took the
+    // index (xreview PR 179 r3). The profile is read again on the next probe
+    // (r4: before the 401 check, which would return without clearing).
+    if (!this._stillHolds(account, sent)) {
+      this.profileReadAt.delete(account);
+      return;
+    }
+    if (this._checkRejected(account, profile, sent)) return;
+    this.am.applyProfileData(account.index, profile);
   }
 
   async _probeCodex(account, startedAt) {

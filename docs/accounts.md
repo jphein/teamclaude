@@ -41,7 +41,11 @@ placeholder account. Pass `--name <name>` to explicitly import without profile
 detection. An expired access token is refreshed on import when the file carries
 a refresh token; a credential the upstream rejects with 401 (and that cannot be
 refreshed) is refused regardless of `--name` — run `claude /login` and import
-again, or `teamclaude login`.
+again, or `teamclaude login`. For a credential with a refresh token, only the
+token endpoint's own refusal counts as "cannot be refreshed" (see
+[Why an account is in `error`](#why-an-account-is-in-error)): a refresh that
+fails otherwise, as on a page from a firewall in front of the endpoint, leaves
+the credential importable with `--name`.
 
 ## Delegating credentials to a file (`importFrom`)
 
@@ -216,7 +220,19 @@ Accounts can also be added, removed and reordered from the TUI settings screen: 
 
 ### Why an account is in `error`
 
-An account leaves rotation as `error` when upstream rejects its refresh token, or answers 401 to a token that has none to refresh with. `teamclaude status` names which, instead of pointing at the logs — `needs a re-login: upstream rejected its refresh token (400) — run: teamclaude login` — and `GET /teamclaude/status` carries the same under `accounts[].errorReason`: `code` (`refresh_rejected` or `credential_rejected`), `detail`, `since` (epoch ms) and `remedy`, the login command that brings it back. It is `null` whenever the account is not in `error`.
+An account leaves rotation as `error` when upstream rejects its refresh token, or answers 401 to a token that has none to refresh with: on a request, or on the quota probe's usage or profile read, so an idle account is caught without waiting for traffic (the usage read can answer such a token 429, the profile read says 401). The probe then stops sending that token until new tokens arrive. `teamclaude status` names which, instead of pointing at the logs — `needs a re-login: upstream rejected its refresh token (400 invalid_grant: Refresh token expired); last good refresh 3d ago — run: teamclaude login`, with the token endpoint's own OAuth error and description when it sent them, and when the last refresh that worked happened if this process saw one — and `GET /teamclaude/status` carries the same under `accounts[].errorReason`: `code` (`refresh_rejected` or `credential_rejected`), `detail`, `since` (epoch ms) and `remedy`, the login command that brings it back. It is `null` whenever the account is not in `error`. Both codes are kept in the state file against a digest of the account's tokens (never the tokens), so a restart does not put a rejected token back in rotation to take a 401 on its first request; a sign-in since then changes the tokens and clears it. `accounts[].lastRefreshAt` (epoch ms, `null` until a refresh succeeds in this process) is the last refresh that worked: an expired token after days idle reads differently from one rotated away by a login elsewhere. For a Claude account, upstream rejects the refresh token only with the token endpoint's own `invalid_grant` (in the flat OAuth shape or nested as an API error). Any other `400`, `401` or `403` to a refresh, such as a page from a firewall or proxy in front of the endpoint, an OAuth error about the client or the request, or an `access_denied` for an account on hold, leaves the account in rotation with its token, as a `5xx` does: the refresh is held for 30 s, the failure is recorded, and a later request that lands on it tries the refresh again.
+
+### When a plan lapses
+
+With the [quota probe](quota.md#quota-probe) on, each Anthropic account's OAuth profile is read again at most once an hour. When an account that showed a Claude Max or Pro plan reads as having neither, `teamclaude status` adds a line under it:
+
+```
+Plan     its OAuth profile no longer shows the Claude Max plan (since 2h ago) — renew the plan or disable the account
+```
+
+`GET /teamclaude/status` carries `accounts[].subscriptionLost`: `plan` (`Max` or `Pro`) and `since` (epoch ms, when it was first seen). It clears when the profile shows a plan again or the account gets new tokens (a `teamclaude login`; the next profile read reports the loss again if the plan is still gone), and it is kept across a restart. A failed profile read changes nothing. A change between plans (Max to Pro, or a different Max tier) is logged.
+
+The account is not taken out of rotation for it. The profile is a second-hand view of the plan, and what the account can still serve is decided by upstream's answers to its requests, which the proxy already acts on. Disable the account if you do not want it tried.
 
 ### Signing in again from the TUI
 

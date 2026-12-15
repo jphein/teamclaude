@@ -1,4 +1,5 @@
-import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, formatMoney } from './oauth.js';
+import { createHash } from 'node:crypto';
+import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, isRefreshRejection, formatMoney } from './oauth.js';
 import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider } from './provider.js';
 import { refreshCodexToken } from './codex-auth.js';
 import { parseCodexQuota, parseCodexPlanType, parseCodexActiveLimit } from './codex-quota.js';
@@ -75,6 +76,48 @@ const FORCED_REFRESH_FLOOR_MS = 10_000;
 const REFRESH_429_HOLD_MS = 30_000;
 // How many distinct models an account's recentModels table remembers.
 const MAX_RECENT_MODELS = 8;
+// The 'error' codes that are about the token, not the account: a token upstream
+// rejected never works again, so the rejection outlives a restart for as long
+// as the account still holds that token (upstream 311c21d).
+const PERSISTED_ERROR_CODES = new Set(['credential_rejected', 'refresh_rejected']);
+
+// Upstream's own words about a refusal, with any of the given secrets (the
+// tokens that were sent) cut out: they become errorReason.detail, which status
+// shows and the state file keeps (xreview PR 179 r1, r2). Every non-empty
+// secret is cut, whatever its length, in one pass over the original text with
+// the longest first, so a secret that contains another is never left half shown.
+/** @param {string} text @param {Array<string|null|undefined>} secrets */
+function withoutSecrets(text, secrets) {
+  const list = [...new Set(secrets.filter(/** @returns {s is string} */ (s) => typeof s === 'string' && s !== ''))]
+    .sort((a, b) => b.length - a.length)
+    .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return list.length ? String(text).replace(new RegExp(list.join('|'), 'g'), '[redacted]') : String(text);
+}
+
+// Which tokens an account holds, as a digest: the state file names the
+// rejected token without holding it.
+function tokenFingerprint(/** @type {Record<string, any>} */ account) {
+  return createHash('sha256').update(`${account.credential ?? ''}\0${account.refreshToken ?? ''}`).digest('hex').slice(0, 32);
+}
+
+/**
+ * Until when (epoch ms) a renewal of the refresh token the account holds now
+ * is held: 0 when no hold applies to that token, and a time already past once
+ * its hold has lapsed, until a renewal succeeds or another hold replaces it, so
+ * a caller compares it with the clock. A 429's hold covers whatever token the
+ * account holds; a kept 400/401/403's covers only the token it was sent with,
+ * so a different one (a sign-in, an import, a token another install renewed
+ * that a sync pass took) is not held by it (upstream 90b8d90). Read at the top
+ * of ensureTokenFresh, before anything is renewed.
+ * @param {Record<string, any>} account
+ */
+export function refreshHeldUntil(account) {
+  const until = account?._refreshHeldUntil;
+  if (!until) return 0;
+  if (account._refreshHeldToken != null && account._refreshHeldToken !== account.refreshToken) return 0;
+  return until;
+}
+
 // The families /teamclaude/quota's live_by_model reports, one entry each (row 5392d858).
 const LIVE_BY_MODEL_FAMILIES = ['opus', 'haiku', 'sonnet', 'fable', 'mythos'];
 // unavailableReason verdicts that no model changes: a seat barred by one of these
@@ -84,8 +127,9 @@ const MODEL_INDEPENDENT_REASONS = new Set(['disabled', 'entitlement', 'routing',
 // An organization-level OAuth policy denial is not repaired by an immediate
 // retry. Keep the account out of automatic rotation long enough for other
 // members to serve, then re-admit it so an administrator's policy change is
-// discovered without a restart.
-const ENTITLEMENT_DENIAL_COOLDOWN_SECONDS = 5 * 60;
+// discovered without a restart. Indexed by how many denials came in a row, as
+// the 401 hold below is: an organization that keeps refusing is asked hourly.
+const ENTITLEMENT_DENIAL_COOLDOWNS_SECONDS = [5 * 60, 15 * 60, 60 * 60];
 // A refusal (a 403 permission_error naming the model) benches that model on
 // one account for this long: long enough not to re-ask on every request,
 // short enough that a grant upstream is picked up the same working session.
@@ -385,6 +429,10 @@ export function accountRouting(acct, listener = null) {
   }
 }
 
+function planOf(/** @type {Record<string, any>} */ account) {
+  return account.hasClaudeMax === true ? 'Max' : account.hasClaudePro === true ? 'Pro' : null;
+}
+
 // Build a fresh in-memory account record from a config/disk account object.
 // Shared by the constructor and addAccount() so the field set can never drift
 // between startup accounts and runtime-added ones (a divergence here once left
@@ -423,6 +471,11 @@ function makeAccount(acct, index, listener = null) {
     seatTier: acct.seatTier || null,
     hasClaudeMax: acct.hasClaudeMax ?? null,
     hasClaudePro: acct.hasClaudePro ?? null,
+    // Kept across restarts; see applyProfileData.
+    subscriptionLost: /** @type {{ plan: string, since: number }|null} */ (null),
+    // The tokens the loss was last seen on (tokenFingerprint), taken when it
+    // was seen: only a restart onto those tokens brings the loss back.
+    _subscriptionLostToken: /** @type {string|null} */ (null),
     priority: acct.priority || 0,
     // Where this account sits in the list the TUI draws, arranged by the
     // operator from the settings screen. Presentation only: nothing but
@@ -520,6 +573,13 @@ function makeAccount(acct, index, listener = null) {
     // whole family; the account keeps serving everything else. Ephemeral like
     // the entitlement cooldown: re-learned after a restart.
     modelDenied: /** @type {Record<string, number>} */ ({}),
+    // What upstream said, when it first said it and how many times in a row.
+    // Outlives the cooldown: re-admission is not recovery, a served request is.
+    entitlementDenial: /** @type {{ detail: string|null, since: number, count: number }|null} */ (null),
+    // Bumped by each counted denial and never reset. A request carries the
+    // value it was sent under, so an answer to one already in flight when a
+    // denial was counted can neither count again nor clear a newer one.
+    entitlementEpoch: 0,
     // The account's own routing proxy could not be reached (see
     // markRoutingFailed). Ephemeral for the same reason: a live observation.
     routingFailedUntil: /** @type {number|null} */ (null),
@@ -555,6 +615,10 @@ function makeAccount(acct, index, listener = null) {
     // Until when (epoch ms) the token endpoint asked, with a 429, not to be
     // asked again for this account — see ensureTokenFresh.
     _refreshHeldUntil: /** @type {number|null} */ (null),
+    // The refresh token a kept 400/401/403 holds, compared by value as the
+    // dead-token guard is, so a different one is tried at once; null while the
+    // hold is a 429's, which holds them all (upstream 90b8d90).
+    _refreshHeldToken: /** @type {string|null} */ (null),
     // Whether the token it holds was minted by the token endpoint for this
     // process — a renewal here, not one taken from the store. Only such a token
     // is fresh enough to store on callback.net (credential-sync.js). Never
@@ -1209,14 +1273,24 @@ export class AccountManager {
 
   /** Keep an OAuth-policy-denied account out of automatic rotation temporarily.
    * Extend an existing cooldown, never shorten it. Returns the expiry timestamp,
-   * or null when the account is missing or the cooldown is disabled. */
-  markEntitlementDenied(index, seconds = ENTITLEMENT_DENIAL_COOLDOWN_SECONDS) {
+   * or null when the account is missing or the cooldown is disabled.
+   * @param {number} index
+   * @param {{ detail?: string|null, epoch?: number, seconds?: number }} [denial]
+   *   upstream's message (already bounded), the entitlementEpoch the refused
+   *   request was sent under, and a length overriding the one the count gives */
+  markEntitlementDenied(index, { detail = null, epoch, seconds } = {}) {
     const account = this.accounts[index];
     if (!account) return null;
-    const duration = Number(seconds);
+    if (epoch != null && epoch < account.entitlementEpoch) return account.entitlementDeniedUntil;
+    const now = Date.now();
+    const prior = account.entitlementDenial;
+    const count = (prior?.count || 0) + 1;
+    const steps = ENTITLEMENT_DENIAL_COOLDOWNS_SECONDS;
+    const duration = Number(seconds ?? steps[Math.min(count, steps.length) - 1]);
     if (!Number.isFinite(duration) || duration <= 0) return null;
-    const until = Date.now() + duration * 1000;
-    account.entitlementDeniedUntil = Math.max(account.entitlementDeniedUntil || 0, until);
+    account.entitlementEpoch++;
+    account.entitlementDenial = { detail: detail || prior?.detail || null, since: prior?.since ?? now, count };
+    account.entitlementDeniedUntil = Math.max(account.entitlementDeniedUntil || 0, now + duration * 1000);
     return account.entitlementDeniedUntil;
   }
 
@@ -1255,6 +1329,20 @@ export class AccountManager {
       }
     }
     return false;
+  }
+
+  /** A completion served for a request sent after the last denial is proof the
+   * organization allows OAuth again: lift the cooldown and forget the denials,
+   * so the next one starts from the shortest.
+   * Takes the account the completion was served by, not its index: a removal
+   * while the request was out renumbers the rest.
+   * @param {Record<string, any>} account
+   * @param {number} epoch  the entitlementEpoch the served request was sent under */
+  clearEntitlementDenied(account, epoch) {
+    if (this.accounts[account?.index] !== account) return;
+    if (!account.entitlementDenial || epoch < account.entitlementEpoch) return;
+    account.entitlementDeniedUntil = null;
+    account.entitlementDenial = null;
   }
 
   /** True while an account is in its OAuth entitlement cooldown. Expiry is
@@ -4775,7 +4863,9 @@ export class AccountManager {
       // otherwise read as the soonest reset and hand a capped account the
       // request, clearing its throttle on the way. The probe skips these too.
       if (this.capBars(account, model, advisorModel)) continue;
-      const resetTime = account.rateLimitedUntil
+      // An active account is under no hold: a deadline left on one is a
+      // leftover, and its passing is no reset of anything (upstream c58ec93).
+      const resetTime = (account.status !== 'active' ? account.rateLimitedUntil : null)
         || account.quota.unified5hReset
         || account.quota.unified7dReset
         || (account.quota.resetsAt ? new Date(account.quota.resetsAt).getTime() : null);
@@ -5494,12 +5584,34 @@ export class AccountManager {
     }
   }
 
-  /** Apply subscription metadata learned from the OAuth profile endpoint. */
+  // Apply subscription metadata from the OAuth profile. A lapsed Max or Pro plan
+  // is only reported (`subscriptionLost`): upstream's answers decide whether the
+  // account still serves.
   applyProfileData(accountIndex, profile) {
     const account = this.accounts[accountIndex];
     if (!account || !profile || profile.error) return;
+    const plan = planOf(account);
+    const tier = account.rateLimitTier;
     for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro']) {
       if (profile[field] != null) account[field] = profile[field];
+    }
+    const name = safeLine(account.name, 64);
+    const now = planOf(account);
+    if (plan && profile.hasClaudeMax === false && profile.hasClaudePro === false) {
+      // A reload puts back the plan the config row was signed in with, so the
+      // same loss can be read again: keep when it was first seen, and note the
+      // tokens it was just seen on.
+      account._subscriptionLostToken = tokenFingerprint(account);
+      if (account.subscriptionLost) return;
+      account.subscriptionLost = { plan, since: Date.now() };
+      console.log(`[TeamClaude] Account "${name}": its OAuth profile no longer shows the Claude ${plan} plan — renew the plan or disable the account`);
+    } else if (account.subscriptionLost && (profile.hasClaudeMax === true || profile.hasClaudePro === true)) {
+      account.subscriptionLost = null;
+      account._subscriptionLostToken = null;
+      console.log(`[TeamClaude] Account "${name}": its OAuth profile shows the Claude ${now} plan again`);
+    } else if (plan && now && (plan !== now || (tier && account.rateLimitTier !== tier))) {
+      const label = (/** @type {string} */ p, /** @type {string|null} */ t) => `Claude ${p}${t ? ` (${safeLine(t, 64)})` : ''}`;
+      console.log(`[TeamClaude] Account "${name}": plan changed from ${label(plan, tier)} to ${label(now, account.rateLimitTier)}`);
     }
   }
 
@@ -5710,7 +5822,9 @@ export class AccountManager {
     // (or REFRESH_429_HOLD_MS when it did not say), forced or not. Without this a
     // request with an expired token asks once, its 401 forces another, and its
     // retry a third — every one of them refused, each one making it worse.
-    if (account._refreshHeldUntil && Date.now() < account._refreshHeldUntil) return;
+    // A kept 400/401/403 holds the token it was sent with in the same way, and
+    // no other (see refreshHeldUntil).
+    if (Date.now() < refreshHeldUntil(account)) return;
 
     if (!force && !isTokenExpiringSoon(account.expiresAt)) return;
 
@@ -5786,6 +5900,7 @@ export class AccountManager {
         account._lastRefreshAt = Date.now();
         account._deadRefreshToken = null; // this token works; clear any stale guard
         account._refreshHeldUntil = null;
+        account._refreshHeldToken = null;
         account._lastRefreshFailure = null;
         // Set before the listener runs: it is what lets the sync store them.
         account._minted = minted;
@@ -5810,9 +5925,29 @@ export class AccountManager {
           const holdMs = Number.isFinite(err.retryAfterMs) ? err.retryAfterMs : REFRESH_429_HOLD_MS;
           const until = Date.now() + holdMs;
           account._refreshHeldUntil = until;
+          // Every token's, whatever an earlier kept 4xx held.
+          account._refreshHeldToken = null;
           console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": the token endpoint asked to wait (429); no refresh before ${new Date(until).toISOString()}`);
         }
-        const isAuthRejection = err.status === 400 || err.status === 401 || err.status === 403;
+        // Nor must a 400/401/403 that is not the token endpoint refusing the
+        // token itself, such as a firewall's page (see isRefreshRejection;
+        // upstream 38fa86d, Hardening #13).
+        const isAuthRejection = isRefreshRejection(err);
+        // A 400/401/403 that keeps the token (a firewall's page, not the token
+        // endpoint's refusal) used to end in 'error', so it was asked once. Kept,
+        // it would be asked again by every request and every probe that selects
+        // the account, each one re-sending the refresh token to whatever is
+        // answering. Give it the same short hold as a 429 with no Retry-After.
+        if (!isAuthRejection && (err.status === 400 || err.status === 401 || err.status === 403)) {
+          // For the token that was SENT alone, keyed as the dead-token guard
+          // below is: a different one, installed while this call was out or
+          // during the hold (a sign-in, an import, a token another install
+          // renewed that a sync pass took), is tried at once, and held in its
+          // turn if it is kept too (upstream 90b8d90).
+          account._refreshHeldUntil = Date.now() + REFRESH_429_HOLD_MS;
+          account._refreshHeldToken = sent;
+          console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": the refresh was refused (${err.status}) without naming the token, which is not taken for dead; not sending it again for ${REFRESH_429_HOLD_MS / 1000}s`);
+        }
         if (isAuthRejection) {
           // Remember WHICH token was rejected so we stop re-sending it (see the
           // dead-token guard above). A transient failure deliberately does not
@@ -5824,7 +5959,11 @@ export class AccountManager {
             console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" received new tokens while its old refresh token was being rejected — keeping the new ones`);
             return;
           }
-          this._needsLogin(account, 'refresh_rejected', `upstream rejected its refresh token (${err.status})`);
+          // The endpoint's own reason tells an expired token (idle too long)
+          // from a revoked or rotated one (a login elsewhere), which need
+          // different follow-ups (upstream e5f9eb5, #629). Bounded by oauthErrorSummary.
+          const why = typeof err.oauthError === 'string' ? ` ${safeLine(withoutSecrets(err.oauthError, [sent, account.credential]), 140)}` : '';
+          this._needsLogin(account, 'refresh_rejected', `upstream rejected its refresh token (${err.status}${why})`);
           console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: teamclaude login`);
           this._onAccountError?.(account);
         }
@@ -5940,7 +6079,18 @@ export class AccountManager {
     account._minted = false;
     // A failed renewal of the tokens these replace no longer explains anything.
     account._lastRefreshFailure = null;
-    if (account.status === 'error') account.status = 'active';
+    // Nor does a lapsed plan restored from the last run: a sign-in may be on a
+    // renewed one, and the next profile read reports the loss again if not.
+    account.subscriptionLost = null;
+    account._subscriptionLostToken = null;
+    // The 429 hold the error replaced goes with it, as on re-enabling
+    // (setDisabled): nothing clears the hold of an account that is not
+    // `throttled`, and once lapsed it read as a quota reset in the
+    // all-unavailable revival (upstream c58ec93, #760).
+    if (account.status === 'error') {
+      account.status = 'active';
+      account.rateLimitedUntil = null;
+    }
     console.log(`[TeamClaude] Updated tokens for account "${safeLine(account.name, 64)}"`);
     this._onTokenRefresh?.(accountIndex, {
       accessToken,
@@ -6058,6 +6208,12 @@ export class AccountManager {
         seatTier: a.seatTier,
         hasClaudeMax: a.hasClaudeMax,
         hasClaudePro: a.hasClaudePro,
+        subscriptionLost: a.subscriptionLost,
+        // The tokens the loss was seen on, as a digest taken when it was seen
+        // (not now: the tokens may have changed since): a sign-in while the
+        // proxy was down changes them, and the loss is then not restored
+        // (xreview PR 179 r1, r2).
+        subscriptionLostToken: a.subscriptionLost ? (a._subscriptionLostToken ?? null) : null,
       };
       const adaptive = {
         burnRate: this.burnRateLearner.export(a.index),
@@ -6068,8 +6224,31 @@ export class AccountManager {
       // matching the account it was written for. Rows from an older version
       // therefore stop restoring Codex quota, which is re-learned from traffic.
       const outsideSpend = this.outsideSpend.export(a.index);
-      return { accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend };
+      const rejected = a.status === 'error' && a.errorReason && PERSISTED_ERROR_CODES.has(a.errorReason.code)
+        ? { ...a.errorReason, token: tokenFingerprint(a) } : null;
+      return { accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend, ...(rejected ? { rejected } : {}) };
     });
+  }
+
+  /**
+   * Put an account back in 'error' over a token rejected in a previous run,
+   * if it still holds that token; a new login since then clears it
+   * (upstream 311c21d).
+   * @param {Record<string, any>} account
+   * @param {unknown} saved
+   */
+  _restoreRejection(account, saved) {
+    const r = /** @type {Record<string, any>|null} */ (saved && typeof saved === 'object' ? saved : null);
+    if (!r || !PERSISTED_ERROR_CODES.has(r.code) || r.token !== tokenFingerprint(account)) return;
+    account.status = 'error';
+    account.errorReason = {
+      code: r.code,
+      detail: typeof r.detail === 'string' ? safeLine(withoutSecrets(r.detail, [account.refreshToken, account.credential]), 300) : '',
+      since: Number.isFinite(r.since) ? r.since : Date.now(),
+      remedy: providerOf(account) === 'codex' ? 'teamclaude login --codex' : 'teamclaude login',
+    };
+    // As after the rejection itself: the dead refresh token is not sent again.
+    if (r.code === 'refresh_rejected' && account.refreshToken) account._deadRefreshToken = account.refreshToken;
   }
 
   /**
@@ -6128,9 +6307,17 @@ export class AccountManager {
       for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro']) {
         if (match.profile?.[field] != null) account[field] = match.profile[field];
       }
+      // A lapsed plan only while the account still holds the tokens it was
+      // seen on; a row without the digest (an older state file) is not trusted
+      // either, and the next profile read reports the loss again if it holds.
+      if (match.profile?.subscriptionLost != null && match.profile.subscriptionLostToken === tokenFingerprint(account)) {
+        account.subscriptionLost = match.profile.subscriptionLost;
+        account._subscriptionLostToken = match.profile.subscriptionLostToken;
+      }
       this.burnRateLearner.restore(account.index, match.adaptive?.burnRate);
       this.outsideSpend.restore(account.index, match.outsideSpend);
       this.concurrencyLearner.restore(account.index, match.adaptive?.concCap);
+      this._restoreRejection(account, match.rejected);
       // We already know this account's weekly window, so it isn't "probing".
       if (account.quota.unified7dReset != null) account.probing = false;
       // A restored 5h window was running before this process: baseline for
@@ -6242,6 +6429,11 @@ export class AccountManager {
         openStreams: a.activityOpen || 0,
         // What put it in 'error' and what brings it back; null in every other state.
         errorReason: a.status === 'error' && a.errorReason ? { ...a.errorReason } : null,
+        // The last refresh that worked, in this process (null until one has):
+        // beside a refresh_rejected error it tells a token that died after
+        // days idle from one rotated away by another client (upstream e5f9eb5, #629).
+        lastRefreshAt: a._lastRefreshAt ?? null,
+        subscriptionLost: a.subscriptionLost ? { ...a.subscriptionLost } : null,
         // Why the account is out of rotation right now (null = it can serve).
         // Distinguishes a local threshold decision from an upstream rejection —
         // without it the two are indistinguishable in status output (#166).
@@ -6277,6 +6469,7 @@ export class AccountManager {
         entitlementDeniedUntil: a.entitlementDeniedUntil && a.entitlementDeniedUntil > Date.now()
           ? new Date(a.entitlementDeniedUntil).toISOString()
           : null,
+        entitlementDenial: a.entitlementDenial ? { ...a.entitlementDenial } : null,
         routingFailedUntil: a.routingFailedUntil && a.routingFailedUntil > Date.now()
           ? new Date(a.routingFailedUntil).toISOString()
           : null,

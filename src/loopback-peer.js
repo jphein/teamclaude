@@ -182,8 +182,11 @@ export function isLocalAddress(key, interfaces = os.networkInterfaces) {
  * Who holds the listening sockets a connection to host:port could land on (security scan 12-11 F23): the address
  * itself, or its family's wildcard (0.0.0.0, or :: which a dual-stack socket also takes IPv4 on). The client commands
  * hand the proxy key, and in base-URL mode Claude Code's own login, to this port in plain HTTP; when the proxy is down,
- * any local account can listen there. A wildcard row is counted even where a more specific socket would win: the
- * answer errs toward "someone else may hold it".
+ * any local account can listen there. A wildcard row is counted even where a more specific socket would win, and an
+ * IPv6 wildcard is counted for an IPv4 address whether or not it is IPv6-only (the table does not say): the answer
+ * errs toward "someone else may hold it", so such a listener of another account refuses the command. It reads the
+ * sockets of this network namespace only: a port published from a container shows the publisher's socket, not the
+ * service behind it. A row that names the address but cannot be read whole makes the answer "cannot tell".
  * @param {string} host  a numeric address
  * @param {number} port
  * @param {{ read?: (p: string) => string|null, endian?: 'LE'|'BE', interfaces?: () => ReturnType<typeof os.networkInterfaces> }} [opts]
@@ -214,9 +217,11 @@ export function listenerUids(host, port, { read = (p) => readCapped(p), endian =
     if (text === null) return null;
     for (const line of text.split('\n').slice(1)) {
       const f = line.trim().split(/\s+/);
-      if (f.length < 10 || f[3] !== TCP_LISTEN || !fields.has(f[1])) continue;
+      if (!fields.has(f[1])) continue;
+      if (f.length < 10) return null;
+      if (f[3] !== TCP_LISTEN) continue;
       const uid = Number(f[7]);
-      if (!Number.isInteger(uid)) return null;
+      if (!/^\d+$/.test(f[7]) || !Number.isSafeInteger(uid)) return null;
       uids.push(uid);
     }
   }

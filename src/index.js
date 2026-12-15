@@ -3828,11 +3828,16 @@ async function selfDialHost(config) {
 /**
  * Exit when another local account holds host:port (security scan 12-11 F23). Every client command sends the proxy
  * key there, and base-URL mode sends Claude Code's own login, in plain HTTP; while the proxy is down any local account
- * can listen on its port. Linux names each listening socket's owner (/proc/net/tcp): this user and root are the
- * proxy, anyone else is not. Where nothing listens, nothing is sent and the command says the proxy is down; after a
- * connect that found a listener (`connected`), not finding one is a socket that came and went, and is refused too.
- * A proxy on another machine is not judged here. Platforms that do not list owners keep the address alone
- * (docs/configuration.md).
+ * can listen on its port. Linux names each listening socket's owner (/proc/net/tcp): a listener of this user or root
+ * passes, anyone else's is refused. Where nothing listens, nothing is sent and the command says the proxy is down;
+ * after a connect that found a listener (`connected`), not finding one is a socket that came and went, and is refused.
+ *
+ * Defense in depth, not authentication (xreview PR 160 r1): it reads who listens at one moment, not who holds the
+ * connection a request then makes. It refuses an account that already holds the port; one that takes it between this
+ * check and the request is not caught, and nothing here governs the connections Claude Code itself opens later in
+ * base-URL mode (docs/configuration.md says so). Ownership is not identity either: a root listener passes whatever it
+ * is, and a proxy run under a service account of its own is refused for every other user. A proxy on another machine
+ * is not judged; platforms that do not list owners keep the address alone.
  * @param {string} host  numeric, as selfDialHost gives it
  * @param {number} port
  * @param {{ connected?: boolean }} [opts]
@@ -3872,7 +3877,8 @@ function isProxyUp(port, host = '127.0.0.1', timeout = 600) {
     const socket = net.connect({ host, port });
     const done = up => { socket.destroy(); resolve(up); };
     socket.setTimeout(timeout);
-    // Something listens: it must be this user's or root's, or nothing is sent to it (F23).
+    // Something listens: another account's is refused (F23). Narrows the time between selfDialHost's check and the
+    // command's request; it does not close it.
     socket.once('connect', () => { socket.destroy(); refuseForeignListener(host, port, { connected: true }); resolve(true); });
     socket.once('timeout', () => done(false));
     socket.once('error', () => resolve(false));

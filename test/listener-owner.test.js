@@ -78,6 +78,42 @@ test('F23: on this machine the kernel names this process as the owner of its own
   } finally { server.close(); }
 });
 
+/** Listen on `host` (an IPv6 socket for an IPv6 or mapped form); resolves the port, or null where the host cannot. */
+function listenOn(server, host, ipv6Only = false) {
+  return new Promise((resolve) => {
+    server.once('error', () => resolve(null));
+    server.listen({ port: 0, host, ipv6Only }, () => resolve(server.address().port));
+  });
+}
+
+test('F23: real IPv6 sockets: one bound to ::ffff:127.0.0.1, and a dual-stack or IPv6-only ::, are counted for 127.0.0.1', { skip: !existsSync('/proc/net/tcp6') }, async (t) => {
+  const me = process.getuid();
+  const mapped = http.createServer();
+  const port = await listenOn(mapped, '::ffff:127.0.0.1');
+  if (port === null) { t.skip('no IPv6 here'); return; }
+  try {
+    assert.deepEqual(listenerUids('127.0.0.1', port), [me], 'a v6 socket on the mapped address takes 127.0.0.1');
+  } finally { mapped.close(); }
+  for (const ipv6Only of [false, true]) {
+    const any = http.createServer();
+    const p = await listenOn(any, '::', ipv6Only);
+    try {
+      // IPv6-only cannot take 127.0.0.1, but the table does not say which it is: counted either way (documented).
+      assert.deepEqual(listenerUids('127.0.0.1', p), [me], `:: ipv6Only=${ipv6Only}`);
+      assert.deepEqual(listenerUids('::1', p), [me]);
+    } finally { any.close(); }
+  }
+});
+
+test('F23: a row that names the address but is cut short, or whose uid is not a number, is "cannot tell"', () => {
+  const short = '   0: 0100007F:0D80 00000000:0000 0A 00000000:00000000';
+  const badUid = row('0100007F:0D80', '0A', 'x1');
+  const negUid = row('0100007F:0D80', '0A', '-1');
+  for (const r of [short, badUid, negUid]) assert.equal(listenerUids('127.0.0.1', 3456, tables([r], [])), null, r);
+  // A short row for another address is not ours to judge.
+  assert.deepEqual(listenerUids('127.0.0.1', 3456, tables(['   0: 0100007F:0D81 00000000:0000 0A'], [])), []);
+});
+
 /** Run `script` under node as another local account; resolves with its stdout, or null when it failed. */
 function runAs(user, script, timeout = 15_000) {
   return new Promise(resolve => {
@@ -187,7 +223,7 @@ test('F23: this user\'s own listener on the port is the proxy: commands reach it
   } finally { proxy.close(); }
 });
 
-test('F23: the liveness probe judges the listener it reached, closing the gap after selfDialHost (src/index.js wiring)', async () => {
+test('F23: the liveness probe judges the listener again after it connects; this narrows, not closes, the time after selfDialHost (src/index.js wiring)', async () => {
   const src = await readFile(cliPath, 'utf8');
   const probe = src.slice(src.indexOf('function isProxyUp('), src.indexOf('function handleServerListenError('));
   assert.match(probe, /socket\.once\('connect', \(\) => \{ socket\.destroy\(\); refuseForeignListener\(host, port, \{ connected: true \}\); resolve\(true\); \}\);/);

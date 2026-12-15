@@ -56,35 +56,47 @@ function cli(/** @type {string[]} */ argv, /** @type {{input?: string, env?: Rec
 }
 
 test('F34: import --json - parses the tokens from stdin and never warns; inline warns', () => {
-  // Not JSON on purpose: the parse error proves which text was read, before any network call.
-  const viaStdin = cli(['import', '--json', '-', '--no-check'], { input: 'not-json-from-stdin' });
-  assert.match(viaStdin.stderr, /Failed to parse --json/);
-  assert.notEqual(viaStdin.status, 0);
+  // Valid JSON with no access token: "must contain accessToken" proves the stdin text was read AND parsed (the literal
+  // "-" would fail to parse instead), and stops the import before any network call (xreview PR 166 r2).
+  const viaStdin = cli(['import', '--json', '-', '--no-check'], { input: '{"refreshToken":"x"}' });
+  assert.match(viaStdin.stderr, /must contain "accessToken"/, 'the stdin text was the one parsed');
+  assert.equal(viaStdin.status, 1);
   assert.doesNotMatch(viaStdin.stderr, /readable by other users/);
   const viaEnv = cli(['import', '--json', 'env:TC_TOKENS', '--no-check'], { env: { TC_TOKENS: '{"refreshToken":"x"}' } });
   assert.match(viaEnv.stderr, /must contain "accessToken"/, 'the environment value was the one parsed');
+  assert.equal(viaEnv.status, 1);
   assert.doesNotMatch(viaEnv.stderr, /readable by other users/);
   const unset = cli(['import', '--json', 'env:TC_UNSET', '--no-check']);
   assert.match(unset.stderr, /--json: environment variable TC_UNSET is not set/);
-  assert.notEqual(unset.status, 0);
+  assert.equal(unset.status, 1);
   const inline = cli(['import', '--json', '{"refreshToken":"x"}', '--no-check']);
   assert.match(inline.stderr, /Warning: --json on the command line is readable by other users/);
   assert.match(inline.stderr, /must contain "accessToken"/, 'inline still works');
+  assert.equal(inline.status, 1);
 });
 
 test('F34: --routing env:NAME reads the URL from the environment; an inline password warns, one without does not', () => {
-  // --no-check skips the proxy test; the not-JSON stdin then stops the import before any network call.
+  // --no-check skips the proxy test; the token document without an access token then stops the import before any
+  // network call, which proves the run got past the routing.
+  const NO_TOKEN = '{"refreshToken":"x"}';
   const viaEnv = cli(['import', '--routing', 'env:TC_ROUTE', '--no-check', '--json', '-'],
-    { input: 'not-json', env: { TC_ROUTE: 'socks5h://alice:s3cret@127.0.0.1:9' } });
+    { input: NO_TOKEN, env: { TC_ROUTE: 'socks5h://alice:s3cret@127.0.0.1:9' } });
   assert.doesNotMatch(viaEnv.stderr, /readable by other users/);
   assert.doesNotMatch(viaEnv.stderr, /Invalid --routing/);
-  assert.match(viaEnv.stderr, /Failed to parse --json/, 'got past the routing');
-  const unset = cli(['import', '--routing', 'env:TC_UNSET', '--no-check', '--json', '-'], { input: 'x' });
+  assert.match(viaEnv.stderr, /must contain "accessToken"/, 'got past the routing');
+  assert.equal(viaEnv.status, 1);
+  const unset = cli(['import', '--routing', 'env:TC_UNSET', '--no-check', '--json', '-'], { input: NO_TOKEN });
   assert.match(unset.stderr, /--routing: environment variable TC_UNSET is not set/);
-  const inline = cli(['import', '--routing', 'socks5h://alice:s3cret@127.0.0.1:9', '--no-check', '--json', '-'], { input: 'not-json' });
+  assert.doesNotMatch(unset.stderr, /must contain "accessToken"/, 'stopped at the routing');
+  assert.equal(unset.status, 1);
+  const inline = cli(['import', '--routing', 'socks5h://alice:s3cret@127.0.0.1:9', '--no-check', '--json', '-'], { input: NO_TOKEN });
   assert.match(inline.stderr, /Warning: --routing on the command line is readable by other users/);
-  const plain = cli(['import', '--routing', 'socks5h://127.0.0.1:9', '--no-check', '--json', '-'], { input: 'not-json' });
+  assert.match(inline.stderr, /must contain "accessToken"/, 'inline still works');
+  assert.equal(inline.status, 1);
+  const plain = cli(['import', '--routing', 'socks5h://127.0.0.1:9', '--no-check', '--json', '-'], { input: NO_TOKEN });
   assert.doesNotMatch(plain.stderr, /readable by other users/);
+  assert.match(plain.stderr, /must contain "accessToken"/);
+  assert.equal(plain.status, 1);
 });
 
 test('F34: `routing <name> env:NAME` stores the URL from the environment; an inline password warns', () => {
@@ -101,12 +113,16 @@ test('F34: `routing <name> env:NAME` stores the URL from the environment; an inl
     const viaEnv = run(['routing', 'a', 'env:TC_ROUTE', '--no-check'], { TC_ROUTE: 'socks5h://alice:s3cret@127.0.0.1:9' });
     assert.doesNotMatch(viaEnv.stderr, /readable by other users/);
     assert.equal(viaEnv.error, undefined);
+    assert.equal(viaEnv.signal, null);
     assert.equal(viaEnv.status, 0, viaEnv.stderr);
     const stored = JSON.stringify(JSON.parse(readFileSync(cfg, 'utf8')).accounts[0].routing);
     for (const part of ['127.0.0.1', 'alice', 's3cret']) assert.ok(stored.includes(part), `${part} stored from the environment: ${stored === undefined ? viaEnv.stderr : '(stored)'}`);
     write();
     const inline = run(['routing', 'a', 'socks5h://alice:s3cret@127.0.0.1:9', '--no-check']);
+    assert.equal(inline.error, undefined);
+    assert.equal(inline.signal, null);
     assert.match(inline.stderr, /Warning: the routing URL on the command line is readable by other users/);
+    assert.equal(inline.status, 0, 'inline still works');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -128,6 +144,7 @@ test('F34: a malformed token document is never echoed back', () => {
 
 test('F34: help shows the stdin form and no inline token example', () => {
   const r = cli(['help']);
+  assert.equal(r.status, 0);
   const text = r.stdout + r.stderr;
   assert.match(text, /--json -\s+Import the tokens as JSON from stdin/);
   assert.doesNotMatch(text, /--json '\{"accessToken"/);

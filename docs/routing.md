@@ -293,6 +293,8 @@ TC_ACCT=a1b2c3d4-… teamclaude run
 
 `TC_ACCT` is read by `teamclaude run` and **removed from the environment before claude is launched** — it never reaches the client or anything it spawns. Under `--no-mitm` TeamClaude builds the pinned base URL itself; under MITM it travels as the proxy credential on each `CONNECT`, which is the only pin channel an `HTTPS_PROXY` URL can carry. Either way you don't hand-write a URL.
 
+That MITM URL (`http://<account>:<key>@host:port`) outlives the command: it stays in the shell after `eval "$(teamclaude env)"` and in everything `run` starts, and the client sends it to whatever holds `host:port` later. So `proxy.apiKey` goes in it only when the proxy needs it. For your own proxy on `127.0.0.1` or `::1`, with `proxy.trustLoopback` not `false`, the URL is `http://<account>:@host:port`: the proxy admits you from loopback without a key (the same exemption as an unpinned local client). That requires the port's listener to be yours, or nothing listening yet. The key rides when trustLoopback is `false`, when the proxy is on another address, or when root or an unknown owner holds the port, because the proxy's loopback exemption is then not yours. `teamclaude env` says on stderr which of the two it wrote.
+
 `teamclaude env` honours it identically, so a tool that spawns claude itself gets the same pin:
 
 ```bash

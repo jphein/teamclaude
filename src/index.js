@@ -57,7 +57,7 @@ import { renderStatus, formatPercent } from './status-renderer.js';
 import { sanitizeText, safeLine } from './safe-text.js';
 import { modelLabel } from './model.js';
 import { ClientUsageTracker, UsageDimensionTracker } from './client-usage.js';
-import { buildClaudeEnvLines, bypassesAllHosts, clearSelfProxyEnvLines, otherProxyInEnv, encodePinComponent, LOCAL_LOGIN_HINT_WINDOW_MS, localLoginHint, mergeNoProxy, resolveClientMode } from './claude-env.js';
+import { buildClaudeEnvLines, pinNeedsKey, bypassesAllHosts, clearSelfProxyEnvLines, otherProxyInEnv, encodePinComponent, LOCAL_LOGIN_HINT_WINDOW_MS, localLoginHint, mergeNoProxy, resolveClientMode } from './claude-env.js';
 import { serviceKind, installService, uninstallService, serviceStatus, renderService, logPath } from './service.js';
 import { formatTerminalTitle, titleSequence, TITLE_STACK_PUSH, TITLE_STACK_POP } from './terminal-title.js';
 import { getUpstreamProxy, describeProxy, describeSelfProxy, localListener, isSelfProxy } from './upstream-proxy.js';
@@ -1803,7 +1803,7 @@ async function envCommand() {
   try {
     lines = buildClaudeEnvLines({
       port, useMitm, caPath, holdSeconds: config.holdSeconds,
-      account, proxyApiKey: config.proxy?.apiKey || '', host: selfHost, otherProxy: otherProxyInEnv(port, process.env, selfHost),
+      account, proxyApiKey: pinKey(config, selfHost, port), host: selfHost, otherProxy: otherProxyInEnv(port, process.env, selfHost),
       // The shell doing the eval keeps its own NO_PROXY entries; re-running is
       // idempotent, since the merged value is what it will have next time.
       // `noProxy` in the config adds operator-fixed bypasses (e.g. a homelab's
@@ -1824,6 +1824,11 @@ async function envCommand() {
   process.stderr.write(`# TeamClaude env: ${mode} mode, ${urlHost(selfHost)}:${port}\n`);
   if (account) {
     process.stderr.write(`# pinned to account "${account}" (TC_ACCT)\n`);
+    if (useMitm && config.proxy?.apiKey) {
+      process.stderr.write(pinKey(config, selfHost, port)
+        ? '# note: the pin URL carries proxy.apiKey (not a loopback address, trustLoopback false, or a listener not of this user); it stays in this shell until unset\n'
+        : '# the pin URL carries no proxy key: the proxy admits this user from loopback without one\n');
+    }
     // Warn, don't fail: the account list can change before the shell is used,
     // and this command must stay eval-safe.
     if (!(config.accounts || []).some((a, i) => a.name === account || String(i) === account)) {
@@ -1902,8 +1907,9 @@ async function runCommand() {
       // channel an HTTPS_PROXY env var can express. The password slot keeps the
       // proxy apiKey, matching the existing `--proxy http://<key>@host:port`
       // form, so auth and pinning coexist in one URL.
+      // The key itself only where the proxy needs it (pinKey, F27): this URL reaches claude and all it spawns.
       const userinfo = tcAcct
-        ? `${encodePinComponent(tcAcct)}:${encodePinComponent(config.proxy?.apiKey || '')}@`
+        ? `${encodePinComponent(tcAcct)}:${encodePinComponent(pinKey(config, selfHost, port))}@`
         : '';
       const proxyUrl = `http://${userinfo}${urlHost(selfHost)}:${port}`;
       env.HTTPS_PROXY = env.HTTP_PROXY = env.https_proxy = env.http_proxy = proxyUrl;
@@ -3888,6 +3894,23 @@ function refuseForeignListener(host, port, { connected = false } = {}) {
     console.error(`[TeamClaude] Could not tell who listens on ${where} (the socket table could not be read or the listener came and went): nothing is sent there. Try again.`);
   }
   process.exit(1);
+}
+
+/**
+ * The proxy key a MITM account pin carries in its URL: config.proxy.apiKey, or '' where the proxy admits the pin
+ * without it (claude-env.js pinNeedsKey, security scan 12-11 F27).
+ * @param {any} config
+ * @param {string} host  numeric, as selfDialHost gives it
+ * @param {unknown} port
+ * @returns {string}
+ */
+function pinKey(config, host, port) {
+  const key = config?.proxy?.apiKey || '';
+  if (!key) return '';
+  const p = Number(port);
+  const me = typeof process.getuid === 'function' ? process.getuid() : null;
+  const uids = me !== null && canTellLoopbackPeer() && Number.isInteger(p) ? listenerUids(host, p) : null;
+  return pinNeedsKey({ host, trustLoopback: config?.proxy?.trustLoopback, uids, me }) ? key : '';
 }
 
 /**

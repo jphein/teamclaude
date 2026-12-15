@@ -264,3 +264,25 @@ export async function localLoginHint({ read, expired }) {
   if (expired(creds.expiresAt)) return STALE_LOGIN;
   return null;
 }
+
+/**
+ * Whether a MITM account pin (TC_ACCT) must carry proxy.apiKey in its URL's password slot (security scan 12-11 F27,
+ * Flow fb71b862). The URL lives on in the shell after `teamclaude env` and in every process `run` starts, and the
+ * client sends it on each CONNECT to whatever then holds host:port, so the key rides only where the proxy needs it.
+ * The proxy admits a key-less CONNECT through its loopback exemption (server.js loopbackExempt): trustLoopback not
+ * false, a socket from 127.0.0.1 or ::1, and a peer of the proxy's own uid (F15). So the key stays out when the URL
+ * names one of those two addresses, trustLoopback is not false, and the port's listener is this user's, or nothing
+ * listens yet (the proxy this user starts there is its own). A listener of root or of no known owner (`uids` null:
+ * the socket table could not be read, or the platform does not name owners) keeps the key: its exemption is not
+ * this user's, and dropping the key would turn the pin into a 407. Another account's listener never gets this far
+ * (refuseForeignListener, F23).
+ * @param {{ host?: string, trustLoopback?: unknown, uids?: number[]|null, me?: number|null }} o
+ *   host: the dialled host (numeric); uids: the listening sockets' owners (loopback-peer.js listenerUids); me: our uid
+ * @returns {boolean}
+ */
+export function pinNeedsKey({ host = '127.0.0.1', trustLoopback, uids = null, me = null }) {
+  if (trustLoopback === false) return true;
+  if (host !== '127.0.0.1' && host !== '::1') return true;
+  if (!Array.isArray(uids) || !Number.isInteger(me)) return true;
+  return uids.some((u) => u !== me);
+}

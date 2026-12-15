@@ -27,7 +27,7 @@ import { createProxyRequestListener, resolveClientAuth, loopbackExempt, loopback
 
 /** The most terminating h2/TLS servers the per-pin MITM map keeps (security scan 12-11 F9); the oldest goes first. */
 export const MAX_MITM_SERVERS = 256;
-import { interceptHostsFor, isNeverIntercepted, providerForPath, DEFAULT_PROVIDER } from './provider.js';
+import { interceptHostsFor, isNeverIntercepted, providerForPath, providerForHost, providerOf, isSubscriptionAccount, DEFAULT_PROVIDER } from './provider.js';
 import { forwardRefusal, guardedLookup, FORBIDDEN_FORWARD } from './forward-target.js';
 import { safeLine } from './safe-text.js';
 import { TunnelStats, maxTunnelsPerClient } from './tunnel-stats.js';
@@ -431,6 +431,21 @@ export function chainShortfall(caCertPem, leafCertPem, hosts, now = Date.now()) 
   } catch {
     return { signed: false, shortfall: 'cannot be read' };
   }
+}
+
+/**
+ * Whether a leaf names `host` (upstream b266547's leafDnsNames, on the fork's matcher): an IP literal against the
+ * iPAddress SANs, a name against the dNSName entries by OpenSSL's own matcher, literal names only, case-insensitive,
+ * as chainShortfall checks them.
+ * @param {string|X509Certificate} leaf  PEM, or a parsed certificate
+ * @param {string} host
+ * @returns {boolean}
+ */
+export function leafNamesHost(leaf, host) {
+  const cert = typeof leaf === 'string' ? new X509Certificate(leaf) : leaf;
+  return net.isIP(host)
+    ? cert.checkIP(host) !== undefined
+    : cert.checkHost(String(host), { subject: 'never', wildcards: false }) !== undefined;
 }
 
 /**
@@ -908,8 +923,13 @@ const CAP_HEADROOM = 32;
  * @param {import('./tunnel-stats.js').TunnelStats|null} [opts.tunnelStats]  counts blind tunnels per client
  * @param {Function} [opts.dialLookup]  the DNS lookup a blind tunnel dials with (tests delay it)
  * @param {import('./drain.js').DrainState|null} [opts.drain]  the shared operator drain state (drain.js), handed to each MITM listener
+ * @param {string[]|null} [opts.leafHosts]  hosts the leaf is known to name (upstream b266547); a host hostMode
+ *   would intercept that is not among them is terminated only if the leaf `ensureLeaf` returns (the one every
+ *   terminating server presents) names it, and otherwise tunnelled, or refused when its pin names an account of
+ *   the host's provider or an API key with an upstream of its own (null: no check). `ensureLeaf` must resolve to
+ *   the same leaf once it has resolved (createProxyServer's memo guarantees this).
  */
-export function createConnectHandler({ config, accountManager, ensureLeaf, logDir = null, hooks = {}, log = () => {}, sx = null, egress = null, clientUsage = null, dimensionUsage = null, tunnelStats: givenStats = null, dialLookup = cachedLookup, requestLedger = null, drain = null }) {
+export function createConnectHandler({ config, accountManager, ensureLeaf, leafHosts = null, logDir = null, hooks = {}, log = () => {}, sx = null, egress = null, clientUsage = null, dimensionUsage = null, tunnelStats: givenStats = null, dialLookup = cachedLookup, requestLedger = null, drain = null }) {
   // The cap is enforced from these counts, so a handler built without shared
   // stats still keeps its own (one listener's worth) rather than none.
   const tunnelStats = givenStats || new TunnelStats();
@@ -925,6 +945,11 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
     emit();
   };
   const holdMs = (config.holdSeconds || 0) * 1000;
+  // Host and reason pairs already reported as tunnelled for want of a leaf that
+  // names the host: once per host for a leaf that does not, and once per distinct
+  // load error for one that could not be loaded.
+  /** @type {Set<string>} */
+  const unnamedReported = new Set();
 
   // One terminating h2/h1 server per pin, minted lazily on the first intercepted
   // CONNECT that needs it (key '' = unpinned, the common case).
@@ -1108,7 +1133,10 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
     const { host, port } = authority;
     const mode = hostMode(host, config);
 
-    if (mode === 'tunnel') {
+    // A blind tunnel: every host hostMode does not claim, and a claimed one the
+    // presented leaf does not name (see the rewrite path below, upstream b266547).
+    // `onEstablished` runs once the destination policy has passed and the dial is up.
+    const tunnel = (/** @type {(() => void)|null} */ onEstablished = null) => {
       // Destination policy (see forward-target.js): a tunnel may not reach
       // this machine's loopback, the unspecified address, or link-local — that
       // is how a remote client with only a low-trust key would reach our own
@@ -1177,6 +1205,7 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
           return;
         }
         established = true;
+        onEstablished?.();
         clientSocket.off('data', holdEarly);
         clientSocket.off('end', earlyEnd);
         reply200Raw(clientSocket);
@@ -1221,6 +1250,10 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
       clientSocket.on('data', holdEarly);
       clientSocket.on('end', earlyEnd);
       up.setTimeout(30_000, () => teardown('504 Gateway Timeout')); // bound a stalled connect/idle tunnel
+    };
+
+    if (mode === 'tunnel') {
+      tunnel();
       return;
     }
 
@@ -1243,7 +1276,7 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
     // Proxy-Authorization on EVERY CONNECT, including blind-tunneled third-party
     // hosts, where an account pin is meaningless — rejecting there would take
     // down unrelated traffic over a typo meant for Anthropic.
-    const { pin, error } = resolveConnectPin(req, accountManager, config.proxy);
+    const { pin, pins, error } = resolveConnectPin(req, accountManager, config.proxy);
     if (error) {
       log(`[TeamClaude] CONNECT ${host}: ${error}`);
       try {
@@ -1253,11 +1286,62 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
       return;
     }
 
-    getServer(pin || '', auth.client, connectGrant(req, /** @type {any} */ (config).proxy)).then((srv) => {
+    const intercept = () => getServer(pin || '', auth.client, connectGrant(req, /** @type {any} */ (config).proxy)).then((srv) => {
       reply200Raw(clientSocket);
       if (head && head.length) clientSocket.unshift(head);
       srv.emit('connection', clientSocket);
     }).catch((err) => { log(`[TeamClaude] MITM ${host}: ${err.message}`); reply502Raw(clientSocket); clientSocket.destroy(); });
+
+    // Upstream b266547 + 8d52fb0. hostMode reads the accounts live, so a reload
+    // that adds the first account of another provider (a Codex account:
+    // chatgpt.com) makes its host an intercepted one at once. The leaf is read
+    // at the first intercepted CONNECT, for the hosts the accounts needed when
+    // the proxy started (a stored chain that names more is reused), and every
+    // terminating server presents that one leaf. A leaf naming another host
+    // would come with a new CA (its key is never kept, see ensureCerts), which
+    // every client launched before it refuses. So a host off that list is
+    // terminated only if the leaf names it (the same OpenSSL matcher as
+    // chainShortfall), since the client's handshake would fail on the name. If
+    // it does not, or the leaf cannot be loaded at all, an unpinned CONNECT is
+    // tunnelled until a restart renews the chain, or, when the leaf could not be
+    // loaded, until it can be; the client runs on its own login, with nothing
+    // pooled or booked. A CONNECT whose pin names an account of the host's
+    // provider, or an API key with an upstream of its own, is refused with 503,
+    // since this proxy cannot serve it until then: that pin asks for the pool,
+    // and a tunnel would drop it unsaid. Any other pin is tunnelled, as it was
+    // before the account was added. Which pin is refused is decided now, on the
+    // account resolveConnectPin resolved it to, before ensureLeaf() is called:
+    // a reload while the leaf loads can remove or rename the pinned account.
+    // Decided before a terminating server is built, too, so a refusal builds none.
+    if (leafHosts && !leafHosts.some((h) => String(h).toLowerCase() === String(host).toLowerCase())) {
+      const provider = providerForHost(host);
+      const pinWantsPool = pins.some((i) => {
+        const account = /** @type {any} */ (accountManager).accounts[i];
+        return providerOf(account) === provider || (!isSubscriptionAccount(account) && !!account?.upstream);
+      });
+      ensureLeaf()
+        .then(({ cert }) => ({ named: leafNamesHost(cert, host), until: ', until the proxy restarts', why: 'the certificate this proxy presents does not name it' }))
+        .catch((err) => ({ named: false, until: '', why: `this proxy's certificate could not be loaded (${safeLine(err?.message || err, 160)})` }))
+        .then(({ named, until, why }) => {
+          if (named) return intercept();
+          if (pinWantsPool) {
+            log(`[TeamClaude] CONNECT ${host} refused for pin ${redactToken(pin)}: it arrived naming an account of that host's provider or an API key with an upstream of its own, and ${why}; a tunnel would serve the pin outside the pool`);
+            refuseRaw(clientSocket, '503 Service Unavailable');
+            return;
+          }
+          // Said once the tunnel is up, so a dial the destination policy refuses
+          // is not reported as a tunnel.
+          tunnel(() => {
+            const key = `${host}\u0000${why}`;
+            if (unnamedReported.has(key)) return;
+            unnamedReported.add(key);
+            log(`[TeamClaude] MITM: tunnelling ${host} untouched, on the client's own login${until}: it arrived while an account added since the proxy started needed that host, and ${why}`);
+          });
+        })
+        .catch((err) => { log(`[TeamClaude] MITM ${host}: ${err?.message || err}`); reply502Raw(clientSocket); clientSocket.destroy(); });
+      return;
+    }
+    intercept();
   };
   /** How many terminating servers the per-pin map holds now. */
   onConnect.mitmServerCount = () => serverPromises.size;
@@ -1289,7 +1373,11 @@ export function connectPinToken(req) {
  * typo'd account name that quietly served from the wrong account is exactly the
  * failure mode this feature exists to remove.
  *
- * @returns {{pin: string|null, error: string|null}}
+ * `pins` is what the pin resolved to here (upstream 8d52fb0): the index of the
+ * account it names (none without a pin; the fork's pin names one account), so
+ * that what the CONNECT itself decides rests on the same resolution as its 407.
+ *
+ * @returns {{pin: string|null, pins: number[], error: string|null}}
  */
 export function resolveConnectPin(req, accountManager, proxyConfig) {
   // Historically this took the bare apiKey string; accept both so existing
@@ -1297,17 +1385,18 @@ export function resolveConnectPin(req, accountManager, proxyConfig) {
   // (needed to recognize clientKeys entries in the username slot).
   const proxy = typeof proxyConfig === 'string' ? { apiKey: proxyConfig } : proxyConfig;
   const token = connectPinToken(req);
-  if (!token) return { pin: null, error: null };
+  if (!token) return { pin: null, pins: [], error: null };
   if (resolveClientAuth(proxy, token).ok && (proxy?.apiKey || proxy?.clientKeys?.length)) {
-    return { pin: null, error: null };
+    return { pin: null, pins: [], error: null };
   }
-  if (resolveAccountPin(accountManager, token) == null) {
-    return { pin: null, error: `Unknown account pin ${redactToken(token)}` };
+  const index = resolveAccountPin(accountManager, token);
+  if (index == null) {
+    return { pin: null, pins: [], error: `Unknown account pin ${redactToken(token)}` };
   }
   // The normalised token, never the raw one (security scan 12-11 F9): resolveAccountPin compares only this form,
   // so it names the same account the raw token did, under every reload, while ' alice', 'ALICE' and 'alice' + 12 KB
   // of spaces share one cache key and one terminating server instead of minting one each.
-  return { pin: normalizePin(token), error: null };
+  return { pin: normalizePin(token), pins: [index], error: null };
 }
 
 // An unrecognized CONNECT username reaches the log, and it is not necessarily a

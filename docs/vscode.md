@@ -98,7 +98,7 @@ On the proxy side, `teamclaude status` (or the TUI) counts the conversation unde
 
 In MITM mode the API host stays `api.anthropic.com`, so none of that applies. [Proxy modes](proxy-modes.md#mitm-proxy-mode-default) has the details. In short:
 
-- The proxy terminates only Anthropic's host (and `chatgpt.com` when the pool holds Codex accounts). Every other host goes through a blind `CONNECT` tunnel.
+- The proxy terminates only Anthropic's host (and `chatgpt.com` when the pool holds Codex accounts and its certificate names that host). Every other host goes through a blind `CONNECT` tunnel.
 - Sign-in and token refresh, Remote Control, claude.ai file transfers and artifacts go upstream with the extension's own login, never a pooled account.
 - The local CA is trusted only by processes that get `NODE_EXTRA_CA_CERTS`: here, the extension's Claude Code processes and what they start. It is never added to the system trust store.
 

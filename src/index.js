@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline';
 import { createWriteStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import net from 'node:net';
+import { addressKey, canTellLoopbackPeer, isLocalAddress, judgeListeners, listenerUids } from './loopback-peer.js';
 import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, saveConfig, atomicConfigUpdate, getConfigPath, getCrashLogPath, loadState, saveState } from './config.js';
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode, accountRouting } from './account-manager.js';
@@ -3812,13 +3813,44 @@ async function notifyRunningServer(config) {
  * @returns {Promise<string>}
  */
 async function selfDialHost(config) {
+  let host;
   try {
-    return await resolveClientDialHost(envVar('HOST') || config?.proxy?.host || '127.0.0.1');
+    host = await resolveClientDialHost(envVar('HOST') || config?.proxy?.host || '127.0.0.1');
   } catch (err) {
     // Fail closed: a host that cannot be named as a number gets no key.
     console.error(`[TeamClaude] ${/** @type {Error} */ (err).message}`);
     process.exit(1);
   }
+  refuseForeignListener(host, Number(config?.proxy?.port));
+  return host;
+}
+
+/**
+ * Exit when another local account holds host:port (security scan 12-11 F23). Every client command sends the proxy
+ * key there, and base-URL mode sends Claude Code's own login, in plain HTTP; while the proxy is down any local account
+ * can listen on its port. Linux names each listening socket's owner (/proc/net/tcp): this user and root are the
+ * proxy, anyone else is not. Where nothing listens, nothing is sent and the command says the proxy is down; after a
+ * connect that found a listener (`connected`), not finding one is a socket that came and went, and is refused too.
+ * A proxy on another machine is not judged here. Platforms that do not list owners keep the address alone
+ * (docs/configuration.md).
+ * @param {string} host  numeric, as selfDialHost gives it
+ * @param {number} port
+ * @param {{ connected?: boolean }} [opts]
+ */
+function refuseForeignListener(host, port, { connected = false } = {}) {
+  if (!Number.isInteger(port) || typeof process.getuid !== 'function' || !canTellLoopbackPeer()) return;
+  // A proxy on another machine: no socket here can take the connection, and the network between is the operator's.
+  if (!isLocalAddress(addressKey(host) || '')) return;
+  const { verdict, others } = judgeListeners(listenerUids(host, port), process.getuid(), { connected });
+  if (verdict === 'ok') return;
+  const where = `${urlHost(host)}:${port}`;
+  if (verdict === 'other') {
+    console.error(`[TeamClaude] ${where} is held by another local account (uid ${others.join(', ')}), not this proxy: nothing is sent there.`);
+    console.error('The proxy key and Claude Code\'s login would go to it in plain HTTP. Stop that listener, or move proxy.port.');
+  } else {
+    console.error(`[TeamClaude] Could not tell who listens on ${where} (the socket table could not be read or the listener came and went): nothing is sent there. Try again.`);
+  }
+  process.exit(1);
 }
 
 /**
@@ -3840,7 +3872,8 @@ function isProxyUp(port, host = '127.0.0.1', timeout = 600) {
     const socket = net.connect({ host, port });
     const done = up => { socket.destroy(); resolve(up); };
     socket.setTimeout(timeout);
-    socket.once('connect', () => done(true));
+    // Something listens: it must be this user's or root's, or nothing is sent to it (F23).
+    socket.once('connect', () => { socket.destroy(); refuseForeignListener(host, port, { connected: true }); resolve(true); });
     socket.once('timeout', () => done(false));
     socket.once('error', () => resolve(false));
   });

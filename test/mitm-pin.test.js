@@ -154,6 +154,30 @@ test('a pinned CONNECT serves every request in the tunnel from that account', T,
   }
 });
 
+// Security scan 12-11 F27: env/run leave the key out of a loopback pin URL (claude-env.js pinNeedsKey). The real gate
+// must then admit `acct:` from this user on loopback with a key configured, pin it, and refuse it once trustLoopback is
+// off, where the key rides again.
+test('F27: with a key configured, a key-less pin from this user on loopback is admitted and pinned; trustLoopback false needs the key', T, async () => {
+  const { caCertPem, leafCertPem, leafKeyPem } = generateCertChain('localhost');
+  const upstream = makeUpstream((req) => ({ status: 200, headers: { 'x-saw-auth': req.headers['authorization'] || 'none' } }));
+  const upPort = await listen(upstream);
+  const am = new AccountManager([oauthAccount('first', 'TOKEN-A'), oauthAccount('second', 'TOKEN-B')], 0.98);
+  const target = `127.0.0.1:${upPort}`;
+  const open = makeProxy(am, upPort, { caCertPem, leafCertPem, leafKeyPem }, { proxy: { apiKey: 'k' } });
+  const closed = makeProxy(am, upPort, { caCertPem, leafCertPem, leafKeyPem }, { proxy: { apiKey: 'k', trustLoopback: false } });
+  const openPort = await listen(open);
+  const closedPort = await listen(closed);
+  try {
+    const keyless = await connectThroughProxy(openPort, target, caCertPem, ['h2'], basic('second:'));
+    try { assert.equal((await postOverTunnel(keyless))['x-saw-auth'], 'Bearer TOKEN-B'); } finally { keyless.destroy(); }
+    await assert.rejects(connectThroughProxy(closedPort, target, caCertPem, ['h2'], basic('second:')), /407/);
+    const keyed = await connectThroughProxy(closedPort, target, caCertPem, ['h2'], basic('second:k'));
+    try { assert.equal((await postOverTunnel(keyed))['x-saw-auth'], 'Bearer TOKEN-B'); } finally { keyed.destroy(); }
+  } finally {
+    closeHard(open); closeHard(closed); closeHard(upstream);
+  }
+});
+
 test('an unpinned CONNECT still rotates normally', T, async () => {
   const { caCertPem, leafCertPem, leafKeyPem } = generateCertChain('localhost');
   const upstream = makeUpstream((req) => ({

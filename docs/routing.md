@@ -293,6 +293,18 @@ TC_ACCT=a1b2c3d4-… teamclaude run
 
 `TC_ACCT` is read by `teamclaude run` and **removed from the environment before claude is launched** — it never reaches the client or anything it spawns. Under `--no-mitm` TeamClaude builds the pinned base URL itself; under MITM it travels as the proxy credential on each `CONNECT`, which is the only pin channel an `HTTPS_PROXY` URL can carry. Either way you don't hand-write a URL.
 
+That MITM URL (`http://<account>:<key>@host:port`) outlives the command: it stays in the shell after `eval "$(teamclaude env)"` and in everything `run` starts, and the client sends it to whatever holds `host:port` later. So `proxy.apiKey` goes in it only when the proxy needs it. For your own proxy on `127.0.0.1` or `::1`, with `proxy.trustLoopback` not `false`, the URL is `http://<account>:@host:port`: the proxy admits you from loopback without a key (the same exemption as an unpinned local client). That requires the port's listener to be yours, or nothing listening yet. The key rides when trustLoopback is `false`, when the proxy is on another address, or when root or an unknown owner holds the port, because the proxy's loopback exemption is then not yours. `teamclaude env` says on stderr which of the two it wrote.
+
+The key-less form assumes the proxy runs as you, with the `trustLoopback` your config shows, and that its CONNECTs arrive direct. Any of these answers it 407:
+
+- a proxy started later by another user;
+- `proxy.trustLoopback` turned to `false` since env ran;
+- a client that chains through another proxy, which adds `Forwarded`, `X-Forwarded-For` or `Via`.
+
+To recover from the first, re-run `teamclaude env` with your proxy up. From the other two, set `proxy.trustLoopback: false` and re-run `teamclaude env` (or start `run` again), so the new URL carries the key. Re-running alone does not help a chained client: with trustLoopback on, the URL stays key-less.
+
+Where the key still rides, it stays in that URL for as long as the shell or process lives. A key-less pin's tunnel is admitted as a loopback client, so rotating `proxy.apiKey` does not end it; turning `trustLoopback` off does.
+
 `teamclaude env` honours it identically, so a tool that spawns claude itself gets the same pin:
 
 ```bash

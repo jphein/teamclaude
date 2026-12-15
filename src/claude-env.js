@@ -264,3 +264,35 @@ export async function localLoginHint({ read, expired }) {
   if (expired(creds.expiresAt)) return STALE_LOGIN;
   return null;
 }
+
+/**
+ * Whether a MITM account pin (TC_ACCT) must carry proxy.apiKey in its URL's password slot (security scan 12-11 F27,
+ * Flow fb71b862). The URL lives on in the shell after `teamclaude env` and in every process `run` starts, and the
+ * client sends it on each CONNECT to whatever then holds host:port, so the key rides only where the proxy needs it.
+ * The proxy admits a key-less CONNECT through its loopback exemption (server.js loopbackExempt): trustLoopback not
+ * false, a socket from 127.0.0.1 or ::1, and a peer of the proxy's own uid (F15). So the key stays out when the URL
+ * names one of those two addresses, trustLoopback is not false, and the port's listener is this user's, or nothing
+ * listens yet (the proxy this user starts there is its own). A listener of root or of no known owner (`uids` null:
+ * the socket table could not be read, or the platform does not name owners) keeps the key: its exemption is not
+ * this user's, and dropping the key would turn the pin into a 407. Another account's listener never gets this far
+ * (refuseForeignListener, F23).
+ *
+ * What this assumes (xreview PR 173 r1): the proxy runs as this user, with the trustLoopback read here, and its CONNECTs
+ * arrive direct (the exemption refuses a request carrying Forwarded, X-Forwarded-For or Via). Each case that answers
+ * the key-less pin 407, and its way back: a proxy started later by another user: re-run env (or run) with that proxy
+ * up, which then keeps the key; trustLoopback turned false since: re-run env or run; a proxy whose uid differs from
+ * the socket owner shown, or a client that chains through another proxy: set proxy.trustLoopback false and re-run env
+ * or run (re-running alone leaves the URL key-less). Where the key still rides (another address, root's or an unreadable
+ * listener, ::ffff:127.0.0.1, which is left keyed until its owner lookup is shown to match), F27's exposure remains:
+ * the URL keeps the key for as long as the shell or process lives. A key-less pin's tunnel is a loopback grant
+ * (mitm.js grantHolds): rotating proxy.apiKey does not end it; turning trustLoopback off does.
+ * @param {{ host?: string, trustLoopback?: unknown, uids?: number[]|null, me?: number|null }} o
+ *   host: the dialled host (numeric); uids: the listening sockets' owners (loopback-peer.js listenerUids); me: our uid
+ * @returns {boolean}
+ */
+export function pinNeedsKey({ host = '127.0.0.1', trustLoopback, uids = null, me = null }) {
+  if (trustLoopback === false) return true;
+  if (host !== '127.0.0.1' && host !== '::1') return true;
+  if (!Array.isArray(uids) || !Number.isInteger(me)) return true;
+  return uids.some((u) => u !== me);
+}

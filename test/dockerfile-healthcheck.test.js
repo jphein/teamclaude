@@ -110,21 +110,35 @@ test('F36: a JSON config names the port; every other port value falls back', asy
   }
 });
 
-test('F36: a FIFO, a huge file and a directory neither hang the root check nor get read whole', async () => {
+test('F36: a FIFO is skipped, not waited on', async (t) => {
   const f = await fixture();
   try {
     const fifo = join(f.dir, 'fifo.json');
     const made = spawnSync('mkfifo', [fifo]);
-    if (made.status === 0) {
-      // Nobody ever writes to it: a blocking open would hang until the timeout.
-      assert.equal(await runHealthcheck(fifo, f.def.port), 0, 'a FIFO is skipped, not waited on');
-    }
+    // Linux (where the image runs and CI tests) has mkfifo; elsewhere the case is reported as skipped, never dropped.
+    if (made.status !== 0 && process.platform !== 'linux') { t.skip('no mkfifo here'); return; }
+    assert.equal(made.status, 0, `mkfifo failed: ${made.error || made.stderr}`);
+    // Nobody ever writes to it: a blocking open would hang until the timeout, which fails the run.
+    assert.equal(await runHealthcheck(fifo, f.def.port), 0);
+    assert.deepEqual([f.cfg.hits.n, f.def.hits.n], [0, 1]);
+  } finally {
+    await f.close();
+  }
+});
+
+test('F36: a huge file and a directory neither hang the root check nor get read whole', async () => {
+  const f = await fixture();
+  try {
     const huge = join(f.dir, 'huge.json');
     writeFileSync(huge, JSON.stringify({ proxy: { port: f.cfg.port } }) + ' '.repeat(70_000));
     assert.equal(await runHealthcheck(huge, f.def.port), 0, 'a file past 64 KiB is ignored');
     assert.equal(await runHealthcheck(f.dir, f.def.port), 0, 'a directory');
-    assert.equal(f.cfg.hits.n, 0, 'none of them supplied the port');
-    assert.equal(f.def.hits.n, made.status === 0 ? 3 : 2);
+    // Exactly at the cap: a config of 65536 bytes is still read (the loop reads to EOF, not one short read).
+    const atCap = join(f.dir, 'at-cap.json');
+    const body = JSON.stringify({ proxy: { port: f.cfg.port } });
+    writeFileSync(atCap, body + ' '.repeat(65536 - body.length));
+    assert.equal(await runHealthcheck(atCap, f.def.port), 0, 'a file of exactly 64 KiB');
+    assert.deepEqual([f.cfg.hits.n, f.def.hits.n], [1, 2], 'only the 64 KiB file supplied the port');
   } finally {
     await f.close();
   }

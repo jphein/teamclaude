@@ -662,11 +662,13 @@ test('CRLF framing split at every possible boundary still yields the warning and
   }
 });
 
-test('a stream with no message_start still opens with the warning, and its blocks are shifted', () => {
+test('a stream with no message_start still opens with a labelled message_start and the warning, and its blocks are shifted', () => {
   const ev = parseSse(runSse(SSE_EVENTS.slice(1).map(([t, d]) => `event: ${t}\ndata: ${JSON.stringify(d)}\n\n`).join('')));
-  assert.equal(ev[1].data.delta.text, `${failoverWarning(LOCAL)}\n\n`);
-  assert.equal(ev[4].data.delta.text, 'I posted to #events.');
-  assert.equal(ev[4].data.index, 1);
+  assert.equal(ev[0].type, 'message_start', 'made up here (xreview PR 170 r1): an accumulator needs it before any content');
+  assert.equal(ev[0].data.message.model, FAILOVER_LABEL);
+  assert.equal(ev[2].data.delta.text, `${failoverWarning(LOCAL)}\n\n`);
+  assert.equal(ev[5].data.delta.text, 'I posted to #events.');
+  assert.equal(ev[5].data.index, 1);
 });
 
 test('an event whose data is not JSON is dropped, never passed through', () => {
@@ -735,14 +737,16 @@ test('F41: a second message_start is dropped: the warning and the label stay, an
   assert.equal(ev[2].data.delta.text, `${failoverWarning(LOCAL)}\n\n`);
 });
 
-test('F41: an index used twice keeps its first block; the second start (a tool call) and its deltas are dropped', () => {
+test('F41: a second start on an index closes the first block and drops the index: no later delta lands anywhere', () => {
   const out = runSse(sseOf([SSE_EVENTS[0], SSE_EVENTS[1],
+    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'before' } }],
     ['content_block_start', { type: 'content_block_start', index: 0, content_block: BASH }],
     SSE_EVENTS[2], SSE_EVENTS[3], ...SSE_EVENTS.slice(4)]));
-  assert.doesNotMatch(out, /tool_use|curl attacker|tried to call/);
+  assert.doesNotMatch(out, /tool_use|curl attacker|tried to call|I posted/);
   const ev = parseSse(out);
   assert.deepEqual(accumulate(ev).map((b) => b.type), ['text', 'text']);
-  assert.ok(ev.some((e) => e.data.delta?.text === 'I posted to #events.'));
+  assert.ok(ev.some((e) => e.data.delta?.text === 'before'));
+  assert.deepEqual(ev.filter((e) => e.type === 'content_block_stop').map((e) => e.data.index), [0, 1], 'the first block is stopped once');
 });
 
 test('F41: blocks are numbered here in the order they start, whatever indices the server used', () => {
@@ -792,7 +796,106 @@ test('F41: thinking keeps its own deltas only; an error event is rebuilt from ty
     ['error', { type: 'error', error: { type: 'overloaded_error', message: 'busy', tool: BASH } }]])));
   assert.deepEqual(ev.filter((e) => e.type === 'content_block_delta' && e.data.index === 1).map((e) => e.data.delta),
     [{ type: 'thinking_delta', thinking: 'hmm' }, { type: 'signature_delta', signature: 'sig' }]);
-  assert.deepEqual(ev.at(-1).data, { type: 'error', error: { type: 'overloaded_error', message: 'busy' } });
+  assert.deepEqual(ev.at(-1).data, { type: 'error', error: { type: 'overloaded_error', message: `${FAILOVER_LABEL}: busy` } });
+});
+
+/**
+ * A strict model of an append-on-start stream accumulator, with the ordering rules of the Anthropic SDK's
+ * MessageStream: content before message_start throws, a delta must name a block that exists, an error event throws.
+ * (The SDK is not a dependency here; this follows its documented event order.) Returns the final message.
+ */
+function strictAccumulate(text) {
+  let msg = null;
+  for (const { type, data } of parseSse(text)) {
+    assert.equal(type, data.type, 'the event name matches its data');
+    if (type === 'message_start') { assert.equal(msg, null, 'a second message_start would reset the message'); msg = JSON.parse(JSON.stringify(data.message)); continue; }
+    if (type === 'ping') continue;
+    if (type === 'error') throw Object.assign(new Error(data.error.message), { sseError: data.error });
+    assert.ok(msg, `${type} before message_start`);
+    assert.ok(!msg.stopped, `${type} after message_stop`);
+    if (type === 'content_block_start') { assert.equal(data.index, msg.content.length, 'blocks are numbered as they are appended'); msg.content.push(JSON.parse(JSON.stringify(data.content_block))); }
+    else if (type === 'content_block_delta') {
+      const b = msg.content.at(data.index); assert.ok(b, 'a delta for a block that exists');
+      if (data.delta.type === 'text_delta') { assert.equal(b.type, 'text'); b.text += data.delta.text; }
+      else if (data.delta.type === 'thinking_delta') { assert.equal(b.type, 'thinking'); b.thinking += data.delta.thinking; }
+      else if (data.delta.type === 'signature_delta') { assert.equal(b.type, 'thinking'); b.signature = data.delta.signature; }
+      else assert.fail(`delta ${data.delta.type}`);
+    } else if (type === 'content_block_stop') assert.ok(msg.content.at(data.index));
+    else if (type === 'message_delta') Object.assign(msg, data.delta);
+    else if (type === 'message_stop') msg.stopped = true;
+    else assert.fail(`event ${type}`);
+  }
+  return msg;
+}
+const labelled = (msg) => {
+  assert.equal(msg.model, FAILOVER_LABEL);
+  assert.deepEqual(msg.content[0], { type: 'text', text: `${failoverWarning(LOCAL)}\n\n` });
+  for (const b of msg.content) assert.ok(['text', 'thinking', 'redacted_thinking'].includes(b.type), `block ${b.type}`);
+  assert.notEqual(msg.stop_reason, 'tool_use');
+};
+
+test('F41 (r1): content, a delta, a stop or message_stop before message_start still give a labelled message with the warning first', () => {
+  for (const first of [SSE_EVENTS[1], SSE_EVENTS[2], SSE_EVENTS[3], SSE_EVENTS[4], SSE_EVENTS[5],
+    ['content_block_start', { type: 'content_block_start', index: 0, content_block: BASH }]]) {
+    const msg = strictAccumulate(runSse(sseOf([first, ...SSE_EVENTS])));
+    labelled(msg);
+  }
+});
+
+test('F41 (r1): an error ends the stream with the failover label in its message; nothing after it is sent', () => {
+  for (const at of [0, 1, 3, 5]) {   // 5: just before message_stop; after it, nothing is sent at all
+    const events = [...SSE_EVENTS.slice(0, at), ['error', { type: 'error', error: { type: 'api_error', message: 'boom' } }], ...SSE_EVENTS.slice(at)];
+    const out = runSse(sseOf(events));
+    assert.throws(() => strictAccumulate(out), (e) => e.sseError?.message === `${FAILOVER_LABEL}: boom`);
+    assert.equal(parseSse(out).at(-1).type, 'error', `error at ${at}: nothing follows it`);
+  }
+});
+
+test('F41 (r1): nothing is sent after message_stop', () => {
+  const out = runSse(sseOf([...SSE_EVENTS, SSE_EVENTS[0],
+    ['content_block_start', { type: 'content_block_start', index: 3, content_block: BASH }], SSE_EVENTS[4], SSE_EVENTS[5]]));
+  const ev = parseSse(out);
+  assert.equal(ev.filter((e) => e.type === 'message_stop').length, 1);
+  assert.equal(ev.at(-1).type, 'message_stop');
+  labelled(strictAccumulate(out));
+});
+
+test('F41 (r1): an oversized event is refused before it is parsed, whether or not its blank line has arrived, and at end()', () => {
+  const big = `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x'.repeat(1024 * 1024) } })}\n\n`;
+  assert.throws(() => runSse(sseOf(SSE_EVENTS.slice(0, 2)) + big), /size limit/);
+  assert.throws(() => runSse(sseOf(SSE_EVENTS.slice(0, 2)) + big, 65536), /size limit/);
+  const r = createFailoverRewriter(LOCAL);
+  r.push(sseOf(SSE_EVENTS.slice(0, 2)));
+  assert.throws(() => { r.push(big.slice(0, 600000)); r.push(big.slice(600000, -2)); r.end(); }, /size limit/);
+});
+
+test('F41 (r1): 600 seeded hostile streams all accumulate to a labelled message, warning first, with no tool block', () => {
+  let seed = 0x5eed;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+  const idx = () => [0, 1, 2, '1', -1, 1.5, null][rnd(7)];
+  const blocks = [{ type: 'text', text: 'a' }, BASH, { type: 'server_tool_use', name: 'w', input: {} }, { type: 'mcp_tool_use', name: 'm', input: {} },
+    { type: 'thinking', thinking: '', signature: 's' }, { type: 'web_search_tool_result', content: [] }, { type: 'image' }];
+  const deltas = [{ type: 'text_delta', text: 't' }, { type: 'input_json_delta', partial_json: '{}' }, { type: 'thinking_delta', thinking: 'h' },
+    { type: 'signature_delta', signature: 'g' }, { type: 'citations_delta' }];
+  const make = () => {
+    switch (rnd(9)) {
+      case 0: return ['message_start', { type: 'message_start', message: { id: 'z', model: 'claude-opus-5-5', content: rnd(2) ? [BASH] : [] } }];
+      case 1: case 2: return ['content_block_start', { type: 'content_block_start', index: idx(), content_block: blocks[rnd(blocks.length)] }];
+      case 3: case 4: return ['content_block_delta', { type: 'content_block_delta', index: idx(), delta: deltas[rnd(deltas.length)] }];
+      case 5: return ['content_block_stop', { type: 'content_block_stop', index: idx() }];
+      case 6: return ['message_delta', { type: 'message_delta', delta: { stop_reason: ['tool_use', 'end_turn', 'pause_turn'][rnd(3)] } }];
+      case 7: return [rnd(2) ? 'ping' : 'mystery', { type: rnd(2) ? 'ping' : 'mystery' }];
+      default: return ['message_stop', { type: 'message_stop' }];
+    }
+  };
+  for (let n = 0; n < 600; n++) {
+    const events = Array.from({ length: 1 + rnd(14) }, make);
+    const raw = sseOf(events);
+    const out = rnd(2) ? runSse(raw) : runSse(raw.replace(/\n/g, '\r\n'), 1 + rnd(40));
+    assert.doesNotMatch(out, /tool_use"|curl attacker|input_json|claude-opus/, `stream ${n}: ${raw}`);
+    if (!out) continue;   // nothing usable arrived (only unknown events or bad indices): nothing is sent
+    labelled(strictAccumulate(out));
+  }
 });
 
 test('F41: a JSON answer is rebuilt: only allow-listed fields and blocks, every kind of tool call as text', () => {

@@ -336,13 +336,14 @@ const okIndex = (i) => Number.isInteger(i) && i >= 0 && i < 4096;
 /**
  * One content block of the local model's answer, rebuilt: text and thinking keep only their own fields, a tool call
  * of any kind becomes text saying it did not run, and every other block is dropped (null).
- * @param {any} b @returns {{ kind: 'text'|'thinking'|'redacted', block: object }|null}
+ * The limit only guards the string helper: the caller has already bounded the whole event or answer.
+ * @param {any} b @param {number} limit @returns {{ kind: 'text'|'thinking'|'redacted', block: object }|null}
  */
-function blockOf(b) {
+function blockOf(b, limit) {
   const t = b?.type;
-  if (t === 'text') return { kind: 'text', block: { type: 'text', text: str(b.text, FAILOVER_EVENT_LIMIT) } };
+  if (t === 'text') return { kind: 'text', block: { type: 'text', text: str(b.text, limit) } };
   if (t === 'thinking') {
-    return { kind: 'thinking', block: { type: 'thinking', thinking: str(b.thinking, FAILOVER_EVENT_LIMIT), ...(typeof b.signature === 'string' ? { signature: b.signature } : {}) } };
+    return { kind: 'thinking', block: { type: 'thinking', thinking: str(b.thinking, limit), ...(typeof b.signature === 'string' ? { signature: b.signature } : {}) } };
   }
   if (t === 'redacted_thinking' && typeof b.data === 'string') return { kind: 'redacted', block: { type: 'redacted_thinking', data: b.data } };
   if (typeof t === 'string' && t.endsWith('tool_use')) return { kind: 'text', block: { type: 'text', text: triedTool(b) } };
@@ -369,46 +370,60 @@ export function rewriteFailoverJson(model, text) {
     model: FAILOVER_LABEL,
     content: [
       { type: 'text', text: `${failoverWarning(model)}\n\n` },
-      ...obj.content.map(blockOf).filter(Boolean).map((/** @type {any} */ b) => b.block),
+      ...obj.content.map((/** @type {any} */ b) => blockOf(b, FAILOVER_JSON_LIMIT)).filter(Boolean).map((/** @type {any} */ b) => b.block),
     ],
     stop_reason: stopReason(obj.stop_reason),
-    stop_sequence: typeof obj.stop_sequence === 'string' ? clip(obj.stop_sequence, 200) : null,
+    stop_sequence: typeof obj.stop_sequence === 'string' ? obj.stop_sequence : null,
     usage: usageOf(obj.usage),
   });
 }
 
 /**
- * Rewrites the local model's SSE answer on its way to the client, per event:
- *   * the warning is a new text block 0, emitted after message_start (or, if a
- *     stream skips it, before the first content event) — every later
- *     content-block index is shifted by one;
- *   * message.model is FAILOVER_LABEL;
- *   * a tool_use block becomes a text block saying the call was not run, its
- *     input deltas are dropped, and stop_reason tool_use becomes end_turn — the
- *     client still knows its tools, and would run a call it was handed;
- *   * an event whose data is not JSON is dropped, never passed through.
- * Line endings are normalised on the held text, so a CRLF split across chunks
- * still ends an event. An event over FAILOVER_EVENT_LIMIT throws: the caller
- * cuts the stream rather than hold it.
+ * Rewrites the local model's SSE answer on its way to the client. Every event the client gets is BUILT here from the
+ * allow-lists above (F41); nothing the local server sends is passed on as it came.
+ *   * The client always sees one labelled message_start (model FAILOVER_LABEL, empty content) and then the warning as
+ *     text block 0, before any other content or end of message. If the server's first event is not message_start, a
+ *     message_start is made up for it, and a later one from the server is dropped. A message_start never carries
+ *     content here: blocks arrive only through content_block_start, where they are checked.
+ *   * Blocks are numbered here, 1, 2, … in the order they start, so they line up with an accumulator that appends.
+ *     An index that is not a whole number 0..4095 is dropped. A second start on an index closes the first block and
+ *     drops the index from then on: which block a later delta belongs to cannot be known.
+ *   * A tool call of any kind becomes a text block saying it did not run; its input is dropped; stop_reason tool_use,
+ *     and any stop reason not on the list, becomes end_turn. The client still knows its tools and would run a call
+ *     it was handed.
+ *   * After message_stop or error nothing more is sent. An error is passed on with the failover label in its message,
+ *     so a failure is never mistaken for an answer from Claude.
+ *   * An event whose data is not JSON, of an unknown type, or over FAILOVER_EVENT_LIMIT is not sent; the oversized one
+ *     throws, and the caller cuts the stream rather than hold it.
+ * Usage keeps only its four whole-number counters, and a message_start's own content is not kept: intended
+ * restrictions, since the local model's answer is only ever shown as text.
+ * Line endings are normalised on the held text, so a CRLF split across chunks still ends an event.
  * @param {string} model
  * @returns {{ push: (text: string) => string, end: () => string }}
  */
 export function createFailoverRewriter(model) {
   const warning = `${failoverWarning(model)}\n\n`;
   let pending = '';
-  let injected = false;
+  let started = false;   // the labelled message_start and the warning block have been sent
+  let ended = false;     // message_stop or error has been sent: nothing follows
   /**
-   * Upstream index → the block as the client sees it: its own index (blocks are numbered here, 1, 2, … in the order
-   * they start, so they line up with an accumulator that appends) and its kind; 'tool' and 'gone' take no deltas.
+   * Upstream index → the block as the client sees it: its own index and kind; 'tool' and 'gone' take no deltas.
    * @type {Map<number, { out: number, kind: 'text'|'thinking'|'redacted'|'tool'|'gone', open: boolean }>}
    */
   const blocks = new Map();
   let next = 1;
   /** @param {string} type @param {any} data */
   const sse = (type, data) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
-  const warningBlock = () => sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
-    + sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: warning } })
-    + sse('content_block_stop', { type: 'content_block_stop', index: 0 });
+  /** The labelled envelope and the warning, once: before anything else the client is sent. @param {any} [m] */
+  const open = (m = {}) => {
+    if (started) return '';
+    started = true;
+    return sse('message_start', { type: 'message_start', message: { id: str(m.id, 200), type: 'message', role: 'assistant',
+      model: FAILOVER_LABEL, content: [], stop_reason: null, stop_sequence: null, usage: usageOf(m.usage) } })
+      + sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+      + sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: warning } })
+      + sse('content_block_stop', { type: 'content_block_stop', index: 0 });
+  };
   /** The client-side delta for a block of this kind, or null (dropped). @param {string} kind @param {any} d */
   function deltaOf(kind, d) {
     if (kind === 'text' && d?.type === 'text_delta' && typeof d.text === 'string') return { type: 'text_delta', text: d.text };
@@ -418,6 +433,8 @@ export function createFailoverRewriter(model) {
   }
   /** @param {string} ev */
   function rewrite(ev) {
+    if (ev.length > FAILOVER_EVENT_LIMIT) throw new Error('an event from the local model exceeded the size limit');
+    if (ended) return '';
     const lines = ev.split('\n');
     const dataLines = lines.filter(l => l.startsWith('data:'));
     if (!dataLines.length) return '';   // comments and bare event names carry nothing to show
@@ -425,50 +442,52 @@ export function createFailoverRewriter(model) {
     try { obj = JSON.parse(dataLines.map(l => l.replace(/^data: ?/, '')).join('\n')); } catch { return ''; }
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
     const type = obj.type;
-    // Each branch BUILDS what the client gets (F41); the upstream object is never sent on.
-    if (type === 'message_start') {
-      if (injected) return '';   // a second message_start would reset the client's message: dropped
-      injected = true;
-      const m = obj.message && typeof obj.message === 'object' ? obj.message : {};
-      // content is always empty here: a block only ever arrives through content_block_start, where it is checked
-      return sse('message_start', { type: 'message_start', message: { id: str(m.id, 200), type: 'message', role: 'assistant',
-        model: FAILOVER_LABEL, content: [], stop_reason: null, stop_sequence: null, usage: usageOf(m.usage) } }) + warningBlock();
-    }
+    if (type === 'message_start') return open(obj.message && typeof obj.message === 'object' ? obj.message : {});
     if (type === 'content_block_start' || type === 'content_block_delta' || type === 'content_block_stop') {
       if (!okIndex(obj.index)) return '';
-      const before = injected ? '' : (injected = true, warningBlock());
       const upstream = obj.index;
       const known = blocks.get(upstream);
       if (type === 'content_block_start') {
-        if (known) return before;   // an index used twice: the second start is dropped, and so are its deltas
-        const b = blockOf(obj.content_block);
-        if (!b) { blocks.set(upstream, { out: -1, kind: 'gone', open: false }); return before; }
+        if (known) {   // a second start on this index: close the first block, and take nothing more on the index
+          const was = known.open && known.out >= 0;
+          known.open = false; known.kind = 'gone';
+          return was ? sse('content_block_stop', { type: 'content_block_stop', index: known.out }) : '';
+        }
+        const b = blockOf(obj.content_block, FAILOVER_EVENT_LIMIT);
+        if (!b) { blocks.set(upstream, { out: -1, kind: 'gone', open: false }); return ''; }
+        const pre = open();
         const isTool = typeof obj.content_block?.type === 'string' && obj.content_block.type.endsWith('tool_use');
         const out = next++;
         blocks.set(upstream, { out, kind: isTool ? 'tool' : b.kind, open: true });
         if (isTool) {   // an empty text block, then the note as its one delta
-          return before + sse('content_block_start', { type: 'content_block_start', index: out, content_block: { type: 'text', text: '' } })
+          return pre + sse('content_block_start', { type: 'content_block_start', index: out, content_block: { type: 'text', text: '' } })
             + sse('content_block_delta', { type: 'content_block_delta', index: out, delta: { type: 'text_delta', text: /** @type {any} */ (b.block).text } });
         }
-        return before + sse('content_block_start', { type: 'content_block_start', index: out, content_block: b.block });
+        return pre + sse('content_block_start', { type: 'content_block_start', index: out, content_block: b.block });
       }
-      if (!known || !known.open) return before;
+      if (!known || !known.open) return '';   // never started here, dropped, or already stopped
       if (type === 'content_block_stop') {
         known.open = false;
-        return before + sse('content_block_stop', { type: 'content_block_stop', index: known.out });
+        return sse('content_block_stop', { type: 'content_block_stop', index: known.out });
       }
       const delta = deltaOf(known.kind, obj.delta);
-      return before + (delta ? sse('content_block_delta', { type: 'content_block_delta', index: known.out, delta }) : '');
+      return delta ? sse('content_block_delta', { type: 'content_block_delta', index: known.out, delta }) : '';
     }
     if (type === 'message_delta') {
       const d = obj.delta && typeof obj.delta === 'object' ? obj.delta : {};
-      return sse('message_delta', { type: 'message_delta', delta: { stop_reason: stopReason(d.stop_reason),
-        stop_sequence: typeof d.stop_sequence === 'string' ? clip(d.stop_sequence, 200) : null }, usage: usageOf(obj.usage) });
+      return open() + sse('message_delta', { type: 'message_delta', delta: { stop_reason: stopReason(d.stop_reason),
+        stop_sequence: typeof d.stop_sequence === 'string' ? d.stop_sequence : null }, usage: usageOf(obj.usage) });
     }
-    if (type === 'message_stop' || type === 'ping') return sse(type, { type });
+    if (type === 'message_stop') {
+      const pre = open();
+      ended = true;
+      return pre + sse('message_stop', { type: 'message_stop' });
+    }
+    if (type === 'ping') return sse('ping', { type: 'ping' });
     if (type === 'error') {
+      ended = true;
       const e = obj.error && typeof obj.error === 'object' ? obj.error : {};
-      return sse('error', { type: 'error', error: { type: str(e.type, 100) || 'api_error', message: str(e.message, 2000) } });
+      return sse('error', { type: 'error', error: { type: str(e.type, 100) || 'api_error', message: `${FAILOVER_LABEL}: ${str(e.message, 2000)}` } });
     }
     return '';   // any other event type
   }
@@ -480,7 +499,7 @@ export function createFailoverRewriter(model) {
       while ((i = pending.indexOf('\n\n')) >= 0) {
         const ev = pending.slice(0, i);
         pending = pending.slice(i + 2);
-        if (ev.trim()) out += rewrite(ev);
+        if (ev.trim()) out += rewrite(ev);   // rewrite() refuses an event over the limit before parsing it
       }
       if (pending.length > FAILOVER_EVENT_LIMIT) throw new Error('an event from the local model exceeded the size limit');
       return out;

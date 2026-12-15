@@ -1,11 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { EventEmitter } from 'node:events';
+import { ReadableStream } from 'node:stream/web';
+import { TextEncoder } from 'node:util';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
-import { createProxyServer, resolveLogLevel, resolveLogMaxBodyBytes } from '../src/server.js';
+import { createProxyServer, resolveLogLevel, resolveLogMaxBodyBytes, streamResponse } from '../src/server.js';
 
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -347,4 +350,82 @@ test('BodyWriter: a pretty-printed section writes at most PRETTY_OUTPUT_FACTOR x
   const w2 = new BodyWriter((t) => { small += t; }, 'request body', 'application/json', cap);
   w2.chunk(Buffer.from('{"a":[1,2]}')); w2.end();
   assert.ok(small.includes('"a": [\n') && !small.includes(prettyStopNote));
+});
+
+// Upstream 607ecd2. A relay waits on the client's socket and on the log's file
+// in turn, and 'drain' fires once. With the client's wait armed only after the
+// log's, a drain that fired while the relay waited on the log was lost, and
+// nothing woke the relay again: with a log on it stopped for good at the first
+// chunk that filled the client's socket. The client here reads as fast as it
+// can. A relay that stops leaves the request open, which the runner's timeout
+// reports; the servers are closed in an after hook, which a timed-out test
+// still runs, so that such a run ends instead of keeping the test process alive.
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {string} contentType
+ * @param {number} total
+ */
+async function relayWithLog(t, contentType, total) {
+  const dir = mkdtempSync(join(tmpdir(), 'tc-logdrain-'));
+  const CHUNK = 64 * 1024;
+  const chunk = Buffer.alloc(CHUNK, 0x61);
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', async () => {
+      res.writeHead(200, { 'content-type': contentType });
+      for (let sent = 0; sent < total - CHUNK; sent += CHUNK) {
+        if (!res.write(chunk)) await new Promise(r => res.once('drain', r));
+      }
+      res.end(chunk);
+    });
+  });
+  const upPort = await listen(upstream);
+  const proxy = createProxyServer(makeAccounts(), { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upPort}`, logDir: dir });
+  const proxyPort = await listen(proxy);
+  t.after(() => {
+    proxy.closeAllConnections(); upstream.closeAllConnections();
+    proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true });
+  });
+  const log = console.log;
+  console.log = () => {};
+  try {
+    return await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port: proxyPort, method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', 'x-api-key': 'k' } }, (res) => {
+        let received = 0;
+        res.on('data', (c) => { received += c.length; });
+        res.on('end', () => resolve({ received }));
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.end('{"model":"m","messages":[],"stream":true}');
+    });
+  } finally {
+    console.log = log;
+  }
+}
+
+// Each drain wait listens for 'drain' and for 'close', and removes both when
+// either fires: the 'close' one left behind would add one listener per
+// backpressure cycle for as long as a stream runs to a slow client. Here every
+// write is queued and drains a tick later, for 50 cycles.
+test('a relay through many backpressure cycles keeps its close listeners bounded', async () => {
+  const res = new class extends EventEmitter {
+    destroyed = false; writableEnded = false; headersSent = true; maxClose = 0;
+    write() { this.maxClose = Math.max(this.maxClose, this.listenerCount('close')); setImmediate(() => this.emit('drain')); return false; }
+    end() { this.writableEnded = true; }
+  }();
+  let n = 0;
+  const stream = new ReadableStream({
+    pull(controller) { if (n < 50) controller.enqueue(new TextEncoder().encode(`event: ping\ndata: {"n":${n++}}\n\n`)); else controller.close(); },
+  });
+  await streamResponse(stream, res, 0, { recordTokenUsage() {} }, null);
+  assert.equal(n, 50);
+  assert.equal(res.writableEnded, true);
+  assert.ok(res.maxClose <= 2, `at most the relay's own close listener and one drain wait's, saw ${res.maxClose}`);
+});
+
+test('an event stream relayed with a request log on reaches the client whole', { timeout: 30_000 }, async (t) => {
+  const total = 2 * 1024 * 1024;
+  const got = await relayWithLog(t, 'text/event-stream', total);
+  assert.equal(got.received, total, 'every byte reached the client');
 });

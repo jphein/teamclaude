@@ -8,7 +8,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import { AccountManager } from '../src/account-manager.js';
-import { createProxyServer, resolveUpgradeAuth } from '../src/server.js';
+import { createProxyServer, resolveUpgradeAuth, isDirectHostHeader } from '../src/server.js';
 import { allowLoopbackForward } from '../src/forward-target.js';
 
 const listen = (s, host = '127.0.0.1') => new Promise(r => s.listen(0, host, () => r(s.address().port)));
@@ -98,6 +98,56 @@ test('F16: on a LAN bind with no key, a LAN caller naming the machine by its add
     const r = await send(port, { to: lan, host: `${lan}:${port}` });
     assert.equal(r.status, 200, r.text);
   }, { bind: '0.0.0.0' });
+});
+
+// Row 502d9a2f (xreview PR 154 r2): the LAN is trusted, not every page its users' browsers open. A page whose name
+// is rebound to the LAN address reaches the proxy as a LAN caller, with its own name in Host and no Origin on a
+// same-origin GET; before this, a LAN caller of a key-less LAN bind skipped the Host check altogether.
+test('502d9a2f: on a key-less LAN bind, a LAN caller whose Host is a rebound name reaches nothing', async (t) => {
+  const lan = lanAddress();
+  if (!lan) { t.skip('no LAN address here'); return; }
+  await withOpenProxy(async ({ port, seen, restarts }) => {
+    const status = await send(port, { to: lan, host: `attacker.example:${port}` });
+    assert.equal(status.status, 403, status.text);
+    assert.match(status.text, /does not name this proxy/);
+    const msg = await send(port, { to: lan, host: `attacker.example:${port}`, method: 'POST', path: '/v1/messages', body: MSG });
+    assert.equal(msg.status, 403, msg.text);
+    const restart = await send(port, { to: lan, host: `attacker.example:${port}`, method: 'POST', path: '/teamclaude/restart', body: '{}' });
+    assert.equal(restart.status, 403, restart.text);
+    assert.deepEqual(seen, [], 'no fleet credential spent');
+    assert.deepEqual(restarts, [], 'no restart');
+    // the machine named directly is still served: by address (the F16 test above), by its own hostname, and with no Host
+    const own = await send(port, { to: lan, host: `${os.hostname()}:${port}` });
+    assert.equal(own.status, 200, own.text);
+    const served = await send(port, { to: lan, host: `${lan}:${port}`, method: 'POST', path: '/v1/messages', body: MSG });
+    assert.equal(served.status, 200, served.text);
+    assert.equal(seen.length, 1);
+  }, { bind: '0.0.0.0' });
+});
+
+test('502d9a2f: a key on a LAN bind still decides on its own; a rebound name with the key is served', async (t) => {
+  const lan = lanAddress();
+  if (!lan) { t.skip('no LAN address here'); return; }
+  await withOpenProxy(async ({ port }) => {
+    const r = await send(port, { to: lan, host: `tc.example:${port}`, key: 'k-LAN' });
+    assert.equal(r.status, 200, r.text);
+    const none = await send(port, { to: lan, host: `${lan}:${port}` });
+    assert.equal(none.status, 401, none.text);
+  }, { bind: '0.0.0.0', proxy: { apiKey: 'k-LAN' } });
+});
+
+test('502d9a2f: isDirectHostHeader accepts an address, a loopback name, the bind or this machine\'s name, and no other name', () => {
+  const yes = ['10.0.6.145:3456', '[fd7a::1]:3456', 'fd7a::1', '127.1', '0x7f.1', 'localhost:3456', 'FAMILIAR:3456', 'familiar', 'familiar.lan', 'familiar.lan:3456', 'tc.bind.example:3456', '', undefined, null];
+  const no = ['attacker.example', 'attacker.example:3456', 'familiar.', 'familiar.attacker.example', '10.0.6.145.nip.io', 'lan', 'familiarx', 'a@b', '[fd7a::1'];
+  for (const h of yes) assert.equal(isDirectHostHeader(h, 'tc.bind.example', 'familiar.lan'), true, String(h));
+  for (const h of no) assert.equal(isDirectHostHeader(h, 'tc.bind.example', 'familiar.lan'), false, String(h));
+  // a wildcard bind names nothing; an empty machine name names nothing either
+  assert.equal(isDirectHostHeader('tc.bind.example', '0.0.0.0', 'familiar.lan'), false);
+  assert.equal(isDirectHostHeader('familiar', '0.0.0.0', ''), false);
+  assert.equal(isDirectHostHeader('familiar', '0.0.0.0', /** @type {any} */ (null)), false);
+  // left out, the machine is this one, as os.hostname() names it
+  assert.equal(isDirectHostHeader(`${os.hostname()}:3456`, '0.0.0.0'), true);
+  assert.equal(isDirectHostHeader('attacker.example', '0.0.0.0'), false);
 });
 
 test('F16: the WebSocket upgrade gate holds a key-less proxy\'s loopback caller to the same checks', () => {

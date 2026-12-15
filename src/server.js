@@ -48,6 +48,8 @@ import { removeAccountGuarded, RemovalError } from './account-removal.js';
 import { ConfigOpError, QUOTA_BUCKETS, setAccountThreshold, setBucketThresholds, thresholdRatio, thresholdTable } from './config-ops.js';
 import { envVar, legacyControlUrl } from './brand.js';
 import { parseRequestJson } from './request-json.js';
+import { isIP } from 'node:net';
+import { hostname as machineHostname } from 'node:os';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
 
@@ -978,7 +980,8 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // rebound page included, so nobody has proven anything: the same two
       // conditions hold, the Host one for a loopback caller (security scan
       // 12-11 F16). On a LAN bind with no key, the LAN is trusted by that
-      // choice, and its callers name the machine however they reach it.
+      // choice, but not every page its users' browsers open: a LAN caller's
+      // Host must name this machine directly (isDirectHostHeader).
       const openGate = auth.ok && !sso && !(/** @type {any} */ (req).tcScoped) && resolveClientAuth(config.proxy, undefined).ok;
       if (!auth.ok || openGate) {
         // Cross-origin, for every method and path this time. The control-plane
@@ -1001,7 +1004,14 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         // far as the browser can tell, and it can read the answers. What it
         // cannot forge is the Host header, which the browser derives from its
         // own URL bar — so a key-less loopback request must name this machine.
-        if ((!auth.ok || isLoopbackAddr(req.socket?.remoteAddress)) && !isLocalHostHeader(req.headers.host ?? req.headers[':authority'], boundHost())) {
+        // A LAN caller of a key-less LAN bind is held to it too (row 502d9a2f, xreview PR 154 r2): a page in a LAN
+        // user's browser whose name is rebound to the LAN address is a LAN caller, and a same-origin GET carries no
+        // Origin. Its Host must name this machine directly (isDirectHostHeader), which a rebound name never does.
+        const hostHeader = req.headers.host ?? req.headers[':authority'];
+        const hostNamesUs = (!auth.ok || isLoopbackAddr(req.socket?.remoteAddress))
+          ? isLocalHostHeader(hostHeader, boundHost())
+          : isDirectHostHeader(hostHeader, boundHost());
+        if (!hostNamesUs) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             type: 'error',
@@ -2066,6 +2076,8 @@ function hostnameOf(host) {
  * rejects an HTTP/1.1 request without one before this code runs), and no
  * browser speaks HTTP/1.0 — while a hand-rolled local tool might. Refusing it
  * would break that tool without closing anything.
+ * @param {string|string[]|undefined|null} host
+ * @param {string|null} [bindHost]
  */
 export function isLocalHostHeader(host, bindHost = null) {
   if (host == null || host === '') return true;
@@ -2075,6 +2087,31 @@ export function isLocalHostHeader(host, bindHost = null) {
   const raw = typeof bindHost === 'string' ? hostnameOf(bindHost) : null;
   if (raw == null || WILDCARD_BINDS.has(raw)) return false;
   return canonicalHostname(raw) === name;
+}
+
+/**
+ * Whether a LAN caller's Host header names this machine directly, for the DNS-rebinding check on a key-less LAN bind
+ * (row 502d9a2f, xreview PR 154 r2).
+ *
+ * Rebinding needs a domain name: the page's own, which the attacker points at this machine's address once the page
+ * has loaded, so the browser's Host header keeps naming the attacker. A Host that is an IP address, a loopback name,
+ * the bind address, or this machine's own hostname (as os.hostname() gives it, or its first label) is one no public
+ * page can be served under, so a caller sending it reached this machine on purpose. Any other name is refused: a
+ * key-less LAN bind reached by a DNS name of its own needs a key (proxy.apiKey) instead.
+ *
+ * A MISSING Host is accepted, as by isLocalHostHeader.
+ * @param {string|string[]|undefined|null} host
+ * @param {string|null} [bindHost]
+ * @param {string} [machine] this machine's hostname; a parameter so the tests can name one
+ */
+export function isDirectHostHeader(host, bindHost = null, machine = machineHostname()) {
+  if (isLocalHostHeader(host, bindHost)) return true;
+  const name = canonicalHostname(hostnameOf(String(host)));
+  if (name == null || name === '') return false;
+  if (isIP(name) !== 0) return true;
+  const own = typeof machine === 'string' ? machine.toLowerCase().replace(/\.$/, '') : '';
+  if (own === '') return false;
+  return name === own || name === own.split('.')[0];
 }
 
 /**

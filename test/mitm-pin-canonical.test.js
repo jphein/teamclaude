@@ -52,7 +52,7 @@ test('F9: every spelling of one token is one pin, short whatever the padding', (
     assert.equal(pins.size, 1, t);
     assert.ok([...pins][0].length <= t.length);
   }
-  assert.deepEqual(resolveConnectPin(req('the-key'), am, 'the-key'), { pin: null, error: null });
+  assert.deepEqual(resolveConnectPin(req('the-key'), am, 'the-key'), { pin: null, pins: [], error: null });
 });
 
 // ── through the CONNECT handler ─────────────────────────────────────────────

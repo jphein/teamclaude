@@ -72,10 +72,13 @@ export function warmApplicable(/** @type {any} */ account) {
  * warmer (a hand-edited config, an older one) is clamped here as well; anything not a positive finite number is off.
  */
 export const MAX_WARMUP_INTERVAL_MS = 7 * 24 * 3600 * 1000;
+/** The shortest, as the setters' minimum: a hand-edited 1 ms would sweep every millisecond too (xreview PR 165 r1). */
+export const MIN_WARMUP_INTERVAL_MS = 60 * 1000;
 
 /** @param {unknown} ms @returns {number} */
 export function clampWarmupInterval(ms) {
-  return typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_WARMUP_INTERVAL_MS) : 0;
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return 0;
+  return Math.min(Math.max(ms, MIN_WARMUP_INTERVAL_MS), MAX_WARMUP_INTERVAL_MS);
 }
 
 export class Warmer {

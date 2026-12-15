@@ -5828,7 +5828,11 @@ export class AccountManager {
             console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" received new tokens while its old refresh token was being rejected — keeping the new ones`);
             return;
           }
-          this._needsLogin(account, 'refresh_rejected', `upstream rejected its refresh token (${err.status})`);
+          // The endpoint's own reason tells an expired token (idle too long)
+          // from a revoked or rotated one (a login elsewhere), which need
+          // different follow-ups (upstream e5f9eb5, #629). Bounded by oauthErrorSummary.
+          const why = typeof err.oauthError === 'string' ? ` ${safeLine(err.oauthError, 140)}` : '';
+          this._needsLogin(account, 'refresh_rejected', `upstream rejected its refresh token (${err.status}${why})`);
           console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: teamclaude login`);
           this._onAccountError?.(account);
         }
@@ -6257,6 +6261,10 @@ export class AccountManager {
         openStreams: a.activityOpen || 0,
         // What put it in 'error' and what brings it back; null in every other state.
         errorReason: a.status === 'error' && a.errorReason ? { ...a.errorReason } : null,
+        // The last refresh that worked, in this process (null until one has):
+        // beside a refresh_rejected error it tells a token that died after
+        // days idle from one rotated away by another client (upstream e5f9eb5, #629).
+        lastRefreshAt: a._lastRefreshAt ?? null,
         subscriptionLost: a.subscriptionLost ? { ...a.subscriptionLost } : null,
         // Why the account is out of rotation right now (null = it can serve).
         // Distinguishes a local threshold decision from an upstream rejection —

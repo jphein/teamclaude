@@ -400,12 +400,23 @@ export function heldResetCredits(quota, now = Date.now()) {
   return available;
 }
 
+/**
+ * `; last good refresh 3d ago` beside a rejected refresh token, when this
+ * process saw one succeed (upstream e5f9eb5, #629); empty otherwise.
+ * @param {any} account
+ * @param {any} err
+ */
+function lastGoodRefresh(account, err) {
+  if (err?.code !== 'refresh_rejected' || !Number.isFinite(account?.lastRefreshAt)) return '';
+  return `; last good refresh ${formatAgo(account.lastRefreshAt, Date.now())}`;
+}
+
 export function unavailableLine(account, paint) {
   const reason = account?.unavailable;
   if (!reason) return null;
   const err = reason === 'error' ? account.errorReason : null;
   const text = err
-    ? `needs a re-login: ${safeLine(err.detail, 120)} — run: ${safeLine(err.remedy, 40)}`
+    ? `needs a re-login: ${safeLine(err.detail, 120)}${lastGoodRefresh(account, err)} — run: ${safeLine(err.remedy, 40)}`
     : UNAVAILABLE_TEXT[reason] || safeLine(reason, 64);
   // An account serving as the extra-usage fallback reads as out of quota like
   // any other, yet is taking traffic and billing for it. Say so on the line

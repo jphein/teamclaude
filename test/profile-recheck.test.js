@@ -283,3 +283,28 @@ test('a 401 to a read whose token was replaced while it was out does not force a
   await prober.probeAll();
   assert.equal(refreshes, 0);
 });
+
+// xreview PR 179 r3: a profile answer about a token the account no longer
+// holds, or an account no longer at its index, is not applied.
+test('a lapsed-plan answer to a read whose token was replaced while it was out is dropped', async () => {
+  const am = new AccountManager([oauth('a', MAX)], 0.98);
+  const prober = new Prober(am, {
+    intervalMs: 0,
+    probeFn: async () => LIMITED,
+    profileFn: async () => { am.accounts[0].credential = 't-a-new'; return FREE; },
+    log: () => {},
+  });
+  await prober.probeAll();
+  assert.equal(am.getStatus().accounts[0].subscriptionLost, null);
+  assert.equal(am.accounts[0]._subscriptionLostToken, null);
+});
+
+test('a lapsed-plan answer for a removed account does not land on the one that took its index', async () => {
+  const am = new AccountManager([oauth('a', MAX), oauth('b', MAX)], 0.98);
+  const a = am.accounts[0];
+  const prober = new Prober(am, { intervalMs: 0, probeFn: async () => LIMITED, profileFn: async () => FREE, log: () => {} });
+  am.accounts.splice(0, 1);
+  am.accounts[0].index = 0;
+  await prober._readProfile(a);
+  assert.equal(am.getStatus().accounts[0].subscriptionLost, null);
+});

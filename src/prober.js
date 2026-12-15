@@ -264,6 +264,14 @@ export class Prober {
     const sent = account.credential;
     const profile = await this._withTimeout(this.profileFn(sent, account.routing ?? null));
     if (this._checkRejected(account, profile, sent)) return;
+    // An answer about a token the account no longer holds, or an account no
+    // longer at its index, is not applied: a lapsed plan would be noted against
+    // the new tokens, or land on the account that took the index (xreview PR
+    // 179 r3). The profile is read again on the next probe.
+    if (!this._stillHolds(account, sent)) {
+      this.profileReadAt.delete(account);
+      return;
+    }
     this.am.applyProfileData(account.index, profile);
   }
 

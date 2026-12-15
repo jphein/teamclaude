@@ -1005,7 +1005,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         // own URL bar — so a key-less loopback request must name this machine.
         // A LAN caller of a key-less LAN bind is held to it too (row 502d9a2f, xreview PR 154 r2): a page in a LAN
         // user's browser whose name is rebound to the LAN address is a LAN caller, and a same-origin GET carries no
-        // Origin. Its Host must name this machine directly (isDirectHostHeader): an address or the bind, never a DNS name.
+        // Origin. Its Host must name this machine directly (isDirectHostHeader): an address, a loopback name or the bind.
         const hostHeader = req.headers.host ?? req.headers[':authority'];
         const hostNamesUs = (!auth.ok || isLoopbackAddr(req.socket?.remoteAddress))
           ? isLocalHostHeader(hostHeader, boundHost())

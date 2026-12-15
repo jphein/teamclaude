@@ -299,6 +299,29 @@ test('a lapsed-plan answer to a read whose token was replaced while it was out i
   assert.equal(am.accounts[0]._subscriptionLostToken, null);
 });
 
+// r4: a stale 401 must clear the read-time mark too, or the new token's
+// profile waits a whole recheck interval.
+test('after a stale 401 to a profile read, the next probe reads the new token\'s profile', async () => {
+  const am = new AccountManager([oauth('a', MAX)], 0.98);
+  /** @type {string[]} */
+  const reads = [];
+  let first = true;
+  const prober = new Prober(am, {
+    intervalMs: 0,
+    probeFn: async () => LIMITED,
+    profileFn: async (/** @type {string} */ token) => {
+      reads.push(token);
+      if (first) { first = false; am.accounts[0].credential = 't-a-new'; return REJECTED; }
+      return MAX;
+    },
+    log: () => {},
+  });
+  await prober.probeAll();
+  await prober.probeAll();
+  assert.deepEqual(reads, ['t-a', 't-a-new']);
+  assert.equal(am.getStatus().accounts[0].status, 'active');
+});
+
 test('a lapsed-plan answer for a removed account does not land on the one that took its index', async () => {
   const am = new AccountManager([oauth('a', MAX), oauth('b', MAX)], 0.98);
   const a = am.accounts[0];

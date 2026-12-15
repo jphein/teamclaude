@@ -79,10 +79,23 @@ function scan(fx, { repo = scanRepo(), state = fresh(), flowFails = false, env =
   const flow = join(state, 'flow.sh');
   writeFileSync(flow, flowFails ? '#!/bin/sh\nexit 1\n' : `#!/bin/sh\nprintf '%s\\n' "$1" >> '${rows}'\n`);
   chmodSync(flow, 0o755);
-  const r = run('security-scan.sh', { CHECK_STATE_DIR: state, CHECK_SCAN_FIXTURES: fx, CHECK_SCAN_FLOW: flow, CHECK_SCAN_TC_REPO: repo.tc,
+  const tmpdir = join(state, 'tmp'); mkdirSync(tmpdir, { recursive: true });   // the check's own TMPDIR: a leak shows
+  const r = run('security-scan.sh', { TMPDIR: tmpdir, CHECK_STATE_DIR: state, CHECK_SCAN_FIXTURES: fx, CHECK_SCAN_FLOW: flow, CHECK_SCAN_TC_REPO: repo.tc,
     CHECK_SCAN_FG_REPO: repo.tc, CHECK_SCAN_VM_RUN: 'sh -s --', CHECK_SCAN_VM_DIR: repo.vm, CHECK_SCAN_VM_PROC: PROC_PATTERN, CHECK_SCAN_FETCH_RETRY_S: '0', ...env });
-  return { ...r, repo, rows: existsSync(rows) ? readFileSync(rows, 'utf8').trim().split('\n').filter(Boolean) : [] };
+  return { ...r, repo, tmpLeft: readdirSync(tmpdir), rows: existsSync(rows) ? readFileSync(rows, 'utf8').trim().split('\n').filter(Boolean) : [] };
 }
+
+test('security-scan: a run removes its own temp dir, on a clean day and when a row is filed', () => {
+  // 2026-12-14: lib.sh's check_emit had a `local tmp`, so the EXIT trap removed that instead of this check's dir.
+  const clean = scan(scanFixtures());
+  assert.match(clean.line, LINE);
+  assert.deepEqual(clean.tmpLeft, [], 'a clean run left its temp dir behind');
+  const leak = JSON.stringify([{ RuleID: 'generic-api-key', File: 'src/x.js', StartLine: 3, Commit: SHA('d'), Fingerprint: `${SHA('d')}:src/x.js:generic-api-key:3`, Secret: 'REDACTED', Match: 'k = REDACTED' }]);
+  const fx = scanFixtures({ 'gitleaks-teamclaude.json': `${leak}\n#RC 1\n` });
+  const flagged = scan(fx);
+  assert.match(flagged.line, LINE);
+  assert.deepEqual(flagged.tmpLeft, [], 'a run that filed a row left its temp dir behind');
+});
 
 test('security-scan [live VM]: a clean day is ok, every tracked file (dotfiles too) equals the merged tree, the baseline recorded at the end, no row', () => {
   const r = scan(scanFixtures());

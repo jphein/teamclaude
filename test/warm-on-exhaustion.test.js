@@ -324,5 +324,6 @@ test('the near-limit line names the bucket that tripped, with that bucket\'s fig
   assert.equal(near.length, 1, lines.join('\n'));
   assert.match(near[0], /Account "a" 5h at 100\.0% usage/);
   assert.doesNotMatch(near[0], /56/);
-  assert.deepEqual(am._nearQuotaTrip(am.accounts[0]), { bucket: '5h', used: 1 });
+  // `key` is the bucket's own name, added with W2c 143b514 (its "still barred" line reads it).
+  assert.deepEqual(am._nearQuotaTrip(am.accounts[0]), { bucket: '5h', key: 'unified5h', used: 1 });
 });

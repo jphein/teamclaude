@@ -17,7 +17,6 @@ const FORGED = '\n[TeamClaude] Account "bob" switched (forged)\u001b[2K';
 const assertOneCleanLine = (lines) => {
   const skips = lines.filter(l => l.includes('Skipping'));
   assert.equal(skips.length, 1, JSON.stringify(lines));
-  // eslint-disable-next-line no-control-regex
   assert.doesNotMatch(skips[0], /[\u0000-\u001f\u007f]/, 'no control character reaches stdout');
   return skips[0];
 };

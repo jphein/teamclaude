@@ -276,6 +276,15 @@ export async function localLoginHint({ read, expired }) {
  * the socket table could not be read, or the platform does not name owners) keeps the key: its exemption is not
  * this user's, and dropping the key would turn the pin into a 407. Another account's listener never gets this far
  * (refuseForeignListener, F23).
+ *
+ * What this assumes (xreview PR 173 r1): the proxy runs as this user, with the trustLoopback read here, and its CONNECTs
+ * arrive direct (the exemption refuses a request carrying Forwarded, X-Forwarded-For or Via). A proxy that runs as
+ * another uid than the socket owner shows, one started later by another user, a config whose trustLoopback changed,
+ * or a client that chains through another proxy answers the key-less pin 407: re-run env with the proxy up, or set
+ * proxy.trustLoopback false to make the key ride. Where the key still rides (another address, root's or an unreadable
+ * listener, ::ffff:127.0.0.1, which is left keyed until its owner lookup is shown to match), F27's exposure remains:
+ * the URL keeps the key for as long as the shell or process lives. A key-less pin's tunnel is a loopback grant
+ * (mitm.js grantHolds): rotating proxy.apiKey does not end it; turning trustLoopback off does.
  * @param {{ host?: string, trustLoopback?: unknown, uids?: number[]|null, me?: number|null }} o
  *   host: the dialled host (numeric); uids: the listening sockets' owners (loopback-peer.js listenerUids); me: our uid
  * @returns {boolean}

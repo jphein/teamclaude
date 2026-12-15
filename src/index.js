@@ -1799,11 +1799,13 @@ async function envCommand() {
 
   // Same pin as `teamclaude run`, so `eval "$(teamclaude env)"` and `run` agree.
   const account = (process.env.TC_ACCT || '').trim();
+  // Decided once: the stderr note below reports the URL written here, even if the listener changes in between.
+  const envPinKey = pinKey(config, selfHost, port);
   let lines;
   try {
     lines = buildClaudeEnvLines({
       port, useMitm, caPath, holdSeconds: config.holdSeconds,
-      account, proxyApiKey: pinKey(config, selfHost, port), host: selfHost, otherProxy: otherProxyInEnv(port, process.env, selfHost),
+      account, proxyApiKey: envPinKey, host: selfHost, otherProxy: otherProxyInEnv(port, process.env, selfHost),
       // The shell doing the eval keeps its own NO_PROXY entries; re-running is
       // idempotent, since the merged value is what it will have next time.
       // `noProxy` in the config adds operator-fixed bypasses (e.g. a homelab's
@@ -1825,9 +1827,9 @@ async function envCommand() {
   if (account) {
     process.stderr.write(`# pinned to account "${account}" (TC_ACCT)\n`);
     if (useMitm && config.proxy?.apiKey) {
-      process.stderr.write(pinKey(config, selfHost, port)
-        ? '# note: the pin URL carries proxy.apiKey (not a loopback address, trustLoopback false, or a listener not of this user); it stays in this shell until unset\n'
-        : '# the pin URL carries no proxy key: the proxy admits this user from loopback without one\n');
+      process.stderr.write(envPinKey
+        ? '# note: the pin URL carries proxy.apiKey (not 127.0.0.1 or ::1, trustLoopback false, or a listener not of this user); it stays in this shell until unset\n'
+        : '# the pin URL carries no proxy key: a proxy of this user, with this config, admits it from loopback without one\n');
     }
     // Warn, don't fail: the account list can change before the shell is used,
     // and this command must stay eval-safe.

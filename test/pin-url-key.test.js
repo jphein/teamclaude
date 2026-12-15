@@ -8,12 +8,16 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pinNeedsKey } from '../src/claude-env.js';
 import { canTellLoopbackPeer } from '../src/loopback-peer.js';
+import { grantHolds } from '../src/mitm.js';
 
 // Security scan 12-11 F27 (Flow fb71b862): a TC_ACCT pin under MITM rides in HTTPS_PROXY's userinfo, and that URL
 // outlives the command (the shell after `eval "$(teamclaude env)"`, everything `run` starts). proxy.apiKey goes in it
 // only where the proxy needs it: not for this user's own proxy on 127.0.0.1 or ::1 with trustLoopback on.
 
-const ME = typeof process.getuid === 'function' ? process.getuid() : 1000;
+// A fixed, non-zero uid for the pure cases: run as root, the real uid would make root's listener this user's (r1.3).
+const ME = 4242;
+// Where the CLI can read socket owners, a free port's pin is key-less; elsewhere it stays keyed (pinKey).
+const OWNERS = typeof process.getuid === 'function' && canTellLoopbackPeer();
 
 test('F27 pinNeedsKey: the key stays out only for this user on 127.0.0.1 or ::1 with trustLoopback on', () => {
   for (const host of ['127.0.0.1', '::1']) {
@@ -82,7 +86,7 @@ async function cli(args, { proxy = {}, path = '', pin = 'work' } = {}) {
   }
 }
 
-test('F27 env: a pin to this user\'s loopback proxy carries no key, and stderr says so', async () => {
+test('F27 env: a pin to this user\'s loopback proxy carries no key, and stderr says so', { skip: !OWNERS && 'no socket owners on this platform: the key rides' }, async () => {
   const port = await freePort();
   const r = await cli(['env', '--mitm'], { proxy: { port } });
   assert.equal(r.code, 0, r.stderr);
@@ -109,7 +113,7 @@ test('F27 env: no pin, no key, as before', async () => {
 });
 
 // `run` with the proxy up: a listener of this user holds the port, and a fake claude prints the URL it was given.
-test('F27 run: claude gets a pin URL with no key when this user\'s proxy holds the loopback port', { skip: !canTellLoopbackPeer() && 'no socket owners on this platform' }, async () => {
+test('F27 run: claude gets a pin URL with no key when this user\'s proxy holds the loopback port', { skip: !OWNERS && 'no socket owners on this platform' }, async () => {
   const bin = await mkdtemp(join(tmpdir(), 'teamclaude-f27-bin-'));
   const srv = createServer((s) => s.destroy());
   await new Promise((r) => srv.listen(0, '127.0.0.1', () => r(undefined)));
@@ -129,4 +133,10 @@ test('F27 run: claude gets a pin URL with no key when this user\'s proxy holds t
     await new Promise((r) => srv.close(() => r(undefined)));
     await rm(bin, { recursive: true, force: true });
   }
+});
+
+// r1.5: a key-less pin's tunnel is a loopback grant. Rotating the key does not end it; turning trustLoopback off does.
+test('F27 grant: a key-less pin tunnel outlives a key rotation and ends when trustLoopback goes off', () => {
+  assert.equal(grantHolds({ kind: 'loopback' }, null, { apiKey: 'rotated' }), true);
+  assert.equal(grantHolds({ kind: 'loopback' }, null, { apiKey: 'rotated', trustLoopback: false }), false);
 });

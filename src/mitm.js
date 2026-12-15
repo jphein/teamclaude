@@ -13,7 +13,7 @@
 //   anything else      → blind tunnel (never to this machine — see forward-target.js).
 
 import { readFile, writeFile, mkdir, unlink, stat, readdir, open } from 'node:fs/promises';
-import { X509Certificate, createPublicKey, randomBytes } from 'node:crypto';
+import { X509Certificate, createHash, createPublicKey, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { constants as fsConstants, openSync, writeFileSync, closeSync, renameSync, unlinkSync, mkdirSync, rmSync, readFileSync, fsync } from 'node:fs';
 import { spawn } from 'node:child_process';
@@ -945,9 +945,14 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
   // on top (security scan 12-11 F9). Dropping an entry closes nothing: tunnels
   // already handed to that server keep it alive until they end, and the next
   // CONNECT for the key mints a fresh one.
+  // A server is also bound to the grant its CONNECTs were judged on (connectGrant: the Proxy-Authorization they
+  // carried, the loopback exemption, or a gate with no key), and every request and upgrade in its tunnels is judged on
+  // that grant again against the live config.proxy (security scan 12-11 F28). A reload that removes or changes the key,
+  // turns trustLoopback off, or adds a key to an open gate ends the tunnels it no longer admits at their next request:
+  // the connection is closed unanswered, and the client's next CONNECT is judged afresh (407 for a revoked key).
   const serverPromises = new Map();
-  const getServer = (pin = '', /** @type {string|null} */ client = null) => {
-    const mapKey = `${pin}\u0000${client || ''}`;
+  const getServer = (pin = '', /** @type {string|null} */ client = null, /** @type {ConnectGrant} */ grant = { kind: 'open' }) => {
+    const mapKey = `${pin}\u0000${client || ''}\u0000${grantKey(grant)}`;
     let p = serverPromises.get(mapKey);
     if (p) return p;
     p = (async () => {
@@ -983,7 +988,17 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
     // Node 24.6 adds this buffer when an HTTP/1 response finishes, but its
     // HTTP/2 server leaves it undefined; timeout + undefined would be NaN.
     /** @type {any} */ (srv).keepAliveTimeoutBuffer ??= 1_000;
-    srv.on('request', createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, forcedPin: pin || null, egress, clientUsage, forcedClient: client, dimensionUsage, requestLedger }));
+    const listener = createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, forcedPin: pin || null, egress, clientUsage, forcedClient: client, dimensionUsage, requestLedger });
+    /** Whether this server's grant still admits its tunnels; when not, the server leaves the map (F28). */
+    const admitted = () => {
+      if (grantHolds(grant, client, /** @type {any} */ (config).proxy)) return true;
+      if (serverPromises.get(mapKey) === p) serverPromises.delete(mapKey);
+      return false;
+    };
+    srv.on('request', (req, res) => {
+      if (!admitted()) { endTunnel(req.socket, req.stream?.session, client, log); return; }
+      listener(req, res);
+    });
     // Remote Control's real-time channel is a WebSocket (Upgrade handshake),
     // which never fires 'request' — only 'upgrade', with a raw socket instead
     // of a response object (h1-only; falls back to blind h2 passthrough is not
@@ -992,6 +1007,7 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
     // throw here exits the process (#340).
     srv.on('upgrade', (req, socket, head) => {
       try {
+        if (!admitted()) { endTunnel(socket, null, client, log); return; }
         const target = upgradeUpstreamFor(req.headers.host, config, upstream);
         if (!target) {
           log(`[TeamClaude] MITM: refusing a WebSocket Upgrade for host ${JSON.stringify(safeLine(req.headers.host, 64))}, which this proxy does not intercept`);
@@ -1236,7 +1252,7 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
       return;
     }
 
-    getServer(pin || '', auth.client).then((srv) => {
+    getServer(pin || '', auth.client, connectGrant(req, /** @type {any} */ (config).proxy)).then((srv) => {
       reply200Raw(clientSocket);
       if (head && head.length) clientSocket.unshift(head);
       srv.emit('connection', clientSocket);
@@ -1393,6 +1409,70 @@ export function resolveConnectAuth(req, socket, proxyConfig) {
   // so a forwarded request or `trustLoopback: false` closes it here too.
   if (!auth.ok && loopbackExempt(req?.headers, socket, proxyConfig)) return { ok: true, client: null };
   return auth;
+}
+
+/**
+ * What an admitted CONNECT was admitted on (security scan 12-11 F28): its Proxy-Authorization when that names a
+ * configured key, else the loopback exemption, or 'open' when no key is configured at all. Called after
+ * resolveConnectAuth said ok.
+ * @typedef {{ kind: 'open' } | { kind: 'loopback' } | { kind: 'key', header: string }} ConnectGrant
+ * @param {any} req
+ * @param {Record<string, any>|undefined} proxyConfig
+ * @returns {ConnectGrant}
+ */
+export function connectGrant(req, proxyConfig) {
+  if (!hasConfiguredKeys(proxyConfig)) return { kind: 'open' };
+  if (proxyAuthorizationAuth(req?.headers, proxyConfig).ok) return { kind: 'key', header: String(req.headers['proxy-authorization']) };
+  return { kind: 'loopback' };
+}
+
+/**
+ * Whether a tunnel admitted on `grant`, attributed to `client`, is still admitted by `proxyConfig` (F28): the same
+ * header still names a key, for the same client; the loopback exemption still applies (the socket's owner, judged at
+ * the CONNECT, does not change); an open gate is still open.
+ * @param {ConnectGrant} grant
+ * @param {string|null} client
+ * @param {Record<string, any>|undefined} proxyConfig
+ * @returns {boolean}
+ */
+export function grantHolds(grant, client, proxyConfig) {
+  if (grant.kind === 'open') return !hasConfiguredKeys(proxyConfig);
+  if (grant.kind === 'loopback') return !hasConfiguredKeys(proxyConfig) || proxyConfig?.trustLoopback !== false;
+  if (!hasConfiguredKeys(proxyConfig)) return false;
+  const auth = proxyAuthorizationAuth({ 'proxy-authorization': grant.header }, proxyConfig);
+  return auth.ok && (auth.client ?? null) === (client ?? null);
+}
+
+/** @param {Record<string, any>|undefined} proxyConfig */
+function hasConfiguredKeys(proxyConfig) {
+  return !!(proxyConfig?.apiKey || (Array.isArray(proxyConfig?.clientKeys) && proxyConfig.clientKeys.length));
+}
+
+/**
+ * The part of getServer's map key that names a grant: a key grant by a digest of its header, never the header.
+ * @param {ConnectGrant} grant
+ */
+function grantKey(grant) {
+  return grant.kind === 'key' ? `key:${createHash('sha256').update(grant.header).digest('hex')}` : grant.kind;
+}
+
+/** Sessions and sockets already ended for a lapsed grant: logged once each. */
+const endedTunnels = new WeakSet();
+/**
+ * Close a tunnel whose grant lapsed, unanswered: an h2 session at once (every stream on it), an HTTP/1 connection's
+ * socket. The client opens a new CONNECT, which is judged on the config as it is now.
+ * @param {any} socket
+ * @param {any} session
+ * @param {string|null} client
+ * @param {(msg: string) => void} log
+ */
+function endTunnel(socket, session, client, log) {
+  const which = session || socket;
+  if (which && !endedTunnels.has(which)) {
+    endedTunnels.add(which);
+    log(`[TeamClaude] MITM: closing a tunnel${client ? ` of client "${safeLine(client, 64)}"` : ''}: the key or exemption it was opened with no longer admits it`);
+  }
+  try { if (session) session.destroy(); else socket?.destroy(); } catch { /* already gone */ }
 }
 
 // Boolean back-compat wrapper (pre-clientKeys signature). Exported for tests.

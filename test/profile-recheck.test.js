@@ -207,3 +207,50 @@ test('a rejected token is not sent again by the probe until it changes', async (
   await prober.probeAll();
   assert.equal(reads, 2, 'a new token is probed again');
 });
+
+// xreview PR 179 r1: a 401 is about the credential the read went out with. A
+// sign-in that installs new tokens while the read is out must not have them
+// marked rejected by the old token's answer.
+test('a 401 to a read whose token was replaced while it was out does not reject the new token', async () => {
+  const am = new AccountManager([oauth('a', MAX)], 0.98);
+  const prober = new Prober(am, {
+    intervalMs: 0,
+    probeFn: async () => LIMITED,
+    profileFn: async () => { am.accounts[0].credential = 't-a-new'; return REJECTED; },
+    log: () => {},
+  });
+  await prober.probeAll();
+  const row = am.getStatus().accounts[0];
+  assert.equal(row.status, 'active');
+  assert.equal(row.errorReason, null);
+});
+
+test('a 401 to a read whose account was removed while it was out marks nobody', async () => {
+  const am = new AccountManager([oauth('a', MAX), oauth('b', MAX)], 0.98);
+  const a = am.accounts[0];
+  const prober = new Prober(am, { intervalMs: 0, probeFn: async () => LIMITED, profileFn: async () => REJECTED, log: () => {} });
+  // the read for "a" comes back after "a" left and "b" took its index
+  am.accounts.splice(0, 1);
+  am.accounts[0].index = 0;
+  await prober._readProfile(a);
+  assert.equal(am.accounts[0].status, 'active');
+});
+
+// xreview PR 179 r1: a loss is restored only while the account holds the
+// tokens it was seen on; a sign-in while the proxy was down replaced them.
+test('a loss seen on old tokens is not restored onto tokens signed in while the proxy was down', () => {
+  const am = new AccountManager([oauth('a', MAX)], 0.98);
+  am.applyProfileData(0, FREE);
+  assert.ok(am.accounts[0].subscriptionLost);
+  const restarted = new AccountManager([oauth('a', { ...MAX, accessToken: 't-a-signed-in-again' })], 0.98);
+  restarted.restoreQuotaState(JSON.parse(JSON.stringify(am.exportQuotaState())));
+  assert.equal(restarted.getStatus().accounts[0].subscriptionLost, null);
+});
+
+test('the saved loss names its tokens by digest only', () => {
+  const am = new AccountManager([oauth('a', { ...MAX, accessToken: 'at-secret-value-1', refreshToken: 'rt-secret-value-2' })], 0.98);
+  am.applyProfileData(0, FREE);
+  const saved = JSON.stringify(am.exportQuotaState());
+  assert.doesNotMatch(saved, /secret-value/);
+  assert.match(saved, /"subscriptionLostToken":"[0-9a-f]{32}"/);
+});

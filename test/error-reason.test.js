@@ -198,3 +198,38 @@ test('after a restart the rejected refresh token is not sent again', async () =>
   await restarted.ensureTokenFresh(0, true).catch(() => {});
   assert.equal(sent, 0, 'the dead refresh token is not re-sent');
 });
+
+// xreview PR 179 r1: upstream's description of a refusal becomes the detail
+// status shows and the state file keeps; a description that echoes the token
+// sent must not carry it there.
+test('a refusal description that echoes the sent tokens is redacted in status and the state file', async () => {
+  const entry = expiring();
+  const refresh = entry.refreshToken;
+  const access = entry.accessToken;
+  const echo = Object.assign(rejected(400), { oauthError: `invalid_grant: token ${refresh} (access ${access}) is not valid`, grantRefused: true });
+  const am = new AccountManager([{ ...entry }], 0.98, { refreshFn: async () => { throw echo; } });
+  await am.ensureTokenFresh(0).catch(() => {});
+  const shown = JSON.stringify(am.getStatus().accounts[0].errorReason);
+  const saved = JSON.stringify(am.exportQuotaState());
+  for (const s of [shown, saved]) {
+    assert.ok(!s.includes(refresh), 'no refresh token');
+    assert.ok(!s.includes(access), 'no access token');
+  }
+  assert.match(shown, /\[redacted\]/);
+  const restarted = restart(am, { ...entry }).getStatus().accounts[0];
+  assert.ok(!JSON.stringify(restarted.errorReason).includes(refresh));
+});
+
+test('a saved detail that still holds the token (a state file from before redaction) is redacted on restore', async () => {
+  const am = new AccountManager([expiring()], 0.98, { refreshFn: async () => { throw rejected(400); } });
+  await am.ensureTokenFresh(0);
+  const state = JSON.parse(JSON.stringify(am.exportQuotaState()));
+  const row = state.find((r) => r.rejected) ?? state.accounts?.find((r) => r.rejected);
+  assert.ok(row, 'a saved rejection');
+  row.rejected.detail = 'invalid_grant: rt-secret-value was refused';
+  const restarted = new AccountManager([expiring()], 0.98);
+  restarted.restoreQuotaState(state);
+  const shown = JSON.stringify(restarted.getStatus().accounts[0].errorReason);
+  assert.equal(restarted.getStatus().accounts[0].errorReason.code, 'refresh_rejected');
+  assert.ok(!shown.includes('rt-secret-value'), 'no refresh token in the restored detail');
+});

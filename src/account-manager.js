@@ -81,6 +81,17 @@ const MAX_RECENT_MODELS = 8;
 // as the account still holds that token (upstream 311c21d).
 const PERSISTED_ERROR_CODES = new Set(['credential_rejected', 'refresh_rejected']);
 
+// Upstream's own words about a refusal, with any of the given secrets (the
+// tokens that were sent) cut out: they become errorReason.detail, which status
+// shows and the state file keeps (xreview PR 179 r1). Secrets shorter than 8
+// characters are not searched for, so a short word is never blanked.
+/** @param {string} text @param {Array<string|null|undefined>} secrets */
+function withoutSecrets(text, secrets) {
+  let out = String(text);
+  for (const s of secrets) if (typeof s === 'string' && s.length >= 8) out = out.split(s).join('[redacted]');
+  return out;
+}
+
 // Which tokens an account holds, as a digest: the state file names the
 // rejected token without holding it.
 function tokenFingerprint(/** @type {Record<string, any>} */ account) {
@@ -5920,7 +5931,7 @@ export class AccountManager {
           // The endpoint's own reason tells an expired token (idle too long)
           // from a revoked or rotated one (a login elsewhere), which need
           // different follow-ups (upstream e5f9eb5, #629). Bounded by oauthErrorSummary.
-          const why = typeof err.oauthError === 'string' ? ` ${safeLine(err.oauthError, 140)}` : '';
+          const why = typeof err.oauthError === 'string' ? ` ${safeLine(withoutSecrets(err.oauthError, [sent, account.credential]), 140)}` : '';
           this._needsLogin(account, 'refresh_rejected', `upstream rejected its refresh token (${err.status}${why})`);
           console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: teamclaude login`);
           this._onAccountError?.(account);
@@ -6166,6 +6177,10 @@ export class AccountManager {
         hasClaudeMax: a.hasClaudeMax,
         hasClaudePro: a.hasClaudePro,
         subscriptionLost: a.subscriptionLost,
+        // The tokens the loss was seen on, as a digest: a sign-in while the
+        // proxy was down changes them, and the loss is then not restored
+        // (xreview PR 179 r1).
+        subscriptionLostToken: a.subscriptionLost ? tokenFingerprint(a) : null,
       };
       const adaptive = {
         burnRate: this.burnRateLearner.export(a.index),
@@ -6195,7 +6210,7 @@ export class AccountManager {
     account.status = 'error';
     account.errorReason = {
       code: r.code,
-      detail: typeof r.detail === 'string' ? safeLine(r.detail, 300) : '',
+      detail: typeof r.detail === 'string' ? safeLine(withoutSecrets(r.detail, [account.refreshToken, account.credential]), 300) : '',
       since: Number.isFinite(r.since) ? r.since : Date.now(),
       remedy: providerOf(account) === 'codex' ? 'teamclaude login --codex' : 'teamclaude login',
     };
@@ -6256,8 +6271,14 @@ export class AccountManager {
         }
         account.quota[f] = match.quota[f];
       }
-      for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro', 'subscriptionLost']) {
+      for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro']) {
         if (match.profile?.[field] != null) account[field] = match.profile[field];
+      }
+      // A lapsed plan only while the account still holds the tokens it was
+      // seen on; a row without the digest (an older state file) is not trusted
+      // either, and the next profile read reports the loss again if it holds.
+      if (match.profile?.subscriptionLost != null && match.profile.subscriptionLostToken === tokenFingerprint(account)) {
+        account.subscriptionLost = match.profile.subscriptionLost;
       }
       this.burnRateLearner.restore(account.index, match.adaptive?.burnRate);
       this.outsideSpend.restore(account.index, match.outsideSpend);

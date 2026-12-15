@@ -177,9 +177,15 @@ export class Prober {
   // A 401 on a token with no refresh token behind it: the same verdict a
   // request routed to it would reach, without waiting for one. An account that
   // holds a refresh token is left to the refresh.
-  /** @param {Record<string, any>} account @param {any} reading */
-  _checkRejected(account, reading) {
+  // The 401 is about the credential that was SENT: if a sign-in or an import
+  // replaced it while the read was out, or the account was removed and another
+  // now holds its index, the answer says nothing about what is there now, and
+  // is dropped (xreview PR 179 r1).
+  /** @param {Record<string, any>} account @param {any} reading @param {string} [sent] the credential the read went out with */
+  _checkRejected(account, reading, sent = account.credential) {
     if (reading?.status !== 401 || account.refreshToken) return false;
+    const list = this.am.accounts;
+    if (account.credential !== sent || (Array.isArray(list) && list[account.index] !== account)) return true;
     this.am.markCredentialRejected(account.index, 'upstream rejected its token (401) and it has no refresh token');
     return true;
   }
@@ -193,17 +199,19 @@ export class Prober {
     if (this._isCodexProbeTarget(account)) return this._probeCodex(account, startedAt);
     try {
       await this.am.ensureTokenFresh(account.index);
-      let usage = await this._withTimeout(this.probeFn(account.credential, account.routing ?? null));
+      let sent = account.credential;
+      let usage = await this._withTimeout(this.probeFn(sent, account.routing ?? null));
       if (usage?.status === 401) {
         // Token rejected: force refresh and retry once.
         await this.am.ensureTokenFresh(account.index, true);
-        usage = await this._withTimeout(this.probeFn(account.credential, account.routing ?? null));
+        sent = account.credential;
+        usage = await this._withTimeout(this.probeFn(sent, account.routing ?? null));
       }
 
       if (!usage || usage.error) {
         // A refused usage read can be the lapsed plan itself, or a dead token
         // the usage endpoint answers 429 instead of 401; the profile says.
-        if (usage && !this._checkRejected(account, usage)) await this._readProfile(account);
+        if (usage && !this._checkRejected(account, usage, sent)) await this._readProfile(account);
         const finishedAt = Date.now();
         this._recordAccount(account, {
           status: usage?.error ? 'error' : 'timeout',
@@ -245,8 +253,9 @@ export class Prober {
     const now = Date.now();
     if (!missingTier && now - (this.profileReadAt.get(account) ?? -Infinity) < this.profileIntervalMs) return;
     this.profileReadAt.set(account, now);
-    const profile = await this._withTimeout(this.profileFn(account.credential, account.routing ?? null));
-    if (this._checkRejected(account, profile)) return;
+    const sent = account.credential;
+    const profile = await this._withTimeout(this.profileFn(sent, account.routing ?? null));
+    if (this._checkRejected(account, profile, sent)) return;
     this.am.applyProfileData(account.index, profile);
   }
 

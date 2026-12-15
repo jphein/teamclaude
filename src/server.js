@@ -751,14 +751,16 @@ export function callerView(client, sso = null, scope = undefined) {
  * @param {any} [sx]
  * @param {any} [clientUsage]
  * @param {any} [dimensionUsage]
- * @param {{ bindHost?: string|null, requestLedger?: import('./request-ledger.js').RequestLedger|null, drain?: import('./drain.js').DrainState|null }} [opts]  `bindHost`: the address the caller
+ * @param {{ bindHost?: string|null, requestLedger?: import('./request-ledger.js').RequestLedger|null, drain?: import('./drain.js').DrainState|null, dialLookup?: Function }} [opts]  `bindHost`: the address the caller
  *   binds, when it is not `config.proxy.host` (TEAMCLAUDE_HOST overrides it). The
  *   DNS-rebinding Host check accepts that address as naming this machine; given
  *   only the config value, a server bound off-box through the env var refused a
  *   key-less caller naming the very address it listens on (#423). `drain`: the
- *   operator drain state (drain.js); a server built without one keeps its own.
+ *   operator drain state (drain.js); a server built without one keeps its own. `dialLookup`: the
+ *   DNS lookup MITM blind tunnels dial with (default: the shared cache, dns-cache.js); tests hand
+ *   in one that resolves their stand-in hosts.
  */
-export function createProxyServer(accountManager, config, hooks = {}, sx = null, clientUsage = null, dimensionUsage = null, { bindHost = null, requestLedger = null, drain: sharedDrain = null } = {}) {
+export function createProxyServer(accountManager, config, hooks = {}, sx = null, clientUsage = null, dimensionUsage = null, { bindHost = null, requestLedger = null, drain: sharedDrain = null, dialLookup = undefined } = {}) {
   const boundHost = () => bindHost || config.proxy?.host;
   // POST /teamclaude/drain flips it; the plain, TLS and MITM listeners all check and count against it.
   const drain = sharedDrain ?? createDrainState();
@@ -2104,6 +2106,10 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   // Every host the leaf must cover, not just the Anthropic upstream: a Codex
   // account is reached on chatgpt.com, and MITM cannot intercept a host its
   // certificate does not name.
+  // Taken here, when the proxy starts (upstream b266547); the leaf is read for it at the first intercepted
+  // CONNECT, and every terminating server presents that one. Re-minted for a host that an account added later
+  // needs, it would come with a new CA (see ensureCerts), so it stays as read, and the connect handler checks a
+  // host off this list against the names on it.
   const mitmHostList = mitmHosts(config);
   let certsPromise = null;
   const ensureLeaf = async () => {
@@ -2114,7 +2120,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
     servedMitmCa ||= describeCa(c.caCertPem);
     return { key: c.leafKeyPem, cert: c.leafCertPem };
   };
-  server.on('connect', createConnectHandler({ config, accountManager, ensureLeaf, logDir, hooks: channelHooks('m'), log: logLine, sx, egress, clientUsage, dimensionUsage, tunnelStats, requestLedger, drain }));
+  server.on('connect', createConnectHandler({ config, accountManager, ensureLeaf, leafHosts: mitmHostList, logDir, hooks: channelHooks('m'), log: logLine, sx, egress, clientUsage, dimensionUsage, tunnelStats, requestLedger, drain, dialLookup }));
   // Remote Control's real-time channel is a WebSocket, not a request/response
   // call — Node fires 'upgrade' for that handshake, never 'request', so it
   // needs its own listener (base-URL routing path; the MITM path wires the

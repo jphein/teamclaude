@@ -216,6 +216,8 @@ for (const [path, onWire] of [
   ['/tc-acct/a/%61pi/oauth/profile', '/%61pi/oauth/profile'],
   ['/tc-acct/a/api/frame/deploy/direct', '/api/frame/deploy/direct'],
   ['/tc-acct/a/v1/mcp_servers?limit=1000', '/v1/mcp_servers?limit=1000'],
+  ['/tc-acct/a/v1/privacy-consents/checkup', '/v1/privacy-consents/checkup'],
+  ['/tc-acct/a/v1/pages/abc', '/v1/pages/abc'],
 ]) {
   test(`${path} keeps the client's own credential`, async () => {
     const { server: upstream, port, seen } = await echoAuthUpstream();
@@ -233,3 +235,63 @@ for (const [path, onWire] of [
     }
   });
 }
+
+// ── privacy consents and pages: the client login's own (upstream-sync W2a) ───
+//
+// Claude Code asks whether a privacy checkup is due and can POST a check and PUT
+// its consent; /v1/pages/* belongs to the same user. Rotated, a fleet seat
+// answered, and a PUT changed that seat's consent (upstream 8703af7, e487303).
+// refusingManager throws if rotation is even consulted.
+
+function methodAuthUpstream() {
+  const seen = [];
+  return listen((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      seen.push({ method: req.method, url: req.url, authorization: req.headers.authorization || null });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+  }).then(r => ({ ...r, seen }));
+}
+
+for (const [method, path] of [
+  ['GET', '/v1/privacy-consents/checkup'],
+  ['POST', '/v1/privacy-consents/check'],
+  ['PUT', '/v1/privacy-consents'],
+  ['GET', '/v1/pages/abc'],
+  ['POST', '/v1/pages'],
+]) {
+  test(`${method} ${path} keeps the client's own credential and never rotates`, async () => {
+    const { server: upstream, port, seen } = await methodAuthUpstream();
+    const listener = createProxyRequestListener({ accountManager: refusingManager, upstream: `http://127.0.0.1:${port}` });
+    const { server: proxy, port: proxyPort } = await listen(listener);
+    try {
+      const body = method === 'GET' ? undefined : '{"x":1}';
+      const res = await fetch(`http://127.0.0.1:${proxyPort}${path}`, {
+        method, body, headers: { authorization: 'Bearer client-own-token', 'content-type': 'application/json' },
+      });
+      await res.text();
+      assert.equal(res.status, 200);
+      assert.deepEqual(seen, [{ method, url: path, authorization: 'Bearer client-own-token' }]);
+    } finally {
+      proxy.closeAllConnections?.(); proxy.close();
+      upstream.close();
+    }
+  });
+}
+
+test('a path that only starts with the word (/v1/privacy-consentsX, /v1/pagesX) is not the client plane', async () => {
+  const { server: upstream, port, seen } = await methodAuthUpstream();
+  const listener = createProxyRequestListener({ accountManager: fleetManager(), upstream: `http://127.0.0.1:${port}` });
+  const { server: proxy, port: proxyPort } = await listen(listener);
+  try {
+    for (const p of ['/v1/privacy-consentsX/checkup', '/v1/pagesX']) {
+      assert.equal(await rawGet(proxyPort, p, { authorization: 'Bearer client-own-token' }), 200);
+    }
+    assert.deepEqual(seen.map(s => s.authorization), ['Bearer fleet-token', 'Bearer fleet-token'], 'outside the prefix, rotation serves');
+  } finally {
+    proxy.closeAllConnections?.(); proxy.close();
+    upstream.close();
+  }
+});

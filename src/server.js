@@ -2386,11 +2386,20 @@ export function forwardHeaders(incoming, proxyConfig) {
 // created them, so rotation could not serve those across a multi-org pool
 // either.
 //
+// The privacy consents and pages are the client login's as well (upstream
+// 8703af7 #803, e487303 #847; fork upstream-sync W2a, 2026-12-15). Claude Code
+// asks in the background whether a privacy checkup is due
+// (GET /v1/privacy-consents/checkup) and can POST /v1/privacy-consents/check and
+// PUT /v1/privacy-consents: all of it concerns the person signed in to that
+// client. Rotated, the answer was another account's, and a PUT changed a fleet
+// seat's consent; an inference-only token asking draws 401 and took the seat
+// out of rotation. /v1/pages/* is owned by the client's user the same way.
+//
 // Each entry ends in '/', so it stops at a segment boundary: `/v1/sessions/`
 // does not take `/v1/sessionsX`. The entry without that slash, the collection
 // itself, matches as well, since a session is created with a bare
 // POST /v1/sessions (classificationPath has already dropped any `?beta=true`).
-const CLIENT_CREDENTIAL_PATHS = ['/v1/code/', '/api/oauth/', '/api/frame/', '/api/artifacts/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/'];
+const CLIENT_CREDENTIAL_PATHS = ['/v1/code/', '/api/oauth/', '/api/frame/', '/api/artifacts/', '/v1/pages/', '/v1/privacy-consents/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/'];
 
 /**
  * Whether a classified path is on the client's own identity plane: below an

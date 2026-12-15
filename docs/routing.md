@@ -298,10 +298,10 @@ That MITM URL (`http://<account>:<key>@host:port`) outlives the command: it stay
 The key-less form assumes the proxy runs as you, with the `trustLoopback` your config shows, and that its CONNECTs arrive direct. Any of these answers it 407:
 
 - a proxy started later by another user;
-- a config changed since env ran;
+- `proxy.trustLoopback` turned to `false` since env ran;
 - a client that chains through another proxy, which adds `Forwarded`, `X-Forwarded-For` or `Via`.
 
-To recover, re-run `teamclaude env` with the proxy up, or set `proxy.trustLoopback: false` so the key rides.
+To recover from the first, re-run `teamclaude env` with your proxy up. From the other two, set `proxy.trustLoopback: false` and re-run `teamclaude env` (or start `run` again), so the new URL carries the key. Re-running alone does not help a chained client: with trustLoopback on, the URL stays key-less.
 
 Where the key still rides, it stays in that URL for as long as the shell or process lives. A key-less pin's tunnel is admitted as a loopback client, so rotating `proxy.apiKey` does not end it; turning `trustLoopback` off does.
 

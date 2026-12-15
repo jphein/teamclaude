@@ -178,3 +178,44 @@ test('a Codex account that draws a scope 403 never sends the client bearer', asy
     upstream.close();
   }
 });
+
+// Fork (W2f r1): the relay on the client's login is one more upstream attempt of the
+// same request, and the request keeps the proxy's correlation id: an id upstream
+// sends back on the relayed answer never replaces it.
+test('fork: the client-credential relay counts as a second attempt and keeps the request id', async () => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const token = (req.headers.authorization || '').replace(/^Bearer /, '');
+    seen.push(token);
+    if (token !== 'client-token') {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'permission_error', message: 'scope', details: { error_code: 'oauth_scope_insufficient' } } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json', 'x-teamclaude-request-id': 'upstream-made-this' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const upstreamPort = await listen(upstream);
+  let ended;
+  const endedOnce = new Promise((resolve) => { ended = resolve; });
+  const proxy = createProxyServer(inferenceOnlyPool(), { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upstreamPort}` }, {
+    onRequestEnd: (id, info) => ended({ id, info }),
+  });
+  const proxyPort = await listen(proxy);
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/api/profile-required`, {
+      headers: { 'x-api-key': 'k', authorization: 'Bearer client-token', 'x-request-id': 'caller-1' },
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+    assert.deepEqual(seen, ['a-token', 'client-token']);
+    assert.equal(res.headers.get('x-teamclaude-request-id'), 'caller-1');
+    const { info } = await endedOnce;
+    assert.equal(info.callerRequestId, 'caller-1');
+    assert.equal(info.attempts, 2);
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});

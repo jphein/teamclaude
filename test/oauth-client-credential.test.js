@@ -149,6 +149,41 @@ test('fork: a client control-plane call without a bearer keeps a pooled seat', a
   }
 });
 
+// Fork (W2f r1): only READS keep a pooled seat. Feature-flag evaluation is a POST that reads;
+// a settings write without the client's own login goes out as sent, with no credential.
+test('fork: without a bearer, a control-plane write is never made on a pooled seat', async () => {
+  const { server: upstream, port, seen } = await echoAuthUpstream();
+  try {
+    const listener = createProxyRequestListener({ accountManager: fleetManager(), upstream: `http://127.0.0.1:${port}` });
+    assert.equal((await through(listener, '/api/eval/sdk-test', { 'content-type': 'application/json' }, { method: 'POST', body: '{}' })).status, 200);
+    assert.equal(seen.at(-1).authorization, 'Bearer fleet-token');
+    for (const path of ['/api/claude_code_grove', '/api/claude_code_penguin_mode', '/api/claude_cli/settings']) {
+      assert.equal((await through(listener, path, { 'content-type': 'application/json' }, { method: 'PUT', body: '{}' })).status, 200);
+      assert.equal(seen.at(-1).authorization, null, path);
+    }
+  } finally {
+    upstream.close();
+  }
+});
+
+// Fork (W2f r1): a Bearer that is one of the proxy's keys (a client whose auth token is the
+// proxy key, admitted on loopback) is never relayed upstream, and is no login of the client's.
+test('fork: a proxy key in authorization never reaches upstream on a client-credential relay', async () => {
+  const { server: upstream, port, seen } = await echoAuthUpstream();
+  try {
+    const config = { proxy: { apiKey: 'tc-operator-proxy-key-0123456789' } };
+    const listener = createProxyRequestListener({ accountManager: fleetManager(), upstream: `http://127.0.0.1:${port}`, config });
+    const headers = { authorization: 'Bearer tc-operator-proxy-key-0123456789' };
+    assert.equal((await through(listener, '/api/oauth/profile', headers)).status, 200);
+    assert.equal(seen.at(-1).authorization, null);
+    // Not a login either: the policy read keeps a pooled seat instead of relaying the key.
+    assert.equal((await through(listener, '/api/claude_code/policy_limits', headers)).status, 200);
+    assert.equal(seen.at(-1).authorization, 'Bearer fleet-token');
+  } finally {
+    upstream.close();
+  }
+});
+
 // Fork: only the anonymous domain check; a no-bearer policy call keeps a pooled seat (above).
 for (const path of ['/api/web/domain_info?domain=example.com']) {
   test(`${path} without a bearer does not borrow a fleet credential`, async () => {

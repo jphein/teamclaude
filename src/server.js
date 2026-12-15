@@ -2430,6 +2430,60 @@ export function relayHttpForward(req, res, stripOverage = false, /** @type {Reco
 }
 
 /**
+ * The proxy's own keys: proxy.apiKey and every usable client key. Only entries auth
+ * would accept (usableClientKeys): an unusable one (no name, say) is not a key of
+ * ours, and a one-letter value from it would otherwise match header names like x-api-key.
+ * @param {any} proxyConfig
+ * @returns {string[]}
+ */
+function proxyKeysOf(proxyConfig) {
+  return [proxyConfig?.apiKey, ...(Array.isArray(proxyConfig?.clientKeys) ? usableClientKeys(proxyConfig.clientKeys).map((/** @type {any} */ e) => e?.key) : [])]
+    .filter((k) => typeof k === 'string' && k.length > 0);
+}
+
+/**
+ * Whether a header value carries one of `keys`: in plain text or in a decoded
+ * `Basic <payload>` (base64 or base64url). Any element of an array value condemns
+ * the whole header.
+ * @param {unknown} value
+ * @param {string[]} keys
+ */
+function carriesAnyKey(value, keys) {
+  if (keys.length === 0) return false;
+  /** @param {string} s */
+  const decodedBasics = (s) => [...s.matchAll(/basic\s+([A-Za-z0-9+/_=-]+)/gi)]
+    .map((m) => Buffer.from(m[1], 'base64').toString('utf8'));
+  const values = Array.isArray(value) ? value : [value];
+  return values.some((one) => {
+    const s = String(one ?? '');
+    return [s, ...decodedBasics(s)].some((text) => keys.some((k) => text.includes(k)));
+  });
+}
+
+/**
+ * Whether an `authorization` value presents one of `keys` as its credential: a Bearer token
+ * equal to a key, or a Basic user or password equal to one. Exact, not a substring test, so a
+ * client login that merely contains a short key's letters is still the client's.
+ * @param {unknown} value
+ * @param {string[]} keys
+ */
+function presentsProxyKey(value, keys) {
+  if (keys.length === 0) return false;
+  const values = Array.isArray(value) ? value : [value];
+  return values.some((one) => {
+    const s = String(one ?? '').trim();
+    const bearer = s.match(/^Bearer\s+(\S+)$/i);
+    if (bearer) return keys.some((k) => safeKeyEqual(bearer[1], k));
+    const basic = s.match(/^Basic\s+([A-Za-z0-9+/_=-]+)$/i);
+    if (!basic) return false;
+    const decoded = Buffer.from(basic[1], 'base64').toString('utf8');
+    const i = decoded.indexOf(':');
+    const parts = i < 0 ? [decoded] : [decoded.slice(0, i), decoded.slice(i + 1)];
+    return parts.some((part) => keys.some((k) => safeKeyEqual(part, k)));
+  });
+}
+
+/**
  * The headers a plain-HTTP forward sends to its third-party target.
  *
  * Dropped: hop-by-hop and proxy-control headers (`host` is reset from the
@@ -2471,27 +2525,9 @@ export function relayHttpForward(req, res, stripOverage = false, /** @type {Reco
  * @returns {import('node:http').OutgoingHttpHeaders}
  */
 export function forwardHeaders(incoming, proxyConfig) {
-  // Only entries auth would accept (usableClientKeys): an unusable one — no
-  // name, say — is not a key of ours, and a one-letter value from it would
-  // otherwise match header names like x-api-key.
-  const keys = [proxyConfig?.apiKey, ...(Array.isArray(proxyConfig?.clientKeys) ? usableClientKeys(proxyConfig.clientKeys).map((/** @type {any} */ e) => e?.key) : [])]
-    .filter((k) => typeof k === 'string' && k.length > 0);
-  // Every `Basic <payload>` in a value, decoded (base64 or base64url), so a key
-  // inside one is visible to the containment check below.
-  /** @param {string} s */
-  const decodedBasics = (s) => [...s.matchAll(/basic\s+([A-Za-z0-9+/_=-]+)/gi)]
-    .map((m) => Buffer.from(m[1], 'base64').toString('utf8'));
-  // Any element of an array value containing a proxy key — in plain text or
-  // in a decoded Basic payload — condemns the whole header.
+  const keys = proxyKeysOf(proxyConfig);
   /** @param {unknown} value */
-  const carriesProxyKey = (value) => {
-    if (keys.length === 0) return false;
-    const values = Array.isArray(value) ? value : [value];
-    return values.some((one) => {
-      const s = String(one ?? '');
-      return [s, ...decodedBasics(s)].some((text) => keys.some((k) => text.includes(k)));
-    });
-  };
+  const carriesProxyKey = (value) => carriesAnyKey(value, keys);
   // Headers the client's own Connection header nominates are hop-by-hop too.
   const nominated = new Set(String(incoming?.connection ?? '').split(',').map((t) => t.trim().toLowerCase()).filter(Boolean));
   // The operator's usage-dimension labels (project, branch, …) are for this
@@ -2607,9 +2643,27 @@ function isClientControlPath(path) {
   return CLIENT_CONTROL_PATHS.some((p) => path.startsWith(p) || path === p.slice(0, -1));
 }
 
-/** Whether the client sent a login of its own to relay on. @param {any} req */
-function hasOwnBearer(req) {
-  return /^Bearer \S/i.test(String(req.headers?.authorization || ''));
+/**
+ * Whether the client sent a login of its own to relay on: a Bearer that is not one of
+ * the proxy's own keys (a client whose auth token is the proxy key has no login here).
+ * @param {any} req @param {any} [proxyConfig]
+ */
+function hasOwnBearer(req, proxyConfig = null) {
+  const auth = req.headers?.authorization;
+  return /^Bearer \S/i.test(String(auth || '')) && !presentsProxyKey(auth, proxyKeysOf(proxyConfig));
+}
+
+/**
+ * The control-plane calls a client with no login of its own may still have answered by a
+ * pooled seat (fork, W2f): reads only. GET and HEAD anywhere on CLIENT_CONTROL_PATHS, and the
+ * feature-flag evaluation, which Claude Code sends as a POST but which only reads flags. A
+ * write (a settings PUT or POST under grove or penguin mode, say) is never made on a seat's
+ * behalf: without the client's own login it goes out as sent, with no credential, as upstream does.
+ * @param {string|undefined} method @param {string} path
+ */
+function pooledControlRead(method, path) {
+  if (method === 'GET' || method === 'HEAD') return true;
+  return method === 'POST' && ['/api/eval/', '/api/eval-authed/'].some((p) => path.startsWith(p) || path === p.slice(0, -1));
 }
 
 /**
@@ -2911,10 +2965,15 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // either pool, and goes to that host as sent (#492). Before the identity
       // plane below, which is Anthropic's.
       const passthrough = clientPassthroughOrigin({ authority: requestAuthority(req), url: req.url, config, accounts: /** @type {any} */ (accountManager).accounts });
-      if (passthrough) { await relayStream(req, res, passthrough, sx, shouldStripOverageHeaders(config)); return; }
+      if (passthrough) { await relayStream(req, res, passthrough, sx, shouldStripOverageHeaders(config), /** @type {any} */ (config).proxy); return; }
 
       const classifiedPath = classificationPath(req.url);
-      if (isClientCredentialPath(classifiedPath) || (isClientControlPath(classifiedPath) && hasOwnBearer(req))) { await relayStream(req, res, upstream, sx, shouldStripOverageHeaders(config)); return; }
+      // A control-plane call goes on the client's own login when it sent one; without one, only a
+      // read may still be answered by a pooled seat (pooledControlRead), and anything else goes
+      // out as sent, with no credential, as upstream sends every one of them.
+      const controlRelay = isClientControlPath(classifiedPath)
+        && (hasOwnBearer(req, /** @type {any} */ (config).proxy) || !pooledControlRead(req.method, classifiedPath));
+      if (isClientCredentialPath(classifiedPath) || controlRelay) { await relayStream(req, res, upstream, sx, shouldStripOverageHeaders(config), /** @type {any} */ (config).proxy); return; }
 
       // MITM-mode pin. A CONNECT carrying `Proxy-Authorization: Basic <acct>:…`
       // has no URL to hang a `/tc-acct/` prefix on — the path inside the tunnel
@@ -3222,7 +3281,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // stripOverage and synthesizeQuota are sampled once here, at dispatch:
       // retries and holds of this request keep them, and a reload applies to
       // subsequent requests.
-      const ctx = { startedAt: Date.now(), tokens: /** @type {Record<string, number>|null} */ (null), onTokens: /** @type {(u: Record<string, any>) => void} */ ((u) => addTokens(ctx, u)), account: null, callerRequestId: callerId, status: null, attempt: 0, tried: new Set(), reauthed: new Set(), failover, failoverState, families, familyDropEncoding, familyCap, sessionId, model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config) };
+      const ctx = { startedAt: Date.now(), tokens: /** @type {Record<string, number>|null} */ (null), onTokens: /** @type {(u: Record<string, any>) => void} */ ((u) => addTokens(ctx, u)), account: null, callerRequestId: callerId, status: null, attempt: 0, proxyConfig: /** @type {any} */ (config).proxy, tried: new Set(), reauthed: new Set(), failover, failoverState, families, familyDropEncoding, familyCap, sessionId, model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config) };
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -3512,8 +3571,10 @@ function sxAgent(sx, targetHost) {
  * The client's request headers as they go upstream on its OWN credential.
  * @param {import('node:http').IncomingHttpHeaders} reqHeaders
  * @param {Set<string>|null} [strip] further names to drop (usage dimensions)
+ * @param {any} [proxyConfig] the proxy section, whose keys never leave (fork, W2f r1)
  */
-function clientCredentialHeaders(reqHeaders, strip = null) {
+function clientCredentialHeaders(reqHeaders, strip = null, proxyConfig = null) {
+  const keys = proxyKeysOf(proxyConfig);
   /** @type {import('node:http').OutgoingHttpHeaders} */
   const headers = {};
   for (const [key, value] of Object.entries(reqHeaders)) {
@@ -3523,6 +3584,10 @@ function clientCredentialHeaders(reqHeaders, strip = null) {
     // authenticated to THIS proxy, so relaying it would hand the operator's
     // proxy key to upstream.
     if (lk === 'x-api-key') continue;
+    // Nor an `authorization` that presents one of the proxy's keys: a client that set
+    // its auth token to the proxy key (base-URL mode, admitted on loopback) sends it
+    // there, and this path relays that header as the client's own.
+    if (lk === 'authorization' && presentsProxyKey(value, keys)) continue;
     if (strip?.has(lk)) continue;
     headers[key] = value;
   }
@@ -3536,11 +3601,13 @@ function clientCredentialHeaders(reqHeaders, strip = null) {
  * the upstream may withhold response headers for minutes between events. No
  * buffering, no timeout, no reconstruction — just pipe bytes both ways as they
  * arrive, exactly like a transparent proxy would.
+ * @param {any} req @param {any} res @param {string} upstream @param {any} sx
+ * @param {boolean} [stripOverage] @param {any} [proxyConfig] the proxy section, whose keys never leave
  */
-export function relayStream(req, res, upstream, sx, stripOverage = false) {
+export function relayStream(req, res, upstream, sx, stripOverage = false, proxyConfig = null) {
   const target = upgradeTarget(upstream, req.url);
   if (!target) { refuseOffOrigin(req, res); return; }
-  const headers = clientCredentialHeaders(req.headers);
+  const headers = clientCredentialHeaders(req.headers, null, proxyConfig);
 
   const useProxy = !!(sx?.useByDefault() && sx.isProvisioned());
   const agent = useProxy ? sxAgent(sx, target.hostname) : undefined;
@@ -5009,9 +5076,11 @@ async function relayOnClientCredential(req, res, upstream, sx, route, ctx) {
   try {
     const target = upgradeTarget(upstream, req.url);
     if (!target) { ctx.status = 400; refuseOffOrigin(req, res); return; }
+    // One more upstream send of this request, counted like every other (f3babcc).
+    ctx.attempt = (ctx.attempt || 0) + 1;
     const upstreamRes = await upstreamFetch(target.href, {
       method: 'GET',
-      headers: clientCredentialHeaders(req.headers, ctx.stripHeaders),
+      headers: clientCredentialHeaders(req.headers, ctx.stripHeaders, ctx.proxyConfig),
       signal: ctx.signal,
       redirect: 'manual',
     }, sx, route);
@@ -5019,6 +5088,8 @@ async function relayOnClientCredential(req, res, upstream, sx, route, ctx) {
     const responseHeaders = {};
     for (const [key, value] of upstreamRes.headers.entries()) {
       if (CONNECTION_SPECIFIC_HEADERS.has(key) || key === 'content-encoding' || key === 'content-length') continue;
+      // The listener already set this request's correlation id; upstream's must not replace it.
+      if (key === CORRELATION_HEADER) continue;
       if (ctx.stripOverage === true && isOverageHeader(key)) continue;
       responseHeaders[key] = value;
     }
@@ -5989,9 +6060,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       // the client's login is never spent on inference. A pin keeps its
       // account for every request, as before.
       if (req.method === 'GET' && ctx.pinnedIndex == null
-          && account.type === 'oauth' && providerOf(account) === DEFAULT_PROVIDER
+          && account.type === 'oauth' && providerOf(account) === DEFAULT_PROVIDER && !account.upstream
           && responseBody != null && isOAuthScopeInsufficient(responseBody)
-          && /^Bearer \S/i.test(String(req.headers.authorization || ''))) {
+          && hasOwnBearer(req, ctx.proxyConfig)) {
         ctx.account = '(client credential)';
         await relayOnClientCredential(req, res, upstream, sx, route, ctx);
         return;
@@ -6070,11 +6141,12 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       const responseBody = await readErrorBody(upstreamRes.body);
       const upstreamMessage = responseBody != null ? upstreamErrorMessage(responseBody) : null;
       const said = upstreamMessage ? ` (upstream: ${upstreamMessage})` : '';
-      if (account.type === 'oauth' && responseBody != null && isOAuthScope401(responseBody)) {
+      // Fork (W2f r1): a native Anthropic login only. Another provider's or a backend's 401
+      // keeps its own handling, whatever its body says.
+      if (account.type === 'oauth' && providerOf(account) === DEFAULT_PROVIDER && !account.upstream
+          && responseBody != null && isOAuthScope401(responseBody)) {
         console.error(`[TeamClaude] 401 on "${safeLine(account.name, 64)}" for ${safeLine(String(req.url || '').split('?')[0], 120)}: its token lacks a scope this endpoint accepts; the account stays in rotation${said}`);
-        if (req.method === 'GET' && ctx.pinnedIndex == null
-            && providerOf(account) === DEFAULT_PROVIDER
-            && /^Bearer \S/i.test(String(req.headers.authorization || ''))) {
+        if (req.method === 'GET' && ctx.pinnedIndex == null && hasOwnBearer(req, ctx.proxyConfig)) {
           ctx.account = '(client credential)';
           await relayOnClientCredential(req, res, upstream, sx, route, ctx);
           return;

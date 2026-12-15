@@ -119,6 +119,12 @@ test('`teamclaude api` sends an account\'s credential to its own host', async (t
   assert.equal(noClaude.code, 1, noClaude.stdout);
   assert.deepEqual(noClaude.targets, []);
 
+  // Fork (W2f r1): a host no provider owns gets no implicitly chosen credential at all.
+  const unrelated = await runCli(t, [claude], ['api', 'https://unrelated.example/path']);
+  assert.equal(unrelated.code, 1, unrelated.stdout);
+  assert.deepEqual(unrelated.targets, []);
+  assert.match(unrelated.stderr, /unrelated\.example is no provider's host/);
+
   const asCodex = await runCli(t, [claude, codex], ['api', '/backend-api/wham/usage', '--account', 'codex@example.com']);
   assert.deepEqual(asCodex.targets, ['chatgpt.com:443'], asCodex.stderr);
 

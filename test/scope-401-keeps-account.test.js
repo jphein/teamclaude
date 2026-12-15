@@ -126,6 +126,24 @@ test('a scope 401 on any other request is relayed as upstream sent it, on that r
   });
 });
 
+// Fork (W2f r1): a Bearer that is the proxy's own key is no client login, so the proxy key
+// is never sent upstream as one; and a backend row keeps its own 401 handling.
+test('fork: a Bearer carrying the proxy key is not relayed as the client credential', async () => {
+  await withFleet(LONG_LIVED(), async ({ seen, send }) => {
+    const { status } = await send({ bearer: 'k' });
+    assert.equal(status, 401);
+    assert.deepEqual(seen, ['a-token']);
+  });
+});
+
+// A source-shape check only (no behavioural test yet: a backend row needs a second server in
+// this harness): both scope exemptions require a native Anthropic login.
+test('fork: the scope exemptions require a native Anthropic login (source shape)', async () => {
+  const src = await import('node:fs/promises').then(f => f.readFile(new URL('../src/server.js', import.meta.url), 'utf8'));
+  assert.match(src, /if \(account\.type === 'oauth' && providerOf\(account\) === DEFAULT_PROVIDER && !account\.upstream\n\s+&& responseBody != null && isOAuthScope401\(responseBody\)\) \{/);
+  assert.match(src, /providerOf\(account\) === DEFAULT_PROVIDER && !account\.upstream\n\s+&& responseBody != null && isOAuthScopeInsufficient\(responseBody\)/);
+});
+
 test('a scope 401 with no client bearer is relayed too', async () => {
   await withFleet(LONG_LIVED(), async ({ am, seen, send }) => {
     const { status } = await send({ bearer: null });

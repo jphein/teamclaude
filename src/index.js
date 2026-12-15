@@ -2614,6 +2614,13 @@ async function apiCommand() {
     // another's host.
     const host = path.startsWith('http') && URL.canParse(path) ? new URL(path).hostname : null;
     const hostProvider = providerForHost(host);
+    // Fork (W2f r1): an absolute URL on a host no provider owns (and not the configured
+    // upstream) gets no implicitly chosen credential: name the account to send one there.
+    const ownUpstream = config.upstream && URL.canParse(config.upstream) ? new URL(config.upstream).hostname : null;
+    if (host && !hostProvider && host !== ownUpstream) {
+      console.error(`${host} is no provider's host. Name the account with --account to send its credential there.`);
+      process.exit(1);
+    }
     const wanted = hostProvider || 'anthropic';
     account = accounts.find(a => a.type === 'oauth' && providerOf(a) === wanted && !a.upstream);
     // The first account stands in only where its credential goes to its own

@@ -158,6 +158,93 @@ export function loopbackPeerUids(sockets, { read = (p) => readCapped(p), endian 
   return out;
 }
 
+const TCP_LISTEN = '0A';
+
+/**
+ * Whether `key` (an address, or as addressKey writes it) is an address of this machine: loopback, or one of its interfaces'. A
+ * connection to any other address cannot land on a socket here.
+ * @param {string} key
+ * @param {() => ReturnType<typeof os.networkInterfaces>} [interfaces]
+ * @returns {boolean}
+ */
+export function isLocalAddress(key, interfaces = os.networkInterfaces) {
+  const k = addressKey(String(key || '').replace(/^\[|\]$/g, ''));
+  if (!k) return false;
+  // 127.0.0.0/8 (as its mapped form, [::ffff:7fxx:xxxx]) and ::1
+  if (k === '[::1]' || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(k)) return true;
+  for (const list of Object.values(interfaces() || {})) {
+    for (const ifc of list || []) if (addressKey(ifc.address) === k) return true;
+  }
+  return false;
+}
+
+/**
+ * Who holds the listening sockets a connection to host:port could land on (security scan 12-11 F23): the address
+ * itself, or its family's wildcard (0.0.0.0, or :: which a dual-stack socket also takes IPv4 on). The client commands
+ * hand the proxy key, and in base-URL mode Claude Code's own login, to this port in plain HTTP; when the proxy is down,
+ * any local account can listen there. A wildcard row is counted even where a more specific socket would win, and an
+ * IPv6 wildcard is counted for an IPv4 address whether or not it is IPv6-only (the table does not say): the answer
+ * errs toward "someone else may hold it", so such a listener of another account refuses the command. It reads the
+ * sockets of this network namespace only: a port published from a container shows the publisher's socket, not the
+ * service behind it. A row that names the address but cannot be read whole makes the answer "cannot tell".
+ * @param {string} host  a numeric address
+ * @param {number} port
+ * @param {{ read?: (p: string) => string|null, endian?: 'LE'|'BE', interfaces?: () => ReturnType<typeof os.networkInterfaces> }} [opts]
+ *   read: a table's text, null past the cap; a throw means unreadable (a missing tcp6 is no IPv6, and skipped)
+ * @returns {number[]|null}  the owners' uids, [] when nothing here listens there, null when it cannot be told
+ */
+export function listenerUids(host, port, { read = (p) => readCapped(p), endian = os.endianness(), interfaces = os.networkInterfaces } = {}) {
+  const key = addressKey(host);
+  if (!key || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  if (!isLocalAddress(key, interfaces)) return [];
+  const enc = encodeProcAddress(key, endian);
+  if (!enc) return null;
+  const at = `:${procPort(port)}`;
+  /** @type {Record<string, Set<string>>} the local_address fields that count, per table */
+  const wanted = {
+    '/proc/net/tcp': new Set(enc.v4 ? [enc.v4 + at, '00000000' + at] : []),
+    '/proc/net/tcp6': new Set([enc.v6 + at, '0'.repeat(32) + at]),
+  };
+  /** @type {number[]} */
+  const uids = [];
+  for (const [table, fields] of Object.entries(wanted)) {
+    if (!fields.size) continue;
+    let text;
+    try { text = read(table); } catch (err) {
+      if (table === '/proc/net/tcp6' && /** @type {any} */ (err)?.code === 'ENOENT') continue;
+      return null;
+    }
+    if (text === null) return null;
+    for (const line of text.split('\n').slice(1)) {
+      const f = line.trim().split(/\s+/);
+      if (!fields.has(f[1])) continue;
+      if (f.length < 10) return null;
+      if (f[3] !== TCP_LISTEN) continue;
+      const uid = Number(f[7]);
+      if (!/^\d+$/.test(f[7]) || !Number.isSafeInteger(uid)) return null;
+      uids.push(uid);
+    }
+  }
+  return uids;
+}
+
+/**
+ * What listenerUids' answer means for a client command about to send a credential (F23): 'ok' when every listener is
+ * this user's or root's, or none listens and no connect has found one; 'other' (with their uids) when any is another
+ * account's; 'unknown' when the table could not be read, or a connect found a listener the table no longer lists.
+ * @param {number[]|null} uids
+ * @param {number} me
+ * @param {{ connected?: boolean }} [opts]
+ * @returns {{ verdict: 'ok'|'other'|'unknown', others: number[] }}
+ */
+export function judgeListeners(uids, me, { connected = false } = {}) {
+  if (!uids) return { verdict: 'unknown', others: [] };
+  const others = [...new Set(uids.filter(u => u !== me && u !== 0))];
+  if (others.length) return { verdict: 'other', others };
+  if (!uids.length && connected) return { verdict: 'unknown', others: [] };
+  return { verdict: 'ok', others: [] };
+}
+
 /**
  * loopbackPeerUids for one socket.
  * @param {{ remoteAddress?: string, remotePort?: number, localAddress?: string, localPort?: number }|null|undefined} socket  our end

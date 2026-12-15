@@ -308,14 +308,19 @@ test('WINDOW (F37): the window crosses month, year and leap-day boundaries by th
 });
 
 test('WINDOW (F37): unpinned, "today" is the UTC date whatever the host\'s time zone', () => {
-  const day = (k) => `requests-${new Date(Date.now() + k * 86400000).toISOString().slice(0, 10)}.jsonl`;
+  const utc = () => new Date().toISOString().slice(0, 10);
+  const day = (ref, k) => `requests-${new Date(Date.parse(`${ref}T00:00:00Z`) + k * 86400000).toISOString().slice(0, 10)}.jsonl`;
   // UTC-12 is a day behind UTC before 12:00 UTC, UTC+14 a day ahead from 10:00 UTC: at any hour one of them differs
   for (const tz of ['Etc/GMT+12', 'Etc/GMT-14']) {
-    const s = setup();
-    for (const k of [-1, 0, 1, 2]) writeFileSync(join(s.src, day(k)), REC(1));
-    const r = pull(s, { CHECK_REQ_TODAY: '', CHECK_REQ_WINDOW_DAYS: '1', TZ: tz });
-    assert.match(r.line, /^CHECK request-pull ok · /);
-    assert.deepEqual(copies(s.dst), [day(0), day(1)], `TZ=${tz}`);
+    for (let attempt = 0; ; attempt++) {   // one reference date per attempt; a run that crosses UTC midnight is redone
+      const ref = utc(); const s = setup();
+      for (const k of [-1, 0, 1, 2]) writeFileSync(join(s.src, day(ref, k)), REC(1));
+      const r = pull(s, { CHECK_REQ_TODAY: '', CHECK_REQ_WINDOW_DAYS: '1', TZ: tz });
+      if (utc() !== ref && attempt < 2) continue;
+      assert.match(r.line, /^CHECK request-pull ok · /);
+      assert.deepEqual(copies(s.dst), [day(ref, 0), day(ref, 1)], `TZ=${tz}`);
+      break;
+    }
   }
 });
 

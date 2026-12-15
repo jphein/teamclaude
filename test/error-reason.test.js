@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
 import { unavailableLine } from '../src/status-renderer.js';
-import { oauthErrorSummary } from '../src/oauth.js';
+import http from 'node:http';
+import { oauthErrorSummary, refreshAccessToken } from '../src/oauth.js';
 
 // A bare `error` told a status reader nothing it could act on: the reason went
 // to the server log only. Each way into 'error' now leaves its reason on the
@@ -106,4 +107,24 @@ test('status names the last good refresh beside a rejected refresh token', async
   assert.equal(row.status, 'error');
   assert.equal(row.lastRefreshAt, okAt, 'the rejection does not move it');
   assert.match(unavailableLine(row, paint) ?? '', /needs a re-login: upstream rejected its refresh token \(400\); last good refresh \S+ ago — run: teamclaude login/);
+});
+
+// Fork addition to the e5f9eb5 port: the token endpoint's refusal reaches the
+// error refreshAccessToken throws, bounded, and a body that is not an OAuth
+// error adds nothing (so the end to end path is covered, not only the helper).
+test('refreshAccessToken carries the token endpoint\'s OAuth reason on its error', async () => {
+  for (const [body, want] of [
+    ['{"error":"invalid_grant","error_description":"Refresh token expired"}', 'invalid_grant: Refresh token expired'],
+    ['{"error":{"type":"invalid_request_error"}}', undefined],
+  ]) {
+    const srv = http.createServer((_req, res) => { res.writeHead(400, { 'content-type': 'application/json' }); res.end(body); });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      const err = await refreshAccessToken('rt', `http://127.0.0.1:${/** @type {any} */ (srv.address()).port}/token`).catch((e) => e);
+      assert.equal(err.status, 400);
+      assert.equal(err.oauthError, want);
+    } finally {
+      srv.close();
+    }
+  }
 });

@@ -184,3 +184,17 @@ test('a new token signed in while the proxy was down clears the saved rejection'
   assert.equal(row.errorReason, null);
 });
 
+
+// Fork addition to the 311c21d port: the restored rejection re-arms the
+// dead-token guard, so the refresh token upstream refused is not sent again
+// after the restart (the perturbation that removed the re-arm stayed green).
+test('after a restart the rejected refresh token is not sent again', async () => {
+  const am = new AccountManager([expiring()], 0.98, { refreshFn: async () => { throw rejected(400); } });
+  await am.ensureTokenFresh(0);
+  let sent = 0;
+  const restarted = new AccountManager([expiring()], 0.98, { refreshFn: async () => { sent++; throw rejected(400); } });
+  restarted.restoreQuotaState(JSON.parse(JSON.stringify(am.exportQuotaState())));
+  await restarted.ensureTokenFresh(0).catch(() => {});
+  await restarted.ensureTokenFresh(0, true).catch(() => {});
+  assert.equal(sent, 0, 'the dead refresh token is not re-sent');
+});

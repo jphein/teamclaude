@@ -179,6 +179,30 @@ test('a Codex account that draws a scope 403 never sends the client bearer', asy
   }
 });
 
+// Fork (W2f r1; r2 finding 2 made it behavioural): an Anthropic-format row with its own
+// upstream (a backend or gateway) is not a native login. Its scope 403 never sends the
+// client's bearer anywhere, not even to that row's own host.
+test('fork: a backend row that draws a scope 403 never sends the client bearer', async () => {
+  const { server: upstream, seen } = scopeUpstream();
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager(
+    [{ name: 'gw', type: 'oauth', accessToken: 'a-token', upstream: `http://127.0.0.1:${upstreamPort}` }],
+    0.98,
+    { refreshFn: async () => { throw new Error('must not refresh on a 403'); } },
+  );
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upstreamPort}` });
+  const proxyPort = await listen(proxy);
+
+  try {
+    const { status } = await send(proxyPort);
+    assert.notEqual(status, 200);
+    assert.deepEqual(seen.map(s => s.token), ['a-token']);
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
 // Fork (W2f r1): the relay on the client's login is one more upstream attempt of the
 // same request, and the request keeps the proxy's correlation id: an id upstream
 // sends back on the relayed answer never replaces it.

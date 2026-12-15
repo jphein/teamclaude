@@ -58,11 +58,11 @@ async function refusingProxy(t) {
   return { targets, url: `http://127.0.0.1:${server.address().port}` };
 }
 
-async function runCli(t, accounts, cliArgs) {
+async function runCli(t, accounts, cliArgs, extraConfig = {}) {
   const proxy = await refusingProxy(t);
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-accounts-'));
   const configPath = join(dir, 'config.json');
-  await writeFile(configPath, JSON.stringify({ upstreamProxy: proxy.url, accounts }));
+  await writeFile(configPath, JSON.stringify({ upstreamProxy: proxy.url, accounts, ...extraConfig }));
   const child = spawn(process.execPath, [cliPath, ...cliArgs], {
     // NO_PROXY cleared: the upstream proxy above is what the test observes.
     env: childEnvWithoutProxy({ TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_DISABLE_AUTOUPDATE: '1', NO_PROXY: '', no_proxy: '' }),
@@ -124,6 +124,11 @@ test('`teamclaude api` sends an account\'s credential to its own host', async (t
   assert.equal(unrelated.code, 1, unrelated.stdout);
   assert.deepEqual(unrelated.targets, []);
   assert.match(unrelated.stderr, /unrelated\.example is no provider's host/);
+  // r2: the configured upstream's host is no exception; a path still goes there.
+  const ownHost = await runCli(t, [claude], ['api', 'https://gateway.example/v1/models'], { upstream: 'https://gateway.example' });
+  assert.equal(ownHost.code, 1, ownHost.stdout);
+  assert.deepEqual(ownHost.targets, []);
+  assert.match(ownHost.stderr, /gateway\.example is no provider's host/);
 
   const asCodex = await runCli(t, [claude, codex], ['api', '/backend-api/wham/usage', '--account', 'codex@example.com']);
   assert.deepEqual(asCodex.targets, ['chatgpt.com:443'], asCodex.stderr);

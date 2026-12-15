@@ -52,7 +52,7 @@ async function withFleet(accounts, run) {
   });
   const upstreamPort = await listen(upstream);
   const am = new AccountManager(
-    accounts,
+    typeof accounts === 'function' ? accounts(`http://127.0.0.1:${upstreamPort}`) : accounts,
     0.98,
     { refreshFn: async () => { throw new Error('must not refresh: no refresh token'); } },
   );
@@ -136,12 +136,16 @@ test('fork: a Bearer carrying the proxy key is not relayed as the client credent
   });
 });
 
-// A source-shape check only (no behavioural test yet: a backend row needs a second server in
-// this harness): both scope exemptions require a native Anthropic login.
-test('fork: the scope exemptions require a native Anthropic login (source shape)', async () => {
-  const src = await import('node:fs/promises').then(f => f.readFile(new URL('../src/server.js', import.meta.url), 'utf8'));
-  assert.match(src, /if \(account\.type === 'oauth' && providerOf\(account\) === DEFAULT_PROVIDER && !account\.upstream\n\s+&& responseBody != null && isOAuthScope401\(responseBody\)\) \{/);
-  assert.match(src, /providerOf\(account\) === DEFAULT_PROVIDER && !account\.upstream\n\s+&& responseBody != null && isOAuthScopeInsufficient\(responseBody\)/);
+// Fork (W2f r1; r2 finding 2 made it behavioural): the scope-401 exemption is a native
+// Anthropic login's only. A row with its own upstream (a backend or gateway) that answers
+// the same body keeps the ordinary 401 handling, and the client's login never goes there.
+test('fork: a backend row\'s scope 401 is an ordinary 401 and never relays the client login', async () => {
+  await withFleet((url) => [{ name: 'gw', type: 'oauth', accessToken: 'a-token', upstream: url }], async ({ am, seen, send }) => {
+    const { status } = await send();
+    assert.notEqual(status, 200);
+    assert.deepEqual(seen, ['a-token'], 'the client\'s login never goes upstream');
+    assert.equal(am.accounts[0].status, 'error', 'a backend row\'s 401 is not exempt');
+  });
 });
 
 test('a scope 401 with no client bearer is relayed too', async () => {

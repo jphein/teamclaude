@@ -4752,7 +4752,9 @@ export class AccountManager {
       // otherwise read as the soonest reset and hand a capped account the
       // request, clearing its throttle on the way. The probe skips these too.
       if (this.capBars(account, model, advisorModel)) continue;
-      const resetTime = account.rateLimitedUntil
+      // An active account is under no hold: a deadline left on one is a
+      // leftover, and its passing is no reset of anything (upstream c58ec93).
+      const resetTime = (account.status !== 'active' ? account.rateLimitedUntil : null)
         || account.quota.unified5hReset
         || account.quota.unified7dReset
         || (account.quota.resetsAt ? new Date(account.quota.resetsAt).getTime() : null);
@@ -5917,7 +5919,14 @@ export class AccountManager {
     account._minted = false;
     // A failed renewal of the tokens these replace no longer explains anything.
     account._lastRefreshFailure = null;
-    if (account.status === 'error') account.status = 'active';
+    // The 429 hold the error replaced goes with it, as on re-enabling
+    // (setDisabled): nothing clears the hold of an account that is not
+    // `throttled`, and once lapsed it read as a quota reset in the
+    // all-unavailable revival (upstream c58ec93, #760).
+    if (account.status === 'error') {
+      account.status = 'active';
+      account.rateLimitedUntil = null;
+    }
     console.log(`[TeamClaude] Updated tokens for account "${safeLine(account.name, 64)}"`);
     this._onTokenRefresh?.(accountIndex, {
       accessToken,

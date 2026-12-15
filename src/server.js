@@ -2455,11 +2455,16 @@ export function forwardHeaders(incoming, proxyConfig) {
 // seat's consent; an inference-only token asking draws 401 and took the seat
 // out of rotation. /v1/pages/* is owned by the client's user the same way.
 //
+// Trusted-device enrollment must use the same login as Remote Control (upstream
+// fb40aed #673): a pooled token enrolls the device under a different account,
+// so the bridge rejects it even after the client signs in again (observed with
+// CC 2.1.322). An account pin does not apply to it either.
+//
 // Each entry ends in '/', so it stops at a segment boundary: `/v1/sessions/`
 // does not take `/v1/sessionsX`. The entry without that slash, the collection
 // itself, matches as well, since a session is created with a bare
 // POST /v1/sessions (classificationPath has already dropped any `?beta=true`).
-const CLIENT_CREDENTIAL_PATHS = ['/v1/code/', '/api/oauth/', '/api/frame/', '/api/artifacts/', '/v1/pages/', '/v1/privacy-consents/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/'];
+const CLIENT_CREDENTIAL_PATHS = ['/api/auth/trusted_devices/', '/v1/code/', '/api/oauth/','/api/frame/', '/api/artifacts/', '/v1/pages/', '/v1/privacy-consents/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/'];
 
 /**
  * Whether a classified path is on the client's own identity plane: below an

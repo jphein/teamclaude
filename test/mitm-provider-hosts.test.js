@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { hostMode, mitmHosts, ensureCerts, createConnectHandler, resolveConnectPin, TEST_HOST } from '../src/mitm.js';
+import { hostMode, mitmHosts, ensureCerts, createConnectHandler, resolveConnectPin, leafNamesHost, TEST_HOST } from '../src/mitm.js';
 import { providerForHost, isNeverIntercepted, interceptHostsFor } from '../src/provider.js';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
@@ -600,4 +600,24 @@ test('a pin is decided before the leaf loads, so a reload during the load cannot
       real.server.close();
     }
   });
+});
+
+// ── leafNamesHost: the matcher the leaf check uses (the fork's chainShortfall matcher) ──
+
+test('leafNamesHost: a name matches its dNSName case-insensitively, literally, and never by the subject', () => {
+  const { leafCertPem } = generateCertChain(['api.anthropic.com', '*.wild.test']);
+  assert.equal(leafNamesHost(leafCertPem, 'api.anthropic.com'), true);
+  assert.equal(leafNamesHost(leafCertPem, 'API.Anthropic.COM'), true, 'DNS names compare case-insensitively');
+  assert.equal(leafNamesHost(new X509Certificate(leafCertPem), 'api.anthropic.com'), true, 'a parsed certificate works too');
+  assert.equal(leafNamesHost(leafCertPem, 'chatgpt.com'), false);
+  assert.equal(leafNamesHost(leafCertPem, 'x.api.anthropic.com'), false, 'never a suffix');
+  assert.equal(leafNamesHost(leafCertPem, 'a.wild.test'), false, 'a wildcard entry is not expanded');
+});
+
+test('leafNamesHost: an IP literal matches only an iPAddress SAN', () => {
+  const { leafCertPem } = generateCertChain(['127.0.0.1', 'api.anthropic.com']);
+  assert.equal(leafNamesHost(leafCertPem, '127.0.0.1'), true);
+  assert.equal(leafNamesHost(leafCertPem, '127.0.0.2'), false);
+  const named = generateCertChain(['api.anthropic.com']).leafCertPem;
+  assert.equal(leafNamesHost(named, '127.0.0.1'), false, 'no iPAddress SAN, no match');
 });

@@ -391,8 +391,10 @@ export function rewriteFailoverJson(model, text) {
  *   * A tool call of any kind becomes a text block saying it did not run; its input is dropped; stop_reason tool_use,
  *     and any stop reason not on the list, becomes end_turn. The client still knows its tools and would run a call
  *     it was handed.
- *   * After message_stop or error nothing more is sent. An error is passed on with the failover label in its message,
- *     so a failure is never mistaken for an answer from Claude.
+ *   * After message_stop or error nothing more is sent, and the rest of the body is discarded unread (so an oversized
+ *     event after the end cannot cost the client what came before it). An error is passed on with the failover label
+ *     in its message, so a failure is never mistaken for an answer from Claude; an error that comes first is the one
+ *     case with no envelope or warning, as it is not an answer. A ping is sent only once the envelope has been.
  *   * An event whose data is not JSON, of an unknown type, or over FAILOVER_EVENT_LIMIT is not sent; the oversized one
  *     throws, and the caller cuts the stream rather than hold it.
  * Usage keeps only its four whole-number counters, and a message_start's own content is not kept: intended
@@ -433,8 +435,8 @@ export function createFailoverRewriter(model) {
   }
   /** @param {string} ev */
   function rewrite(ev) {
+    // (never called after the end: push() and end() stop reading there)
     if (ev.length > FAILOVER_EVENT_LIMIT) throw new Error('an event from the local model exceeded the size limit');
-    if (ended) return '';
     const lines = ev.split('\n');
     const dataLines = lines.filter(l => l.startsWith('data:'));
     if (!dataLines.length) return '';   // comments and bare event names carry nothing to show
@@ -483,7 +485,7 @@ export function createFailoverRewriter(model) {
       ended = true;
       return pre + sse('message_stop', { type: 'message_stop' });
     }
-    if (type === 'ping') return sse('ping', { type: 'ping' });
+    if (type === 'ping') return started ? sse('ping', { type: 'ping' }) : '';   // never ahead of the envelope
     if (type === 'error') {
       ended = true;
       const e = obj.error && typeof obj.error === 'object' ? obj.error : {};
@@ -493,21 +495,23 @@ export function createFailoverRewriter(model) {
   }
   return {
     push(text) {
+      if (ended) return '';   // after message_stop or error the rest of the body is discarded unread
       pending = (pending + text).replace(/\r\n/g, '\n');
       let out = '';
       let i;
-      while ((i = pending.indexOf('\n\n')) >= 0) {
+      while (!ended && (i = pending.indexOf('\n\n')) >= 0) {
         const ev = pending.slice(0, i);
         pending = pending.slice(i + 2);
         if (ev.trim()) out += rewrite(ev);   // rewrite() refuses an event over the limit before parsing it
       }
+      if (ended) { pending = ''; return out; }
       if (pending.length > FAILOVER_EVENT_LIMIT) throw new Error('an event from the local model exceeded the size limit');
       return out;
     },
     end() {
       const rest = pending.replace(/\r$/, '');
       pending = '';
-      return rest.trim() ? rewrite(rest) : '';
+      return rest.trim() && !ended ? rewrite(rest) : '';
     },
   };
 }

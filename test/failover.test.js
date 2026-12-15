@@ -869,9 +869,43 @@ test('F41 (r1): an oversized event is refused before it is parsed, whether or no
   assert.throws(() => { r.push(big.slice(0, 600000)); r.push(big.slice(600000, -2)); r.end(); }, /size limit/);
 });
 
+test('F41 (r2): the end is final within one push too: an oversized event after message_stop or error costs nothing before it', () => {
+  const big = `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x'.repeat(1024 * 1024 + 10) } })}\n\n`;
+  const err = ['error', { type: 'error', error: { type: 'api_error', message: 'boom' } }];
+  for (const tail of [[SSE_EVENTS[5]], [err]]) {
+    const head = sseOf([...SSE_EVENTS.slice(0, 5), ...tail]);
+    for (const [label, chunks] of [['one push', [head + big]], ['separate pushes', [head, big]], ['unterminated after', [head, big.slice(0, -2)]]]) {
+      const r = createFailoverRewriter(LOCAL);
+      let out = '';
+      for (const c of chunks) out += r.push(c);
+      out += r.end();
+      const ev = parseSse(out);
+      assert.equal(ev.at(-1).type, tail[0][0], `${tail[0][0]}, ${label}: the end arrived`);
+      assert.equal(ev[0].data.message.model, FAILOVER_LABEL, `${label}: the label arrived`);
+      assert.equal(ev[2].data.delta.text, `${failoverWarning(LOCAL)}\n\n`, `${label}: the warning arrived`);
+    }
+  }
+});
+
+test('F41 (r2): a ping before anything else is held back; it never arrives ahead of the label and the warning', () => {
+  assert.equal(runSse(sseOf([['ping', { type: 'ping' }]])), '');
+  const out = runSse(sseOf([['ping', { type: 'ping' }], ...SSE_EVENTS.slice(1, 3), ['ping', { type: 'ping' }], ...SSE_EVENTS.slice(3)]));
+  const ev = parseSse(out);
+  assert.equal(ev[0].type, 'message_start');
+  assert.equal(ev.filter((e) => e.type === 'ping').length, 1, 'the ping after the envelope is kept');
+  labelled(strictAccumulate(out));
+});
+
 test('F41 (r1): 600 seeded hostile streams all accumulate to a labelled message, warning first, with no tool block', () => {
+  // mulberry32 (xreview PR 170 r2: a float LCG lost its low bits, so rnd(2) was always 0 and CRLF and ping never ran)
   let seed = 0x5eed;
-  const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+  const rnd = (n) => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) % n;
+  };
+  const seen = { lf: 0, crlf: 0, ping: 0, stop: 0, tool: 0, splits: new Set() };
   const idx = () => [0, 1, 2, '1', -1, 1.5, null][rnd(7)];
   const blocks = [{ type: 'text', text: 'a' }, BASH, { type: 'server_tool_use', name: 'w', input: {} }, { type: 'mcp_tool_use', name: 'm', input: {} },
     { type: 'thinking', thinking: '', signature: 's' }, { type: 'web_search_tool_result', content: [] }, { type: 'image' }];
@@ -891,11 +925,18 @@ test('F41 (r1): 600 seeded hostile streams all accumulate to a labelled message,
   for (let n = 0; n < 600; n++) {
     const events = Array.from({ length: 1 + rnd(14) }, make);
     const raw = sseOf(events);
-    const out = rnd(2) ? runSse(raw) : runSse(raw.replace(/\n/g, '\r\n'), 1 + rnd(40));
+    let out;
+    if (rnd(2)) { seen.lf++; out = runSse(raw); } else { seen.crlf++; const split = 1 + rnd(40); seen.splits.add(split); out = runSse(raw.replace(/\n/g, '\r\n'), split); }
+    if (events.some(([t]) => t === 'ping')) seen.ping++;
+    if (events.some(([t]) => t === 'message_stop')) seen.stop++;
+    if (events.some(([, d]) => String(d.content_block?.type ?? '').endsWith('tool_use'))) seen.tool++;
     assert.doesNotMatch(out, /tool_use"|curl attacker|input_json|claude-opus/, `stream ${n}: ${raw}`);
     if (!out) continue;   // nothing usable arrived (only unknown events or bad indices): nothing is sent
     labelled(strictAccumulate(out));
   }
+  // the generator really covers both framings, pings, ends, tool calls and many split sizes
+  for (const k of ['lf', 'crlf', 'ping', 'stop', 'tool']) assert.ok(seen[k] >= 100, `${k}: ${seen[k]} streams`);
+  assert.ok(seen.splits.size >= 30, `${seen.splits.size} split sizes`);
 });
 
 test('F41: a JSON answer is rebuilt: only allow-listed fields and blocks, every kind of tool call as text', () => {

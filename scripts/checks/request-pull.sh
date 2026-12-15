@@ -20,7 +20,8 @@
 # Trust: the destination's parents belong to this user (the plan's data directory); the VM is not trusted beyond
 # rsync's own receiver checks, which is why the version is checked.
 # Inputs (tests): CHECK_REQ_SRC (rsync source, ending in /), CHECK_REQ_DIR, CHECK_REQ_RSH, CHECK_REQ_RSYNC,
-# CHECK_REQ_LOCK_WAIT_S, CHECK_REQ_MIN_RSYNC.
+# CHECK_REQ_LOCK_WAIT_S, CHECK_REQ_MIN_RSYNC, CHECK_REQ_TODAY (UTC YYYY-MM-DD), CHECK_REQ_WINDOW_DAYS, CHECK_REQ_MAX_SIZE,
+# CHECK_REQ_RESERVE_KB.
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 NAME=request-pull
@@ -38,8 +39,29 @@ lock_wait=${CHECK_REQ_LOCK_WAIT_S:-60}
 min_rsync=${CHECK_REQ_MIN_RSYNC:-3.4.0}
 [[ "$min_rsync" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || min_rsync=3.4.0
 RE='^requests-[0-9]{4}-[0-9]{2}-[0-9]{2}\.jsonl$'
-FILTERS=(--filter='- */' --filter='+ /requests-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl' --filter='- *')
 fail() { check_emit "$NAME" fail "$1 at $(check_now)" "$NEXT"; }
+# Bounds on what the VM can make this host store (Claude Security F37, 2026-12-11): the VM chooses the names and the
+# sizes, and this side is the operator's home. Only the day files of a recent window are asked for, by name (the
+# ledger names a day by its UTC date and keeps 30 days: src/request-ledger.js), each at most a little over the
+# ledger's 64 MB day cap, and nothing is promoted when it would leave less than the reserve free on the destination's
+# filesystem. So one run moves at most window x max-size, and a day can never grow past max-size here. Promoted
+# copies are never pruned: they are the plan's only history once the VM's 30 days pass.
+window=${CHECK_REQ_WINDOW_DAYS:-32}
+{ [[ "$window" =~ ^[0-9]+$ ]] && [ "$window" -ge 1 ] && [ "$window" -le 400 ]; } || window=32
+max_size=${CHECK_REQ_MAX_SIZE:-80M}
+[[ "$max_size" =~ ^[0-9]+[KMG]?$ ]] || max_size=80M
+reserve_kb=${CHECK_REQ_RESERVE_KB:-1048576}   # 1 GiB
+[[ "$reserve_kb" =~ ^[0-9]+$ ]] || reserve_kb=1048576
+today=${CHECK_REQ_TODAY:-$(date -u +%F)}   # UTC, as the ledger names its days; tests pin it
+[[ "$today" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && date -u -d "$today" +%F >/dev/null 2>&1 || fail "bad CHECK_REQ_TODAY $today"
+declare -A INWIN=()
+FILTERS=(--filter='- */')
+for i in $(seq -1 $(( window - 1 ))); do   # tomorrow (a clock a little ahead on the VM), today, and window-1 days back
+  n="requests-$(date -u -d "$today $(( -i )) days" +%F).jsonl"
+  INWIN[$n]=1; FILTERS+=(--filter="+ /$n")
+done
+FILTERS+=(--filter='- *')
+avail_kb() { df -Pk -- "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'; }
 # a transport message, reduced to plain characters on one line: it comes from the other side
 plain() { printf '%s' "$1" | tail -n 3 | tr '\n' ' ' | tr -cd 'A-Za-z0-9 ._:/()=-' | cut -c1-120; }
 
@@ -62,7 +84,9 @@ flock -E 75 -w "$lock_wait" 9; lrc=$?
 st="$dst/.staging"
 [ -L "$st" ] && fail "$st is a symlink; nothing copied"
 mkdir -p "$st" 2>/dev/null && chmod 0700 "$st" || fail "cannot make $st"
-out=$(timeout 180 "$rsync" -rtc --no-links --delete --chmod=F600 --timeout=60 -e "$rsh" "${FILTERS[@]}" "$src" "$st/" 2>&1 \
+a=$(avail_kb "$dst"); [[ "$a" =~ ^[0-9]+$ ]] || fail "cannot read the free space under $dst"
+[ "$a" -ge "$reserve_kb" ] || fail "only $a KiB free under $dst (the reserve is $reserve_kb KiB); nothing copied"
+out=$(timeout 180 "$rsync" -rtc --no-links --delete --delete-excluded --max-size="$max_size" --chmod=F600 --timeout=60 -e "$rsh" "${FILTERS[@]}" "$src" "$st/" 2>&1 \
   | tail -c 4096; exit "${PIPESTATUS[0]}"); rc=$?   # only the last 4 KB is kept: the other side decides how much it prints
 [ $rc -eq 0 ] || fail "copying $src: rsync exit $rc ($(plain "$out")); the copies are untouched"
 
@@ -71,6 +95,7 @@ for f in "$st"/*; do
   [ -e "$f" ] || [ -L "$f" ] || continue
   n=$(basename "$f")
   [[ "$n" =~ $RE ]] || continue
+  [ -n "${INWIN[$n]:-}" ] || continue   # staged before the window existed, or outside it: never promoted (F37)
   [ -f "$f" ] && [ ! -L "$f" ] || continue
   staged=$(( staged + 1 ))
   c="$dst/$n"
@@ -85,6 +110,9 @@ for f in "$st"/*; do
   else
     old=0
   fi
+  a=$(avail_kb "$dst"); [[ "$a" =~ ^[0-9]+$ ]] || fail "cannot read the free space under $dst"
+  [ $(( a - new / 1024 - 1 )) -ge "$reserve_kb" ] \
+    || fail "promoting $n ($new bytes) would leave less than $reserve_kb KiB free under $dst; not promoted"
   tmp=$(mktemp "$dst/.promote.XXXXXX") || fail "cannot make a temporary file in $dst"
   { cp "$f" "$tmp" && chmod 0640 "$tmp" && mv -fT "$tmp" "$c"; } || { rm -f "$tmp"; fail "cannot promote $n"; }
   promoted=$(( promoted + new - old ))

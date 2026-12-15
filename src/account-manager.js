@@ -121,11 +121,54 @@ const MAX_CODEX_MODEL_LIMITS = 32;
 
 // An `anthropic-ratelimit-*-reset` header (epoch seconds) as ms, or null when
 // it is not a positive finite number. Never NaN: see updateQuota.
-function resetHeaderMs(value) {
+function resetHeaderMs(value, maxAheadMs = RESET_MAX_AHEAD_MS.weekly, now = Date.now()) {
   if (value == null || value === '') return null;
   const seconds = parseInt(value, 10);
-  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null;
+  return Number.isFinite(seconds) && seconds > 0 ? boundedReset(seconds * 1000, maxAheadMs, now) : null;
 }
+
+/**
+ * How far ahead a window's reset may lie (security scan 12-11 F29): a 5-hour window ends within 5 hours, a weekly one
+ * within 7 days. Slack: an hour on the 5-hour bound, a day on the weekly one, for clocks that disagree. Anthropic's
+ * headers name the window in the header (5h, 7d, 7d_oi); Codex states each window's length (window-minutes 300 or
+ * 10080) and codex-quota.js files it by that length, never by position. A reset further out is not one this window can
+ * have, and is not stored; the reading that came with it is (see updateQuota).
+ */
+export const RESET_MAX_AHEAD_MS = Object.freeze({ fiveHour: 6 * 3600_000, weekly: 8 * 24 * 3600_000 });
+
+/**
+ * A reset (ms since the epoch) as it may be stored, or null: a finite, positive moment no further ahead than
+ * `maxAheadMs`. An upstream, a third-party backend included, sets these headers; past the bound a value would be kept
+ * (only a reset that has passed is cleared) and, past the largest Date, make every ISO rendering of it throw (F29).
+ * A reset in the past is kept: it is cleared as expired, as before.
+ * @param {unknown} ms
+ * @param {number} maxAheadMs
+ * @param {number} [now]
+ * @returns {number|null}
+ */
+export function boundedReset(ms, maxAheadMs, now = Date.now()) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return null;
+  return ms <= now + maxAheadMs ? ms : null;
+}
+
+/**
+ * A moment as ISO 8601, or null when it is not one a Date can hold (toISOString would throw).
+ * @param {unknown} ms
+ * @returns {string|null}
+ */
+export function isoOrNull(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
+/** Which bound each stored reset field has. */
+const RESET_FIELD_MAX_AHEAD = Object.freeze({
+  unified5hReset: RESET_MAX_AHEAD_MS.fiveHour,
+  unified7dReset: RESET_MAX_AHEAD_MS.weekly,
+  unified7dSonnetReset: RESET_MAX_AHEAD_MS.weekly,
+  unified7dFableReset: RESET_MAX_AHEAD_MS.weekly,
+});
 
 // An RFC 3339 reset header, stripped and bounded, or null when it does not
 // name a moment in time.
@@ -4774,8 +4817,10 @@ export class AccountManager {
       account.quota.unified7dSeenAt = Date.now();
       observed.add('unified7d');
     }
-    if (parsed.unified5hReset != null) account.quota.unified5hReset = parsed.unified5hReset;
-    if (parsed.unified7dReset != null) account.quota.unified7dReset = parsed.unified7dReset;
+    const codex5hReset = boundedReset(parsed.unified5hReset, RESET_MAX_AHEAD_MS.fiveHour, this._resetNow());
+    const codex7dReset = boundedReset(parsed.unified7dReset, RESET_MAX_AHEAD_MS.weekly, this._resetNow());
+    if (codex5hReset != null) account.quota.unified5hReset = codex5hReset;
+    if (codex7dReset != null) account.quota.unified7dReset = codex7dReset;
 
     // Whether this subscription meters a session window at all, kept apart from
     // the reading itself: `unified5h` is nulled the moment its window expires
@@ -4809,7 +4854,7 @@ export class AccountManager {
       buckets[slug] = {
         name: safeLine(bucket.name, 64),
         utilization: bucket.utilization,
-        resetAt: bucket.resetAt,
+        resetAt: boundedReset(bucket.resetAt, RESET_MAX_AHEAD_MS.weekly, this._resetNow()),
         seenAt: Date.now(),
       };
     }
@@ -4884,8 +4929,9 @@ export class AccountManager {
     // of a non-numeric value is NaN, and `now >= NaN` is false forever, so a
     // NaN reset would leave the bucket unclearable and park the account until
     // the next valid response (a third-party upstream can send anything here).
-    const r5h = resetHeaderMs(headers['anthropic-ratelimit-unified-5h-reset']);
-    const r7d = resetHeaderMs(headers['anthropic-ratelimit-unified-7d-reset']);
+    // Nor is one further ahead than its window can run (F29).
+    const r5h = resetHeaderMs(headers['anthropic-ratelimit-unified-5h-reset'], RESET_MAX_AHEAD_MS.fiveHour, this._resetNow());
+    const r7d = resetHeaderMs(headers['anthropic-ratelimit-unified-7d-reset'], RESET_MAX_AHEAD_MS.weekly, this._resetNow());
     if (r5h != null) account.quota.unified5hReset = r5h;
     this._note5hWindow(account);
     if (r7d != null) account.quota.unified7dReset = r7d;
@@ -4903,7 +4949,7 @@ export class AccountManager {
       account.quota.unified7dFableSeenAt = Date.now();
       observed.add('unified7dFable');
     }
-    const r7dOi = resetHeaderMs(headers['anthropic-ratelimit-unified-7d_oi-reset']);
+    const r7dOi = resetHeaderMs(headers['anthropic-ratelimit-unified-7d_oi-reset'], RESET_MAX_AHEAD_MS.weekly, this._resetNow());
     if (r7dOi != null) account.quota.unified7dFableReset = r7dOi;
 
     // We switched to this account to discover its weekly quota; now that we
@@ -4951,7 +4997,9 @@ export class AccountManager {
     // Kept as the RFC 3339 string upstream sent (status renders it), but only
     // one that parses: _clearExpiredQuotas compares `new Date(resetsAt)`, and an
     // unparseable value would never compare true and never clear.
-    const resetsAt = resetTimestamp(tokensReset) ?? resetTimestamp(requestsReset);
+    // Held to the weekly bound as well (security scan F29): one further out would bar an API-key seat whose
+    // remaining count reads 0 until then, with no response to correct it.
+    const resetsAt = this._boundedResetsAt(tokensReset) ?? this._boundedResetsAt(requestsReset);
     if (resetsAt != null) account.quota.resetsAt = resetsAt;
 
     this._observeBurnRate(account, observed);
@@ -5266,7 +5314,8 @@ export class AccountManager {
         q.unified5h = usage.fiveHour.utilization;
         q.unified5hSeenAt = now;
       }
-      if (usage.fiveHour.resetAt != null) q.unified5hReset = usage.fiveHour.resetAt;
+      const r5h = boundedReset(usage.fiveHour.resetAt, RESET_MAX_AHEAD_MS.fiveHour, this._resetNow());
+      if (r5h != null) /** @type {any} */ (q).unified5hReset = r5h;
       this._note5hWindow(account);
     }
     if (usage.sevenDay) {
@@ -5275,7 +5324,8 @@ export class AccountManager {
         q.unified7dSeenAt = now;
         observed.add('unified7d');
       }
-      if (usage.sevenDay.resetAt != null) q.unified7dReset = usage.sevenDay.resetAt;
+      const r7d = boundedReset(usage.sevenDay.resetAt, RESET_MAX_AHEAD_MS.weekly, this._resetNow());
+      if (r7d != null) /** @type {any} */ (q).unified7dReset = r7d;
     }
     // The same fact the header path records, from the whole payload at once.
     if (usage.sevenDay?.utilization != null) q.weeklyWindowStated = true;
@@ -5304,7 +5354,7 @@ export class AccountManager {
       const wasSpent = q[key] != null && q[key] >= this.thresholdFor(key, account);
       if (bucket && bucket.utilization != null) {
         q[key] = bucket.utilization;
-        q[`${key}Reset`] = bucket.resetAt ?? null;
+        q[`${key}Reset`] = boundedReset(bucket.resetAt, RESET_MAX_AHEAD_MS.weekly, this._resetNow());
         q[`${key}SeenAt`] = now;
         observed.add(key);
       } else if (!bucket && usage.scopedWeeklyListed) {
@@ -5324,7 +5374,8 @@ export class AccountManager {
     // applies, and keeping a remembered copy would gate on a limit that upstream
     // has stopped reporting.
     if (usage.scopedWeekly) {
-      q.scopedWeekly = { ...usage.scopedWeekly };
+      q.scopedWeekly = Object.fromEntries(Object.entries(usage.scopedWeekly).map(([family, bucket]) => [family,
+        bucket && typeof bucket === 'object' ? { ...bucket, resetAt: boundedReset(bucket.resetAt, RESET_MAX_AHEAD_MS.weekly, this._resetNow()) } : bucket]));
       for (const [family, bucket] of Object.entries(usage.scopedWeekly)) {
         if (bucket?.utilization != null) observed.add(`scoped:${family}`);
       }
@@ -5376,12 +5427,12 @@ export class AccountManager {
     const q = account.quota;
     if (usage.fiveHour) {
       q.unified5h = usage.fiveHour.utilization;
-      q.unified5hReset = usage.fiveHour.resetAt ?? null;
+      /** @type {any} */ (q).unified5hReset = boundedReset(usage.fiveHour.resetAt, RESET_MAX_AHEAD_MS.fiveHour, this._resetNow());
       q.unified5hSeenAt = Date.now();
     }
     if (usage.sevenDay) {
       q.unified7d = usage.sevenDay.utilization;
-      q.unified7dReset = usage.sevenDay.resetAt ?? null;
+      /** @type {any} */ (q).unified7dReset = boundedReset(usage.sevenDay.resetAt, RESET_MAX_AHEAD_MS.weekly, this._resetNow());
       q.unified7dSeenAt = Date.now();
       // A read-only reading, so it can close an idle interval (#475).
       if (q.unified7d != null) this._observeOutsideSpend(account, ['unified7d']);
@@ -5410,7 +5461,7 @@ export class AccountManager {
         .map(bucket => [safeLine(bucket.slug, 64), {
           name: safeLine(bucket.name || bucket.slug, 64),
           utilization: bucket.utilization,
-          resetAt: bucket.resetAt ?? null,
+          resetAt: boundedReset(bucket.resetAt, RESET_MAX_AHEAD_MS.weekly, this._resetNow()),
           seenAt: Date.now(),
         }]));
     }
@@ -6003,13 +6054,53 @@ export class AccountManager {
    * by identity. Stale windows are not special-cased here — _clearExpiredQuotas
    * wipes any restored window whose reset time has already passed on first use.
    */
+  /**
+   * The clock the reset bound reads (F29): resetClock when a caller set one (a test on a fake clock), else the real one.
+   * @returns {number}
+   */
+  _resetNow() {
+    const clock = /** @type {any} */ (this).resetClock;
+    const t = typeof clock === 'function' ? clock() : NaN;
+    // A clock that does not answer a finite number would widen the bound without limit (xreview PR 162 r1).
+    return typeof t === 'number' && Number.isFinite(t) ? t : Date.now();
+  }
+
+  /**
+   * An RFC 3339 reset (the API-key tokens/requests reset), kept as text, or null when it does not parse or lies
+   * further ahead than RESET_MAX_AHEAD_MS.weekly (F29). A passed one is kept, so expiry clears it.
+   * @param {unknown} text
+   * @returns {string|null}
+   */
+  _boundedResetsAt(text) {
+    const t = resetTimestamp(text);
+    return t != null && boundedReset(Date.parse(t), RESET_MAX_AHEAD_MS.weekly, this._resetNow()) != null ? t : null;
+  }
+
   restoreQuotaState(saved) {
     if (!Array.isArray(saved)) return;
     for (const account of this.accounts) {
       const match = saved.find(s => sameIdentity(s, account));
       if (!match || !match.quota) continue;
       for (const f of PERSISTED_QUOTA_FIELDS) {
-        if (match.quota[f] != null) account.quota[f] = match.quota[f];
+        if (match.quota[f] == null) continue;
+        // A reset stored before F29's bound, or written by hand, is held to it as it is read back: one that lies
+        // further ahead than its window can run is dropped, and learned again from the next response.
+        if (f in RESET_FIELD_MAX_AHEAD) {
+          const r = boundedReset(match.quota[f], RESET_FIELD_MAX_AHEAD[/** @type {keyof typeof RESET_FIELD_MAX_AHEAD} */ (f)], this._resetNow());
+          if (r != null) /** @type {any} */ (account.quota)[f] = r;
+          continue;
+        }
+        if (f === 'resetsAt') {
+          const r = this._boundedResetsAt(match.quota[f]);
+          if (r != null) /** @type {any} */ (account.quota).resetsAt = r;
+          continue;
+        }
+        if (f === 'scopedWeekly' && typeof match.quota[f] === 'object') {
+          /** @type {any} */ (account.quota)[f] = Object.fromEntries(Object.entries(match.quota[f]).map(([family, bucket]) => [family,
+            bucket && typeof bucket === 'object' ? { ...bucket, resetAt: boundedReset(bucket.resetAt, RESET_MAX_AHEAD_MS.weekly, this._resetNow()) } : bucket]));
+          continue;
+        }
+        account.quota[f] = match.quota[f];
       }
       for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro']) {
         if (match.profile?.[field] != null) account[field] = match.profile[field];
@@ -6414,7 +6505,7 @@ export class AccountManager {
         if (back == null || this._spendBarsAt(account, back)) continue;
         if (back < next) next = back;
       }
-      out[family] = { model, live_seats: live, next_reset: Number.isFinite(next) ? new Date(next).toISOString() : null, barred };
+      out[family] = { model, live_seats: live, next_reset: isoOrNull(next), barred };
     }
     return { live_by_model: out };
   }
@@ -6437,7 +6528,7 @@ export class AccountManager {
       const back = this._backAt(account, now);
       if (back != null && back < next) next = back;
     }
-    return { live_seats: live, next_reset: Number.isFinite(next) ? new Date(next).toISOString() : null };
+    return { live_seats: live, next_reset: isoOrNull(next) };
   }
 
   /**
@@ -6475,7 +6566,7 @@ export class AccountManager {
     }
     return {
       next_refresh: best
-        ? { at: new Date(best.reset).toISOString(), seat: best.seat, in_minutes: Math.ceil((best.reset - now) / 60000) }
+        ? { at: isoOrNull(best.reset), seat: best.seat, in_minutes: Math.ceil((best.reset - now) / 60000) }
         : null,
     };
   }

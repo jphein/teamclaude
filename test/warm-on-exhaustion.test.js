@@ -186,6 +186,8 @@ test('a cold account\'s first request starts a window and fires on5hWindowStarte
   am.updateQuota(0, headers5h(0.2, reset));       // same window
   am.updateQuota(0, headers5h(0.3, reset + 800)); // header rounding jitter
   assert.deepEqual(fired, ['a'], 'one event per window');
+  // Six hours on: the reset bound reads that clock (security scan F29).
+  /** @type {any} */ (am).resetClock = () => Date.now() + 6 * 3600_000;
   am.updateQuota(0, headers5h(0.01, reset + 6 * 3600_000)); // the next window
   assert.deepEqual(fired, ['a', 'a']);
 });

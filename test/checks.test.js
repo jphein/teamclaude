@@ -736,6 +736,19 @@ test('lib: an unknown status becomes fail (still exit 0); the line file is writt
   assert.equal(existsSync(join(d, 'demo.line.tmp')), false);
 });
 
+test('lib: a caller\'s EXIT trap still removes its own temp dir after check_emit exits (no local shadows it)', () => {
+  // check_emit ends in `exit`, so the caller's trap runs in check_emit's dynamic scope: a `local tmp` (or dir, line ...)
+  // there was what the trap saw, and master-red.sh / security-scan.sh leaked a temp dir per run (2026-12-14).
+  for (const v of ['tmp', 'dir', 'line', 'name', 'status', 'fact', 'next']) {
+    const d = fresh(), t = fresh();
+    const r = spawnSync('bash', ['-c', `. '${join(C, 'lib.sh')}'; ${v}=$(mktemp -d); trap 'rm -rf -- "$${v}"' EXIT; touch "$${v}/reading"; check_emit demo ok "a fact" next`],
+      { env: { ...BASE_ENV, CHECK_STATE_DIR: d, TMPDIR: t }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(readdirSync(t), [], `a trap on $${v} left its temp dir behind`);
+    assert.equal(readFileSync(join(d, 'demo.line'), 'utf8').trim(), 'CHECK demo ok · a fact · next');
+  }
+});
+
 test('lib: overlapping check_emit runs each publish a whole line and keep every log line, rotation included', async () => {
   const d = fresh();
   // past the rotation point (2500), so every run below rotates while the others append

@@ -4,7 +4,7 @@
 // endpoints, the exits and the raw replies are the production ones (r1 point 6).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, chmodSync, mkdirSync, existsSync } from 'node:fs';
+import { writeFileSync, readFileSync, chmodSync, mkdirSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { C, fresh, run, LINE } from '../test-helpers/checks-harness.js';
 
@@ -49,11 +49,28 @@ const wf = (id, name = 'CI') => ({ id, name, path: '.github/workflows/ci.yml', h
 function mr(fx, flowRows = [], flowRc = 0) {
   const d = fresh();
   const bin = fakes(d, fx, flowRows, flowRc);
-  const r = run('master-red.sh', { PATH: `${bin}:${process.env.PATH}`, CHECK_NOW_MS: String(NOW), TZ: 'UTC' });
+  const tmpdir = join(d, 'tmp'); mkdirSync(tmpdir);   // the check's own TMPDIR, so a leaked reading dir shows
+  const r = run('master-red.sh', { PATH: `${bin}:${process.env.PATH}`, CHECK_NOW_MS: String(NOW), TZ: 'UTC', TMPDIR: tmpdir });
   const log = existsSync(join(d, 'gh.log')) ? readFileSync(join(d, 'gh.log'), 'utf8').trim().split('\n') : [];
-  return { ...r, gh: log, d };
+  return { ...r, gh: log, d, tmpLeft: readdirSync(tmpdir) };
 }
 const std = (list, extra = {}) => ({ [`${R}/commits/master`]: head(), [`${R}/commits/${SHA}/check-runs?per_page=100`]: runs(list), [`${R}/actions/runs/4700`]: wf(4700), ...extra });
+
+test('master-red: every run removes its reading dir: green, red, undecided and a gh failure leave TMPDIR empty', () => {
+  // 2026-12-14: lib.sh's check_emit had a `local tmp`, and the EXIT trap (run in check_emit's scope) removed that
+  // instead of this check's dir: about 2,500 reading dirs piled up in familiar's 512 MB /tmp in one day.
+  const cases = {
+    green: std([cr('test', 'success', NOW - H)]),
+    red: std([cr('node 24', 'failure', NOW - H)]),
+    undecided: std([]),
+    'gh fails': { [`${R}/commits/master`]: { out: '', err: 'gh: Server Error (HTTP 502)\n', rc: 1 } },
+  };
+  for (const [name, fx] of Object.entries(cases)) {
+    const r = mr(fx);
+    assert.match(r.line, LINE, name);
+    assert.deepEqual(r.tmpLeft, [], `${name}: the reading dir was left behind`);
+  }
+});
 
 test('master-red: a green head is ok, read from the head commit and its one page of check runs, nothing older', () => {
   const r = mr(std([cr('test', 'success', NOW - H), cr('node 22', 'success', NOW - H), cr('lint', 'skipped', NOW - H), cr('x', 'neutral', NOW - H)]));

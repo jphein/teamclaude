@@ -254,3 +254,32 @@ test('the saved loss names its tokens by digest only', () => {
   assert.doesNotMatch(saved, /secret-value/);
   assert.match(saved, /"subscriptionLostToken":"[0-9a-f]{32}"/);
 });
+
+// xreview PR 179 r2: the digest is taken when the loss is seen, not when the
+// state is saved; tokens that changed in between do not inherit the loss.
+test('a loss seen on old tokens is not saved as belonging to tokens that replaced them', () => {
+  const am = new AccountManager([oauth('a', MAX)], 0.98);
+  am.applyProfileData(0, FREE);
+  assert.ok(am.accounts[0].subscriptionLost);
+  // tokens replaced by a path that does not clear the loss (a reload from disk)
+  am.accounts[0].credential = 't-a-replaced';
+  const restarted = new AccountManager([oauth('a', MAX)], 0.98);
+  restarted.accounts[0].credential = 't-a-replaced';
+  restarted.restoreQuotaState(JSON.parse(JSON.stringify(am.exportQuotaState())));
+  assert.equal(restarted.getStatus().accounts[0].subscriptionLost, null);
+});
+
+test('a 401 to a read whose token was replaced while it was out does not force a refresh', async () => {
+  let refreshes = 0;
+  const am = new AccountManager([oauth('a', { ...MAX, refreshToken: 'r-a' })], 0.98, {
+    refreshFn: async () => { refreshes++; return { accessToken: 't-a-2', refreshToken: 'r-a-2', expiresAt: Date.now() + 3600_000 }; },
+  });
+  const prober = new Prober(am, {
+    intervalMs: 0,
+    probeFn: async () => { am.accounts[0].credential = 't-a-new'; return REJECTED; },
+    profileFn: async () => MAX,
+    log: () => {},
+  });
+  await prober.probeAll();
+  assert.equal(refreshes, 0);
+});

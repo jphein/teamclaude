@@ -233,3 +233,22 @@ test('a saved detail that still holds the token (a state file from before redact
   assert.equal(restarted.getStatus().accounts[0].errorReason.code, 'refresh_rejected');
   assert.ok(!shown.includes('rt-secret-value'), 'no refresh token in the restored detail');
 });
+
+// xreview PR 179 r2: every non-empty secret is cut whatever its length, and
+// in one pass, so a secret that contains the other is not left half shown.
+for (const [label, refresh, access] of [
+  ['short tokens', 'rt1', 'at1'],
+  ['the access token contains the refresh token', 'abcdefgh', 'prefixabcdefghsuffix'],
+  ['the refresh token contains the access token', 'prefixabcdefghsuffix', 'abcdefgh'],
+  ['the access token starts with the refresh token', 'abcdefgh', 'abcdefghsuffix'],
+]) {
+  test(`a refusal description is redacted when ${label}`, async () => {
+    const entry = expiring({ refreshToken: refresh, accessToken: access });
+    const echo = Object.assign(rejected(400), { oauthError: `invalid_grant: ${refresh} / ${access}`, grantRefused: true });
+    const am = new AccountManager([{ ...entry }], 0.98, { refreshFn: async () => { throw echo; } });
+    await am.ensureTokenFresh(0).catch(() => {});
+    const detail = am.getStatus().accounts[0].errorReason.detail;
+    for (const s of [refresh, access, 'prefix', 'suffix']) assert.ok(!detail.includes(s), `${s} not in ${detail}`);
+    assert.match(detail, /\[redacted\] \/ \[redacted\]/);
+  });
+}

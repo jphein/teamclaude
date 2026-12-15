@@ -83,13 +83,15 @@ const PERSISTED_ERROR_CODES = new Set(['credential_rejected', 'refresh_rejected'
 
 // Upstream's own words about a refusal, with any of the given secrets (the
 // tokens that were sent) cut out: they become errorReason.detail, which status
-// shows and the state file keeps (xreview PR 179 r1). Secrets shorter than 8
-// characters are not searched for, so a short word is never blanked.
+// shows and the state file keeps (xreview PR 179 r1, r2). Every non-empty
+// secret is cut, whatever its length, in one pass over the original text with
+// the longest first, so a secret that contains another is never left half shown.
 /** @param {string} text @param {Array<string|null|undefined>} secrets */
 function withoutSecrets(text, secrets) {
-  let out = String(text);
-  for (const s of secrets) if (typeof s === 'string' && s.length >= 8) out = out.split(s).join('[redacted]');
-  return out;
+  const list = [...new Set(secrets.filter(/** @returns {s is string} */ (s) => typeof s === 'string' && s !== ''))]
+    .sort((a, b) => b.length - a.length)
+    .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return list.length ? String(text).replace(new RegExp(list.join('|'), 'g'), '[redacted]') : String(text);
 }
 
 // Which tokens an account holds, as a digest: the state file names the
@@ -471,6 +473,9 @@ function makeAccount(acct, index, listener = null) {
     hasClaudePro: acct.hasClaudePro ?? null,
     // Kept across restarts; see applyProfileData.
     subscriptionLost: /** @type {{ plan: string, since: number }|null} */ (null),
+    // The tokens the loss was last seen on (tokenFingerprint), taken when it
+    // was seen: only a restart onto those tokens brings the loss back.
+    _subscriptionLostToken: /** @type {string|null} */ (null),
     priority: acct.priority || 0,
     // Where this account sits in the list the TUI draws, arranged by the
     // operator from the settings screen. Presentation only: nothing but
@@ -5571,12 +5576,15 @@ export class AccountManager {
     const now = planOf(account);
     if (plan && profile.hasClaudeMax === false && profile.hasClaudePro === false) {
       // A reload puts back the plan the config row was signed in with, so the
-      // same loss can be read again: keep when it was first seen.
+      // same loss can be read again: keep when it was first seen, and note the
+      // tokens it was just seen on.
+      account._subscriptionLostToken = tokenFingerprint(account);
       if (account.subscriptionLost) return;
       account.subscriptionLost = { plan, since: Date.now() };
       console.log(`[TeamClaude] Account "${name}": its OAuth profile no longer shows the Claude ${plan} plan — renew the plan or disable the account`);
     } else if (account.subscriptionLost && (profile.hasClaudeMax === true || profile.hasClaudePro === true)) {
       account.subscriptionLost = null;
+      account._subscriptionLostToken = null;
       console.log(`[TeamClaude] Account "${name}": its OAuth profile shows the Claude ${now} plan again`);
     } else if (plan && now && (plan !== now || (tier && account.rateLimitTier !== tier))) {
       const label = (/** @type {string} */ p, /** @type {string|null} */ t) => `Claude ${p}${t ? ` (${safeLine(t, 64)})` : ''}`;
@@ -6051,6 +6059,7 @@ export class AccountManager {
     // Nor does a lapsed plan restored from the last run: a sign-in may be on a
     // renewed one, and the next profile read reports the loss again if not.
     account.subscriptionLost = null;
+    account._subscriptionLostToken = null;
     // The 429 hold the error replaced goes with it, as on re-enabling
     // (setDisabled): nothing clears the hold of an account that is not
     // `throttled`, and once lapsed it read as a quota reset in the
@@ -6177,10 +6186,11 @@ export class AccountManager {
         hasClaudeMax: a.hasClaudeMax,
         hasClaudePro: a.hasClaudePro,
         subscriptionLost: a.subscriptionLost,
-        // The tokens the loss was seen on, as a digest: a sign-in while the
+        // The tokens the loss was seen on, as a digest taken when it was seen
+        // (not now: the tokens may have changed since): a sign-in while the
         // proxy was down changes them, and the loss is then not restored
-        // (xreview PR 179 r1).
-        subscriptionLostToken: a.subscriptionLost ? tokenFingerprint(a) : null,
+        // (xreview PR 179 r1, r2).
+        subscriptionLostToken: a.subscriptionLost ? (a._subscriptionLostToken ?? null) : null,
       };
       const adaptive = {
         burnRate: this.burnRateLearner.export(a.index),
@@ -6279,6 +6289,7 @@ export class AccountManager {
       // either, and the next profile read reports the loss again if it holds.
       if (match.profile?.subscriptionLost != null && match.profile.subscriptionLostToken === tokenFingerprint(account)) {
         account.subscriptionLost = match.profile.subscriptionLost;
+        account._subscriptionLostToken = match.profile.subscriptionLostToken;
       }
       this.burnRateLearner.restore(account.index, match.adaptive?.burnRate);
       this.outsideSpend.restore(account.index, match.outsideSpend);

@@ -184,10 +184,16 @@ export class Prober {
   /** @param {Record<string, any>} account @param {any} reading @param {string} [sent] the credential the read went out with */
   _checkRejected(account, reading, sent = account.credential) {
     if (reading?.status !== 401 || account.refreshToken) return false;
-    const list = this.am.accounts;
-    if (account.credential !== sent || (Array.isArray(list) && list[account.index] !== account)) return true;
+    if (!this._stillHolds(account, sent)) return true;
     this.am.markCredentialRejected(account.index, 'upstream rejected its token (401) and it has no refresh token');
     return true;
+  }
+
+  /** Whether the account still holds `sent` and still sits at its index.
+   * @param {Record<string, any>} account @param {string} sent */
+  _stillHolds(account, sent) {
+    const list = this.am.accounts;
+    return account.credential === sent && (!Array.isArray(list) || list[account.index] === account);
   }
 
   async probeAccount(account) {
@@ -201,8 +207,10 @@ export class Prober {
       await this.am.ensureTokenFresh(account.index);
       let sent = account.credential;
       let usage = await this._withTimeout(this.probeFn(sent, account.routing ?? null));
-      if (usage?.status === 401) {
-        // Token rejected: force refresh and retry once.
+      if (usage?.status === 401 && this._stillHolds(account, sent)) {
+        // Token rejected: force refresh and retry once. Not when the token
+        // was replaced or the account removed while the read was out: the
+        // forced refresh goes by index (xreview PR 179 r2).
         await this.am.ensureTokenFresh(account.index, true);
         sent = account.credential;
         usage = await this._withTimeout(this.probeFn(sent, account.routing ?? null));

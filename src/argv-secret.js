@@ -27,8 +27,9 @@ export class ArgvSecretError extends Error {}
 export function fromEnvSpelling(value, env = process.env) {
   const m = /^env:([A-Za-z_][A-Za-z0-9_]*)$/.exec(value);
   if (!m) return null;
-  const v = env[m[1]];
-  if (v == null || v === '') throw new ArgvSecretError(`environment variable ${m[1]} is not set`);
+  // Own string properties only: a plain object passed as `env` would otherwise answer env:toString (xreview PR 166 r1).
+  const v = Object.prototype.hasOwnProperty.call(env, m[1]) ? env[m[1]] : undefined;
+  if (typeof v !== 'string' || v === '') throw new ArgvSecretError(`environment variable ${m[1]} is not set`);
   return v;
 }
 

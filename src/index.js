@@ -1387,8 +1387,9 @@ async function importCommand() {
         refreshToken: data.refreshToken,
         expiresAt: data.expiresAt,
       };
-    } catch (err) {
-      console.error(`Failed to parse --json: ${err.message}`);
+    } catch {
+      // Not err.message: JSON.parse quotes the text it failed on, and that text holds the tokens (xreview PR 166 r1).
+      console.error('Failed to parse --json: not valid JSON (the text is not shown: it holds the tokens)');
       process.exit(1);
     }
   } else {

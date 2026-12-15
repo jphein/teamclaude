@@ -21,6 +21,7 @@ test('F34: - reads stdin, env:NAME the environment; anything else is inline', as
   assert.deepEqual(await resolveSecretArg('{"a":1}', { env: {} }), { value: '{"a":1}', inline: true });
   await assert.rejects(resolveSecretArg('env:TC_MISSING', { env: {} }), ArgvSecretError);
   assert.equal(fromEnvSpelling('env:not a name', {}), null, 'not the spelling: an inline value');
+  assert.throws(() => fromEnvSpelling('env:toString', {}), ArgvSecretError, 'an inherited property is not a variable');
 });
 
 test('F34: stdin is bounded and never a terminal', async () => {
@@ -45,6 +46,9 @@ function cli(/** @type {string[]} */ argv, /** @type {{input?: string, env?: Rec
       input, encoding: 'utf8', timeout: 20_000,
       env: { PATH: process.env.PATH || '', HOME: home, XDG_CONFIG_HOME: join(home, '.config'), TEAMCLAUDE_NO_UPDATE_CHECK: '1', ...env },
     });
+    // The run itself must have happened: a spawn error or a signal would make every doesNotMatch below vacuous.
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.signal, null, `killed by ${r.signal}`);
     return { ...r, home };
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -55,6 +59,7 @@ test('F34: import --json - parses the tokens from stdin and never warns; inline 
   // Not JSON on purpose: the parse error proves which text was read, before any network call.
   const viaStdin = cli(['import', '--json', '-', '--no-check'], { input: 'not-json-from-stdin' });
   assert.match(viaStdin.stderr, /Failed to parse --json/);
+  assert.notEqual(viaStdin.status, 0);
   assert.doesNotMatch(viaStdin.stderr, /readable by other users/);
   const viaEnv = cli(['import', '--json', 'env:TC_TOKENS', '--no-check'], { env: { TC_TOKENS: '{"refreshToken":"x"}' } });
   assert.match(viaEnv.stderr, /must contain "accessToken"/, 'the environment value was the one parsed');
@@ -95,14 +100,30 @@ test('F34: `routing <name> env:NAME` stores the URL from the environment; an inl
     write();
     const viaEnv = run(['routing', 'a', 'env:TC_ROUTE', '--no-check'], { TC_ROUTE: 'socks5h://alice:s3cret@127.0.0.1:9' });
     assert.doesNotMatch(viaEnv.stderr, /readable by other users/);
-    const stored = JSON.parse(readFileSync(cfg, 'utf8')).accounts[0].routing;
-    assert.ok(stored && JSON.stringify(stored).includes('127.0.0.1'), `stored from the environment: ${viaEnv.stderr}`);
+    assert.equal(viaEnv.error, undefined);
+    assert.equal(viaEnv.status, 0, viaEnv.stderr);
+    const stored = JSON.stringify(JSON.parse(readFileSync(cfg, 'utf8')).accounts[0].routing);
+    for (const part of ['127.0.0.1', 'alice', 's3cret']) assert.ok(stored.includes(part), `${part} stored from the environment: ${stored === undefined ? viaEnv.stderr : '(stored)'}`);
     write();
     const inline = run(['routing', 'a', 'socks5h://alice:s3cret@127.0.0.1:9', '--no-check']);
     assert.match(inline.stderr, /Warning: the routing URL on the command line is readable by other users/);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('F34: a malformed token document is never echoed back', () => {
+  const SENTINEL = 'sk-ant-ort01-SENTINEL-must-not-print';
+  for (const input of [`{"accessToken":"${SENTINEL}",`, `${SENTINEL} not json`]) {
+    const r = cli(['import', '--json', '-', '--no-check'], { input });
+    assert.match(r.stderr, /Failed to parse --json: not valid JSON/);
+    assert.ok(!(r.stdout + r.stderr).includes(SENTINEL), 'the token text is not printed');
+    assert.notEqual(r.status, 0);
+  }
+  const url = cli(['import', '--routing', 'env:TC_ROUTE', '--no-check', '--json', '-'],
+    { input: 'x', env: { TC_ROUTE: `ftp://alice:${SENTINEL}@127.0.0.1:9` } });
+  assert.match(url.stderr, /unsupported routing protocol|Invalid --routing/);
+  assert.ok(!(url.stdout + url.stderr).includes(SENTINEL), 'a refused routing URL is shown masked');
 });
 
 test('F34: help shows the stdin form and no inline token example', () => {

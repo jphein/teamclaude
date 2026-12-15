@@ -47,13 +47,13 @@ security-scan fixes F1-F42 (PRs 136-175). Owner of every row: the teamclaude lan
 - **W1** (due Thu 12-17), one PR: `7f62a8e` `f69310e` `38980ec` `844a65e` `7a36ad6` `87685ca` `b112da5` `ac748db`
   `9f4bf95` `08dc4e6` `123967c`.
 - **W2a client credentials** (due Tue 12-15): `8703af7`, `e487303`
-- **W2b OAuth and reauth** (due Fri 12-18): `38fa86d`, `e5f9eb5`, `471b4f4`, `c17f0e7`, `fb40aed`, `90b8d90`, `c58ec93`, `31597e9`, `311c21d`, `fa6b673`, `df61aa9`
+- **W2b OAuth and reauth** (due Fri 12-18): `38fa86d`, `e5f9eb5`, `471b4f4`, `c17f0e7`, `fb40aed`, `90b8d90`, `c58ec93`, `31597e9`, `311c21d`, `fa6b673`, `df61aa9`; plus `9563ecc` and `3ff61c2` from W2h, taken first because the picks above are written against them (Sen 12-15 08:47)
 - **W2c hold, drain and failover** (due Mon 12-21): `1a36775`, `143b514`, `96e1255`, `a4d02eb`, `ff1f490`, `3254a28`
 - **W2d bounds and Hardening** (due Tue 12-22): `607ecd2`, `f3e6742`, `76293c2`, `f20abf7`, `b0ee7ba`, `bddaaab`, `1d0cabc`, `f7ef17a`, `905fa4f`
 - **W2e MITM leaf naming** (due Tue 12-22): `b266547`, `8d52fb0`
 - **W2f control plane, client keys, credential confinement** (due Wed 12-23): `19a8fb9`, `186ba30`, `5040639`, `80719eb`, `f3babcc`, `f17ea4f`, `2b9a169`, `c6601fd`
 - **W2g quota, family buckets, resets** (due Wed 12-23): `62b4980`, `ac2a42f`, `9b546ec`, `76ec879`, `7386a9b`, `73d3e14`, `d230e1d`
-- **W2h probe** (due Wed 12-23): `9563ecc`, `3ff61c2`
+- **W2h probe** (due Wed 12-23): none left; `9563ecc` and `3ff61c2` moved to W2b (PR 179)
 - **W2i config writers and removal** (due Wed 12-23): `ff5d2c4`, `e73b898`, `51eeb84`, `6b21b3c`
 - **W3** (72, due Wed 12-30): decide each; this file is updated with the outcome. JP turned per-seat caps off on 11-07,
   so `a24dadc` (per-key weekly limit) is asked about before it is adapted.

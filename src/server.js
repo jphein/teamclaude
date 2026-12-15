@@ -27,7 +27,7 @@ import { isTokenExpired } from './oauth.js';
 import { TopLevelFieldFinder, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
 import { conversationDigest, pinKeyFor } from './conversation.js';
 import { BodyWriter, truncationNote } from './request-log.js';
-import { upstreamFetch, upstreamPoolStatus, readResponseBytes } from './upstream-fetch.js';
+import { upstreamFetch, upstreamPoolStatus, readResponseBytes, resolveHeadersTimeout } from './upstream-fetch.js';
 import { cachedLookup } from './dns-cache.js';
 import { applyAuthHeaders, upstreamFor, rewritesBody, defaultHeadersTimeoutFor, providerForPath, providerForHost, interceptHostsFor, providerOf, isSubscriptionAccount, canServeProvider, DEFAULT_PROVIDER, PROVIDERS } from './provider.js';
 import { tunnelTls } from './sx.js';
@@ -4106,7 +4106,7 @@ export async function relayRaw(req, res, upstream, sx, maxBodyBytes = DEFAULT_MA
     }, sx, sx?.useByDefault());
 
     // bounded (scan F7); decoded as fetch's text() does (a leading BOM dropped; xreview PR 144 r1)
-    const responseBody = new TextDecoder().decode(await readResponseBytes(upstreamRes, undefined, { method: req.method }));
+    const responseBody = new TextDecoder().decode(await readResponseBytes(upstreamRes, undefined, { method: req.method, idleMs: resolveBodyIdleTimeout() }));
     const responseHeaders = {};
     for (const [key, value] of upstreamRes.headers.entries()) {
       // `.text()` already decompressed the body, so drop content-encoding and
@@ -5250,7 +5250,7 @@ async function relayOnClientCredential(req, res, upstream, sx, route, ctx) {
       if (ctx.stripOverage === true && isOverageHeader(key)) continue;
       responseHeaders[key] = value;
     }
-    const buf = Buffer.from(await upstreamRes.arrayBuffer());
+    const buf = await readResponseBytes(upstreamRes, undefined, { method: req.method, idleMs: resolveBodyIdleTimeout() });   // bounded (scan F7) and timed (607ecd2)
     ctx.status = upstreamRes.status;
     res.writeHead(upstreamRes.status, responseHeaders);
     res.end(buf);
@@ -6490,7 +6490,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       }
       l?.end();
     } else {
-      const buf = await readResponseBytes(upstreamRes, undefined, { method: req.method });   // bounded (scan F7); a native fetch Response too
+      const buf = await readResponseBytes(upstreamRes, undefined, { method: req.method, idleMs: resolveHeldAnswerIdleTimeout(account) });   // bounded (scan F7) and timed (607ecd2); a native fetch Response too
       extractUsageFromBody(buf, account.index, accountManager, ctx.onUsage, ctx.pinKey, ctx.model, ctx.onMessage, ctx.onTokens);
       const l = getLog();
       if (l) { l.body('RESPONSE BODY', buf, contentType); l.end(); }
@@ -6648,13 +6648,38 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
 // cut — it fires only when the socket produces nothing for the whole window,
 // converting a mid-stream hang into a fast failure that evicts the dead socket
 // (reader.cancel destroys the underlying connection on both the direct-fetch and
-// the sx-tunnel path, since both hand back a web ReadableStream). Override with
-// TEAMCLAUDE_UPSTREAM_BODY_TIMEOUT_MS.
+// the sx-tunnel path, since both hand back a web ReadableStream). It times the
+// reads of a body being relayed (streamResponse) or held whole
+// (readResponseBytes' idleMs; the forward path's hold may wait longer, see
+// resolveHeldAnswerIdleTimeout). Override with TEAMCLAUDE_UPSTREAM_BODY_TIMEOUT_MS.
 const DEFAULT_BODY_IDLE_TIMEOUT_MS = 120_000;
 
-function resolveBodyIdleTimeout() {
+// The longest delay setTimeout keeps: it holds the delay in a signed 32-bit
+// integer and fires one past it after 1 ms, which cut every body at once under
+// a setting meant to disable the deadline in practice. So a larger setting is
+// read as this (about 24.8 days). Upstream 607ecd2.
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+export function resolveBodyIdleTimeout() {
   const env = Number(envVar('UPSTREAM_BODY_TIMEOUT_MS'));
-  return env > 0 ? env : DEFAULT_BODY_IDLE_TIMEOUT_MS;
+  return env > 0 ? Math.min(env, MAX_TIMER_MS) : DEFAULT_BODY_IDLE_TIMEOUT_MS;
+}
+
+/**
+ * How long the forward path's held answer may stay silent (upstream 607ecd2):
+ * the longer of the body-idle deadline and the head deadline the same request
+ * was given (the operator's TEAMCLAUDE_UPSTREAM_HEADERS_TIMEOUT_MS, else the
+ * account provider's default). A `stream:false` completion is silent for as
+ * long as the model generates, and a backend may spend that silence after its
+ * head instead of before it; the head deadline is what the operator already
+ * allows a generation to take in silence. The token-refresh passthrough and the
+ * client-credential retry keep the plain body-idle deadline.
+ * @param {Record<string, any>} account
+ * @returns {number}
+ */
+export function resolveHeldAnswerIdleTimeout(account) {
+  const head = resolveHeadersTimeout(null, defaultHeadersTimeoutFor(account));
+  return Math.min(Math.max(resolveBodyIdleTimeout(), head), MAX_TIMER_MS);
 }
 
 // Race a single reader.read() against an inactivity deadline. Resolves to the

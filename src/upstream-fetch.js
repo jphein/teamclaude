@@ -402,14 +402,42 @@ function responseTooLarge(limit) {
 }
 
 /**
+ * One read, or the body cancelled and a transient TEAMCLAUDE_BODY_TIMEOUT if no chunk arrives within `ms`.
+ * @param {ReadableStreamDefaultReader<Uint8Array>} reader
+ * @param {number} ms
+ * @returns {Promise<ReadableStreamReadResult<Uint8Array>>}
+ */
+async function readWithin(reader, ms) {
+  /** @type {ReturnType<typeof setTimeout>|undefined} */
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(Object.assign(new Error(`upstream body idle for ${ms}ms`), { code: 'TEAMCLAUDE_BODY_TIMEOUT', transient: true }));
+    }, ms);
+  });
+  try {
+    return await Promise.race([reader.read(), timeout]);
+  } catch (err) {
+    reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Read a response's whole body as a Buffer, at most `limit` bytes. Works on this module's responses and on a
  * global fetch Response alike (both expose `body` as a web ReadableStream, and `headers.get`).
  * @param {{ body: ReadableStream<Uint8Array>|null, status?: number, headers?: { get(name: string): string|null } }} res
  * @param {number} [limit]
- * @param {{ method?: string }} [request] the request's method, so a HEAD answer is known to be bodyless
+ * @param {{ method?: string, idleMs?: number }} [request] the request's method, so a HEAD answer is known to be
+ *   bodyless; and `idleMs`, the longest the body may go without a byte (upstream 607ecd2): past it the body is
+ *   cancelled, which drops the upstream connection, and the read rejects with the transient TEAMCLAUDE_BODY_TIMEOUT a
+ *   quiet stream raises. A held answer has no other reader, so without it a silent upstream kept the request, its
+ *   socket and its admission permit for as long as it kept the connection open. Unset or 0: untimed.
  * @returns {Promise<Buffer>}
  */
-export async function readResponseBytes(res, limit = MAX_RESPONSE_BYTES, { method } = {}) {
+export async function readResponseBytes(res, limit = MAX_RESPONSE_BYTES, { method, idleMs = 0 } = {}) {
   const status = Number(res.status);
   const bodyless = String(method || '').toUpperCase() === 'HEAD' || status === 204 || status === 304 || (status >= 100 && status < 200);
   const declared = bodyless ? NaN : Number(res.headers?.get?.('content-length'));
@@ -422,8 +450,9 @@ export async function readResponseBytes(res, limit = MAX_RESPONSE_BYTES, { metho
   const chunks = [];
   let total = 0;
   const reader = res.body.getReader();
+  const idle = Number.isFinite(idleMs) && idleMs > 0 ? Math.min(idleMs, MAX_TIMER_MS) : 0;
   for (;;) {
-    const { done, value } = await reader.read();
+    const { done, value } = idle ? await readWithin(reader, idle) : await reader.read();
     if (done) break;
     total += value.length;
     if (total > limit) {

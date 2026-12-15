@@ -55,8 +55,12 @@ async function viaListener(upstream, fn, accountManager = refusingManager) {
   try { await fn(port); } finally { proxy.closeAllConnections?.(); proxy.close(); upstream.server.close(); }
 }
 
-// Every spelling below is classified as the client plane, as it is dispatched: the query is dropped whole for
-// classification but kept on the wire, percent-encoding is decoded once, and a backslash is a separator.
+// The spellings below are classified as the client plane, as they are dispatched: the query is dropped whole for
+// classification but kept on the wire; percent-encoding is decoded once for classification and left as sent on the
+// wire (a malformed escape falls back to decoding segment by segment); a backslash is a separator to both. On the wire
+// a backslash arrives as '/' because the relay builds its target with `new URL()`, whose WHATWG parser folds it for
+// http(s) in this process (the same fold oauth-client-credential.test.js pins for /api\oauth\profile), so the
+// classification and the request that leaves agree.
 for (const [method, path, onWire] of [
   ['PUT', '/v1/privacy-consents?foo=bar', '/v1/privacy-consents?foo=bar'],
   ['PUT', '/v1/privacy-consents?beta=true&foo=bar', '/v1/privacy-consents?beta=true&foo=bar'],
@@ -65,6 +69,8 @@ for (const [method, path, onWire] of [
   ['GET', '/v1/%70rivacy-consents/checkup', '/v1/%70rivacy-consents/checkup'],
   ['GET', '/v1/%70ages/abc', '/v1/%70ages/abc'],
   ['GET', '/v1/pages?cursor=x', '/v1/pages?cursor=x'],
+  ['GET', '/v1/%70ages/%ZZ', '/v1/%70ages/%ZZ'],
+  ['PUT', '/v1/privacy%2dconsents/%E0%A4', '/v1/privacy%2dconsents/%E0%A4'],
   ['GET', '/v1\\pages\\abc', '/v1/pages/abc'],
   ['GET', '/tc-acct/a/v1\\privacy-consents\\checkup', '/v1/privacy-consents/checkup'],
   ['GET', '/tc-acct/a/v1/%70ages/abc', '/v1/%70ages/abc'],
@@ -111,7 +117,10 @@ test('with a proxy key configured, the gate runs first and the proxy key never t
     assert.equal(up.seen.length, 0, 'upstream reached without the proxy key');
     assert.equal(await raw(port, 'PUT', '/v1/privacy-consents', { host, 'x-api-key': 'k-gate', authorization: 'Bearer client-own-token' }, '{}'), 200);
     assert.deepEqual(up.seen.map(s => [s.url, s.authorization]), [['/v1/privacy-consents', 'Bearer client-own-token']]);
-    assert.notEqual(up.seen[0].xApiKey, 'k-gate', 'the proxy key was sent upstream');
+    assert.equal(up.seen[0].xApiKey, null, 'the proxy key was sent upstream');
+    // admitted by the proxy key alone, with no credential of its own: upstream gets neither header, and no fleet token
+    assert.equal(await raw(port, 'GET', '/v1/privacy-consents/checkup', { host, 'x-api-key': 'k-gate' }), 200);
+    assert.deepEqual(up.seen[1], { method: 'GET', url: '/v1/privacy-consents/checkup', authorization: null, xApiKey: null });
   } finally {
     server.closeAllConnections?.(); server.close(); up.server.close();
   }

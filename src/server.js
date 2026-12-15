@@ -4664,6 +4664,30 @@ export async function peekStreamFailure(stream, bounds = {}) {
 }
 
 /**
+ * Whether a re-login is what brings an account back: it still holds the
+ * refresh token the token endpoint refused (the dead-token guard in
+ * AccountManager.ensureTokenFresh). A failed renewal's status alone does not
+ * say so, since a 400, 401 or 403 that was not the endpoint's own refusal
+ * leaves the token in place (oauth.js isRefreshRejection; upstream 38fa86d).
+ * Upstream also excludes an account hold here (isRefused, from ef77a3c, wave
+ * W3), which the fork does not have.
+ * @param {Record<string, any>|undefined} account
+ */
+function fixedByReLogin(account) {
+  return !!account?._deadRefreshToken && account._deadRefreshToken === account.refreshToken;
+}
+
+/**
+ * The advice for an account a re-login brings back: its own login command, as
+ * status names it (errorReason.remedy, `teamclaude login --codex` for a Codex
+ * account), else `teamclaude login`.
+ * @param {Record<string, any>} account
+ */
+function reLoginAdvice(account) {
+  return `Re-add it with: ${account.errorReason?.remedy || 'teamclaude login'}`;
+}
+
+/**
  * Why each refused account failed, for the client. An account whose last token
  * refresh failed (and none has succeeded since) was refused because its token
  * could not be renewed, and that reason is named — the coordinator's (the store's
@@ -4689,7 +4713,7 @@ function refusalMessage(accountManager, rejected, statuses, holds) {
     const account = accountManager.accounts.find(a => a.name === name);
     const failure = account?._lastRefreshFailure;
     // A refresh token the endpoint rejected IS fixed by a re-login; say so then.
-    if (failure) return `the token of "${name}" could not be renewed: ${failure.reason}${[400, 401, 403].includes(failure.status) ? '. Re-add it with: teamclaude login' : ''}`;
+    if (failure) return `the token of "${name}" could not be renewed: ${failure.reason}${fixedByReLogin(account) ? `. ${reLoginAdvice(account)}` : ''}`;
     return `upstream refused the credential for account "${name}" (${statuses?.get(name) ?? 403}). Check the account, then re-add it with: teamclaude login`;
   });
   const text = parts.join('; ');
@@ -4709,10 +4733,13 @@ function respondUnrenewed(res, ctx, accountManager) {
   const names = [...ctx.unrenewed].map((/** @type {string} */ n) => `"${safeLine(n, 64)}"`).join(', ');
   // Each renewal's own failure, as refusalMessage names it: the store's lock
   // denied, or the token endpoint's answer.
-  const failures = [...ctx.unrenewed].map((/** @type {string} */ n) => accountManager.accounts.find((a) => a.name === n)?._lastRefreshFailure).filter(Boolean);
+  const accounts = [...ctx.unrenewed].map((/** @type {string} */ n) => accountManager.accounts.find((a) => a.name === n));
+  const failures = accounts.map((a) => a?._lastRefreshFailure).filter(Boolean);
   const reasons = failures.map(f => f.reason);
-  // A refresh token the endpoint rejected IS fixed by a re-login; say so then.
-  const relogin = failures.some(f => [400, 401, 403].includes(f.status)) ? ' Re-add it with: teamclaude login' : '';
+  // A refresh token the endpoint refused IS fixed by a re-login; say so then,
+  // and only then (a firewall's 403 keeps the token: upstream 38fa86d).
+  const dead = accounts.find(fixedByReLogin);
+  const relogin = dead ? ` ${reLoginAdvice(dead)}` : '';
   ctx.status = 503;
   ctx.account = `(${[...ctx.unrenewed].join(', ')} not renewed)`;
   if (!res.headersSent) {

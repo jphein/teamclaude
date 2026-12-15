@@ -159,20 +159,85 @@ export function parseRetryAfterMs(value, now = Date.now()) {
 }
 
 /**
+ * The OAuth error a token endpoint's answer carries, in either shape: the flat
+ * one RFC 6749 §5.2 defines (`{"error": "invalid_grant", "error_description":
+ * ...}`), or nested as an Anthropic API error (`{"type": "error", "error":
+ * {"type": "invalid_grant", ...}}`), where Claude Code's own refresh reads the
+ * code from `error.type`. Which one upstream sends is not verified; both are
+ * read. The description and the link are the OAuth `error_description` and
+ * `error_uri`, each taken from inside the nested object or else from beside
+ * it; `message` is the nested object's own text. Null when the body is
+ * neither (upstream 38fa86d).
+ * @param {string} text
+ * @returns {{ code: string, description: unknown, uri: unknown, message: unknown }|null}
+ */
+function oauthErrorOf(text) {
+  let body;
+  try { body = JSON.parse(text); } catch { return null; }
+  const e = body?.error;
+  if (typeof e === 'string') return { code: e, description: body.error_description, uri: body.error_uri, message: undefined };
+  if (e && typeof e === 'object' && typeof e.type === 'string') {
+    return { code: e.type, description: e.error_description ?? body.error_description, uri: e.error_uri ?? body.error_uri, message: e.message };
+  }
+  return null;
+}
+
+/**
  * The token endpoint's own reason for a refusal, as `invalid_grant: Refresh
- * token expired`, or undefined when the body is not an OAuth error. Status
- * carries it beside a `refresh_rejected` error (upstream e5f9eb5, #629), so
- * only the two OAuth fields go there, each bounded: never the rest of the body.
+ * token expired`, or undefined when the body is not an OAuth error (in either
+ * shape, see oauthErrorOf). Status carries it beside a `refresh_rejected`
+ * error (upstream e5f9eb5, #629), so only the code and the description (or,
+ * nested, the message) go there, each bounded: never the rest of the body.
  * @param {string} text
  * @returns {string|undefined}
  */
 export function oauthErrorSummary(text) {
-  let body;
-  try { body = JSON.parse(text); } catch { return undefined; }
-  const code = body?.error;
+  const oauth = oauthErrorOf(text);
+  const code = oauth?.code;
   if (typeof code !== 'string' || !/^[A-Za-z0-9_.-]{1,40}$/.test(code)) return undefined;
-  const desc = typeof body.error_description === 'string' ? safeLine(body.error_description, 100) : '';
+  const said = typeof oauth?.description === 'string' ? oauth.description : oauth?.message;
+  const desc = typeof said === 'string' ? safeLine(said, 100) : '';
   return desc ? `${code}: ${desc}` : code;
+}
+
+/**
+ * Whether the token endpoint refused the grant itself: `invalid_grant`, the
+ * OAuth error for a refresh token that is invalid, expired or revoked (RFC 6749
+ * §5.2), and what upstream answers a dead one, in either shape (oauthErrorOf).
+ * The other OAuth errors are about the client or the request
+ * (`invalid_client`, `unauthorized_client`, `invalid_request`, ...), which are
+ * the same for every account here, and a code this does not know proves
+ * nothing either (upstream 38fa86d).
+ * @param {string} text
+ */
+function refusesGrant(text) {
+  return oauthErrorOf(text)?.code === 'invalid_grant';
+}
+
+/**
+ * Whether a failed refresh says the refresh token itself is dead: it is not
+ * sent again, and the account needs a re-login.
+ *
+ * A 400, 401 or 403 alone does not say so. Whatever stands between this
+ * process and the token endpoint (a firewall, a proxy, a CDN) can answer one
+ * with a page of its own, and a token taken for dead stays unused until a new
+ * one arrives, while credential sync empties the row holding it
+ * (credential-sync.js), so every install then waits for a sign-in. So
+ * refreshAccessToken, which parses the body, sets `grantRefused` on its error,
+ * true only for `invalid_grant`, and only an explicit false spares the token.
+ * An error without it, the Codex refresh's, which does not parse its body, is
+ * judged by its status alone, as before (upstream 38fa86d, Hardening #13).
+ *
+ * Fork: upstream also counts an account hold (`account_on_hold` under
+ * `access_denied`) as a refusal; that rests on its account-refusal feature
+ * (ef77a3c, wave W3), so here such an answer keeps the token and is recorded
+ * as a failed renewal instead (Sen 2026-12-15 09:09). A hold sent under
+ * `invalid_grant` still counts, as invalid_grant.
+ * @param {any} err
+ */
+export function isRefreshRejection(err) {
+  if (err?.status !== 400 && err?.status !== 401 && err?.status !== 403) return false;
+  return err.grantRefused !== false;
 }
 
 /**
@@ -243,6 +308,9 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
         }
         const oauthError = oauthErrorSummary(text);
         if (oauthError) /** @type {any} */ (err).oauthError = oauthError;
+        // Whether this answer is the endpoint refusing the refresh token itself
+        // (see isRefreshRejection).
+        /** @type {any} */ (err).grantRefused = refusesGrant(text);
         throw err;
       }
 
@@ -397,11 +465,14 @@ export async function fetchProfile(accessToken, routing = null) {
  * is what identity.js isTokenRejection keys on:
  *   - 401 when the credential is dead: the profile endpoint rejected the access
  *     token and there was no refresh token to renew it with, or the token
- *     endpoint rejected the refresh (400/401/403 — the same reading
- *     account-manager gives a refresh that needs a re-login);
+ *     endpoint refused the refresh token itself (isRefreshRejection, the same
+ *     reading account-manager gives a refresh that needs a re-login);
  *   - the token endpoint's status, or null, when the refresh failed for a
- *     reason that says nothing about the token (network, 5xx after retries):
- *     the credential is unreachable, not refused, and stays importable by name.
+ *     reason that says nothing about the token (network, 5xx after retries, a
+ *     400/401/403 that was not the endpoint's refusal, such as a page from a
+ *     firewall in front of it): the credential is unreachable, not refused,
+ *     and stays importable by name. A 401 among those is carried as null,
+ *     since isTokenRejection would read it as the upstream's verdict.
  * A 403 is neither refreshed nor a rejection: the upstream answers 403 to a
  * valid token from an unexpected region (see egress-guard.js) and under an org
  * policy, and a new token would meet the same answer.
@@ -439,14 +510,15 @@ export async function profileForCredentials(creds, routing = null, { renew = (c)
     profile ??= await fetchProfile(creds.accessToken, routing);
     if (profile.status !== 401) return { creds, profile };
     const e = /** @type {CodedError} */ (err);
-    const rejected = e.status === 400 || e.status === 401 || e.status === 403;
+    const rejected = isRefreshRejection(e);
     return {
       creds,
       profile: rejected
         ? { ...profile, error: `${profile.error}; token refresh rejected: ${e.message}` }
         // Not a verdict: the refresh token may well be good, so this is the
-        // unreachable shape, carrying the token endpoint's status if it gave one.
-        : { error: `${profile.error}; token refresh failed: ${e.message}`, status: e.status ?? null },
+        // unreachable shape, carrying the token endpoint's status if it gave
+        // one, but a 401 as none: that one isTokenRejection takes for a verdict.
+        : { error: `${profile.error}; token refresh failed: ${e.message}`, status: e.status === 401 ? null : e.status ?? null },
     };
   }
 

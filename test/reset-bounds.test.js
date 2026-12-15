@@ -106,11 +106,106 @@ test('F29: a state file written before the bound (or by hand) is held to it as i
   assert.doesNotThrow(() => restored.getQuotaSummary());
 });
 
-test('F29: the quota summary renders no reset a Date cannot hold, even one set past the bounds', () => {
-  const am = new AccountManager([oauth('a')], 0.98);
-  // Written directly, as no path now can: the sinks themselves must not throw.
-  am.accounts[0].quota.unified5h = 0.1;
+test('F29: the sinks render a reset a Date cannot hold as null, even one written past the bounds', () => {
+  const am = new AccountManager([oauth('a'), oauth('b')], 0.98);
+  const now = Date.now();
+  // Written directly, as no path now can. Seat a has a running window (selected by nextRefresh); positive control
+  // first: a real reset renders.
+  Object.assign(am.accounts[0].quota, { unified5h: 0.1, unified5hReset: now + H, unified7d: 0.1, unified7dReset: now + D });
+  assert.equal(am.nextRefresh().next_refresh.at, new Date(now + H).toISOString());
   am.accounts[0].quota.unified5hReset = 1e17;
   assert.doesNotThrow(() => am.nextRefresh());
-  assert.equal(am.nextRefresh()?.at ?? null, null);
+  assert.equal(am.nextRefresh().next_refresh.seat, 'a', 'the poisoned seat is the one selected');
+  assert.equal(am.nextRefresh().next_refresh.at, null);
+  // liveSeats renders the soonest reset of a barred seat: bar both, one with a poisoned weekly reset.
+  Object.assign(am.accounts[0].quota, { unified7d: 1, unified7dReset: 1e17 });
+  Object.assign(am.accounts[1].quota, { unified7d: 1, unified7dReset: 1e17 });
+  assert.doesNotThrow(() => am.liveSeats());
+  assert.equal(am.liveSeats().next_reset, null);
+  assert.doesNotThrow(() => am.getQuotaSummary());
+});
+
+const codex = (name) => ({ name, type: 'oauth', provider: 'codex', accessToken: `tok-${name}`, refreshToken: 'r', expiresAt: Date.now() + H });
+
+test('F29: Codex headers, their model buckets and the Codex usage probe are held to the same bounds', () => {
+  const am = new AccountManager([codex('c')], 0.98);
+  const now = Date.now();
+  const soon = Math.floor((now + 2 * H) / 1000);
+  am.updateQuota(0, {
+    'x-codex-primary-used-percent': '10', 'x-codex-primary-window-minutes': '300', 'x-codex-primary-reset-at': '99999999999999',
+    'x-codex-secondary-used-percent': '20', 'x-codex-secondary-window-minutes': '10080', 'x-codex-secondary-reset-at': '99999999999999',
+    'x-codex-bengalfox-primary-used-percent': '30', 'x-codex-bengalfox-primary-window-minutes': '10080', 'x-codex-bengalfox-primary-reset-at': '99999999999999',
+    'x-codex-bengalfox-limit-name': 'GPT-5-Codex-Max',
+  });
+  const q = /** @type {any} */ (am.accounts[0].quota);
+  assert.equal(q.unified5h, 0.1, 'the reading is kept');
+  assert.equal(q.unified5hReset, null);
+  assert.equal(q.unified7dReset, null);
+  for (const b of Object.values(q.codexModelBuckets || {})) assert.equal(/** @type {any} */ (b).resetAt, null);
+  // A reset within reach is stored as before.
+  am.updateQuota(0, { 'x-codex-primary-used-percent': '11', 'x-codex-primary-window-minutes': '300', 'x-codex-primary-reset-at': String(soon) });
+  assert.equal(q.unified5hReset, soon * 1000);
+  am.applyCodexUsageData(0, {
+    fiveHour: { utilization: 0.1, resetAt: 1e17 },
+    sevenDay: { utilization: 0.2, resetAt: now + 9 * D },
+    modelBuckets: [{ slug: 'max', name: 'Max', utilization: 0.3, resetAt: 1e17 }, { slug: 'ok', name: 'Ok', utilization: 0.1, resetAt: now + D }],
+  });
+  assert.equal(q.unified5hReset, null);
+  assert.equal(q.unified7dReset, null);
+  assert.equal(q.codexModelBuckets.max.resetAt, null);
+  assert.equal(q.codexModelBuckets.ok.resetAt, now + D);
+  assert.doesNotThrow(() => am.getQuotaSummary());
+});
+
+test('F29: a passed reset is still stored, and cleared as expired', () => {
+  const am = new AccountManager([oauth('a')], 0.98);
+  const past = Math.floor((Date.now() - 60_000) / 1000);
+  am.updateQuota(0, { 'anthropic-ratelimit-unified-5h-utilization': '0.99', 'anthropic-ratelimit-unified-5h-reset': String(past) });
+  const q = am.accounts[0].quota;
+  // Stored, then cleared by the sweep the read path runs: the reading goes with it.
+  am.sweepExpiredQuotas();
+  assert.equal(q.unified5hReset, null);
+  assert.equal(q.unified5h, null);
+});
+
+test('F29: an out-of-reach reset keeps the stored one; when that passes, the reading is cleared and learned again', () => {
+  const am = new AccountManager([oauth('a')], 0.98);
+  let clock = Date.now();
+  /** @type {any} */ (am).resetClock = () => clock;
+  const first = Math.floor((clock + H) / 1000);
+  am.updateQuota(0, { 'anthropic-ratelimit-unified-5h-utilization': '0.5', 'anthropic-ratelimit-unified-5h-reset': String(first) });
+  const q = am.accounts[0].quota;
+  // A spent reading arrives with a reset no 5-hour window can have: the reading is kept, the old reset stays.
+  am.updateQuota(0, { 'anthropic-ratelimit-unified-5h-utilization': '0.99', 'anthropic-ratelimit-unified-5h-reset': '99999999999999' });
+  assert.equal(q.unified5h, 0.99);
+  assert.equal(q.unified5hReset, first * 1000);
+  // Deliberate: the seat counts as spent until that reset; then the reading goes and the next response sets it again
+  // (fails open to one request, as a malformed header always has).
+  // The sweep reads the real clock: stand the stored reset a second in its past, as an hour on would.
+  q.unified5hReset = Date.now() - 1000;
+  am.sweepExpiredQuotas();
+  assert.equal(q.unified5h, null, 'the reading is cleared at the reset it was kept with');
+  assert.equal(q.unified5hReset, null);
+  clock = Date.now();
+  const next = Math.floor((clock + 4 * H) / 1000);
+  am.updateQuota(0, { 'anthropic-ratelimit-unified-5h-utilization': '0.99', 'anthropic-ratelimit-unified-5h-reset': String(next) });
+  assert.equal(q.unified5h, 0.99, 'and learned again from the next response');
+  assert.equal(q.unified5hReset, next * 1000);
+});
+
+test('F29: the clock seam answers the real clock unless a finite one is set', () => {
+  const am = /** @type {any} */ (new AccountManager([oauth('a')], 0.98));
+  const before = Date.now();
+  assert.ok(am._resetNow() >= before);
+  for (const bad of [() => Infinity, () => NaN, () => 'soon', () => undefined, 'not a function']) {
+    am.resetClock = bad;
+    const t = am._resetNow();
+    assert.ok(Number.isFinite(t) && t >= before && t <= Date.now(), String(bad));
+  }
+  am.resetClock = () => 12345;
+  assert.equal(am._resetNow(), 12345);
+  // With a hostile clock the 1e17 reset is still refused.
+  am.resetClock = () => Infinity;
+  am.updateQuota(0, { 'anthropic-ratelimit-unified-5h-utilization': '0.1', 'anthropic-ratelimit-unified-5h-reset': '99999999999999' });
+  assert.equal(am.accounts[0].quota.unified5hReset, null);
 });

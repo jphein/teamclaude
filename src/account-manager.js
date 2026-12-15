@@ -129,7 +129,10 @@ function resetHeaderMs(value, maxAheadMs = RESET_MAX_AHEAD_MS.weekly, now = Date
 
 /**
  * How far ahead a window's reset may lie (security scan 12-11 F29): a 5-hour window ends within 5 hours, a weekly one
- * within 7 days; an hour of slack each for clocks that disagree. Anything further is not a reset this window can have.
+ * within 7 days. Slack: an hour on the 5-hour bound, a day on the weekly one, for clocks that disagree. Anthropic's
+ * headers name the window in the header (5h, 7d, 7d_oi); Codex states each window's length (window-minutes 300 or
+ * 10080) and codex-quota.js files it by that length, never by position. A reset further out is not one this window can
+ * have, and is not stored; the reading that came with it is (see updateQuota).
  */
 export const RESET_MAX_AHEAD_MS = Object.freeze({ fiveHour: 6 * 3600_000, weekly: 8 * 24 * 3600_000 });
 
@@ -5454,7 +5457,7 @@ export class AccountManager {
         .map(bucket => [safeLine(bucket.slug, 64), {
           name: safeLine(bucket.name || bucket.slug, 64),
           utilization: bucket.utilization,
-          resetAt: bucket.resetAt ?? null,
+          resetAt: boundedReset(bucket.resetAt, RESET_MAX_AHEAD_MS.weekly, this._resetNow()),
           seenAt: Date.now(),
         }]));
     }
@@ -6053,7 +6056,9 @@ export class AccountManager {
    */
   _resetNow() {
     const clock = /** @type {any} */ (this).resetClock;
-    return typeof clock === 'function' ? clock() : Date.now();
+    const t = typeof clock === 'function' ? clock() : NaN;
+    // A clock that does not answer a finite number would widen the bound without limit (xreview PR 162 r1).
+    return typeof t === 'number' && Number.isFinite(t) ? t : Date.now();
   }
 
   restoreQuotaState(saved) {
@@ -6480,7 +6485,7 @@ export class AccountManager {
         if (back == null || this._spendBarsAt(account, back)) continue;
         if (back < next) next = back;
       }
-      out[family] = { model, live_seats: live, next_reset: Number.isFinite(next) ? new Date(next).toISOString() : null, barred };
+      out[family] = { model, live_seats: live, next_reset: isoOrNull(next), barred };
     }
     return { live_by_model: out };
   }

@@ -22,7 +22,7 @@ import { patchAccountUuid } from './account-uuid-rewrite.js';
 import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
 import { sanitizeContentBlocks, contentBlockTypesToStrip } from './content-block-sanitize.js';
-import { parseRequestModel, parseAdvisorModel } from './account-manager.js';
+import { parseRequestModel, parseAdvisorModel, isoOrNull } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
 import { TopLevelFieldFinder, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
 import { conversationDigest, pinKeyFor } from './conversation.js';
@@ -4399,7 +4399,7 @@ export function exhaustedDetails(candidates, retryAfter, resetAt) {
   return {
     error_code: 'pool_exhausted',
     retry_after_seconds: retryAfter,
-    resets_at: resetAt == null ? null : new Date(resetAt).toISOString(),
+    resets_at: resetAt == null ? null : isoOrNull(resetAt),
   };
 }
 

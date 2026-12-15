@@ -4997,7 +4997,7 @@ export class AccountManager {
     // unparseable value would never compare true and never clear.
     // Held to the weekly bound as well (security scan F29): one further out would bar an API-key seat whose
     // remaining count reads 0 until then, with no response to correct it.
-    const resetsAt = this._boundedResetsAt(resetTimestamp(tokensReset) ?? resetTimestamp(requestsReset));
+    const resetsAt = this._boundedResetsAt(tokensReset) ?? this._boundedResetsAt(requestsReset);
     if (resetsAt != null) account.quota.resetsAt = resetsAt;
 
     this._observeBurnRate(account, observed);
@@ -6090,7 +6090,7 @@ export class AccountManager {
         }
         if (f === 'resetsAt') {
           const r = this._boundedResetsAt(match.quota[f]);
-          if (r != null) account.quota.resetsAt = r;
+          if (r != null) /** @type {any} */ (account.quota).resetsAt = r;
           continue;
         }
         if (f === 'scopedWeekly' && typeof match.quota[f] === 'object') {

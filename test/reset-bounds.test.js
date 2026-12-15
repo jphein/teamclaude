@@ -150,6 +150,13 @@ test('F29: the API-key reset (resetsAt) is held to the weekly bound, on write an
   am.updateQuota(0, { 'anthropic-ratelimit-tokens-limit': '100', 'anthropic-ratelimit-tokens-remaining': '0', 'anthropic-ratelimit-tokens-reset': '+275760-09-13T00:00:00.000Z' });
   assert.equal(q.resetsAt, soon, 'the far one is not stored');
   assert.equal(q.tokensRemaining, 0, 'the reading is');
+  // Each reset is judged on its own: a far tokens reset falls back to an in-reach requests reset (xreview PR 162 r3).
+  const later = new Date(Date.now() + 120_000).toISOString();
+  am.updateQuota(0, {
+    'anthropic-ratelimit-tokens-limit': '100', 'anthropic-ratelimit-tokens-remaining': '0',
+    'anthropic-ratelimit-tokens-reset': '+275760-09-13T00:00:00.000Z', 'anthropic-ratelimit-requests-reset': later,
+  });
+  assert.equal(q.resetsAt, later);
   const fresh = new AccountManager([{ name: 'k', type: 'apikey', apiKey: 'k1' }], 0.98);
   const saved = am.exportQuotaState();
   saved[0].quota.resetsAt = '+275760-09-13T00:00:00.000Z';

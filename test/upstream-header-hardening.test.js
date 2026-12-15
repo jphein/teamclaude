@@ -67,12 +67,13 @@ test('reset headers are stored only as positive finite numbers, never NaN', () =
 
   // An hour ahead: within a 5-hour window's reach (a reset further out is refused, security scan F29).
   const soon = Math.floor(Date.now() / 1000) + 3600;
+  const soonIso = new Date(soon * 1000).toISOString();
   am.updateQuota(0, {
     'anthropic-ratelimit-unified-5h-reset': String(soon),
-    'anthropic-ratelimit-tokens-reset': '2030-01-01T00:00:00Z',
+    'anthropic-ratelimit-tokens-reset': soonIso,
   });
   assert.equal(q.unified5hReset, soon * 1000);
-  assert.equal(q.resetsAt, '2030-01-01T00:00:00Z');
+  assert.equal(q.resetsAt, soonIso);
 });
 
 // ── header-derived strings ───────────────────────────────────

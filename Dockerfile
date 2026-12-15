@@ -36,11 +36,13 @@ WORKDIR /data
 
 EXPOSE 3456
 
-# Runs as root. The config is READ as JSON, never require()d: /data is the service user's, and require() of a path
-# that is (or links to) a .js file would run that file as root (security scan 12-11 F36). Only a whole-number port is
-# taken from it.
+# Runs as root against a path the service user controls (/data is its). So the config is READ as JSON, never
+# require()d: require() of a path that is (or links to) a .js file would run that file as root (security scan 12-11
+# F36). It is opened non-blocking (a FIFO cannot hang the check), taken only when it is a regular file, and read at most
+# 64 KiB + 1 from that same descriptor (a huge or growing file is ignored, not loaded). Only a whole-number port is
+# taken from it; anything else keeps 3456.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD node -e "const c=process.env.TEAMCLAUDE_CONFIG||'/data/teamclaude.json';let p=3456;try{const v=JSON.parse(require('node:fs').readFileSync(c,'utf8'))?.proxy?.port;if(Number.isInteger(v)&&v>0&&v<65536)p=v}catch{};fetch('http://127.0.0.1:'+p+'/teamclaude/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+    CMD node -e "const c=process.env.TEAMCLAUDE_CONFIG||'/data/teamclaude.json';let p=3456;try{const fs=require('node:fs');const fd=fs.openSync(c,fs.constants.O_RDONLY|fs.constants.O_NONBLOCK);try{if(fs.fstatSync(fd).isFile()){const b=Buffer.alloc(65537);const n=fs.readSync(fd,b,0,b.length,0);if(n<b.length){const v=JSON.parse(b.toString('utf8',0,n))?.proxy?.port;if(Number.isInteger(v)&&v>0&&v<65536)p=v}}}finally{fs.closeSync(fd)}}catch{};fetch('http://127.0.0.1:'+p+'/teamclaude/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 ENTRYPOINT ["docker-entrypoint.sh", "teamclaude"]
 CMD ["server", "--headless"]

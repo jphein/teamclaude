@@ -1,10 +1,11 @@
 // Security scan 12-11 F36: the Dockerfile's HEALTHCHECK runs as root every 30 s and used to require() the config path,
 // which sits in /data, owned by the unprivileged service user. A symlink from teamclaude.json to a .js file (or a
 // TEAMCLAUDE_CONFIG without a .json extension) made root run that file. These tests run the Dockerfile's own
-// healthcheck script, extracted verbatim, against such a config.
+// healthcheck script, extracted verbatim, against such configs. Its default port (3456) is rewritten to a second test
+// server, so a fallback is observed and the live proxy on this host is never probed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync, mkdtempSync, writeFileSync, symlinkSync, existsSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -21,19 +22,30 @@ function healthcheckScript() {
   return m[1].replace(/\\(.)/g, '$1');
 }
 
-/** Run the script with TEAMCLAUDE_CONFIG; resolves its exit code. */
-function runHealthcheck(/** @type {string} */ config) {
-  return new Promise((resolve) => {
-    const child = spawn(process.execPath, ['-e', healthcheckScript()], {
+/** The script with its default port pointed at `defaultPort` (the only change). */
+function scriptWithDefault(/** @type {number} */ defaultPort) {
+  const s = healthcheckScript();
+  assert.equal(s.split('let p=3456;').length, 2, 'the default port appears once');
+  return s.replace('let p=3456;', `let p=${defaultPort};`);
+}
+
+/** Run the script; resolves its exit code. A run killed by the timeout FAILS the test (a hang is a regression). */
+function runHealthcheck(/** @type {string} */ config, /** @type {number} */ defaultPort) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['-e', scriptWithDefault(defaultPort)], {
       env: { PATH: process.env.PATH || '', TEAMCLAUDE_CONFIG: config },
       stdio: 'ignore',
     });
-    const t = setTimeout(() => child.kill('SIGKILL'), 10_000);
-    child.on('exit', (code) => { clearTimeout(t); resolve(code); });
+    const t = setTimeout(() => child.kill('SIGKILL'), 8_000);
+    child.on('exit', (code, signal) => {
+      clearTimeout(t);
+      if (code == null) reject(new Error(`the healthcheck hung and was killed (${signal})`));
+      else resolve(code);
+    });
   });
 }
 
-/** A status endpoint on an ephemeral port; returns { port, hits, close }. */
+/** A status endpoint on an ephemeral port. */
 async function statusServer() {
   const hits = { n: 0 };
   const server = createServer((req, res) => {
@@ -45,44 +57,75 @@ async function statusServer() {
   return { port, hits, close: () => new Promise((r) => server.close(() => r(undefined))) };
 }
 
+/** A temp dir plus two servers: `cfg` (a config may name it) and `def` (the rewritten default). */
+async function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'tc-f36-'));
+  const cfg = await statusServer();
+  const def = await statusServer();
+  return {
+    dir, cfg, def,
+    async close() { await cfg.close(); await def.close(); rmSync(dir, { recursive: true, force: true }); },
+  };
+}
+
 test('F36: the healthcheck never require()s the config', () => {
   assert.doesNotMatch(healthcheckScript(), /require\(c\)/);
 });
 
-test('F36: a config that links to a .js file is not run, and the probe still answers', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-f36-'));
-  const srv = await statusServer();
+test('F36: a config that links to a .js file is not run, and the probe falls back and answers', async () => {
+  const f = await fixture();
   try {
-    const marker = join(dir, 'ran-as-js');
-    const payload = join(dir, 'x.js');
-    writeFileSync(payload, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'pwned'); module.exports = { proxy: { port: ${srv.port} } };`);
-    const config = join(dir, 'teamclaude.json');
+    const marker = join(f.dir, 'ran-as-js');
+    const payload = join(f.dir, 'x.js');
+    writeFileSync(payload, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'pwned'); module.exports = { proxy: { port: ${f.cfg.port} } };`);
+    const config = join(f.dir, 'teamclaude.json');
     symlinkSync(payload, config);
-    await runHealthcheck(config);
+    assert.equal(await runHealthcheck(config, f.def.port), 0, 'healthy on the default port');
     assert.equal(existsSync(marker), false, 'the linked .js file was not executed');
-    // The same through a config path with no .json extension.
-    await runHealthcheck(payload);
+    assert.equal(await runHealthcheck(payload, f.def.port), 0);
     assert.equal(existsSync(marker), false, 'a .js config path was not executed');
+    assert.deepEqual([f.cfg.hits.n, f.def.hits.n], [0, 2], 'both runs fell back to the default');
   } finally {
-    await srv.close();
-    rmSync(dir, { recursive: true, force: true });
+    await f.close();
   }
 });
 
-test('F36: a JSON config still names the port the probe checks; a bad port is ignored', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-f36-'));
-  const srv = await statusServer();
+test('F36: a JSON config names the port; every other port value falls back', async () => {
+  const f = await fixture();
   try {
-    const config = join(dir, 'teamclaude.json');
-    writeFileSync(config, JSON.stringify({ proxy: { port: srv.port } }));
-    assert.equal(await runHealthcheck(config), 0, 'healthy: the status endpoint on the configured port answered');
-    assert.equal(srv.hits.n, 1);
-    // The live port, as a string: only a whole number is taken (an unchecked value would reach the endpoint).
-    writeFileSync(config, JSON.stringify({ proxy: { port: String(srv.port) } }));
-    await runHealthcheck(config);
-    assert.equal(srv.hits.n, 1, 'a port that is not a whole number is not used');
+    const config = join(f.dir, 'teamclaude.json');
+    writeFileSync(config, JSON.stringify({ proxy: { port: f.cfg.port } }));
+    assert.equal(await runHealthcheck(config, f.def.port), 0);
+    assert.deepEqual([f.cfg.hits.n, f.def.hits.n], [1, 0], 'the configured port was probed');
+    const bad = [String(f.cfg.port), 0, -1, 1.5, 65536, null, `${f.cfg.port}/x`];
+    for (const port of bad) {
+      writeFileSync(config, JSON.stringify({ proxy: { port } }));
+      assert.equal(await runHealthcheck(config, f.def.port), 0, `port ${JSON.stringify(port)}`);
+    }
+    writeFileSync(config, '{"proxy": {"port": ');
+    assert.equal(await runHealthcheck(config, f.def.port), 0, 'malformed JSON');
+    assert.deepEqual([f.cfg.hits.n, f.def.hits.n], [1, bad.length + 1], 'every bad value fell back to the default');
   } finally {
-    await srv.close();
-    rmSync(dir, { recursive: true, force: true });
+    await f.close();
+  }
+});
+
+test('F36: a FIFO, a huge file and a directory neither hang the root check nor get read whole', async () => {
+  const f = await fixture();
+  try {
+    const fifo = join(f.dir, 'fifo.json');
+    const made = spawnSync('mkfifo', [fifo]);
+    if (made.status === 0) {
+      // Nobody ever writes to it: a blocking open would hang until the timeout.
+      assert.equal(await runHealthcheck(fifo, f.def.port), 0, 'a FIFO is skipped, not waited on');
+    }
+    const huge = join(f.dir, 'huge.json');
+    writeFileSync(huge, JSON.stringify({ proxy: { port: f.cfg.port } }) + ' '.repeat(70_000));
+    assert.equal(await runHealthcheck(huge, f.def.port), 0, 'a file past 64 KiB is ignored');
+    assert.equal(await runHealthcheck(f.dir, f.def.port), 0, 'a directory');
+    assert.equal(f.cfg.hits.n, 0, 'none of them supplied the port');
+    assert.equal(f.def.hits.n, made.status === 0 ? 3 : 2);
+  } finally {
+    await f.close();
   }
 });

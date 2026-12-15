@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, isRefreshRejection, formatMoney } from './oauth.js';
 import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider } from './provider.js';
 import { refreshCodexToken } from './codex-auth.js';
@@ -75,6 +76,16 @@ const FORCED_REFRESH_FLOOR_MS = 10_000;
 const REFRESH_429_HOLD_MS = 30_000;
 // How many distinct models an account's recentModels table remembers.
 const MAX_RECENT_MODELS = 8;
+// The 'error' codes that are about the token, not the account: a token upstream
+// rejected never works again, so the rejection outlives a restart for as long
+// as the account still holds that token (upstream 311c21d).
+const PERSISTED_ERROR_CODES = new Set(['credential_rejected', 'refresh_rejected']);
+
+// Which tokens an account holds, as a digest: the state file names the
+// rejected token without holding it.
+function tokenFingerprint(/** @type {Record<string, any>} */ account) {
+  return createHash('sha256').update(`${account.credential ?? ''}\0${account.refreshToken ?? ''}`).digest('hex').slice(0, 32);
+}
 
 /**
  * Until when (epoch ms) a renewal of the refresh token the account holds now
@@ -6133,8 +6144,31 @@ export class AccountManager {
       // matching the account it was written for. Rows from an older version
       // therefore stop restoring Codex quota, which is re-learned from traffic.
       const outsideSpend = this.outsideSpend.export(a.index);
-      return { accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend };
+      const rejected = a.status === 'error' && a.errorReason && PERSISTED_ERROR_CODES.has(a.errorReason.code)
+        ? { ...a.errorReason, token: tokenFingerprint(a) } : null;
+      return { accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend, ...(rejected ? { rejected } : {}) };
     });
+  }
+
+  /**
+   * Put an account back in 'error' over a token rejected in a previous run,
+   * if it still holds that token; a new login since then clears it
+   * (upstream 311c21d).
+   * @param {Record<string, any>} account
+   * @param {unknown} saved
+   */
+  _restoreRejection(account, saved) {
+    const r = /** @type {Record<string, any>|null} */ (saved && typeof saved === 'object' ? saved : null);
+    if (!r || !PERSISTED_ERROR_CODES.has(r.code) || r.token !== tokenFingerprint(account)) return;
+    account.status = 'error';
+    account.errorReason = {
+      code: r.code,
+      detail: typeof r.detail === 'string' ? safeLine(r.detail, 300) : '',
+      since: Number.isFinite(r.since) ? r.since : Date.now(),
+      remedy: providerOf(account) === 'codex' ? 'teamclaude login --codex' : 'teamclaude login',
+    };
+    // As after the rejection itself: the dead refresh token is not sent again.
+    if (r.code === 'refresh_rejected' && account.refreshToken) account._deadRefreshToken = account.refreshToken;
   }
 
   /**
@@ -6196,6 +6230,7 @@ export class AccountManager {
       this.burnRateLearner.restore(account.index, match.adaptive?.burnRate);
       this.outsideSpend.restore(account.index, match.outsideSpend);
       this.concurrencyLearner.restore(account.index, match.adaptive?.concCap);
+      this._restoreRejection(account, match.rejected);
       // We already know this account's weekly window, so it isn't "probing".
       if (account.quota.unified7dReset != null) account.probing = false;
       // A restored 5h window was running before this process: baseline for

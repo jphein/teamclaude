@@ -264,6 +264,82 @@ const PERSISTED_QUOTA_FIELDS = [
   'weeklyWindowStated',
 ];
 
+/** @param {unknown} v @returns {v is number} */
+const isFiniteNumber = v => typeof v === 'number' && Number.isFinite(v);
+/** @param {unknown} v @returns {v is Record<string, any>} */
+const isPlainObject = v => v != null && typeof v === 'object' && !Array.isArray(v);
+const DATE_MAX_MS = 8.64e15;
+/** @param {(v: unknown) => boolean} check */
+const keptIf = check => (/** @type {unknown} */ v) => (check(v) ? v : null);
+
+// The usage probe can store any finite reset; one of 0 or below reads as no
+// reset or as passed. Past the Date range a reset never passes and throws
+// when rendered, so restore drops it; one before the range becomes the
+// earliest Date, which still clears its reading on the next sweep.
+/** @param {unknown} v */
+const restoredResetMs = v => (isFiniteNumber(v) && v <= DATE_MAX_MS ? Math.max(v, -DATE_MAX_MS) : null);
+
+// What restore keeps of each saved field: values of types readers handle.
+// Anything else restores as an absent field would: a utilization of "n/a" reads
+// as NaN, which compares false with everything, so an account with free quota
+// looks spent, and a string reset or stamp can keep its reading from clearing.
+// Not listed: unifiedStatus, compared only with 'rejected' and null;
+// resetCredits, which its readers check; the limits, dropped with their
+// remaining in restoreQuotaState.
+/** @type {Record<string, (v: unknown) => unknown>} */
+const RESTORED_QUOTA_VALUES = {
+  unified5h: keptIf(isFiniteNumber), unified7d: keptIf(isFiniteNumber),
+  unified7dSonnet: keptIf(isFiniteNumber), unified7dFable: keptIf(isFiniteNumber),
+  unified5hReset: restoredResetMs, unified7dReset: restoredResetMs,
+  unified7dSonnetReset: restoredResetMs, unified7dFableReset: restoredResetMs,
+  unified5hSeenAt: keptIf(isFiniteNumber), unified7dSeenAt: keptIf(isFiniteNumber),
+  unified7dSonnetSeenAt: keptIf(isFiniteNumber), unified7dFableSeenAt: keptIf(isFiniteNumber),
+  unifiedStatusSeenAt: keptIf(isFiniteNumber),
+  tokensRemaining: keptIf(isFiniteNumber), requestsRemaining: keptIf(isFiniteNumber),
+  resetsAt: keptIf(v => typeof v === 'string'),
+  sessionWindowStated: keptIf(v => typeof v === 'boolean'),
+  weeklyWindowStated: keptIf(v => typeof v === 'boolean'),
+  // A hold past the Date range throws when rendered, as a reset does.
+  claudeResetHoldUntil: keptIf(v => isFiniteNumber(v) && v <= DATE_MAX_MS),
+};
+
+/**
+ * A saved quota field as restore takes it, or null when it restores as absent.
+ * @param {string} field
+ * @param {unknown} value
+ */
+function restoredQuotaValue(field, value) {
+  if (value == null) return null;
+  if (field === 'scopedWeekly') return restoredScopedWeekly(value);
+  const restore = RESTORED_QUOTA_VALUES[field];
+  return restore ? restore(value) : value;
+}
+
+/**
+ * Returns the saved scopedWeekly map under the rules above. A bucket that is not
+ * an object is dropped, since _scopedWeekly returns a truthy one as a family
+ * bucket. A bad utilization in a bucket is dropped alone, and its reset is
+ * restored as a field's.
+ * @param {unknown} map
+ */
+function restoredScopedWeekly(map) {
+  if (!isPlainObject(map)) return null;
+  /** @type {Record<string, any>} */
+  const out = {};
+  for (const [family, bucket] of Object.entries(map)) {
+    // JSON.parse makes `__proto__` an own key; assigned here it would become
+    // out's prototype, and no reading names that family.
+    if (family === '__proto__' || !isPlainObject(bucket)) continue;
+    const badUtilization = bucket.utilization != null && !isFiniteNumber(bucket.utilization);
+    const resetAt = bucket.resetAt == null ? bucket.resetAt : restoredResetMs(bucket.resetAt);
+    const resetChanged = resetAt !== bucket.resetAt;
+    out[family] = badUtilization || resetChanged
+      ? { ...bucket, ...(badUtilization ? { utilization: null } : {}), ...(resetChanged ? { resetAt } : {}) }
+      : bucket;
+  }
+  return out;
+}
+
 // The family (Fable/Sonnet) weekly buckets and the field holding when each was
 // last confirmed by upstream. See _clearExpiredQuotas: a SPENT family reading is
 // only trusted while it is fresh, because nothing but a request of that family
@@ -3148,7 +3224,13 @@ export class AccountManager {
       account.status = 'active';
       account.rateLimitedUntil = null;
       account.throttledAt = null;
-      console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" rate limit expired, marking active`);
+      // A hold is capped at an hour, so it can end while the window that was
+      // spent still bars the account. Say so: "marking active" alone read as an
+      // account back in rotation that the quota gate kept out for hours (#641).
+      const still = this._nearQuotaBucket(account, model);
+      const resetAt = still ? account.quota[`${still}Reset`] : null;
+      const until = Number.isFinite(resetAt) && resetAt > Date.now() ? ` until ${new Date(resetAt).toISOString()}` : '';
+      console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" rate limit expired, marking active${still ? ` (still barred by its ${still} quota${until})` : ''}`);
     }
 
     if (account.status === 'exhausted') return 'exhausted';
@@ -4691,6 +4773,12 @@ export class AccountManager {
     return this._nearQuotaTrip(account, model) != null;
   }
 
+  /** The bucket key `_nearQuotaTrip` tripped on, or null (upstream's name, 143b514).
+   * @param {any} account @param {string|null} [model] @returns {string|null} */
+  _nearQuotaBucket(account, model = null) {
+    return this._nearQuotaTrip(account, model)?.key ?? null;
+  }
+
   /**
    * Which bucket put `account` over its threshold for `model`, and how full it
    * is: `{ bucket, used }` (used is 0–1), or null when none has. The log lines
@@ -4698,14 +4786,16 @@ export class AccountManager {
    * print the 7-day figure for a 5h trip ("at 56% usage" on a spent 5h window).
    * @param {any} account
    * @param {string|null} [model]
-   * @returns {{ bucket: string, used: number } | null}
+   * `key` is the bucket's own name ('unified5h', the governing weekly bucket, 'tokens' or
+   * 'requests'), for code that reads that bucket's fields (W2c 143b514).
+   * @returns {{ bucket: string, key: string, used: number } | null}
    */
   _nearQuotaTrip(account, model = null) {
     const q = account.quota;
     this._clearExpiredQuotas(account);
 
     // Shared 5-hour bucket gates every request regardless of model.
-    if (q.unified5h != null && q.unified5h >= this.thresholdFor('unified5h', account)) return { bucket: '5h', used: q.unified5h };
+    if (q.unified5h != null && q.unified5h >= this.thresholdFor('unified5h', account)) return { bucket: '5h', key: 'unified5h', used: q.unified5h };
 
     // The HIGHER of the weekly bucket that GOVERNS this model and the shared
     // weekly one. Fable and Sonnet meter their own quota, so a spent Fable
@@ -4717,18 +4807,22 @@ export class AccountManager {
     const weeklyVal = this._governingWeekly(account, model);
     const weeklyBucket = this._weeklyBucketFor(model);
     if (weeklyVal != null && weeklyVal >= this.thresholdFor(weeklyBucket, account)) {
-      return { bucket: weeklyBucket === 'unified7d' ? '7-day' : `7-day (${weeklyBucket})`, used: weeklyVal };
+      // The key names the reading that tripped: the shared weekly when it is the higher one
+      // (it governs a family too), the family's own bucket otherwise (xreview PR 181 r1).
+      const key = weeklyBucket !== 'unified7d' && q.unified7d != null && q.unified7d >= (q[weeklyBucket] ?? -Infinity)
+        ? 'unified7d' : weeklyBucket;
+      return { bucket: weeklyBucket === 'unified7d' ? '7-day' : `7-day (${weeklyBucket})`, key, used: weeklyVal };
     }
 
     // Standard quotas (API key accounts)
     if (q.tokensLimit != null && q.tokensRemaining != null) {
       const used = 1 - (q.tokensRemaining / q.tokensLimit);
-      if (used >= this.thresholdFor('tokens', account)) return { bucket: 'tokens', used };
+      if (used >= this.thresholdFor('tokens', account)) return { bucket: 'tokens', key: 'tokens', used };
     }
 
     if (q.requestsLimit != null && q.requestsRemaining != null) {
       const used = 1 - (q.requestsRemaining / q.requestsLimit);
-      if (used >= this.thresholdFor('requests', account)) return { bucket: 'requests', used };
+      if (used >= this.thresholdFor('requests', account)) return { bucket: 'requests', key: 'requests', used };
     }
 
     return null;
@@ -6284,25 +6378,29 @@ export class AccountManager {
       const match = saved.find(s => sameIdentity(s, account));
       if (!match || !match.quota) continue;
       for (const f of PERSISTED_QUOTA_FIELDS) {
-        if (match.quota[f] == null) continue;
+        // Upstream 3254a28: a value of a type no reader handles restores as absent (a damaged
+        // state file must not make free quota look spent). The fork's F29 bounds then apply to
+        // what is left.
+        const value = restoredQuotaValue(f, match.quota[f]);
+        if (value == null) continue;
         // A reset stored before F29's bound, or written by hand, is held to it as it is read back: one that lies
         // further ahead than its window can run is dropped, and learned again from the next response.
         if (f in RESET_FIELD_MAX_AHEAD) {
-          const r = boundedReset(match.quota[f], RESET_FIELD_MAX_AHEAD[/** @type {keyof typeof RESET_FIELD_MAX_AHEAD} */ (f)], this._resetNow());
+          const r = boundedReset(/** @type {number} */ (value), RESET_FIELD_MAX_AHEAD[/** @type {keyof typeof RESET_FIELD_MAX_AHEAD} */ (f)], this._resetNow());
           if (r != null) /** @type {any} */ (account.quota)[f] = r;
           continue;
         }
         if (f === 'resetsAt') {
-          const r = this._boundedResetsAt(match.quota[f]);
+          const r = this._boundedResetsAt(value);
           if (r != null) /** @type {any} */ (account.quota).resetsAt = r;
           continue;
         }
-        if (f === 'scopedWeekly' && typeof match.quota[f] === 'object') {
-          /** @type {any} */ (account.quota)[f] = Object.fromEntries(Object.entries(match.quota[f]).map(([family, bucket]) => [family,
-            bucket && typeof bucket === 'object' ? { ...bucket, resetAt: boundedReset(bucket.resetAt, RESET_MAX_AHEAD_MS.weekly, this._resetNow()) } : bucket]));
+        if (f === 'scopedWeekly') {
+          /** @type {any} */ (account.quota)[f] = Object.fromEntries(Object.entries(/** @type {Record<string, any>} */ (value)).map(([family, bucket]) => [family,
+            { ...bucket, resetAt: boundedReset(bucket.resetAt, RESET_MAX_AHEAD_MS.weekly, this._resetNow()) }]));
           continue;
         }
-        account.quota[f] = match.quota[f];
+        /** @type {any} */ (account.quota)[f] = value;
       }
       for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro']) {
         if (match.profile?.[field] != null) account[field] = match.profile[field];

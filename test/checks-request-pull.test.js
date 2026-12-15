@@ -22,10 +22,10 @@ function setup() {
 // the hosts and CI that run these tests carry distro rsync builds (serialhub 3.2.8): the floor is lowered here and
 // checked at its default in OLD RSYNC
 // "today" is pinned (UTC, as the ledger names its days) so the fixtures' December days stay inside the window; the
-// free-space reserve is 0 so a small test filesystem (familiar's /tmp is 512 MB) passes, and RESERVE sets its own
-const pull = (s, extra = {}) => run('request-pull.sh', { CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, CHECK_REQ_MIN_RSYNC: '0.0.0', CHECK_REQ_TODAY: '2026-12-12', CHECK_REQ_RESERVE_KB: '0', ...extra });
+// free-space reserve is 0 and the size cap 1M (so staging needs 34 MiB free) so a small test filesystem (familiar's
+// /tmp is 512 MB) passes; RESERVE and SIZE set their own
+const pull = (s, extra = {}) => run('request-pull.sh', { CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, CHECK_REQ_MIN_RSYNC: '0.0.0', CHECK_REQ_TODAY: '2026-12-12', CHECK_REQ_RESERVE_KB: '0', CHECK_REQ_MAX_SIZE: '1M', ...extra });
 const staged = (s) => (existsSync(join(s.dst, '.staging')) ? readdirSync(join(s.dst, '.staging')).sort() : []);
-const availKb = (p) => Number(execFileSync('df', ['-Pk', '--', p], { encoding: 'utf8' }).trim().split('\n')[1].split(/\s+/)[3]);
 const mode = (p) => (statSync(p).mode & 0o777).toString(8);
 const copies = (dst) => readdirSync(dst).filter((f) => !f.startsWith('.')).sort();
 /** a stub rsync: `body` runs with the real rsync as $REAL and the arguments as "$@" */
@@ -171,7 +171,7 @@ test('FLOOD: a transport that prints without end is read in bounded memory, and 
 head -c 300000000 /dev/zero | tr '\\0' x >&2; exit 12`);
   // 150 MB of address space: holding the 300 MB the transport printed is not possible under it
   const r = spawnSync('bash', ['-c', `ulimit -v 150000; exec bash '${join(C, 'request-pull.sh')}'`], {
-    env: { ...BASE_ENV, CHECK_STATE_DIR: fresh(), CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, CHECK_REQ_RSYNC: rs, CHECK_REQ_MIN_RSYNC: '0.0.0', CHECK_REQ_RESERVE_KB: '0' },
+    env: { ...BASE_ENV, CHECK_STATE_DIR: fresh(), CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, CHECK_REQ_RSYNC: rs, CHECK_REQ_MIN_RSYNC: '0.0.0', CHECK_REQ_RESERVE_KB: '0', CHECK_REQ_MAX_SIZE: '1M' },
     encoding: 'utf8', timeout: 120_000 });
   assert.match(r.stdout.trim(), /^CHECK request-pull fail · copying .*rsync exit 12 \(x+\)/);
 });
@@ -226,26 +226,97 @@ test('SIZE (F37): a day file over the size cap is not fetched; one under it is',
   assert.deepEqual(staged(s), [DAY]);
 });
 
-test('RESERVE (F37): too little free space under the destination fails before any transfer', () => {
+test('SIZE (F37): a staged in-window day over the cap (staged earlier, its source still over) is not promoted, and warns', () => {
   const s = setup();
-  writeFileSync(join(s.src, DAY), REC(1));
-  const r = pull(s, { CHECK_REQ_RESERVE_KB: String(1e15) });
-  assert.match(r.line, /^CHECK request-pull fail · /);
-  assert.match(r.line, /KiB free/);
+  writeFileSync(join(s.src, DAY), 'x'.repeat(4096));
+  mkdirSync(join(s.dst, '.staging'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(s.dst, '.staging', DAY), 'x'.repeat(4096));   // as a run before the cap would have left it
+  const r = pull(s, { CHECK_REQ_MAX_SIZE: '2K' });
+  assert.match(r.line, /^CHECK request-pull warn · over the 2048-byte cap, not promoted: requests-2026-12-11\.jsonl \(4096 bytes\)/);
+  assert.match(r.line, /no day file in .* yet/);
   assert.deepEqual(copies(s.dst), []);
-  assert.deepEqual(staged(s), []);
 });
 
-test('RESERVE (F37): a promotion that would eat into the reserve is refused; the copy is not written', () => {
+/** a df that reports the given free KiB, one per call in order (the last one repeats), and counts its calls */
+function dfStub(s, kbs) {
+  const f = join(s.d, 'df-stub'); const n = join(s.d, 'df-calls');
+  writeFileSync(n, '0');
+  writeFileSync(f, `#!/bin/bash
+c=$(( $(cat '${n}') + 1 )); echo $c > '${n}'
+v=(${kbs.join(' ')}); i=$(( c - 1 )); [ $i -lt \${#v[@]} ] || i=$(( \${#v[@]} - 1 ))
+echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+echo "stub 999999999 1 \${v[$i]} 1% /"
+`);
+  chmodSync(f, 0o755);
+  return { df: f, calls: () => Number(readFileSync(n, 'utf8')) };
+}
+// with the harness's 1M cap and the default window: 33 names, so staging's worst case is (33 + 1) x 1024 KiB
+const STAGE_KB = 34 * 1024;
+
+test('RESERVE (F37): no transfer starts without the reserve plus staging\'s worst case free; one KiB more and it runs', () => {
   const s = setup();
-  writeFileSync(join(s.src, DAY), 'y'.repeat(8 * 1024 * 1024));
-  mkdirSync(s.dst, { recursive: true });
-  // enough free space to start, not enough to also hold an 8 MiB copy
-  const r = pull(s, { CHECK_REQ_RESERVE_KB: String(availKb(s.dst) - 2048) });
-  assert.match(r.line, /^CHECK request-pull fail · /);
-  assert.match(r.line, /would leave less than/);
+  writeFileSync(join(s.src, DAY), REC(1));
+  const short = dfStub(s, [1000 + STAGE_KB - 1]);
+  const r = pull(s, { CHECK_REQ_DF: short.df, CHECK_REQ_RESERVE_KB: '1000' });
+  assert.match(r.line, /^CHECK request-pull fail · only \d+ KiB free .*plus 34816 KiB for staging 33 days/);
+  assert.deepEqual(copies(s.dst), []);
+  assert.deepEqual(staged(s), [], 'rsync ran although the space check failed');
+  const enough = dfStub(s, [1000 + STAGE_KB]);
+  const r2 = pull(s, { CHECK_REQ_DF: enough.df, CHECK_REQ_RESERVE_KB: '1000' });
+  assert.match(r2.line, /^CHECK request-pull ok · /);
+  assert.deepEqual(copies(s.dst), [DAY]);
+});
+
+test('RESERVE (F37): a promotion that would eat into the reserve is refused after the transfer; the copy is not written', () => {
+  const s = setup();
+  writeFileSync(join(s.src, DAY), 'y'.repeat(1000000));   // 976 KiB, under the 1M cap
+  // plenty at the start; at the promotion only 1500 KiB, and 1500 - 976 - 1 is under the 1000 KiB reserve
+  const d = dfStub(s, [10_000_000, 1500]);
+  const r = pull(s, { CHECK_REQ_DF: d.df, CHECK_REQ_RESERVE_KB: '1000' });
+  assert.match(r.line, /^CHECK request-pull fail · promoting requests-2026-12-11\.jsonl \(1000000 bytes\) would leave less than 1000 KiB free/);
+  assert.deepEqual(staged(s), [DAY], 'the transfer should have run');
+  assert.equal(d.calls(), 2);
   assert.deepEqual(copies(s.dst), []);
   assert.deepEqual(readdirSync(s.dst).filter((f) => f.startsWith('.promote')), []);
+});
+
+test('OVERRIDES (F37): a malformed or out-of-range override fails the run and copies nothing', () => {
+  for (const [k, v] of [['CHECK_REQ_WINDOW_DAYS', '08'], ['CHECK_REQ_WINDOW_DAYS', '0'], ['CHECK_REQ_WINDOW_DAYS', '401'],
+    ['CHECK_REQ_MAX_SIZE', '0'], ['CHECK_REQ_MAX_SIZE', '2G'], ['CHECK_REQ_MAX_SIZE', '1025M'], ['CHECK_REQ_MAX_SIZE', '-1'],
+    ['CHECK_REQ_RESERVE_KB', '-1'], ['CHECK_REQ_RESERVE_KB', '999999999999'], ['CHECK_REQ_RESERVE_KB', '1e9'],
+    ['CHECK_REQ_TODAY', '2026-02-30'], ['CHECK_REQ_TODAY', '2026-12-12 -400 days']]) {
+    const s = setup();
+    writeFileSync(join(s.src, DAY), REC(1));
+    const r = pull(s, { [k]: v });
+    assert.match(r.line, new RegExp(`^CHECK request-pull fail · bad ${k} `), `${k}=${v}: ${r.line}`);
+    assert.equal(existsSync(join(s.dst, DAY)), false, `${k}=${v} copied`);
+  }
+});
+
+test('WINDOW (F37): the window crosses month, year and leap-day boundaries by the calendar', () => {
+  const s = setup();
+  const yes = ['requests-2026-12-01.jsonl', 'requests-2027-01-01.jsonl', 'requests-2027-01-02.jsonl'];
+  const no = ['requests-2026-11-30.jsonl', 'requests-2027-01-03.jsonl'];
+  for (const n of [...yes, ...no]) writeFileSync(join(s.src, n), REC(1));
+  pull(s, { CHECK_REQ_TODAY: '2027-01-01' });   // 32 days counting today: back to 2026-12-01
+  assert.deepEqual(copies(s.dst), yes);
+  const t = setup();
+  const leapYes = ['requests-2028-02-29.jsonl', 'requests-2028-03-01.jsonl', 'requests-2028-03-02.jsonl'];
+  for (const n of [...leapYes, 'requests-2028-02-28.jsonl']) writeFileSync(join(t.src, n), REC(1));
+  pull(t, { CHECK_REQ_TODAY: '2028-03-01', CHECK_REQ_WINDOW_DAYS: '2' });
+  assert.deepEqual(copies(t.dst), leapYes);
+});
+
+test('WINDOW (F37): unpinned, "today" is the UTC date whatever the host\'s time zone', () => {
+  const day = (k) => `requests-${new Date(Date.now() + k * 86400000).toISOString().slice(0, 10)}.jsonl`;
+  // UTC-12 is a day behind UTC before 12:00 UTC, UTC+14 a day ahead from 10:00 UTC: at any hour one of them differs
+  for (const tz of ['Etc/GMT+12', 'Etc/GMT-14']) {
+    const s = setup();
+    for (const k of [-1, 0, 1, 2]) writeFileSync(join(s.src, day(k)), REC(1));
+    const r = pull(s, { CHECK_REQ_TODAY: '', CHECK_REQ_WINDOW_DAYS: '1', TZ: tz });
+    assert.match(r.line, /^CHECK request-pull ok · /);
+    assert.deepEqual(copies(s.dst), [day(0), day(1)], `TZ=${tz}`);
+  }
 });
 
 test('EMPTY: a reachable source with no day file warns (the proxy writes one a day)', () => {

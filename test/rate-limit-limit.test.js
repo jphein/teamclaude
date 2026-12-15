@@ -12,6 +12,18 @@ function fleet() {
   return new AccountManager([oauth('a'), oauth('b')], 0.98);
 }
 
+// Fork: upstream reads these through AccountManager#_bucketPct, which the fork
+// does not carry; the fork's readers (capExceeded, _maxUtilization, the status
+// renderer, the dashboard) each compute 1 - remaining / limit inline, so this is
+// that same reading as a whole percent, null when either half is missing.
+function bucketPct(account, bucket) {
+  const q = account.quota;
+  const limit = q[`${bucket}Limit`];
+  const remaining = q[`${bucket}Remaining`];
+  if (limit == null || remaining == null) return null;
+  return Math.round((1 - remaining / limit) * 100);
+}
+
 
 
 // ── a rate-limit limit that is not a positive number ─────────
@@ -34,8 +46,8 @@ test('a rate-limit limit of 0 is no reading, so no reader divides by it', () => 
   am.updateQuota(0, { ...standard('tokens', '0', '0'), ...standard('requests', '0', '0') });
   // NaN entered probe ranking (_maxUtilization) and the percent (_bucketPct).
   assert.equal(am._maxUtilization(a), 0);
-  assert.equal(am._bucketPct(a, 'tokens'), null);
-  assert.equal(am._bucketPct(a, 'requests'), null);
+  assert.equal(bucketPct(a, 'tokens'), null);
+  assert.equal(bucketPct(a, 'requests'), null);
   assert.equal(a.quota.tokensLimit, null);
   assert.equal(a.quota.requestsLimit, null);
   // Nor is the remaining sent with a refused limit.
@@ -56,12 +68,12 @@ for (const bucket of ['tokens', 'requests']) {
     am.updateQuota(1, standard(bucket, '0', '0'));
     // On 0/0 the cap let go and the percent was NaN.
     assert.equal(am.capExceeded(am.accounts[1]), bucket);
-    assert.equal(am._bucketPct(am.accounts[1], bucket), 90);
+    assert.equal(bucketPct(am.accounts[1], bucket), 90);
     // A limit header that is there but does not parse is refused the same way:
     // its remaining is not read against the limit already held.
     am.updateQuota(1, standard(bucket, 'abc', '0'));
     assert.equal(am.capExceeded(am.accounts[1]), bucket, 'abc/0');
-    assert.equal(am._bucketPct(am.accounts[1], bucket), 90, 'abc/0');
+    assert.equal(bucketPct(am.accounts[1], bucket), 90, 'abc/0');
   });
 
   test(`a ${bucket} reading refused for its limit leaves the pair held whole, whatever it says is left`, () => {
@@ -72,12 +84,12 @@ for (const bucket of ['tokens', 'requests']) {
     for (const remaining of ['950', '5000']) {
       am.updateQuota(1, standard(bucket, '0', remaining));
       assert.equal(am.capExceeded(c), bucket, `0/${remaining}`);
-      assert.equal(am._bucketPct(c, bucket), 90, `0/${remaining}`);
+      assert.equal(bucketPct(c, bucket), 90, `0/${remaining}`);
       assert.equal(c.quota[`${bucket}Remaining`], 100, `0/${remaining}`);
     }
     // A response with no limit header still updates its remaining, as before.
     am.updateQuota(1, { [`anthropic-ratelimit-${bucket}-remaining`]: '50' });
-    assert.equal(am._bucketPct(c, bucket), 95, 'a remaining with no limit header');
+    assert.equal(bucketPct(c, bucket), 95, 'a remaining with no limit header');
   });
 
   test(`a ${bucket} reading refused for its limit does not end the held pair early`, () => {
@@ -121,7 +133,7 @@ test('a negative limit is no reading either', () => {
   const c = am.accounts[1];
   am.updateQuota(1, standard('tokens', '-10', '5'));
   // 1 - 5 / -10 is 1.5: 150% used, and a tripped cap.
-  assert.equal(am._bucketPct(c, 'tokens'), null);
+  assert.equal(bucketPct(c, 'tokens'), null);
   assert.equal(am.capExceeded(c), null);
   assert.equal(c.quota.tokensLimit, null);
   assert.equal(c.quota.tokensRemaining, null);

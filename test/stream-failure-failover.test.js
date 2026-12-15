@@ -498,9 +498,6 @@ async function pinnedStream(provider, events, prep, check) {
 }
 const liveCooldown = (am) => am.markEntitlementDenied(0, { seconds: 600 });
 const cooldownKept = (am) => assert.ok(am.accounts[0].entitlementDeniedUntil > Date.now(), 'a refused stream left the cooldown in place');
-// A model denial whose cooldown has run out keeps its record - and with it the
-// next cooldown's length - until a completion forgets it.
-const expiredModelDenial = (am) => { am.markModelDenied(0, MODEL); am.accounts[0].modelDenials.get(MODEL).until = Date.now() - 1; };
 const ANTHROPIC_INVALID = { type: 'error', error: { type: 'invalid_request_error', message: 'bad' } };
 const BARE_ERROR = { type: 'error' };
 
@@ -513,11 +510,9 @@ for (const [what, provider, events] of [
   test(`${what} keeps the entitlement cooldown`, () => pinnedStream(provider, events, liveCooldown, cooldownKept));
 }
 
-test('a refused stream keeps an expired model denial\'s record', () =>
-  pinnedStream('codex', [CREATED, INVALID], expiredModelDenial, (am) => assert.ok(am.modelDenial(am.accounts[0], MODEL), 'the model denial was forgotten')));
-
-test('a completed stream forgets an expired model denial (control)', () =>
-  pinnedStream('codex', [CREATED, DELTA, COMPLETED], expiredModelDenial, (am) => assert.equal(am.modelDenial(am.accounts[0], MODEL), null)));
+// Fork: upstream's two expired-model-denial cases are not carried. The fork's
+// model bench (markModelDenied) is a flat expiry per model with no count, so an
+// expired one has no record left to keep or forget.
 
 // Unpinned, with no sibling to hop to: the refused stream reaches the relay
 // too. A live cooldown keeps such a request off the account, but one that has

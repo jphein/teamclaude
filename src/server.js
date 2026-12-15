@@ -49,7 +49,6 @@ import { ConfigOpError, QUOTA_BUCKETS, setAccountThreshold, setBucketThresholds,
 import { envVar, legacyControlUrl } from './brand.js';
 import { parseRequestJson } from './request-json.js';
 import { isIP } from 'node:net';
-import { hostname as machineHostname } from 'node:os';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
 
@@ -1006,7 +1005,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         // own URL bar — so a key-less loopback request must name this machine.
         // A LAN caller of a key-less LAN bind is held to it too (row 502d9a2f, xreview PR 154 r2): a page in a LAN
         // user's browser whose name is rebound to the LAN address is a LAN caller, and a same-origin GET carries no
-        // Origin. Its Host must name this machine directly (isDirectHostHeader), which a rebound name never does.
+        // Origin. Its Host must name this machine directly (isDirectHostHeader): an address or the bind, never a DNS name.
         const hostHeader = req.headers.host ?? req.headers[':authority'];
         const hostNamesUs = (!auth.ok || isLoopbackAddr(req.socket?.remoteAddress))
           ? isLocalHostHeader(hostHeader, boundHost())
@@ -2094,24 +2093,22 @@ export function isLocalHostHeader(host, bindHost = null) {
  * (row 502d9a2f, xreview PR 154 r2).
  *
  * Rebinding needs a domain name: the page's own, which the attacker points at this machine's address once the page
- * has loaded, so the browser's Host header keeps naming the attacker. A Host that is an IP address, a loopback name,
- * the bind address, or this machine's own hostname (as os.hostname() gives it, or its first label) is one no public
- * page can be served under, so a caller sending it reached this machine on purpose. Any other name is refused: a
- * key-less LAN bind reached by a DNS name of its own needs a key (proxy.apiKey) instead.
+ * has loaded, so the browser's Host header keeps naming the attacker. An IP address has no DNS answer to change, so a
+ * Host that is one (in any spelling a URL accepts) never comes from a rebound page; nor does a loopback name. Of DNS
+ * names only the bind address is accepted, because the operator chose it (as isLocalHostHeader accepts it); this
+ * machine's own hostname is NOT, since nothing proves who answers for it (xreview PR 175 r1). Any other name is
+ * refused: a key-less LAN bind reached by a DNS name needs a key (proxy.apiKey) instead.
  *
  * A MISSING Host is accepted, as by isLocalHostHeader.
  * @param {string|string[]|undefined|null} host
  * @param {string|null} [bindHost]
- * @param {string} [machine] this machine's hostname; a parameter so the tests can name one
  */
-export function isDirectHostHeader(host, bindHost = null, machine = machineHostname()) {
+export function isDirectHostHeader(host, bindHost = null) {
   if (isLocalHostHeader(host, bindHost)) return true;
   const name = canonicalHostname(hostnameOf(String(host)));
   if (name == null || name === '') return false;
-  if (isIP(name) !== 0) return true;
-  const own = typeof machine === 'string' ? machine.toLowerCase().replace(/\.$/, '') : '';
-  if (own === '') return false;
-  return name === own || name === own.split('.')[0];
+  // An IPv6 zone id ('%') is text no URL accepts, so canonicalHostname kept it raw: no browser sends one. Refused.
+  return !name.includes('%') && isIP(name) !== 0;
 }
 
 /**
@@ -3422,7 +3419,10 @@ export function resolveUpgradeAuth(req, socket, proxyConfig, boundHost = null) {
     try { originHost = new URL(origin).host; } catch { return refused; }
     if (!isLocalHostHeader(originHost, bindHost)) return refused;
   }
-  if ((!open || loopback) && !isLocalHostHeader(req?.headers?.host, bindHost)) return refused;
+  // A LAN caller of a key-less LAN bind names this machine directly, as on the request path (row 502d9a2f). A
+  // browser's handshake always carries Origin and is refused above; this holds the Host for every other caller too.
+  const hostNamesUs = (!open || loopback) ? isLocalHostHeader(req?.headers?.host, bindHost) : isDirectHostHeader(req?.headers?.host, bindHost);
+  if (!hostNamesUs) return refused;
   return { ok: true, client: null };
 }
 

@@ -116,9 +116,10 @@ test('502d9a2f: on a key-less LAN bind, a LAN caller whose Host is a rebound nam
     assert.equal(restart.status, 403, restart.text);
     assert.deepEqual(seen, [], 'no fleet credential spent');
     assert.deepEqual(restarts, [], 'no restart');
-    // the machine named directly is still served: by address (the F16 test above), by its own hostname, and with no Host
+    // nor does its own hostname, which says nothing about who answers for that name (xreview PR 175 r1)
     const own = await send(port, { to: lan, host: `${os.hostname()}:${port}` });
-    assert.equal(own.status, 200, own.text);
+    assert.equal(own.status, 403, own.text);
+    // the machine named by its address is still served (and the F16 test above)
     const served = await send(port, { to: lan, host: `${lan}:${port}`, method: 'POST', path: '/v1/messages', body: MSG });
     assert.equal(served.status, 200, served.text);
     assert.equal(seen.length, 1);
@@ -136,18 +137,17 @@ test('502d9a2f: a key on a LAN bind still decides on its own; a rebound name wit
   }, { bind: '0.0.0.0', proxy: { apiKey: 'k-LAN' } });
 });
 
-test('502d9a2f: isDirectHostHeader accepts an address, a loopback name, the bind or this machine\'s name, and no other name', () => {
-  const yes = ['10.0.6.145:3456', '[fd7a::1]:3456', 'fd7a::1', '127.1', '0x7f.1', 'localhost:3456', 'FAMILIAR:3456', 'familiar', 'familiar.lan', 'familiar.lan:3456', 'tc.bind.example:3456', '', undefined, null];
-  const no = ['attacker.example', 'attacker.example:3456', 'familiar.', 'familiar.attacker.example', '10.0.6.145.nip.io', 'lan', 'familiarx', 'a@b', '[fd7a::1'];
-  for (const h of yes) assert.equal(isDirectHostHeader(h, 'tc.bind.example', 'familiar.lan'), true, String(h));
-  for (const h of no) assert.equal(isDirectHostHeader(h, 'tc.bind.example', 'familiar.lan'), false, String(h));
-  // a wildcard bind names nothing; an empty machine name names nothing either
-  assert.equal(isDirectHostHeader('tc.bind.example', '0.0.0.0', 'familiar.lan'), false);
-  assert.equal(isDirectHostHeader('familiar', '0.0.0.0', ''), false);
-  assert.equal(isDirectHostHeader('familiar', '0.0.0.0', /** @type {any} */ (null)), false);
-  // left out, the machine is this one, as os.hostname() names it
-  assert.equal(isDirectHostHeader(`${os.hostname()}:3456`, '0.0.0.0'), true);
-  assert.equal(isDirectHostHeader('attacker.example', '0.0.0.0'), false);
+test('502d9a2f: isDirectHostHeader accepts an address, a loopback name or the configured bind, and no other name', () => {
+  const yes = ['10.0.6.145:3456', '10.0.6.145.', '10.0.6.145.:3456', '[fd7a::1]:3456', '[FD7A::0001]', 'fd7a::1', '127.1', '0x7f.1', '0xa.0.6.145', '1.2.3' /* a URL reads it as 1.2.0.3 */,
+    'localhost:3456', 'LOCALHOST', 'tc.bind.example:3456', 'TC.Bind.Example', '', undefined, null];
+  const no = ['attacker.example', 'attacker.example:3456', '10.0.6.145.nip.io', '10.0.6.145.attacker.example', 'familiar', 'familiar.lan', 'familiar.',
+    os.hostname(), 'tc.bind.example.attacker.example', 'bind.example', 'xn--tc-bind-example', 'tс.bind.example' /* Cyrillic с */,
+    '[fe80::1%25eth0]', '[fe80::1%eth0]:3456', 'a@b', '[fd7a::1', 'localhost.attacker.example'];
+  for (const h of yes) assert.equal(isDirectHostHeader(h, 'tc.bind.example'), true, String(h));
+  for (const h of no) assert.equal(isDirectHostHeader(h, 'tc.bind.example'), false, String(h));
+  // a wildcard bind names nothing, so only addresses and loopback names remain
+  assert.equal(isDirectHostHeader('tc.bind.example', '0.0.0.0'), false);
+  assert.equal(isDirectHostHeader('10.0.6.145', '0.0.0.0'), true);
 });
 
 test('F16: the WebSocket upgrade gate holds a key-less proxy\'s loopback caller to the same checks', () => {
@@ -160,7 +160,10 @@ test('F16: the WebSocket upgrade gate holds a key-less proxy\'s loopback caller 
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: 'attacker.example:3456' } }, loop, open), refused);
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: 'localhost:3456', origin: 'http://attacker.example' } }, loop, open), refused);
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: 'localhost:3456', origin: 'not a url' } }, loop, open), refused);
-  assert.deepEqual(resolveUpgradeAuth({ headers: { host: 'attacker.example:3456' } }, lan, open), ok, 'a LAN caller of a key-less LAN bind, as before');
+  // A LAN caller of a key-less LAN bind names this machine directly, as on the request path (row 502d9a2f).
+  assert.deepEqual(resolveUpgradeAuth({ headers: { host: 'attacker.example:3456' } }, lan, open), refused, 'a rebound name, even with no Origin');
+  assert.deepEqual(resolveUpgradeAuth({ headers: { host: `${os.hostname()}:3456` } }, lan, open, '0.0.0.0'), refused, 'this machine\'s hostname');
+  assert.deepEqual(resolveUpgradeAuth({ headers: { host: 'tc.bind.example:3456' } }, lan, open, 'tc.bind.example'), ok, 'the configured bind');
   // The LAN is trusted, not every page a LAN user's browser opens (xreview PR 154 r1).
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: '192.168.1.10:3456', origin: 'https://attacker.example' } }, lan, open, '0.0.0.0'), refused, 'a foreign page on a LAN machine');
   assert.deepEqual(resolveUpgradeAuth({ headers: { host: '192.168.1.10:3456', origin: 'not a url' } }, lan, open, '0.0.0.0'), refused);

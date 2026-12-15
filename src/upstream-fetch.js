@@ -129,9 +129,13 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
  * @returns {number}
  */
 export function resolveHeadersTimeout(perCall, fallbackMs) {
-  if (perCall != null) return perCall;
+  // Every source is held to the timer range, not only the operator's setting:
+  // no caller passes a per-call value or a default past it today, and this
+  // keeps one that does from becoming a 1 ms wait. A per-call value at or
+  // below the range is returned as given.
+  if (perCall != null) return perCall > MAX_TIMER_MS ? MAX_TIMER_MS : perCall;
   const env = Number(envVar('UPSTREAM_HEADERS_TIMEOUT_MS'));
-  return env > 0 ? Math.min(env, MAX_TIMER_MS) : positiveInt(fallbackMs, DEFAULT_HEADERS_TIMEOUT_MS);
+  return Math.min(env > 0 ? env : positiveInt(fallbackMs, DEFAULT_HEADERS_TIMEOUT_MS), MAX_TIMER_MS);
 }
 
 function headersTimeoutError(ms) {

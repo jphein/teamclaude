@@ -21,7 +21,11 @@ function setup() {
 }
 // the hosts and CI that run these tests carry distro rsync builds (serialhub 3.2.8): the floor is lowered here and
 // checked at its default in OLD RSYNC
-const pull = (s, extra = {}) => run('request-pull.sh', { CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, CHECK_REQ_MIN_RSYNC: '0.0.0', ...extra });
+// "today" is pinned (UTC, as the ledger names its days) so the fixtures' December days stay inside the window; the
+// free-space reserve is 0 and the size cap 1M (so staging needs 34 MiB free) so a small test filesystem (familiar's
+// /tmp is 512 MB) passes; RESERVE and SIZE set their own
+const pull = (s, extra = {}) => run('request-pull.sh', { CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, CHECK_REQ_MIN_RSYNC: '0.0.0', CHECK_REQ_TODAY: '2026-12-12', CHECK_REQ_RESERVE_KB: '0', CHECK_REQ_MAX_SIZE: '1M', ...extra });
+const staged = (s) => (existsSync(join(s.dst, '.staging')) ? readdirSync(join(s.dst, '.staging')).sort() : []);
 const mode = (p) => (statSync(p).mode & 0o777).toString(8);
 const copies = (dst) => readdirSync(dst).filter((f) => !f.startsWith('.')).sort();
 /** a stub rsync: `body` runs with the real rsync as $REAL and the arguments as "$@" */
@@ -167,7 +171,7 @@ test('FLOOD: a transport that prints without end is read in bounded memory, and 
 head -c 300000000 /dev/zero | tr '\\0' x >&2; exit 12`);
   // 150 MB of address space: holding the 300 MB the transport printed is not possible under it
   const r = spawnSync('bash', ['-c', `ulimit -v 150000; exec bash '${join(C, 'request-pull.sh')}'`], {
-    env: { ...BASE_ENV, CHECK_STATE_DIR: fresh(), CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, CHECK_REQ_RSYNC: rs, CHECK_REQ_MIN_RSYNC: '0.0.0' },
+    env: { ...BASE_ENV, CHECK_STATE_DIR: fresh(), CHECK_REQ_SRC: `${s.src}/`, CHECK_REQ_DIR: s.dst, CHECK_REQ_RSYNC: rs, CHECK_REQ_MIN_RSYNC: '0.0.0', CHECK_REQ_RESERVE_KB: '0', CHECK_REQ_MAX_SIZE: '1M' },
     encoding: 'utf8', timeout: 120_000 });
   assert.match(r.stdout.trim(), /^CHECK request-pull fail · copying .*rsync exit 12 \(x+\)/);
 });
@@ -180,6 +184,144 @@ test('OLD RSYNC: an rsync older than 3.4.0 (before the malicious-sender fixes) i
   assert.match(r.line, /^CHECK request-pull fail · /);
   assert.match(r.line, /3\.2\.7/);
   assert.equal(existsSync(join(s.dst, DAY)), false);
+});
+
+test('WINDOW (F37): only the window\'s day names are fetched or promoted; old, ancient and far-future names stay on the VM', () => {
+  const s = setup();
+  const inside = ['requests-2026-11-11.jsonl', 'requests-2026-12-12.jsonl', 'requests-2026-12-13.jsonl'];   // first day, today, tomorrow
+  const outside = ['requests-2026-11-10.jsonl', 'requests-1999-01-01.jsonl', 'requests-2026-12-14.jsonl', 'requests-9999-12-31.jsonl'];
+  for (const n of [...inside, ...outside]) writeFileSync(join(s.src, n), REC(1));
+  const r = pull(s);
+  assert.match(r.line, /^CHECK request-pull ok · /);
+  assert.deepEqual(copies(s.dst), [...inside].sort());
+  assert.deepEqual(staged(s), [...inside].sort(), 'a name outside the window reached staging');
+  // a day that leaves the window leaves staging too (--delete-excluded); its promoted copy stays as history
+  const r2 = pull(s, { CHECK_REQ_TODAY: '2026-12-13' });
+  assert.match(r2.line, /^CHECK request-pull ok · /);
+  assert.ok(!staged(s).includes('requests-2026-11-11.jsonl'));
+  assert.ok(copies(s.dst).includes('requests-2026-11-11.jsonl'));
+  assert.ok(copies(s.dst).includes('requests-2026-12-14.jsonl'), 'tomorrow, seen from 12-13, is now inside');
+});
+
+test('WINDOW (F37): a day staged before the window existed is never promoted', () => {
+  const s = setup();
+  writeFileSync(join(s.src, DAY), REC(1));
+  mkdirSync(join(s.dst, '.staging'), { recursive: true, mode: 0o700 });
+  // the stub leaves an old name in staging after the transfer, as a pre-window mirror would have
+  const rs = stub(s, `[ "$1" = --version ] && exec "$REAL" "$@"
+"$REAL" "$@" || exit $?
+st="\${@: -1}"; printf 'old\\n' > "$st/requests-1999-01-01.jsonl"`);
+  const r = pull(s, { CHECK_REQ_RSYNC: rs });
+  assert.match(r.line, /^CHECK request-pull ok · /);
+  assert.deepEqual(copies(s.dst), [DAY]);
+});
+
+test('SIZE (F37): a day file over the size cap is not fetched; one under it is', () => {
+  const s = setup();
+  writeFileSync(join(s.src, DAY), REC(1));
+  writeFileSync(join(s.src, 'requests-2026-12-10.jsonl'), 'x'.repeat(4096));
+  const r = pull(s, { CHECK_REQ_MAX_SIZE: '2K' });
+  assert.match(r.line, /^CHECK request-pull ok · /);
+  assert.deepEqual(copies(s.dst), [DAY]);
+  assert.deepEqual(staged(s), [DAY]);
+});
+
+test('SIZE (F37): a staged in-window day over the cap (staged earlier, its source still over) is not promoted, and warns', () => {
+  const s = setup();
+  writeFileSync(join(s.src, DAY), 'x'.repeat(4096));
+  mkdirSync(join(s.dst, '.staging'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(s.dst, '.staging', DAY), 'x'.repeat(4096));   // as a run before the cap would have left it
+  const r = pull(s, { CHECK_REQ_MAX_SIZE: '2K' });
+  assert.match(r.line, /^CHECK request-pull warn · over the 2048-byte cap, not promoted: requests-2026-12-11\.jsonl \(4096 bytes\)/);
+  assert.match(r.line, /no day file in .* yet/);
+  assert.deepEqual(copies(s.dst), []);
+});
+
+/** a df that reports the given free KiB, one per call in order (the last one repeats), and counts its calls */
+function dfStub(s, kbs) {
+  const f = join(s.d, 'df-stub'); const n = join(s.d, 'df-calls');
+  writeFileSync(n, '0');
+  writeFileSync(f, `#!/bin/bash
+c=$(( $(cat '${n}') + 1 )); echo $c > '${n}'
+v=(${kbs.join(' ')}); i=$(( c - 1 )); [ $i -lt \${#v[@]} ] || i=$(( \${#v[@]} - 1 ))
+echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+echo "stub 999999999 1 \${v[$i]} 1% /"
+`);
+  chmodSync(f, 0o755);
+  return { df: f, calls: () => Number(readFileSync(n, 'utf8')) };
+}
+// with the harness's 1M cap and the default window: 33 names, so staging's worst case is (33 + 1) x 1024 KiB
+const STAGE_KB = 34 * 1024;
+
+test('RESERVE (F37): no transfer starts without the reserve plus staging\'s worst case free; one KiB more and it runs', () => {
+  const s = setup();
+  writeFileSync(join(s.src, DAY), REC(1));
+  const short = dfStub(s, [1000 + STAGE_KB - 1]);
+  const r = pull(s, { CHECK_REQ_DF: short.df, CHECK_REQ_RESERVE_KB: '1000' });
+  assert.match(r.line, /^CHECK request-pull fail · only \d+ KiB free .*plus 34816 KiB for staging 33 days/);
+  assert.deepEqual(copies(s.dst), []);
+  assert.deepEqual(staged(s), [], 'rsync ran although the space check failed');
+  const enough = dfStub(s, [1000 + STAGE_KB]);
+  const r2 = pull(s, { CHECK_REQ_DF: enough.df, CHECK_REQ_RESERVE_KB: '1000' });
+  assert.match(r2.line, /^CHECK request-pull ok · /);
+  assert.deepEqual(copies(s.dst), [DAY]);
+});
+
+test('RESERVE (F37): a promotion that would eat into the reserve is refused after the transfer; the copy is not written', () => {
+  const s = setup();
+  writeFileSync(join(s.src, DAY), 'y'.repeat(1000000));   // 976 KiB, under the 1M cap
+  // plenty at the start; at the promotion only 1500 KiB, and 1500 - 976 - 1 is under the 1000 KiB reserve
+  const d = dfStub(s, [10_000_000, 1500]);
+  const r = pull(s, { CHECK_REQ_DF: d.df, CHECK_REQ_RESERVE_KB: '1000' });
+  assert.match(r.line, /^CHECK request-pull fail · promoting requests-2026-12-11\.jsonl \(1000000 bytes\) would leave less than 1000 KiB free/);
+  assert.deepEqual(staged(s), [DAY], 'the transfer should have run');
+  assert.equal(d.calls(), 2);
+  assert.deepEqual(copies(s.dst), []);
+  assert.deepEqual(readdirSync(s.dst).filter((f) => f.startsWith('.promote')), []);
+});
+
+test('OVERRIDES (F37): a malformed or out-of-range override fails the run and copies nothing', () => {
+  for (const [k, v] of [['CHECK_REQ_WINDOW_DAYS', '08'], ['CHECK_REQ_WINDOW_DAYS', '0'], ['CHECK_REQ_WINDOW_DAYS', '401'],
+    ['CHECK_REQ_MAX_SIZE', '0'], ['CHECK_REQ_MAX_SIZE', '2G'], ['CHECK_REQ_MAX_SIZE', '1025M'], ['CHECK_REQ_MAX_SIZE', '-1'],
+    ['CHECK_REQ_RESERVE_KB', '-1'], ['CHECK_REQ_RESERVE_KB', '999999999999'], ['CHECK_REQ_RESERVE_KB', '1e9'],
+    ['CHECK_REQ_TODAY', '2026-02-30'], ['CHECK_REQ_TODAY', '2026-12-12 -400 days']]) {
+    const s = setup();
+    writeFileSync(join(s.src, DAY), REC(1));
+    const r = pull(s, { [k]: v });
+    assert.match(r.line, new RegExp(`^CHECK request-pull fail · bad ${k} `), `${k}=${v}: ${r.line}`);
+    assert.equal(existsSync(join(s.dst, DAY)), false, `${k}=${v} copied`);
+  }
+});
+
+test('WINDOW (F37): the window crosses month, year and leap-day boundaries by the calendar', () => {
+  const s = setup();
+  const yes = ['requests-2026-12-01.jsonl', 'requests-2027-01-01.jsonl', 'requests-2027-01-02.jsonl'];
+  const no = ['requests-2026-11-30.jsonl', 'requests-2027-01-03.jsonl'];
+  for (const n of [...yes, ...no]) writeFileSync(join(s.src, n), REC(1));
+  pull(s, { CHECK_REQ_TODAY: '2027-01-01' });   // 32 days counting today: back to 2026-12-01
+  assert.deepEqual(copies(s.dst), yes);
+  const t = setup();
+  const leapYes = ['requests-2028-02-29.jsonl', 'requests-2028-03-01.jsonl', 'requests-2028-03-02.jsonl'];
+  for (const n of [...leapYes, 'requests-2028-02-28.jsonl']) writeFileSync(join(t.src, n), REC(1));
+  pull(t, { CHECK_REQ_TODAY: '2028-03-01', CHECK_REQ_WINDOW_DAYS: '2' });
+  assert.deepEqual(copies(t.dst), leapYes);
+});
+
+test('WINDOW (F37): unpinned, "today" is the UTC date whatever the host\'s time zone', () => {
+  const utc = () => new Date().toISOString().slice(0, 10);
+  const day = (ref, k) => `requests-${new Date(Date.parse(`${ref}T00:00:00Z`) + k * 86400000).toISOString().slice(0, 10)}.jsonl`;
+  // UTC-12 is a day behind UTC before 12:00 UTC, UTC+14 a day ahead from 10:00 UTC: at any hour one of them differs
+  for (const tz of ['Etc/GMT+12', 'Etc/GMT-14']) {
+    for (let attempt = 0; ; attempt++) {   // one reference date per attempt; a run that crosses UTC midnight is redone
+      const ref = utc(); const s = setup();
+      for (const k of [-1, 0, 1, 2]) writeFileSync(join(s.src, day(ref, k)), REC(1));
+      const r = pull(s, { CHECK_REQ_TODAY: '', CHECK_REQ_WINDOW_DAYS: '1', TZ: tz });
+      if (utc() !== ref && attempt < 2) continue;
+      assert.match(r.line, /^CHECK request-pull ok · /);
+      assert.deepEqual(copies(s.dst), [day(ref, 0), day(ref, 1)], `TZ=${tz}`);
+      break;
+    }
+  }
 });
 
 test('EMPTY: a reachable source with no day file warns (the proxy writes one a day)', () => {

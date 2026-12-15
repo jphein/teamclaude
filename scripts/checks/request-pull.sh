@@ -20,7 +20,8 @@
 # Trust: the destination's parents belong to this user (the plan's data directory); the VM is not trusted beyond
 # rsync's own receiver checks, which is why the version is checked.
 # Inputs (tests): CHECK_REQ_SRC (rsync source, ending in /), CHECK_REQ_DIR, CHECK_REQ_RSH, CHECK_REQ_RSYNC,
-# CHECK_REQ_LOCK_WAIT_S, CHECK_REQ_MIN_RSYNC.
+# CHECK_REQ_LOCK_WAIT_S, CHECK_REQ_MIN_RSYNC, CHECK_REQ_TODAY (UTC YYYY-MM-DD), CHECK_REQ_WINDOW_DAYS, CHECK_REQ_MAX_SIZE,
+# CHECK_REQ_RESERVE_KB, CHECK_REQ_DF (the df to run).
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 NAME=request-pull
@@ -38,8 +39,42 @@ lock_wait=${CHECK_REQ_LOCK_WAIT_S:-60}
 min_rsync=${CHECK_REQ_MIN_RSYNC:-3.4.0}
 [[ "$min_rsync" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || min_rsync=3.4.0
 RE='^requests-[0-9]{4}-[0-9]{2}-[0-9]{2}\.jsonl$'
-FILTERS=(--filter='- */' --filter='+ /requests-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl' --filter='- *')
 fail() { check_emit "$NAME" fail "$1 at $(check_now)" "$NEXT"; }
+# Bounds on what the VM can make this host store (Claude Security F37, 2026-12-11; xreview #169 r1): the VM chooses
+# the names and the sizes, and this side is the operator's home.
+#   names: only the day names of a window are asked for, each by name: tomorrow (a VM clock a little ahead across
+#          midnight), today and window-1 days back, so window+1 names (33 by default). Days are UTC dates, as the
+#          ledger names them (src/request-ledger.js, which keeps 30); "today" is read once per run. A staged file
+#          outside the window is never promoted, and --delete-excluded drops it from the staging mirror.
+#   size:  a file over max-size is neither fetched nor promoted (a little over the ledger's 64 MB day cap).
+#   space: no transfer starts unless the reserve plus the staging mirror's worst case ((names + 1) x max-size: every
+#          name at the cap, plus rsync's temporary copy of the one it is replacing) is free, and no promotion may eat
+#          into the reserve. This is best effort, not a quota: other writers on the filesystem are not held off
+#          between the reading and the write, and it counts bytes, not the blocks they take.
+# Promoted copies are never pruned: they are the plan's only history once the VM's 30 days pass, so the history grows
+# by at most a day file a day; what one run can add is bounded, the history's lifetime total is not.
+# The overrides are for tests and the operator; a malformed one fails the run rather than falling back silently.
+window=${CHECK_REQ_WINDOW_DAYS:-32}
+{ [[ "$window" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$window" -le 400 ]; } || fail "bad CHECK_REQ_WINDOW_DAYS (1..400)"
+max_size=${CHECK_REQ_MAX_SIZE:-80M}
+[[ "$max_size" =~ ^([1-9][0-9]{0,9})([KM]?)$ ]] || fail "bad CHECK_REQ_MAX_SIZE (bytes, or K or M)"
+case ${BASH_REMATCH[2]} in K) max_bytes=$(( BASH_REMATCH[1] * 1024 )) ;; M) max_bytes=$(( BASH_REMATCH[1] * 1048576 )) ;; *) max_bytes=${BASH_REMATCH[1]} ;; esac
+[ "$max_bytes" -le 1073741824 ] || fail "bad CHECK_REQ_MAX_SIZE (at most 1024M)"
+reserve_kb=${CHECK_REQ_RESERVE_KB:-1048576}   # 1 GiB
+[[ "$reserve_kb" =~ ^(0|[1-9][0-9]{0,10})$ ]] || fail "bad CHECK_REQ_RESERVE_KB (0..99999999999)"
+today=${CHECK_REQ_TODAY:-$(date -u +%F)}   # tests pin it
+{ [[ "$today" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && [ "$(date -u -d "$today" +%F 2>/dev/null)" = "$today" ]; } || fail "bad CHECK_REQ_TODAY"
+declare -A INWIN=()
+FILTERS=(--filter='- */')
+for i in $(seq -1 $(( window - 1 ))); do
+  n="requests-$(date -u -d "$today $(( -i )) days" +%F).jsonl"
+  INWIN[$n]=1; FILTERS+=(--filter="+ /$n")
+done
+FILTERS+=(--filter='- *')
+names=${#INWIN[@]}
+stage_kb=$(( (names + 1) * ((max_bytes + 1023) / 1024) ))
+df=${CHECK_REQ_DF:-df}
+avail_kb() { "$df" -Pk -- "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'; }
 # a transport message, reduced to plain characters on one line: it comes from the other side
 plain() { printf '%s' "$1" | tail -n 3 | tr '\n' ' ' | tr -cd 'A-Za-z0-9 ._:/()=-' | cut -c1-120; }
 
@@ -62,19 +97,25 @@ flock -E 75 -w "$lock_wait" 9; lrc=$?
 st="$dst/.staging"
 [ -L "$st" ] && fail "$st is a symlink; nothing copied"
 mkdir -p "$st" 2>/dev/null && chmod 0700 "$st" || fail "cannot make $st"
-out=$(timeout 180 "$rsync" -rtc --no-links --delete --chmod=F600 --timeout=60 -e "$rsh" "${FILTERS[@]}" "$src" "$st/" 2>&1 \
+a=$(avail_kb "$dst"); [[ "$a" =~ ^[0-9]+$ ]] || fail "cannot read the free space under $dst"
+[ "$a" -ge $(( reserve_kb + stage_kb )) ] \
+  || fail "only $a KiB free under $dst (the reserve $reserve_kb KiB plus $stage_kb KiB for staging $names days); nothing copied"
+out=$(timeout 180 "$rsync" -rtc --no-links --delete --delete-excluded --max-size="$max_bytes" --chmod=F600 --timeout=60 -e "$rsh" "${FILTERS[@]}" "$src" "$st/" 2>&1 \
   | tail -c 4096; exit "${PIPESTATUS[0]}"); rc=$?   # only the last 4 KB is kept: the other side decides how much it prints
 [ $rc -eq 0 ] || fail "copying $src: rsync exit $rc ($(plain "$out")); the copies are untouched"
 
-promoted=0; differ=(); staged=0
+promoted=0; differ=(); over=(); staged=0
 for f in "$st"/*; do
   [ -e "$f" ] || [ -L "$f" ] || continue
   n=$(basename "$f")
   [[ "$n" =~ $RE ]] || continue
+  [ -n "${INWIN[$n]:-}" ] || continue   # staged before the window existed, or outside it: never promoted (F37)
   [ -f "$f" ] && [ ! -L "$f" ] || continue
   staged=$(( staged + 1 ))
   c="$dst/$n"
   new=$(stat -c %s "$f") || fail "cannot read the size of staged $n"
+  # --max-size only decides what is fetched: a file staged before the cap, or by an older run, can still be over it
+  if [ "$new" -gt "$max_bytes" ]; then over+=("$n ($new bytes)"); continue; fi
   if [ -e "$c" ] || [ -L "$c" ]; then
     { [ -f "$c" ] && [ ! -L "$c" ]; } || fail "$c is not a regular file; nothing promoted over it"
     old=$(stat -c %s "$c") || fail "cannot read the size of $c"
@@ -85,6 +126,9 @@ for f in "$st"/*; do
   else
     old=0
   fi
+  a=$(avail_kb "$dst"); [[ "$a" =~ ^[0-9]+$ ]] || fail "cannot read the free space under $dst"
+  [ $(( a - new / 1024 - 1 )) -ge "$reserve_kb" ] \
+    || fail "promoting $n ($new bytes) would leave less than $reserve_kb KiB free under $dst; not promoted"
   tmp=$(mktemp "$dst/.promote.XXXXXX") || fail "cannot make a temporary file in $dst"
   { cp "$f" "$tmp" && chmod 0640 "$tmp" && mv -fT "$tmp" "$c"; } || { rm -f "$tmp"; fail "cannot promote $n"; }
   promoted=$(( promoted + new - old ))
@@ -96,8 +140,15 @@ for c in "$dst"/requests-*.jsonl; do
   [[ "$(basename "$c")" =~ $RE ]] && [ -f "$c" ] && [ ! -L "$c" ] || continue
   days=$(( days + 1 )); newest=$c
 done
-lines=$(wc -l < "$newest") || fail "cannot count the lines of $newest"
-fact="$days day files in $dst, $(basename "$newest") has $lines lines, +$promoted bytes this run"
+if [ -n "$newest" ]; then   # none yet when every staged day was refused (over the cap)
+  lines=$(wc -l < "$newest") || fail "cannot count the lines of $newest"
+  fact="$days day files in $dst, $(basename "$newest") has $lines lines, +$promoted bytes this run"
+else
+  fact="no day file in $dst yet, +$promoted bytes this run"
+fi
+if [ ${#over[@]} -gt 0 ]; then
+  check_emit "$NAME" warn "over the $max_bytes-byte cap, not promoted: $(IFS=';'; echo "${over[*]}"); $fact at $(check_now)" "$NEXT"
+fi
 if [ ${#differ[@]} -gt 0 ]; then
   check_emit "$NAME" warn "differs from the copy on the VM other than by growing, the copy kept: $(IFS=';'; echo "${differ[*]}"); $fact at $(check_now)" "$NEXT"
 fi

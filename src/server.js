@@ -48,6 +48,7 @@ import { removeAccountGuarded, RemovalError } from './account-removal.js';
 import { ConfigOpError, QUOTA_BUCKETS, setAccountThreshold, setBucketThresholds, thresholdRatio, thresholdTable } from './config-ops.js';
 import { envVar, legacyControlUrl } from './brand.js';
 import { parseRequestJson } from './request-json.js';
+import { createDrainState, DRAIN_RETRY_AFTER_SECONDS } from './drain.js';
 import { isIP } from 'node:net';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
@@ -658,6 +659,9 @@ const CLIENT_KEY_REFUSED_PATHS = new Map([
   // anything.
   ['/teamclaude/account', 'a client key cannot change accounts'],
   ['/teamclaude/restart', 'a client key cannot restart the service'],
+  // Drain stops new traffic for the whole proxy, which is the operator's call (upstream 96e1255).
+  ['/teamclaude/drain', 'a client key cannot drain the proxy'],
+  ['/teamclaude/undrain', 'a client key cannot drain the proxy'],
   // Spends a banked reset: irreversible, and the operator's call alone.
   ['/teamclaude/resets/redeem', 'a client key cannot spend a banked reset'],
   // Add account (review, 2026-10-25): unlike Reauth there is no identity to
@@ -747,14 +751,17 @@ export function callerView(client, sso = null, scope = undefined) {
  * @param {any} [sx]
  * @param {any} [clientUsage]
  * @param {any} [dimensionUsage]
- * @param {{ bindHost?: string|null, requestLedger?: import('./request-ledger.js').RequestLedger|null }} [opts]  `bindHost`: the address the caller
+ * @param {{ bindHost?: string|null, requestLedger?: import('./request-ledger.js').RequestLedger|null, drain?: import('./drain.js').DrainState|null }} [opts]  `bindHost`: the address the caller
  *   binds, when it is not `config.proxy.host` (TEAMCLAUDE_HOST overrides it). The
  *   DNS-rebinding Host check accepts that address as naming this machine; given
  *   only the config value, a server bound off-box through the env var refused a
- *   key-less caller naming the very address it listens on (#423).
+ *   key-less caller naming the very address it listens on (#423). `drain`: the
+ *   operator drain state (drain.js); a server built without one keeps its own.
  */
-export function createProxyServer(accountManager, config, hooks = {}, sx = null, clientUsage = null, dimensionUsage = null, { bindHost = null, requestLedger = null } = {}) {
+export function createProxyServer(accountManager, config, hooks = {}, sx = null, clientUsage = null, dimensionUsage = null, { bindHost = null, requestLedger = null, drain: sharedDrain = null } = {}) {
   const boundHost = () => bindHost || config.proxy?.host;
+  // POST /teamclaude/drain flips it; the plain, TLS and MITM listeners all check and count against it.
+  const drain = sharedDrain ?? createDrainState();
   const upstream = config.upstream || 'https://api.anthropic.com';
   // Rationing counters for the dashboard (family-policy.js): one object per
   // family on hooks, so every listener built from them (plain, MITM, h2) counts
@@ -1166,7 +1173,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         const fable = familyStatus(config, 'fable', familyStats.fable);
         const mythos = familyStatus(config, 'mythos', familyStats.mythos);
         const failover = failoverState.snapshot(failoverPolicy(config));
-        res.end(JSON.stringify({ ...extra, ...status, caller: callerView(req.tcClient, sso, auth.scope), fable, mythos, failover, tunnels: tunnelStats.snapshot(), upstreamPool: upstreamPoolStatus(), mitm: { servedCa: servedMitmCa } }, null, 2));
+        res.end(JSON.stringify({ ...extra, ...status, caller: callerView(req.tcClient, sso, auth.scope), fable, mythos, failover, tunnels: tunnelStats.snapshot(), upstreamPool: upstreamPoolStatus(), mitm: { servedCa: servedMitmCa }, drain: drain.status() }, null, 2));
         return;
       }
 
@@ -1615,6 +1622,25 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         return;
       }
 
+      // Drain for maintenance (drain.js, upstream 96e1255). While draining, the forwarding listener
+      // refuses NEW requests with a 503 and lets the ones in flight finish. The control plane stays
+      // open, so the operator can undrain. Local control only: the auth and cross-origin gates above
+      // apply, and a client key is refused by CLIENT_KEY_REFUSED_PATHS. Nothing is written to the
+      // config, so a restart clears it. Not the restart drain (SIGTERM, drainSeconds).
+      if (req.method === 'POST' && (req.url === '/teamclaude/drain' || req.url === '/teamclaude/undrain')) {
+        const wantDrain = req.url === '/teamclaude/drain';
+        const wasDraining = drain.isDraining();
+        if (wantDrain) drain.start();
+        else drain.stop();
+        if (wantDrain && !wasDraining) {
+          console.log(`[TeamClaude] Draining ${viaWhom(req)}: new requests get 503 until /teamclaude/undrain (${drain.status().inFlight} in flight)`);
+        } else if (!wantDrain && wasDraining) {
+          console.log(`[TeamClaude] Drain lifted ${viaWhom(req)}: accepting new requests`);
+        }
+        json(res, 200, { ok: true, ...drain.status() });
+        return;
+      }
+
       // POST /teamclaude/restart — restart the service the way `service.restart`
       // says (default: the systemd user unit). Answers 200 only once the
       // restart is actually under way; a host that cannot do it gets 501 with
@@ -2045,7 +2071,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   // Opt-in egress pin: null unless config.egress.pin is set, and then shared by
   // the base listener and the MITM one so both honour the same hold.
   const egress = createEgressGuard(config, logLine);
-  const forward = createProxyRequestListener({ accountManager, upstream, logDir, hooks: channelHooks('h'), sx, holdMs, config, egress, clientUsage, dimensionUsage, requestLedger });
+  const forward = createProxyRequestListener({ accountManager, upstream, logDir, hooks: channelHooks('h'), sx, holdMs, config, egress, clientUsage, dimensionUsage, requestLedger, drain });
   const server = http.createServer(requestHandler);
   server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
 
@@ -2088,7 +2114,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
     servedMitmCa ||= describeCa(c.caCertPem);
     return { key: c.leafKeyPem, cert: c.leafCertPem };
   };
-  server.on('connect', createConnectHandler({ config, accountManager, ensureLeaf, logDir, hooks: channelHooks('m'), log: logLine, sx, egress, clientUsage, dimensionUsage, tunnelStats, requestLedger }));
+  server.on('connect', createConnectHandler({ config, accountManager, ensureLeaf, logDir, hooks: channelHooks('m'), log: logLine, sx, egress, clientUsage, dimensionUsage, tunnelStats, requestLedger, drain }));
   // Remote Control's real-time channel is a WebSocket, not a request/response
   // call — Node fires 'upgrade' for that handshake, never 'request', so it
   // needs its own listener (base-URL routing path; the MITM path wires the
@@ -2811,8 +2837,10 @@ let lastRequestId = 0;
  * @param {string|null} [opts.forcedClient]
  * @param {Object|null} [opts.dimensionUsage]
  * @param {import('./request-ledger.js').RequestLedger|null} [opts.requestLedger] one durable record per finished request (row ea2a3877)
+ * @param {import('./drain.js').DrainState|null} [opts.drain]  the shared operator drain state (drain.js); a listener made without one keeps its own, which never drains
  */
-export function createProxyRequestListener({ accountManager, upstream, logDir = null, hooks = {}, sx = null, holdMs = 0, config = {}, forcedPin = null, egress = null, clientUsage = null, forcedClient = null, dimensionUsage = null, requestLedger = null }) {
+export function createProxyRequestListener({ accountManager, upstream, logDir = null, hooks = {}, sx = null, holdMs = 0, config = {}, forcedPin = null, egress = null, clientUsage = null, forcedClient = null, dimensionUsage = null, requestLedger = null, drain = null }) {
+  const drainState = drain ?? createDrainState();
   // Shared with createProxyServer's status endpoint through hooks; a listener
   // built on its own (tests, embedders) keeps a private one.
   const familyStats = familyStatsOn(hooks);
@@ -2830,6 +2858,9 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
     // outer catch tells an entry it still has to account for from one that is
     // already closed.
     let openEntry = null;
+    // Set once this request is admitted past the drain gate; released in the finally below.
+    /** @type {(() => void)|null} */
+    let leaveDrain = null;
     try {
       // Refused before any path-prefix classification below, so each of those
       // sees the path upstream will see (see hasDotSegment). Logged like the
@@ -2871,6 +2902,26 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         return;
       }
       const hideActivity = isEventLog && eventLogging !== 'show';
+      // Operator drain (drain.js). Checked before anything is taken or waited on, so a refused
+      // request costs no account and no egress hold. An admitted request is counted from here until
+      // this listener returns, on every path. The answer carries Connection: close, except on
+      // HTTP/2, which forbids that header.
+      if (drainState.isDraining()) {
+        /** @type {Record<string, string>} */
+        const headers = { 'Content-Type': 'application/json', 'retry-after': String(DRAIN_RETRY_AFTER_SECONDS) };
+        if ((req.httpVersionMajor ?? 1) < 2) headers.connection = 'close';
+        res.writeHead(503, headers);
+        res.end(JSON.stringify({
+          type: 'error',
+          error: {
+            type: 'overloaded_error',
+            message: 'The proxy is draining (maintenance). Retry shortly.',
+            details: { error_code: 'draining' },
+          },
+        }));
+        return;
+      }
+      leaveDrain = drainState.enter();
       // Egress pin (opt-in): with the exit IP off the pinned one — a VPN that
       // dropped — hold rather than send. Upstream answers a request from an
       // unexpected region with a 403 that Claude Code reports as a dead session,
@@ -3395,6 +3446,8 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // forwardRequest, and the inner `finally` calls onRequestEnd after the
       // response has streamed.
       answerUnhandled(res);
+    } finally {
+      leaveDrain?.();
     }
   };
 }

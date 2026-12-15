@@ -74,3 +74,81 @@ export function drainMsFrom(config) {
   const s = typeof raw === 'number' ? raw : NaN; // unset, null or a string is the default, never 0
   return (Number.isFinite(s) && s >= 0 ? s : DEFAULT_DRAIN_SECONDS) * 1000;
 }
+
+// ── Operator drain (upstream 96e1255, #601) ─────────────────────────────────
+// POST /teamclaude/drain and /teamclaude/undrain: the state behind them. Separate from the restart
+// drain above (am.draining, set only on SIGTERM): this one is the operator's, the process keeps
+// listening, and the control plane stays open so an undrain works.
+//
+// A draining proxy refuses NEW requests through the forwarding listener with a 503 and leaves the
+// ones already in flight alone, so a long streaming answer finishes. It is not the upstream
+// admission gate (admission-gate.js), which bounds how many upstream requests run at once; this one
+// is about whether the proxy takes new work at all.
+//
+// What is counted: each request the forwarding listener admits, from the moment it is admitted
+// until the listener is done with it. That covers MITM-intercepted requests too, since they run
+// through the same listener. Not counted: blind CONNECT tunnels (passthrough), the WebSocket relay
+// used by Remote Control, and absolute-form forward-proxy requests. None of those is refused either.
+//
+// Upstream's proxy.drainTimeoutSeconds (an opt-in SIGTERM wait on this count) is not taken: the
+// fork's drainSeconds above already makes every SIGTERM wait for open streams, with the watchdog
+// marker, under the VM's TERM-to-KILL window; a second key for the same window would conflict. Its
+// waitForIdle went with it: nothing here waits on this count.
+
+/**
+ * @typedef {{ draining: boolean, since: string|null, inFlight: number }} DrainStatus
+ */
+
+// The Retry-After on a refused request: long enough that a client does not hammer a proxy that is
+// draining, short enough that an undrain or a restart is picked up quickly.
+export const DRAIN_RETRY_AFTER_SECONDS = 5;
+
+/** @typedef {ReturnType<typeof createDrainState>} DrainState */
+
+/**
+ * @returns {{
+ *   isDraining: () => boolean,
+ *   start: () => void,
+ *   stop: () => void,
+ *   status: () => DrainStatus,
+ *   enter: () => () => void,
+ * }}
+ */
+export function createDrainState() {
+  let draining = false;
+  /** @type {string|null} */
+  let since = null;
+  let inFlight = 0;
+
+  return {
+    isDraining: () => draining,
+
+    // A second start keeps the first moment, so `since` says when the drain began.
+    start() {
+      if (draining) return;
+      draining = true;
+      since = new Date().toISOString();
+    },
+
+    stop() {
+      draining = false;
+      since = null;
+    },
+
+    status() {
+      return { draining, since, inFlight };
+    },
+
+    // Counts one request. The returned release uncounts it, and only the first call does anything,
+    // so a path that releases twice cannot drive the count below what is really in flight.
+    enter() {
+      inFlight++;
+      let left = false;
+      return () => {
+        if (left) return;
+        left = true;
+        inFlight--;
+      };
+    },
+  };
+}

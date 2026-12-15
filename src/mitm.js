@@ -907,8 +907,9 @@ const CAP_HEADROOM = 32;
  * @param {import('./request-ledger.js').RequestLedger|null} [opts.requestLedger] handed to the terminating listener
  * @param {import('./tunnel-stats.js').TunnelStats|null} [opts.tunnelStats]  counts blind tunnels per client
  * @param {Function} [opts.dialLookup]  the DNS lookup a blind tunnel dials with (tests delay it)
+ * @param {import('./drain.js').DrainState|null} [opts.drain]  the shared operator drain state (drain.js), handed to each MITM listener
  */
-export function createConnectHandler({ config, accountManager, ensureLeaf, logDir = null, hooks = {}, log = () => {}, sx = null, egress = null, clientUsage = null, dimensionUsage = null, tunnelStats: givenStats = null, dialLookup = cachedLookup, requestLedger = null }) {
+export function createConnectHandler({ config, accountManager, ensureLeaf, logDir = null, hooks = {}, log = () => {}, sx = null, egress = null, clientUsage = null, dimensionUsage = null, tunnelStats: givenStats = null, dialLookup = cachedLookup, requestLedger = null, drain = null }) {
   // The cap is enforced from these counts, so a handler built without shared
   // stats still keeps its own (one listener's worth) rather than none.
   const tunnelStats = givenStats || new TunnelStats();
@@ -988,7 +989,7 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
     // Node 24.6 adds this buffer when an HTTP/1 response finishes, but its
     // HTTP/2 server leaves it undefined; timeout + undefined would be NaN.
     /** @type {any} */ (srv).keepAliveTimeoutBuffer ??= 1_000;
-    const listener = createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, forcedPin: pin || null, egress, clientUsage, forcedClient: client, dimensionUsage, requestLedger });
+    const listener = createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, forcedPin: pin || null, egress, clientUsage, forcedClient: client, dimensionUsage, requestLedger, drain });
     /** Whether this server's grant still admits its tunnels; when not, the server leaves the map (F28). */
     const admitted = () => {
       if (grantHolds(grant, client, /** @type {any} */ (config).proxy)) return true;

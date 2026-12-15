@@ -132,16 +132,39 @@ function setAndReturn(map, key, value) {
 }
 
 /**
- * A rollover reading held for the account a preemption pushed traffic off,
- * until a served request releases it or a fail-back hands it back. One hold per
- * escaped account, chained newest first, so a second preemption taken before the
- * first is settled holds both readings.
+ * A rollover reading held for an account traffic left after it rolled. A
+ * preemption holds the roll it pushed traffic off; a hand-back holds the roll
+ * the account it leaves gained. One hold per escaped account, chained newest
+ * first, so a second escape taken before the first is settled holds both
+ * readings.
  *
- * @typedef {Object} Hold
+ * A hold of either kind ends when its fleet confirms a serve on the account
+ * it is held for (`_releaseHeld`), or when traffic returns to that
+ * account and the reading is handed back (`_restOn`, `_firstSightOn`). A
+ * preemption's hold also ends when a serve is confirmed under its gen
+ * (`_releaseHeld`, subject to its fleet rule). That last release is the only
+ * one the kind decides.
+ *
+ * @typedef {PreemptionHold | HandBackHold} Hold
+ */
+/**
+ * @typedef {Object} PreemptionHold
+ * @property {'preemption'} kind
  * @property {number} idx the account the held reading was taken on
  * @property {Map<string, number>} windows window name to that window's reset, in epoch ms
  * @property {string|null} provider the fleet whose reading this preserves, null while no walk has moved it
- * @property {number} gen the stamp of the move that escaped this roll
+ * @property {number} gen the observation's gen at the move that escaped this roll
+ * @property {Hold|null} prev the escape still outstanding behind this one, null at the tail
+ */
+/**
+ * No gen: the move that leaves this roll is a move back, so a serve confirmed
+ * under a move's gen is no evidence about it.
+ *
+ * @typedef {Object} HandBackHold
+ * @property {'hand-back'} kind
+ * @property {number} idx the account the held reading was taken on
+ * @property {Map<string, number>} windows window name to that window's reset, in epoch ms
+ * @property {string|null} provider the fleet whose reading this preserves, null when no fleet was known at the hand-back
  * @property {Hold|null} prev the escape still outstanding behind this one, null at the tail
  */
 /**
@@ -445,6 +468,15 @@ export class SessionTracker {
   _ensure(sessionId, now) {
     sessionId = keyOf(sessionId);
     let s = this.sessions.get(sessionId);
+    // A record idle past the known window is forgotten, as every read of it
+    // (_live, pinnedAccount, the sweep) already treats it. Without this the
+    // conversation's own next request, which reaches the record through here
+    // first, brought it back with its pins, unless a sweep happened to run in
+    // between (#763).
+    if (s && this._isExpired(s, now)) {
+      this.sessions.delete(sessionId);
+      s = undefined;
+    }
     if (!s) {
       this._makeRoom(now);
       s = {

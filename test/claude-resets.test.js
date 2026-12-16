@@ -1136,3 +1136,73 @@ test('W3r r2: a learned scoped weekly at the wall has no known reset id: decline
   assert.match(r.reason, /no reset limit id is known/);
   assert.deepEqual(calls.claim, []);
 });
+
+// ── W3r xreview round 3 ──────────────────────────────────────────────────────────────────────────
+// The review's counterexample under the other verdicts that count toward "dry": a is walled and holds
+// a reset; b holds none and is held as `exhausted` or `upstream-rejected` on cached readings. Without
+// b's fresh usage applied, nothing is spent on a.
+async function unprovenHeld(verdict, bRead, { applyThrows = false } = {}) {
+  const h = heldHarness({ accounts: [oauth('a'), oauth('b')], onStatus: (acc) => (acc.name === 'b' ? bRead : null) });
+  const [a, b] = h.am.accounts;
+  fableSpent(a, 6 * DAY);
+  b.quota.resetCredits = { available: 0, applicable: 0, seenAt: Date.now() };
+  if (verdict === 'exhausted') {
+    fableSpent(b, DAY);
+    b.status = 'exhausted';
+  } else {
+    Object.assign(b.quota, { unified5h: 0.5, unified5hReset: Date.now() + 2 * H, unified7d: 0.5, unified7dFable: 0.5, unifiedStatus: 'rejected', unifiedStatusSeenAt: Date.now() });
+  }
+  assert.equal(h.am.unavailableReason(b, FABLE.model), verdict, `b is held as ${verdict}`);
+  if (applyThrows) {
+    const real = h.am.applyUsageData.bind(h.am);
+    h.am.applyUsageData = (index, usage) => { if (h.am.accounts[index]?.name === 'b') throw new Error('bad payload'); return real(index, usage); };
+  }
+  const r = await h.redeemer.maybeRedeemForPool(h.am.accounts, FABLE);
+  return { r, calls: h.calls };
+}
+
+for (const verdict of ['exhausted', 'upstream-rejected']) {
+  test(`W3r r3: a sibling held as ${verdict} whose status read carries no usage leaves the pool unproven`, async () => {
+    const { r, calls } = await unprovenHeld(verdict, { reset: parseResetStatus(block()) });
+    assert.equal(r.redeemed, false);
+    assert.equal(r.account, 'b');
+    assert.match(r.reason, /carried no usage.*not known to be dry/);
+    assert.deepEqual(calls.claim, []);
+  });
+  test(`W3r r3: a sibling held as ${verdict} whose fresh usage cannot be applied leaves the pool unproven`, async () => {
+    const { r, calls } = await unprovenHeld(verdict, { reset: parseResetStatus(block()), usage: headroom }, { applyThrows: true });
+    assert.equal(r.redeemed, false);
+    assert.equal(r.account, 'b');
+    assert.match(r.reason, /could not be applied.*not known to be dry/);
+    assert.deepEqual(calls.claim, []);
+  });
+}
+
+test('W3r r3: the walk\'s own target, its fresh usage not applied, is not spent on', async () => {
+  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('a')], onStatus: () => ({ reset: parseResetStatus(block()) }) });
+  fableSpent(am.accounts[0], 6 * DAY);
+  const r = await redeemer.maybeRedeemForPool(am.accounts, FABLE);
+  assert.equal(r.redeemed, false);
+  assert.equal(r.account, 'a');
+  assert.match(r.reason, /carried no usage.*not known to be dry/);
+  assert.deepEqual(calls.claim, []);
+});
+
+test('W3r r3: a same-model answer stays cached for the minute and is read again after it, with no other call between', async () => {
+  let clock = Date.now();
+  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('a')] });
+  redeemer.now = () => clock;
+  fableSpent(am.accounts[0], 6 * DAY);
+  am.accounts[0].quota.resetCredits = { available: 0, applicable: 0, seenAt: Date.now() };
+  const first = await redeemer.maybeRedeemForPool(am.accounts, FABLE);
+  assert.equal(first.redeemed, false);
+  assert.equal(calls.status, 1);
+  clock += NOTHING_REUSE_MS - 1;
+  assert.equal(await redeemer.maybeRedeemForPool(am.accounts, FABLE), first, 'still inside the minute: the same answer');
+  assert.equal(calls.status, 1, 'and no read');
+  clock += 1;
+  const later = await redeemer.maybeRedeemForPool(am.accounts, FABLE);
+  assert.notEqual(later, first, 'a minute on: a new answer');
+  assert.equal(calls.status, 2, 'from a fresh read');
+  assert.deepEqual(calls.claim, []);
+});

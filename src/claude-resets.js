@@ -578,9 +578,10 @@ export class ClaudeResetRedeemer {
       if (v === 'serves') return { redeemed: false, available: true, account: name, reason: 'a fresh read shows it can serve the request; nothing spent' };
       if (v === 'unknown') return { redeemed: false, account: name, reason: 'its availability could not be judged; nothing spent' };
       const why = this.am.unavailableReason(a, model);
-      // Held out on its quota without a fresh reading applied: that reading may be stale, so the pool
-      // is not known to be dry.
-      if (unapplied && why === 'quota') {
+      // Every verdict that counts toward "dry" (quota, exhausted, throttled, upstream-rejected) needs this
+      // attempt's fresh reading applied, the walk's own target included: without it the verdict may rest
+      // on stale readings, so the pool is not known to be dry.
+      if (unapplied && why !== null && SWEEP_READ_REASONS.has(why)) {
         return { redeemed: false, account: name, reason: `${unapplied}, so the pool is not known to be dry; nothing spent` };
       }
       // Held out only by the proxy's own threshold: it has headroom, so this is no real wall.

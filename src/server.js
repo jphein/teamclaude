@@ -5326,6 +5326,9 @@ async function relayOnClientCredential(req, res, upstream, sx, route, ctx) {
     }
     const buf = await readResponseBytes(upstreamRes, undefined, { method: req.method, idleMs: resolveBodyIdleTimeout() });   // bounded (scan F7) and timed (607ecd2)
     ctx.status = upstreamRes.status;
+    // This branch also relays a whole buffered body, so it names the error type
+    // the same way (W3e xreview r2 #1); `buf` is only read.
+    noteErrorType(ctx, upstreamRes.status, buf, upstreamRes.headers.get('content-type'));
     res.writeHead(upstreamRes.status, responseHeaders);
     res.end(buf);
   } catch (err) {

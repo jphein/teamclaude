@@ -305,3 +305,56 @@ test('r1 #2: a family 403 relayed as it came (no other account, no fallback) nam
     upstream.close();
   }
 });
+
+// ── xreview r2 (gpt-6.1-sol, PR 194) ─────────────────────────────────────────
+
+test('r2 #1: a scope-denied pooled request relayed on the client credential that ends in a JSON 404 names not_found_error, bytes unchanged', async () => {
+  // The client-credential answer, non-canonical JSON so any re-serialization would show.
+  const raw404 = Buffer.from('{"type":"error", "error":{"type":"not_found_error","message":"no such profile \\u00e9"}}\n');
+  /** @type {string[]} */
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    const token = (req.headers.authorization || '').replace(/^Bearer /, '');
+    seen.push(token);
+    if (token !== 'client-token') {
+      // The pooled seat's scope refusal (as scope-403-client-credential.test.js).
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'permission_error', message: 'OAuth token does not meet scope requirement user:profile',
+        details: { error_code: 'oauth_scope_insufficient', required_scopes: ['user:profile'], match: 'any' } } }));
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'application/json', 'x-upstream-marker': 'm-2' });
+    res.end(raw404);
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: 'a-token' }, { name: 'b', type: 'oauth', accessToken: 'b-token' }], 0.98,
+    { refreshFn: async () => { throw new Error('must not refresh on a 403'); } });
+  /** @type {any[]} */
+  const ends = [];
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upstreamPort}` },
+    { onRequestEnd: (/** @type {any} */ _id, /** @type {any} */ info) => ends.push(info) });
+  const port = await listen(proxy);
+  try {
+    const got = await new Promise((resolve, reject) => {
+      const rq = http.request({ host: '127.0.0.1', port, path: '/api/profile-required', method: 'GET', headers: { 'x-api-key': 'k', authorization: 'Bearer client-token' } }, (res) => {
+        /** @type {Buffer[]} */ const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, raw: Buffer.concat(chunks) }));
+      });
+      rq.on('error', reject);
+      rq.end();
+    });
+    await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual(seen, ['a-token', 'client-token'], 'the pooled try, then the client-credential relay');
+    assert.equal(/** @type {any} */ (got).status, 404);
+    assert.ok(/** @type {any} */ (got).raw.equals(raw404), 'the client gets the relayed bytes, byte for byte');
+    assert.equal(/** @type {any} */ (got).headers['x-upstream-marker'], 'm-2');
+    assert.equal(ends.at(-1)?.status, 404);
+    assert.equal(ends.at(-1)?.attempts, 2);
+    assert.equal(ends.at(-1)?.errorType, 'not_found_error');
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});

@@ -33,7 +33,7 @@ test('a Fable 429 retried off the current account diverts Fable alone, the curso
     'anthropic-ratelimit-unified-7d_oi-status': 'rejected',
     'anthropic-ratelimit-unified-7d_oi-utilization': '1.0',
     'anthropic-ratelimit-unified-7d_oi-reset': String(Math.floor(Date.now() / 1000) + 86400),
-  }, FABLE, 429);
+  }, FABLE, { httpStatus: 429 }); // Fork: the status goes in the options object
 
   // server.js retries with the refused account in the request's tried set.
   const retry = am.getActiveAccount(new Set([main.index]), FABLE);
@@ -51,6 +51,10 @@ test('a transport-error retry off the current account still moves the cursor', (
   // able to serve Opus, so this is not a per-family diversion.
   const retry = am.getActiveAccount(new Set([main.index]), OPUS);
   assert.equal(retry.name, 'spare');
+  // W2g xreview r1: the cursor itself moves, so the next request with no
+  // exclusion goes to spare too.
+  assert.equal(am.currentIndex, retry.index, 'the global cursor moved to spare');
+  assert.equal(am.getActiveAccount(null, OPUS).name, 'spare', 'a later Opus request follows the cursor');
 });
 
 test('a Fable request that ends on the exhausted-fleet probe does not move the cursor', () => {

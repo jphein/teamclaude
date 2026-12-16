@@ -203,3 +203,22 @@ test('a probe with no session window clears a stale session reading; headers nev
   assert.equal(weeklyOnlyHeaders.accounts[0].quota.unified5hReset, sessionReset);
   assert.equal(weeklyOnlyHeaders.accounts[0].quota.unified5hSeenAt, seenAt);
 });
+
+// W2g xreview r1: the Codex probe clearing a session reading judges a stored
+// rejection on the weekly it brings, as the Anthropic probe does.
+test('a Codex probe clearing the session reading keeps a rejection its spent weekly explains', () => {
+  for (const [label, weeklyUsed, kept] of [['weekly open', 0.1, false], ['weekly spent', 0.99, true]]) {
+    const am = new AccountManager(
+      [{ name: 'c', type: 'oauth', provider: 'codex', accountId: 'acct-c', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }],
+      0.98,
+    );
+    const q = am.accounts[0].quota;
+    Object.assign(q, {
+      unified5h: 0.99, unified5hReset: Date.now() + 3600_000, unified5hSeenAt: Date.now() - 60_000, sessionWindowStated: true,
+      unifiedStatus: 'rejected', unifiedStatusSeenAt: Date.now() - 60_000,
+    });
+    am.applyCodexUsageData(0, { fiveHour: null, sevenDay: { utilization: weeklyUsed, resetAt: Date.now() + 86_400_000 } });
+    assert.equal(q.unified5h, null, label);
+    assert.equal(q.unifiedStatus, kept ? 'rejected' : null, label);
+  }
+});

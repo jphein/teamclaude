@@ -268,3 +268,16 @@ test('a manual switch to a capped account says it is capped, not at its threshol
   setQuota(am.accounts[1], { unified5h: 0.6, unified7d: 0.1 });
   assert.deepEqual(am.eligibility(1, { manualSwitch: true }), { eligible: false, reason: 'at its maxUsage cap' });
 });
+
+// W2g xreview r1: the standard API limits read a cap of 0 as a hard stop too,
+// with or without a reading, as the unified buckets do (_atCap).
+test('a tokens or requests cap of 0 is a hard stop with no reading, and a positive one still waits for one', () => {
+  for (const bucket of ['tokens', 'requests']) {
+    const zero = new AccountManager([oauth('a', { maxUsage: { [bucket]: 0 } })], 0.98);
+    assert.equal(zero.capExceeded(zero.accounts[0]), bucket, `${bucket}: 0 with no reading`);
+    const half = new AccountManager([oauth('a', { maxUsage: { [bucket]: 0.5 } })], 0.98);
+    assert.equal(half.capExceeded(half.accounts[0]), null, `${bucket}: 0.5 with no reading is not reached`);
+    Object.assign(half.accounts[0].quota, { [`${bucket}Limit`]: 1000, [`${bucket}Remaining`]: 400 });
+    assert.equal(half.capExceeded(half.accounts[0]), bucket, `${bucket}: 0.6 used reaches 0.5`);
+  }
+});

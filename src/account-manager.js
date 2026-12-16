@@ -1221,13 +1221,13 @@ export class AccountManager {
     const family = this._familyCapBucket(account, model);
     if (family) return family;
 
-    const tokensCap = this.capFor('tokens', account);
-    if (tokensCap != null && q.tokensLimit != null && q.tokensRemaining != null
-      && 1 - q.tokensRemaining / q.tokensLimit >= tokensCap) return 'tokens';
-
-    const requestsCap = this.capFor('requests', account);
-    if (requestsCap != null && q.requestsLimit != null && q.requestsRemaining != null
-      && 1 - q.requestsRemaining / q.requestsLimit >= requestsCap) return 'requests';
+    // Through _atCap as the unified buckets are, so a cap of 0 is a hard stop
+    // here too, with or without a reading (W2g xreview r1; upstream reads these
+    // two only once both headers have been seen).
+    const standardUsed = (/** @type {number|null} */ limit, /** @type {number|null} */ remaining) =>
+      (limit != null && remaining != null ? 1 - remaining / limit : null);
+    if (this._atCap(this.capFor('tokens', account), standardUsed(q.tokensLimit, q.tokensRemaining))) return 'tokens';
+    if (this._atCap(this.capFor('requests', account), standardUsed(q.requestsLimit, q.requestsRemaining))) return 'requests';
 
     return null;
   }
@@ -4703,6 +4703,13 @@ export class AccountManager {
       // evidence than the probe.
       q.unified5h = null;
       q.unified5hSeenAt = null;
+      // A `rejected` verdict goes with the reading, as on the probe path
+      // (noteSessionWindow), unless a spent weekly still explains it (W2g
+      // xreview r1): with the reading gone nothing else would clear it.
+      if (q.unifiedStatus === 'rejected' && !this._weeklyExplainsRejection(account)) {
+        q.unifiedStatus = null;
+        q.unifiedStatusSeenAt = null;
+      }
       changed = true;
     }
     if (q.unified7d != null && q.unified7dReset && now >= q.unified7dReset) {
@@ -5926,7 +5933,10 @@ export class AccountManager {
     // Same sticky fact the header path records, and a probe's word that there
     // is no session window clears a reading left from before a plan change
     // (see noteSessionWindow).
-    noteSessionWindow(q, { session: !!usage.fiveHour, weekly: !!usage.sevenDay, clear: true });
+    // rejectionExplained as on the Anthropic probe (W2g xreview r1). A Codex
+    // response sets no unifiedStatus today, so this guards a verdict that
+    // could only come from elsewhere.
+    noteSessionWindow(q, { session: !!usage.fiveHour, weekly: !!usage.sevenDay, clear: true, rejectionExplained: this._weeklyExplainsRejection(account) });
     if (usage.planType) q.planType = safeLine(usage.planType, 64);
     // Stamped, because nothing else refreshes it: a payload that mentions no
     // credits leaves the last reading alone rather than blanking it, so the

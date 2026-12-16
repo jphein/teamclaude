@@ -521,3 +521,21 @@ test('a session reading expiring on a plan with no five-hour window fires the sw
     console.log = log;
   }
 });
+
+// W2g xreview r1: the sweep that drops a session reading with no reset drops
+// its `rejected` verdict with it, unless a spent weekly still explains it, as
+// the probe path does (noteSessionWindow).
+test('the no-reset sweep takes an unexplained rejection with the reading and keeps one a spent weekly explains', () => {
+  for (const [label, weeklyUsed, kept] of [['weekly open', 0.4, false], ['weekly spent', 0.99, true]]) {
+    const am = new AccountManager([oauth('a')], 0.98);
+    const q = am.accounts[0].quota;
+    Object.assign(q, {
+      sessionWindowStated: false, unified5h: 0.99, unified5hReset: null, unified5hSeenAt: Date.now() - 60_000,
+      unified7d: weeklyUsed, unified7dReset: Date.now() + 3 * DAY, unified7dSeenAt: Date.now(),
+      unifiedStatus: 'rejected', unifiedStatusSeenAt: Date.now() - 60_000,
+    });
+    am.sweepExpiredQuotas();
+    assert.equal(q.unified5h, null, label);
+    assert.equal(q.unifiedStatus, kept ? 'rejected' : null, label);
+  }
+});

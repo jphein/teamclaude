@@ -1346,3 +1346,56 @@ test('W3r r5: a walled target held as exhausted is not spent on: nothing a reset
   assert.match(r.reason, /would not return it to service \(exhausted\)/);
   assert.deepEqual(calls.claim, []);
 });
+
+// ── W3r xreview round 6: the server offers the whole request-eligible offer ──────────────────────
+// Through the proxy, with the real redeemer: a is walled on Fable and holds a usable reset; b holds
+// none and the proxy holds it spend-capped on a stale reading (no 5-hour reading known). b's fresh
+// read decides: under its cap, it can serve (no spend, the request is selected again and served);
+// still capped (its Fable week spent), the pool is dry and a is claimed on.
+async function dryPoolRealRedeemer({ bUsage }) {
+  let hits = 0;
+  const upstream = http.createServer((_req, res) => { hits++; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true}'); });
+  const port = await new Promise(r => upstream.listen(0, '127.0.0.1', () => r(upstream.address().port)));
+  const am = new AccountManager([oauth('a'), oauth('b', { maxSpend: 10 })], 0.98);
+  const [a, b] = am.accounts;
+  fableSpent(a, 6 * DAY);
+  b.quota.resetCredits = { available: 0, applicable: 0, seenAt: Date.now() };
+  b.quota.spend = { enabled: true, usedMinor: 1200, limitMinor: 5000, currency: 'USD', exponent: 2 };
+  am._nextProbeAt = Date.now() + H;
+  am.ensureTokenFresh = async () => {};
+  const zero = { fiveHour: { utilization: 0 }, sevenDay: { utilization: 0.1 }, sevenDayFable: { utilization: 0 } };
+  const calls = { claim: [], read: [], offered: [] };
+  const landed = new Set();
+  const redeemer = new ClaudeResetRedeemer(am, {
+    config: { ...ARMED }, log: () => {},
+    statusFn: async (acc) => { calls.read.push(acc.name); return { reset: parseResetStatus(block()), usage: acc === b ? bUsage : landed.has(acc) ? zero : heldUsage(acc) }; },
+    claimFn: async (acc) => { calls.claim.push(acc.name); landed.add(acc); return { result: 'reset', reason: null, resetsLeft: 0, cleared: ['five_hour', 'seven_day', 'seven_day_overage_included'], cooldownUntil: null }; },
+  });
+  const hooks = { redeemClaudeResetForPool: (cands, opts) => { calls.offered.push(cands.map(x => x.name)); return redeemer.maybeRedeemForPool(cands, opts); } };
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${port}` }, hooks);
+  const pport = await new Promise(r => proxy.listen(0, '127.0.0.1', () => r(proxy.address().port)));
+  try {
+    assert.equal(am.unavailableReason(a, 'claude-fable-5-1'), 'quota', 'a is walled');
+    assert.equal(am.unavailableReason(b, 'claude-fable-5-1'), 'spend-capped', 'b is held spend-capped on its stale reading');
+    const res = await fetch(`http://127.0.0.1:${pport}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'claude-fable-5-1', max_tokens: 1, messages: [] }) });
+    await res.text();
+    return { status: res.status, hits, calls };
+  } finally { proxy.close(); upstream.close(); }
+}
+
+test('W3r r6: through the proxy, a spend-capped sibling that a fresh read shows can serve stops the spend; the request is served', async () => {
+  const r = await dryPoolRealRedeemer({ bUsage: { fiveHour: { utilization: 0.1 }, sevenDay: { utilization: 0.3 }, sevenDayFable: { utilization: 0.1 } } });
+  assert.deepEqual(r.calls.offered, [['a', 'b']], 'the hook gets the whole offer, the capped sibling included');
+  assert.ok(r.calls.read.includes('b'), 'b is read fresh');
+  assert.deepEqual(r.calls.claim, [], 'nothing is spent');
+  assert.equal(r.status, 200, 'selected again and served, not a 429');
+  assert.equal(r.hits, 1);
+});
+
+test('W3r r6: control: through the proxy, a sibling still spend-capped after its fresh read leaves the pool dry: a is claimed on', async () => {
+  const r = await dryPoolRealRedeemer({ bUsage: { fiveHour: { utilization: 0.1 }, sevenDay: { utilization: 0.3 }, sevenDayFable: { utilization: 1 } } });
+  assert.deepEqual(r.calls.offered, [['a', 'b']]);
+  assert.deepEqual(r.calls.claim, ['a']);
+  assert.equal(r.status, 200, 'selected again against a, cleared, and served');
+  assert.equal(r.hits, 1);
+});

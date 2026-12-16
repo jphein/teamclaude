@@ -320,3 +320,29 @@ test('allow lists hold configured client names only; a non-name already stored i
   applySettingsChanges(c2, { set: { 'fable.allow': ['jp-92', '(shared key)'] } });
   assert.deepEqual(c2.fable.allow, ['jp-92', '(shared key)']);
 });
+
+// W2i part 2 (upstream 51eeb84), xreview r1: the fork-only 529 capacity
+// fallback re-enters forwardRequest, which reads the pin off the account held
+// for the request (ctx.pinnedAccount), not an index taken before the wait. Here
+// the request is pinned to b, Mythos answers 529, and a is removed at the
+// fallback's own log line, so b slides from index 1 to 0. Held by index, the
+// fallback found no account at 1 and the client got an error; held as the
+// account, Opus is served on b.
+test('a pinned Mythos 529 falls back on the pinned account even when another account is removed meanwhile', async (tc) => {
+  const t = await setup({ mythos529: true });
+  try {
+    const log = console.log;
+    tc.mock.method(console, 'log', (...args) => {
+      if (/fallback: .* → /.test(String(args[0]))) {
+        const a = t.am.accounts.find((x) => x.name === 'a');
+        if (a) t.am.removeAccount(t.am.accounts.indexOf(a));
+      }
+      return log.apply(console, args);
+    });
+    const res = await t.post('k-92', MYTHOS, {}, '/tc-acct/b/v1/messages');
+    await res.text();
+    assert.equal(t.am.accounts.some((x) => x.name === 'a'), false, 'the removal happened during the request');
+    assert.equal(res.status, 200);
+    assert.deepEqual(t.seen, [`b:${MYTHOS}`, `b:${OPUS}`], 'both attempts on the pinned account');
+  } finally { t.close(); }
+});

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import { existsSync } from 'node:fs';
 import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -318,7 +319,12 @@ test('routing none clears the routing on a fresh read', async () => {
 // with the lock held and the server's save already in, so "as it found it" is
 // that save; a command that refuses before reaching the lock never ran the
 // race, and the file is the one it started with.
-async function assertUntouched(staged, before, serverSave) {
+//
+// Fork (W2i xreview r1): an account lookup is one of the refusals decided
+// under the lock, so for those `underLock` makes the race having run part of
+// the check: a lookup moved back before the lock would leave it unrun.
+async function assertUntouched(staged, before, serverSave, { underLock = false } = {}) {
+  if (underLock) assert.equal(existsSync(staged.racePath), false, 'the refusal was decided on the read taken under the lock');
   const expected = existsSync(staged.racePath) ? before : serverSave;
   assert.equal(await readFile(staged.configPath, 'utf8'), expected);
   assert.equal(existsSync(`${staged.configPath}.lock`), false, 'the config lock is released');
@@ -346,7 +352,7 @@ for (const [cliArgs, message] of /** @type {Array<[string[], RegExp]>} */ ([
     const res = await runCli(staged, cliArgs);
     assert.equal(res.code, 1, res.stdout);
     assert.match(res.stderr, message);
-    await assertUntouched(staged, before, serverSave);
+    await assertUntouched(staged, before, serverSave, { underLock: /^Account ".*" not found$/m.test(res.stderr) });
   });
 }
 
@@ -370,5 +376,82 @@ test('an ambiguous account is refused with the candidates, without writing the c
   assert.match(res.stderr, /^"x@example\.com" matches 2 accounts — disambiguate with --org <name\|uuid>:$/m);
   assert.match(res.stderr, /^ {2}- x@example\.com \(Org A\) {2}\(org: Org A\)$/m);
   assert.match(res.stderr, /^ {2}- x@example\.com \(Org B\) {2}\(org: Org B\)$/m);
-  await assertUntouched(staged, before, serverSave);
+  await assertUntouched(staged, before, serverSave, { underLock: true });
+});
+
+// Fork (W2i xreview r1): the refusals above cannot tell a lookup on the fresh
+// read from one on the copy loaded first, since both find the same rows. Here
+// the server's save changes the answer: it adds the account the command names,
+// or renames away the second row that made the name ambiguous. A lookup on the
+// stale copy refuses both.
+test('an account the server added meanwhile is found on the fresh read', async () => {
+  const { saved } = await runAcrossRace(['priority', 'c@example.com', '3'], config => {
+    config.accounts.push({
+      id: 'c-id', name: 'c@example.com', type: 'oauth', accountUuid: 'uc', orgUuid: 'oc',
+      accessToken: 'c-at-rotated', refreshToken: 'c-rt-rotated', expiresAt: Date.now() + 3_600_000,
+    });
+  });
+  assert.equal(byId(saved, 'c-id').priority, 3);
+});
+
+test('a name the server made unambiguous meanwhile is resolved on the fresh read', async () => {
+  const { saved } = await runAcrossRace(['disable', 'x@example.com'], config => {
+    config.accounts[0].name = 'x@example.com';
+  }, config => {
+    config.accounts[0].name = 'x@example.com (Org A)';
+    config.accounts[0].orgName = 'Org A';
+    config.accounts[1].name = 'x@example.com (Org B)';
+    config.accounts[1].orgName = 'Org B';
+  });
+  assert.equal(byId(saved, 'a-id').disabled, true);
+  assert.equal('disabled' in byId(saved, 'b-id'), false);
+});
+
+// Fork (W2i xreview r1): `routing <url>` checks the proxy against the account's
+// endpoint as first read, then saves on the fresh read. If the server's save
+// moved that endpoint meanwhile, the check passed for an endpoint the account
+// no longer uses: the command refuses rather than save an unchecked routing.
+// The mock proxy answers every CONNECT, and the endpoint is plain http, so the
+// check needs no TLS and reaches no network.
+async function connectProxy() {
+  const server = http.createServer();
+  server.on('connect', (_req, socket) => {
+    socket.on('error', () => {});
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(undefined)));
+  return server;
+}
+
+test('routing <url> saves when the checked endpoint is still the account\'s on the fresh read', async () => {
+  const proxy = await connectProxy();
+  try {
+    const port = /** @type {import('node:net').AddressInfo} */ (proxy.address()).port;
+    const plainUpstream = (/** @type {any} */ config) => { config.upstream = 'http://127.0.0.1:9'; };
+    const { saved, res } = await runAcrossRace(['routing', 'a@example.com', `http://127.0.0.1:${port}`], plainUpstream, plainUpstream);
+    assert.match(res.stdout, /Routing proxy OK/);
+    assert.equal(byId(saved, 'a-id').routing, `http://127.0.0.1:${port}`);
+  } finally {
+    proxy.close();
+  }
+});
+
+test('routing <url> is refused when the account\'s endpoint moved while the proxy was checked', async () => {
+  const proxy = await connectProxy();
+  try {
+    const port = /** @type {import('node:net').AddressInfo} */ (proxy.address()).port;
+    const staged = await stageRace(config => {
+      config.upstream = 'http://127.0.0.1:9';
+      config.accounts[0].upstream = 'http://127.0.0.1:10';
+    }, config => { config.upstream = 'http://127.0.0.1:9'; });
+    const before = await readFile(staged.configPath, 'utf8');
+    const serverSave = await readFile(staged.racePath, 'utf8');
+    const res = await runCli(staged, ['routing', 'a@example.com', `http://127.0.0.1:${port}`]);
+    assert.equal(res.code, 1, res.stdout);
+    assert.match(res.stdout, /Routing proxy OK/, 'the check itself passed');
+    assert.match(res.stderr, /changed while its routing proxy was being checked/);
+    await assertUntouched(staged, before, serverSave, { underLock: true });
+  } finally {
+    proxy.close();
+  }
 });

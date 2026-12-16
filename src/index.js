@@ -3410,11 +3410,20 @@ async function routingCommand() {
   // Before the save, not after: on a running server the change is live at
   // once, and a mistyped password would take a working account out of rotation.
   await requireWorkingRouting(routing, upstreamUrl);
+  const checked = !args.includes('--no-check');
   // The proxy check above can take seconds, and the running server may rotate a
   // refresh token meanwhile, so the account is looked up again in a fresh read
   // of the file and only its routing is set there.
   const { config: saved, result: routed } = await updateConfigOrExit(disk => {
     const found = requireAccount(disk.accounts, name, argValue('--org'));
+    // Fork: the check passed against the endpoint read before it. If the row
+    // the name picks now uses another endpoint (its own upstream moved, or the
+    // fleet's), that pass says nothing about the routing being saved: refuse,
+    // and let the next run check against what is on disk then. Not by entry
+    // id: a file without ids gets fresh ones on each read until one is saved.
+    if (checked && upstreamFor(found, disk.upstream) !== upstreamUrl) {
+      throw new ConfigOpError(`"${name}" changed while its routing proxy was being checked. Nothing was changed; run the command again.`);
+    }
     // Canonical form on disk: defaults spelled out, credentials percent-encoded.
     found.routing = routingToUrl(routing);
     return found;

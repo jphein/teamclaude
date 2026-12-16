@@ -402,3 +402,48 @@ test('r2 #1: a percent-encoded token in the appeal path gives exactly the defaul
   assert.equal(appealLinkWithout('https://claude.ai/restricted', [RT, AT]), 'https://claude.ai/restricted');
   assert.equal(appealLinkWithout(`https://claude.ai/appeal/${RT}`, [RT]), DEFAULT_APPEAL_URL);
 });
+
+test('r3 #1: a host that is not a plain DNS name gives exactly the default link, through the real refresh', async () => {
+  for (const uri of [
+    'https://x".anthropic.com/appeal',
+    'https://x%22.anthropic.com/appeal', // percent-encoded host: the parser decodes it to x"
+    'https://a<b.anthropic.com/appeal',
+    'https://a>b.anthropic.com/appeal',
+    'https://a%3Cb.claude.ai/appeal',
+    'https://-x.claude.ai/appeal',
+    'https://x_y.claude.ai/appeal',
+  ]) {
+    const ep = await tokenServer(400, { ...HOLD, error_uri: uri });
+    const was = console.error;
+    console.error = () => {};
+    try {
+      const am = new AccountManager([expiring()], 0.98, { refreshFn: (/** @type {string} */ rt) => refreshAccessToken(rt, ep.endpoint) });
+      await am.ensureTokenFresh(0);
+      assert.equal(am.accounts[0].hold?.link, DEFAULT_APPEAL_URL, uri);
+      assert.equal(am.getStatus().accounts[0].hold.detail, HOLD_TEXT, uri);
+    } finally {
+      console.error = was;
+      ep.srv.close();
+    }
+  }
+  // Anthropic's own hosts stay accepted, through the same pipeline.
+  for (const [uri, want] of [
+    ['https://claude.ai/restricted', 'https://claude.ai/restricted'],
+    ['https://platform.claude.com/appeal', 'https://platform.claude.com/appeal'],
+    ['https://support.anthropic.com/appeal/abc', 'https://support.anthropic.com/appeal/abc'],
+    ['https://CLAUDE.AI/restricted', 'https://claude.ai/restricted'],
+  ]) {
+    const ep = await tokenServer(400, { ...HOLD, error_uri: uri });
+    const was = console.error;
+    console.error = () => {};
+    try {
+      const am = new AccountManager([expiring()], 0.98, { refreshFn: (/** @type {string} */ rt) => refreshAccessToken(rt, ep.endpoint) });
+      await am.ensureTokenFresh(0);
+      assert.equal(am.accounts[0].hold?.link, want, uri);
+    } finally {
+      console.error = was;
+      ep.srv.close();
+    }
+  }
+  assert.equal(anthropicLink('https://x".anthropic.com/appeal'), null);
+});

@@ -31,10 +31,19 @@ export const DEFAULT_APPEAL_URL = 'https://claude.ai/restricted';
 // Anthropic's own hosts: no port or credentials, and not too long. Only its
 // scheme, host and path are kept: a query or fragment is dropped, since an
 // allowed host says nothing about what the rest of the URL carries (xreview
-// r1 #1); the caller also refuses a path holding a token it sent. The path
-// itself must be plain: letters, digits and / _ . - only, at most 200 of them,
-// so no percent escape (an encoded token compares unequal to the token: r2 #1)
-// and no markup can pass; anything else fails closed to the default link.
+// r1 #1); the caller also refuses a path holding a token it sent. What is
+// kept is checked character by character, and anything else fails closed to
+// the default link:
+//   - the host must be a plain DNS name, lowercase letters, digits and inner
+//     hyphens in dot-separated labels of at most 63 (DNS_HOST), BEFORE the
+//     suffix test: the URL parser lets a `"` into a host, so
+//     `https://x".anthropic.com/` would pass the suffix alone (xreview r3 #1);
+//   - the path must be letters, digits and / _ . - only, at most 200 of them
+//     (PLAIN_PATH): no percent escape, since an encoded token compares unequal
+//     to the token (r2 #1).
+// So a kept link is made of [a-z0-9.-] in its host and [A-Za-z0-9/_.-] in its
+// path, after `https://`, and of nothing else.
+const DNS_HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const PLAIN_PATH = /^\/[A-Za-z0-9\/_.-]{0,200}$/;
 const LINK_HOSTS = new Set(['claude.ai', 'platform.claude.com', 'portal.anthropic.com']);
 const LINK_DOMAINS = ['claude.ai', 'anthropic.com'];
@@ -50,6 +59,7 @@ export function anthropicLink(candidate) {
   let url;
   try { url = new URL(candidate); } catch { return null; }
   const host = url.hostname;
+  if (!DNS_HOST.test(host)) return null;
   const anthropic = LINK_HOSTS.has(host) || LINK_DOMAINS.some(d => host === d || host.endsWith(`.${d}`));
   const plain = url.protocol === 'https:' && !url.username && !url.password && !url.port && PLAIN_PATH.test(url.pathname);
   return anthropic && plain ? `https://${host}${url.pathname}` : null;

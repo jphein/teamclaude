@@ -24,7 +24,8 @@ import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-cont
 import { sanitizeContentBlocks, contentBlockTypesToStrip } from './content-block-sanitize.js';
 import { parseRequestModel, parseAdvisorModel, isoOrNull } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
-import { TopLevelFieldFinder, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
+import { TopLevelFieldFinder, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
+import { creditsRequiredRefusal } from './credits-required.js';
 import { conversationDigest, pinKeyFor } from './conversation.js';
 import { BodyWriter, truncationNote } from './request-log.js';
 import { upstreamFetch, upstreamPoolStatus, readResponseBytes, resolveHeadersTimeout } from './upstream-fetch.js';
@@ -260,6 +261,55 @@ function noteErrorType(ctx, status, body, contentType) {
   if (status >= 400 && body && body.byteLength <= ERROR_BODY_INSPECTION_LIMIT && isJsonContentType(contentType)) {
     ctx.errorType = upstreamErrorType(body);
   }
+}
+
+/**
+ * The upstream response headers a client is given: not the connection-specific
+ * ones (most would make writeHead throw, behind the MITM's h2 server above all;
+ * see CONNECTION_SPECIFIC_HEADERS), not our own correlation header (set before
+ * this head by the listener: an upstream copy would win the merge), not the
+ * encoding and length (fetch may decompress), and not the per-org billing state
+ * when stripOverageHeaders is on (see isOverageHeader). One rule for the relay
+ * and for an answer held and relayed later (W3x, upstream a10aab7).
+ * @param {Headers} headers
+ * @param {Record<string, any>} ctx
+ * @returns {Record<string, string>}
+ */
+function relayableHeaders(headers, ctx) {
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const [key, value] of headers.entries()) {
+    if (CONNECTION_SPECIFIC_HEADERS.has(key) || key === CORRELATION_HEADER) continue;
+    if (key === 'content-encoding' || key === 'content-length') continue;
+    if (ctx.stripOverage === true && isOverageHeader(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/** The operator's name for the family a usage-credits hold is about.
+ * @param {string} model */
+function creditsLabel(model) {
+  const family = modelFamily(model);
+  return family === 'other' ? safeLine(model, 64) : family.charAt(0).toUpperCase() + family.slice(1);
+}
+
+/**
+ * Relay a held usage-credits refusal (upstream's own 429) to the client whose
+ * request drew it: every account that could take the request sits out the
+ * model's family, so no wait or reset here serves it sooner.
+ * @param {import('node:http').ServerResponse} res
+ * @param {Record<string, any>} ctx
+ * @param {{ status: number, headers: Record<string, string>, body: Uint8Array|null, contentType: string|null }} answer
+ */
+function respondCreditsRequired(res, ctx, answer) {
+  ctx.status = answer.status;
+  ctx.delivered = true;   // upstream's answer, relayed: see answeredStatus
+  ctx.account = ctx.account || '(usage credits required)';
+  noteErrorType(ctx, answer.status, answer.body, answer.contentType);
+  if (res.headersSent || clientGone(res)) return;
+  res.writeHead(answer.status, answer.headers);
+  res.end(answer.body ?? '');
 }
 
 // Error payloads are normally tiny, but an alternate upstream is configurable.
@@ -5440,7 +5490,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   const account = hop != null
     ? hopTo
     : ctx.pinnedIndex != null
-      ? (pinned && !pinnedWrongProvider && !accountManager.capBars(pinned, ctx.model, ctx.advisorModel) ? pinned : null)
+      ? (pinned && !pinnedWrongProvider && !accountManager.capBars(pinned, ctx.model, ctx.advisorModel, { pinned: true }) ? pinned : null)
       : accountManager.getActiveAccount(
         indicesOf(ctx.tried), ctx.model, ctx.advisorModel, ctx.pinKey, ctx.provider, selection,
       );
@@ -5525,6 +5575,40 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       }
       return;
     }
+    // Every account that could take this request sits out the model's family
+    // for usage credits (W3x, upstream a10aab7 by behaviour), counting the ones
+    // that refused this very request. No wait or reset serves it sooner, so:
+    //   - a refusal this request drew is relayed as upstream gave it;
+    //   - otherwise ONE held, otherwise healthy account is asked again (the
+    //     hold that ends first), so the client gets upstream's own current
+    //     answer, and a plan that serves the family again ends its hold;
+    //   - with neither, the 429 below goes out at once (no long hold, no
+    //     inline wait: nothing will free within them), its retry-after naming
+    //     the soonest hold's end (blockingResets).
+    // Any other reason on any counted account (a spent window, a throttle) is
+    // not this wall: the request takes the ordinary path below.
+    const familyWall = ctx.pinnedIndex == null && counted.size > 0
+      && [...counted].every(a => ctx.creditsRefused?.has(a) || accountManager._familyHeld(a, ctx.model, ctx.advisorModel));
+    if (familyWall && ctx.creditsRefusal) return respondCreditsRequired(res, ctx, ctx.creditsRefusal);
+    if (familyWall && !ctx.creditsRechecked) {
+      const now = Date.now();
+      let recheck = null;
+      let soonest = Infinity;
+      for (const a of counted) {
+        if (ctx.tried.has(a) || ctx.rolledOff?.has(a) || accountManager.isPaused(a.index)) continue;
+        if (accountManager.unavailableReason(a, ctx.model, ctx.advisorModel, { ignoreFamilyHold: true }) != null) continue;
+        const ends = Math.min(...[ctx.model, ctx.advisorModel].map(m => accountManager.familyHold(a, m, now)?.until ?? Infinity));
+        if (ends < soonest) { soonest = ends; recheck = a; }
+      }
+      if (recheck) {
+        ctx.creditsRechecked = true;
+        ctx.creditsRecheckAccount = recheck;
+        ctx.hopTo = recheck;
+        console.log(`[TeamClaude] Every account sits out ${creditsLabel(ctx.model || ctx.advisorModel || '')} for usage credits — asking "${safeLine(recheck.name, 64)}" again for this request`);
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
+      }
+    }
+
     // A pinned request concerns exactly one account: don't compute a fleet-wide
     // retry-after or sleep on other accounts' windows — return immediately.
     if (ctx.pinnedIndex != null) {
@@ -5620,14 +5704,14 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // windows the retry-after is read from have to be the same accounts, or the
     // two halves of one sentence contradict each other.
     const candidates = candidateAccounts(accountManager, ctx.model, ctx.provider);
-    const wait = retryWait(accountManager, candidates, ctx.model);
+    const wait = retryWait(accountManager, candidates, ctx.model, ctx.advisorModel);
     const retryAfter = wait.seconds;
 
     // Long-hold mode: hold the HTTP connection and poll until an account
     // recovers or the budget (holdSeconds) runs out. Claude Code waits for
     // the first response byte, so this is transparent to the client as long
     // as API_TIMEOUT_MS on the Claude Code side is large enough.
-    if (ctx.holdBudgetMs > 0) {
+    if (!familyWall && ctx.holdBudgetMs > 0) {
       // Cap the per-poll sleep to 60s so a newly-available account (e.g. one
       // manually enabled or whose quota reset early) is picked up within a
       // minute instead of sleeping the full retryAfter (often 3600s).
@@ -5644,7 +5728,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     }
 
     const exhaustedRetries = ctx.exhaustedRetries || 0;
-    if (exhaustedRetries < 1 && retryAfter <= INLINE_RETRY_AFTER_MAX_SECONDS) {
+    if (!familyWall && exhaustedRetries < 1 && retryAfter <= INLINE_RETRY_AFTER_MAX_SECONDS) {
       ctx.exhaustedRetries = exhaustedRetries + 1;
       console.log(`[TeamClaude] All accounts exhausted — waiting ${retryAfter}s before retry`);
       await waitForRetry(retryAfter * 1000, ctx.signal);
@@ -5887,11 +5971,16 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // a retry — nothing was sent — so the budget is not spent; `tried` grows by
     // one account each time, which bounds the re-selection. A pin re-enters
     // its own check and is refused there.
-    if (accountManager.capBars(account, ctx.model, ctx.advisorModel)) {
+    // A family held for usage credits (W3x) bars here too, a hold another
+    // request armed while this one waited included; a pin and the one re-check
+    // a fully held pool sends are let through, once.
+    if (accountManager.capBars(account, ctx.model, ctx.advisorModel,
+      { pinned: ctx.pinnedIndex != null, ignoreFamilyHold: ctx.creditsRecheckAccount === account })) {
       accountManager.release(account.index, { successful: false });
       ctx.tried.add(account);
       return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
     }
+    ctx.creditsRecheckAccount = null;
     // One attempt per upstream send, counted here: after admission, so a queued
     // wait is not an attempt, and past every refusal above that sends nothing. A
     // failover, a 429 retry and a stream-failure hop each pass through here again.
@@ -5906,6 +5995,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // proof that the hold no longer binds (see clearRateLimited).
     const sentSeq = accountManager.nextDispatchSeq();
     const entitlementEpoch = account.entitlementEpoch;
+    // The usage-credits hold epoch this request is sent under (W3x): only a
+    // request sent after a hold was armed may end it (clearFamilyRefused).
+    const familyHoldEpoch = account.familyHoldEpoch || 0;
     try {
       upstreamRes = await upstreamFetch(upstreamUrl, {
         method,
@@ -5971,6 +6063,48 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     if (upstreamRes.status !== 429) accountManager.clearRateLimited(account.index, { sentSeq });
     // An account answered successfully: the fleet can serve, failover's clock resets.
     if (upstreamRes.status < 400) ctx.failoverState?.noteServable();
+
+    // "Usage credits are required for this model." (W3x, upstream a10aab7 by
+    // behaviour): a no-retry 429 saying this account's plan does not include
+    // the model's family, or its included allowance is spent. That is about
+    // the account and that family only, so the account sits the family out
+    // (24 h / 1 h, AccountManager.markFamilyRefused: every selection path then
+    // skips it for that family and only that family) and the request fails
+    // over: the client never sees the 429 while another account can serve it.
+    // With no account left that is not sitting the family out, the no-account
+    // branch relays this refusal as upstream gave it. A pin never fails over:
+    // its client gets the answer at once. A credits refusal that is about an
+    // option the request asked for ('request') is relayed as before. Only the
+    // no-retry 429 is read: a throttle or a spent window keeps its own path.
+    if (nonRetryable429 && !res.headersSent && isJsonContentType(upstreamRes.headers.get('content-type'))) {
+      const responseBody = await readErrorBody(upstreamRes.body).catch(() => null);
+      const credits = creditsRequiredRefusal(upstreamRes.status, responseBody);
+      if (credits && credits !== 'request') {
+        const refused = credits.model ?? ctx.model ?? null;
+        const until = refused ? accountManager.markFamilyRefused(account.index, refused, { reason: credits.reason, detail: credits.detail }) : null;
+        const label = creditsLabel(refused || '');
+        console.log(`[TeamClaude] 429 on "${safeLine(account.name, 64)}" — ${label} needs usage credits (${credits.reason})`
+          + (until ? `; out of rotation for ${label} until ${new Date(until).toISOString()}` : ''));
+        const answer = {
+          status: upstreamRes.status,
+          headers: relayableHeaders(upstreamRes.headers, ctx),
+          body: responseBody,
+          contentType: upstreamRes.headers.get('content-type'),
+        };
+        ctx.account = account.name;
+        if (ctx.pinnedIndex != null || retryCount >= maxRetries) {
+          logRequestHead();
+          return respondCreditsRequired(res, ctx, answer);
+        }
+        ctx.creditsRefusal = answer;
+        (ctx.creditsRefused ??= new Set()).add(account);
+        ctx.tried.add(account);
+        if (clientGone(res)) { ctx.abandoned = true; return; }
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      }
+      // Not a family verdict: the body read here goes on to the relay below.
+      upstreamRes = new globalThis.Response(responseBody, { status: upstreamRes.status, headers: upstreamRes.headers });
+    }
 
     // Other 429s retain their established classification: quota rejection
     // rotates, while a transient throttle pauses and retries.
@@ -6572,22 +6706,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // A request-specific refusal is an answer, not a starving session.
     const deliveredStatus = nonRetryable429 || answeredStatus(upstreamRes.status);
 
-    // Build response headers (skip the connection-specific and encoding
-    // headers). Most connection-specific names would make writeHead throw,
-    // behind the MITM's h2 server above all (see CONNECTION_SPECIFIC_HEADERS).
-    /** @type {Record<string, string>} */
-    const responseHeaders = {};
-    for (const [key, value] of upstreamRes.headers.entries()) {
-      if (CONNECTION_SPECIFIC_HEADERS.has(key)) continue;
-      // Ours, set before this head (see the listener): an upstream copy would win the merge.
-      if (key === CORRELATION_HEADER) continue;
-      // Strip content-encoding/content-length since fetch may auto-decompress
-      if (key === 'content-encoding' || key === 'content-length') continue;
-      // Per-org billing state, dropped when stripOverageHeaders is on (see
-      // isOverageHeader); updateQuota above already saw the full header set.
-      if (ctx.stripOverage === true && isOverageHeader(key)) continue;
-      responseHeaders[key] = value;
-    }
+    // Build response headers (see relayableHeaders). updateQuota above already
+    // saw the full header set.
+    const responseHeaders = relayableHeaders(upstreamRes.headers, ctx);
 
     // A headerless stream is told it is one (see `streamAssumed` above).
     if (streamAssumed) responseHeaders['content-type'] = contentType;
@@ -6671,6 +6792,8 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     if (ctx.delivered && streamFailed == null && upstreamRes.status >= 200 && upstreamRes.status < 300
         && isCompletionPath(classificationPath(req.url))) {
       accountManager.clearEntitlementDenied(account, entitlementEpoch);
+      accountManager.clearFamilyRefused(account, ctx.model, familyHoldEpoch);
+      accountManager.clearFamilyRefused(account, ctx.advisorModel, familyHoldEpoch);
     }
   } catch (err) {
     // Two of the things that can throw here are not upstream errors at all:
@@ -7415,13 +7538,16 @@ export function rewriteModel(body, modelMap) {
  * @param {import('./account-manager.js').AccountManager} accountManager
  * @param {Record<string, any>} account
  * @param {string|null|undefined} model
+ * @param {string|null|undefined} [advisorModel]
  * @returns {any[]}
  */
-function blockingResets(accountManager, account, model) {
+function blockingResets(accountManager, account, model, advisorModel = null) {
   const q = account.quota || {};
   /** @type {any[]} */
   const resets = [account.rateLimitedUntil, account.entitlementDeniedUntil, account.routingFailedUntil,
-    account.credentialRejectedUntil];
+    account.credentialRejectedUntil,
+    // A usage-credits hold on the model's or the advisor's family (W3x).
+    accountManager.familyHold(account, model ?? null)?.until, accountManager.familyHold(account, advisorModel ?? null)?.until];
 
   if (q.unified5h != null && q.unified5h >= accountManager.thresholdFor('unified5h')) {
     resets.push(q.unified5hReset);
@@ -7534,16 +7660,17 @@ export function computeRetryAfter(accountManager, candidates, model = null) {
  * @param {import('./account-manager.js').AccountManager} accountManager
  * @param {Record<string, any>[]} candidates
  * @param {string|null|undefined} [model]
+ * @param {string|null|undefined} [advisorModel]
  * @returns {{ seconds: number, resetAt: number | null }}
  */
-export function retryWait(accountManager, candidates, model = null) {
+export function retryWait(accountManager, candidates, model = null, advisorModel = null) {
   const now = Date.now();
   let soonest = Infinity;
   let soonestResetAt = null;
   for (const acct of candidates) {
     if (acct.disabled || acct.status === 'error') continue;
     let blockedFor = 0;
-    for (const reset of blockingResets(accountManager, acct, model)) {
+    for (const reset of blockingResets(accountManager, acct, model, advisorModel)) {
       const ms = new Date(reset).getTime() - now;
       // Skips what will not parse (NaN fails both comparisons) and what has
       // already lapsed: a hold that expired is not a hold.

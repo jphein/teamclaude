@@ -4701,6 +4701,13 @@ export class AccountManager {
       // account with nothing ever to release it. So it goes. A reading with a
       // reset still to come is left to that reset: one response is weaker
       // evidence than the probe.
+      // A reading that gated the account (its threshold or its cap) returns it
+      // to rotation as a reset does, so it raises the same session-reset event
+      // as the other two removal paths (W2g xreview r2). An idle one does not.
+      if (this._sessionReadingGates(account)) {
+        account.sessionResetPending = true;
+        session = true;
+      }
       q.unified5h = null;
       q.unified5hSeenAt = null;
       // A `rejected` verdict goes with the reading, as on the probe path

@@ -539,3 +539,21 @@ test('the no-reset sweep takes an unexplained rejection with the reading and kee
     assert.equal(q.unifiedStatus, kept ? 'rejected' : null, label);
   }
 });
+
+// W2g xreview r2: a spent reading with no reset that the sweep drops on a plan
+// with no session window returns the account to rotation, so it raises the
+// session-reset event the switch rule runs on; the idle case above raises none.
+test('the no-reset sweep raises the session-reset event when the reading it drops was gating the account', () => {
+  const am = new AccountManager([oauth('a')], 0.98);
+  const a = am.accounts[0];
+  Object.assign(a.quota, {
+    sessionWindowStated: false, unified5h: 0.99, unified5hReset: null, unified5hSeenAt: Date.now() - 60_000,
+    unified7d: 0.4, unified7dReset: Date.now() + 3 * DAY, unified7dSeenAt: Date.now(),
+  });
+  // Asked directly: unavailableReason runs the sweep itself.
+  assert.equal(am._sessionReadingGates(a), true, 'control: the spent reading gates');
+  am.sweepExpiredQuotas();
+  assert.equal(a.quota.unified5h, null);
+  assert.equal(a.sessionResetPending, true, 'the reset event is raised');
+  assert.equal(am.unavailableReason(a), null);
+});

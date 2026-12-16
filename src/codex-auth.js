@@ -18,7 +18,7 @@ import { proxyFetch } from './upstream-fetch.js';
 import { tokenPairFromResponse } from './oauth.js';
 import { envVar } from './brand.js';
 import { LOGIN_TIMEOUT_MS, codeRace, openBrowser, pasteFromTerminal } from './login-flow.js';
-import { safeLine, sanitizeText, boundedBody, keepBody } from './safe-text.js';
+import { safeLine, sanitizeText, refreshBodySummary, keepBody } from './safe-text.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
 export const DEFAULT_CODEX_CREDENTIALS_PATH = '~/.codex/auth.json';
@@ -108,8 +108,8 @@ export async function refreshCodexToken(refreshToken, endpoint = TOKEN_ENDPOINT,
 
   if (!res.ok) {
     const text = await res.text();
-    // Bounded as the Anthropic refresh's is (Flow 28aa7826).
-    const err = /** @type {CodedError} */ (new Error(`Codex token refresh failed (${res.status}): ${boundedBody(text, [refreshToken])}`));
+    // Through the allowlist the Anthropic refresh's goes through (Flow 81ec0088 xreview r2).
+    const err = /** @type {CodedError} */ (new Error(`Codex token refresh failed (${res.status}): ${refreshBodySummary(text, [refreshToken])}`));
     keepBody(err, text);
     // Surfaced so callers can tell a dead refresh token (re-login needed) from
     // a transient server error, as the Anthropic path does, but by the status

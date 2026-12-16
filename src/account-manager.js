@@ -13,7 +13,7 @@ import { decideBand, pressureOf, pressureRank, assertNever } from './band-decisi
 import { BurnRateLearner, ConcurrencyLearner, scoreCandidate } from './adaptive-distribution.js';
 import { OutsideSpendTracker, OUTSIDE_SPEND_STATES, OUTSIDE_SPEND_SETTLE_MS, outsideSpendKey } from './outside-spend.js';
 import { forecastWindow } from './forecast.js';
-import { safeLine, withoutSecrets, keptBody, refreshFailureText } from './safe-text.js';
+import { safeLine, withoutSecrets, keptBody, refreshFailureText, refreshBodySummary } from './safe-text.js';
 import { knownRefreshTokenExpiry, setRefreshTokenExpiry, withFamilyExpiry, expiryAfterReplacement, loginCommandFor } from './refresh-token-expiry.js';
 import { accountHold, knownHold, appealLinkWithout } from './account-refusal.js';
 import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
@@ -6431,16 +6431,18 @@ export class AccountManager {
           // from a revoked or rotated one (a login elsewhere), which need
           // different follow-ups (upstream e5f9eb5, #629). Bounded by oauthErrorSummary.
           // It becomes errorReason.detail, which status shows and the state file
-          // keeps, so it is summarised again from the kept RAW body with every
-          // token this account holds cut: err.oauthError's own cap can halve an
-          // echoed access token (Flow 81ec0088). The body is parsed FIRST and
-          // the tokens cut from the decoded description before its cap: a cut
-          // of the raw text misses a token escaped in it, which parsing makes
-          // whole again (xreview r1 #2); one still encoded is withheld.
+          // keeps, so it is summarised from the kept RAW body through the
+          // allowlist with every token this account holds (Flow 81ec0088
+          // xreview r2): the OAuth code and a masked description, nothing else.
+          // Without a kept body, the message's own body part is summarised the
+          // same way; err.oauthError (another producer's text) is never shown.
           const held = [sent, account.refreshToken, account.credential];
           const raw = keptBody(err);
-          const summary = typeof raw === 'string' ? oauthErrorSummary(raw, held) : err.oauthError;
-          const why = typeof summary === 'string' ? ` ${safeLine(withoutSecrets(summary, held), 140)}` : '';
+          const message = typeof err?.message === 'string' ? err.message : '';
+          const source = typeof raw === 'string' ? raw
+            : message.includes('): ') ? message.slice(message.indexOf('): ') + 3) : undefined;
+          const summary = typeof source === 'string' ? oauthErrorSummary(source, held) : undefined;
+          const why = ` ${safeLine(summary ?? refreshBodySummary(source, held), 140)}`;
           this._needsLogin(account, 'refresh_rejected', `upstream rejected its refresh token (${err.status}${why})`);
           if (!account.hold) console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: teamclaude login`);
           this._onAccountError?.(account);

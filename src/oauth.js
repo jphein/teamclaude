@@ -8,7 +8,7 @@ import { proxyFetch } from './upstream-fetch.js';
 import { envVar } from './brand.js';
 import { creditCount } from './codex-usage.js';
 import { LOGIN_TIMEOUT_MS, codeRace, openBrowser, pasteFromTerminal } from './login-flow.js';
-import { safeLine, boundedBody, keepBody, refreshFailureText, withoutSecrets, carriesEncodedSecret } from './safe-text.js';
+import { safeLine, keepBody, refreshFailureText, refreshBodySummary, refreshBodyFields } from './safe-text.js';
 import { holdAppealUrl } from './account-refusal.js';
 import { refreshTokenExpiryFromResponse, withFamilyExpiry, signInRefreshTokenExpiry, statesRefreshTokenLifetime } from './refresh-token-expiry.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
@@ -200,28 +200,18 @@ function oauthErrorOf(text) {
  * shape, see oauthErrorOf). Status carries it beside a `refresh_rejected`
  * error (upstream e5f9eb5, #629), so only the code and the description (or,
  * nested, the message) go there, each bounded: never the rest of the body.
- * The description is read DECODED (JSON.parse), so the given secrets are cut
- * from the decoded text before its cap: a token escaped in the body
- * (\u0073...) is whole only once parsed, and a cap first would leave its head
- * where no cut can match it (Flow 81ec0088 xreview r1 #2). A description that
- * still carries a secret in an encoded form once cut is withheld whole.
+ * Read through the allowlist (refreshBodyFields, safe-text.js; Flow 81ec0088
+ * xreview r2): the code only as a plain [a-z_] word, the description with the
+ * given secrets cut and every run of 16+ token characters masked, at most 100;
+ * a body over 64 KiB or not JSON is not read.
  * @param {string} text
  * @param {Array<string|null|undefined>} [secrets]
  * @returns {string|undefined}
  */
 export function oauthErrorSummary(text, secrets = []) {
-  const oauth = oauthErrorOf(text);
-  const code = oauth?.code;
-  if (typeof code !== 'string' || !/^[A-Za-z0-9_.-]{1,40}$/.test(code)) return undefined;
-  const said = typeof oauth?.description === 'string' ? oauth.description : oauth?.message;
-  let desc = '';
-  if (typeof said === 'string') {
-    const cut = withoutSecrets(said, secrets);
-    desc = carriesEncodedSecret(cut, secrets)
-      ? 'description withheld: it carries a credential in an encoded form'
-      : safeLine(cut, 100);
-  }
-  return desc ? `${code}: ${desc}` : code;
+  const fields = refreshBodyFields(text, secrets, 100);
+  if (!fields?.code) return undefined;
+  return fields.description ? `${fields.code}: ${fields.description}` : fields.code;
 }
 
 /**
@@ -319,10 +309,11 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
           continue;
         }
         const text = await res.text();
-        // The body as the message carries it: the refresh token that was sent
-        // cut out, one line, bounded (Flow 28aa7826). The parsed fields below
-        // read the whole body.
-        const err = /** @type {CodedError} */ (new Error(`Token refresh failed (${res.status}): ${boundedBody(text, [refreshToken])}`));
+        // The body as the message carries it: only what the allowlist reads
+        // (refreshBodySummary: the OAuth code and a masked description), the
+        // refresh token that was sent cut (Flow 81ec0088 xreview r2). The
+        // parsed fields below read the whole body.
+        const err = /** @type {CodedError} */ (new Error(`Token refresh failed (${res.status}): ${refreshBodySummary(text, [refreshToken])}`));
         // And the raw body, kept OFF the error (a private WeakMap): for
         // ensureTokenFresh to cut every token it holds in one pass before it
         // caps (xreview r1 #1, r2). err.message itself is capped but cut of
@@ -339,8 +330,7 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
           const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
           if (retryAfterMs !== undefined) /** @type {any} */ (err).retryAfterMs = retryAfterMs;
         }
-        // The refresh token that was sent cut from the decoded description
-        // before its cap (xreview r1 #2).
+        // Through the same allowlist, the refresh token that was sent cut.
         const oauthError = oauthErrorSummary(text, [refreshToken]);
         if (oauthError) /** @type {any} */ (err).oauthError = oauthError;
         // Whether this answer is the endpoint refusing the refresh token itself

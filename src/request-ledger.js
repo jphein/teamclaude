@@ -8,6 +8,9 @@
 //   {"t":"…Z","seat":"claude3","client":"katana","session":"…","model":"claude-opus-5-5","method":"POST",
 //    "route":"/v1/messages","status":200,"ms":1234,"in":12,"out":500,"cache_read":4000,"cache_creation":300}
 //
+//   A non-2xx row may add "error_type":"not_found_error": the upstream's JSON error.type, only a plain [a-z_] word
+//   of at most 32 characters (W3e), never other body text; absent when there is none.
+//
 // - `route` is a LABEL made from the classification path, never the path's text (xreview #133 r1): a segment whose
 //   decoded value is one of a fixed list of API words (ROUTE_WORDS: v1, messages, count_tokens, oauth, usage, …)
 //   stays, an empty segment stays empty (`/v1//messages/` keeps its separators), and every other segment becomes
@@ -49,6 +52,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { plainErrorType } from './error-type.js';
 
 // The words a route label keeps (the API paths the proxy serves or relays, src/*.js); every other segment is :x.
 const ROUTE_WORDS = new Set(['v1', 'api', 'messages', 'count_tokens', 'batches', 'results', 'cancel', 'models',
@@ -96,7 +100,7 @@ const isoOrNull = (v) => (typeof v === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\
 const whole = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
 
 /**
- * @typedef {{ record: (rec: { seat?: unknown, client?: unknown, session?: unknown, model?: unknown, method?: unknown, path?: unknown, status?: unknown, ms?: unknown, usage?: Record<string, unknown>|null }) => void,
+ * @typedef {{ record: (rec: { seat?: unknown, client?: unknown, session?: unknown, model?: unknown, method?: unknown, path?: unknown, status?: unknown, ms?: unknown, usage?: Record<string, unknown>|null, errorType?: unknown }) => void,
  *   recordResetRule: (rec: { at?: unknown, seat?: unknown, rule?: unknown, grant?: unknown, verdict?: unknown, liveSeats?: unknown }) => void,
  *   stats: () => { dir: string, written: number, errors: number, dropped: number, day: string|null }, close: () => void }} RequestLedger
  */
@@ -220,7 +224,7 @@ export function createRequestLedger({ dir, keepDays = 30, maxDayBytes = 64 * 102
   /**
    * @param {{ seat?: unknown, client?: unknown, session?: unknown, model?: unknown, method?: unknown, path?: unknown,
    *           status?: unknown, ms?: unknown,
-   *           usage?: Record<string, unknown>|null }} rec
+   *           usage?: Record<string, unknown>|null, errorType?: unknown }} rec
    */
   function record(rec) {
     append((t) => {
@@ -232,6 +236,10 @@ export function createRequestLedger({ dir, keepDays = 30, maxDayBytes = 64 * 102
         status: Number.isInteger(rec.status) ? rec.status : null, ms: whole(rec.ms),
         in: count(u.input_tokens), out: count(u.output_tokens),
         cache_read: count(u.cache_read_input_tokens), cache_creation: count(u.cache_creation_input_tokens),
+        // A non-2xx row may name the upstream's error type (W3e): a plain [a-z_] word, at most 32
+        // characters, checked again here so no body text can reach the ledger; absent otherwise.
+        ...(Number.isInteger(rec.status) && /** @type {number} */ (rec.status) >= 400 && plainErrorType(rec.errorType)
+          ? { error_type: plainErrorType(rec.errorType) } : {}),
       };
     });
   }

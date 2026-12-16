@@ -34,6 +34,7 @@ import { tunnelTls } from './sx.js';
 import { createEgressGuard } from './egress-guard.js';
 import { isRoutingFailure, describeRouting } from './account-routing.js';
 import { safeLine } from './safe-text.js';
+import { upstreamErrorType, isJsonContentType } from './error-type.js';
 import { bodyBudget, holdFor, resolveBodyBudgetBytes } from './body-budget.js';
 import { forwardRefusal, guardedLookup, FORBIDDEN_FORWARD } from './forward-target.js';
 import { renderDashboardHtml, dashboardCsp, injectUiHelpers, uiCsp } from './dashboard.js';
@@ -245,6 +246,19 @@ function upstreamErrorMessage(body) {
     return typeof message === 'string' ? safeLine(message, 200) || null : null;
   } catch {
     return null;
+  }
+}
+
+// The activity line's and the ledger's name for an upstream error (W3e, ec8c975):
+// only for a non-2xx JSON answer the proxy already holds whole, at most
+// ERROR_BODY_INSPECTION_LIMIT bytes, and only its plain `error.type` word
+// (src/error-type.js). It reads `body` and never changes it, so what the client
+// gets is untouched. Every terminal branch that relays such a buffered body
+// calls this one guard (xreview r1 #2: the family-403 branch did not).
+/** @param {any} ctx @param {number} status @param {Uint8Array|null|undefined} body @param {string|null|undefined} contentType */
+function noteErrorType(ctx, status, body, contentType) {
+  if (status >= 400 && body && body.byteLength <= ERROR_BODY_INSPECTION_LIMIT && isJsonContentType(contentType)) {
+    ctx.errorType = upstreamErrorType(body);
   }
 }
 
@@ -3369,7 +3383,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // retries and holds of this request keep them, and a reload applies to
       // subsequent requests. `tried` and `reauthed` collect accounts, not
       // indices (indicesOf).
-      const ctx = { startedAt: Date.now(), tokens: /** @type {Record<string, number>|null} */ (null), onTokens: /** @type {(u: Record<string, any>) => void} */ ((u) => addTokens(ctx, u)), account: null, callerRequestId: callerId, status: null, attempt: 0, proxyConfig: /** @type {any} */ (config).proxy, tried: new Set(), reauthed: new Set(), failover, failoverState, families, familyDropEncoding, familyCap, sessionId, model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config) };
+      const ctx = { startedAt: Date.now(), tokens: /** @type {Record<string, number>|null} */ (null), onTokens: /** @type {(u: Record<string, any>) => void} */ ((u) => addTokens(ctx, u)), account: null, callerRequestId: callerId, status: null, attempt: 0, proxyConfig: /** @type {any} */ (config).proxy, tried: new Set(), reauthed: new Set(), failover, failoverState, families, familyDropEncoding, familyCap, sessionId, model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), errorType: /** @type {string|null} */ (null) };
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -3430,12 +3444,12 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         if (requestLedger && !hideActivity) {
           try {
             requestLedger.record({ seat: ctx.account, client, session: sessionId, model: ctx.model, method: req.method,
-              path: classificationPath(req.url), status: ctx.status, ms: Date.now() - ctx.startedAt, usage: ctx.tokens });
+              path: classificationPath(req.url), status: ctx.status, ms: Date.now() - ctx.startedAt, usage: ctx.tokens, errorType: ctx.errorType });
           } catch (ledgerErr) {
             reportFailure('[TeamClaude] request ledger failed:', ledgerErr);
           }
         }
-        if (!hideActivity) hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: ctx.account, status: ctx.status, model: ctx.model, effort, sessionId, pinned: ctx.pinnedIndex != null, client, attempts: ctx.attempt || 0 });
+        if (!hideActivity) hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: ctx.account, status: ctx.status, model: ctx.model, effort, sessionId, pinned: ctx.pinnedIndex != null, client, attempts: ctx.attempt || 0, errorType: ctx.errorType });
       }
     } catch (err) {
       // A client that hangs up mid-upload (Ctrl+C in Claude Code) is not a
@@ -5293,6 +5307,8 @@ async function relayOnClientCredential(req, res, upstream, sx, route, ctx) {
     if (!target) { ctx.status = 400; refuseOffOrigin(req, res); return; }
     // One more upstream send of this request, counted like every other (f3babcc).
     ctx.attempt = (ctx.attempt || 0) + 1;
+    // And, like every other send, no error type from an earlier one (W3e r1 #5).
+    ctx.errorType = null;
     const upstreamRes = await upstreamFetch(target.href, {
       method: 'GET',
       headers: clientCredentialHeaders(req.headers, ctx.stripHeaders, ctx.proxyConfig),
@@ -5310,6 +5326,9 @@ async function relayOnClientCredential(req, res, upstream, sx, route, ctx) {
     }
     const buf = await readResponseBytes(upstreamRes, undefined, { method: req.method, idleMs: resolveBodyIdleTimeout() });   // bounded (scan F7) and timed (607ecd2)
     ctx.status = upstreamRes.status;
+    // This branch also relays a whole buffered body, so it names the error type
+    // the same way (W3e xreview r2 #1); `buf` is only read.
+    noteErrorType(ctx, upstreamRes.status, buf, upstreamRes.headers.get('content-type'));
     res.writeHead(upstreamRes.status, responseHeaders);
     res.end(buf);
   } catch (err) {
@@ -5877,6 +5896,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // wait is not an attempt, and past every refusal above that sends nothing. A
     // failover, a 429 retry and a stream-failure hop each pass through here again.
     attempt = ctx.attempt = (ctx.attempt || 0) + 1;
+    // The line names the answer the request ends with, so an earlier attempt's
+    // error type never stands in for a later one's (W3e, ec8c975).
+    ctx.errorType = null;
     /** @type {any} */
     let upstreamRes;
     let admittedLoad = 0;
@@ -6360,6 +6382,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
           // Nothing to move to: the client gets upstream's own answer.
           logRequestHead();
           ctx.status = upstreamRes.status;
+          noteErrorType(ctx, upstreamRes.status, responseBody, upstreamRes.headers.get('content-type'));
           res.writeHead(upstreamRes.status, { 'Content-Type': 'application/json' });
           res.end(responseBody ?? '');
           return;
@@ -6624,6 +6647,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       l?.end();
     } else {
       const buf = await readResponseBytes(upstreamRes, undefined, { method: req.method, idleMs: resolveHeldAnswerIdleTimeout(account) });   // bounded (scan F7) and timed (607ecd2); a native fetch Response too
+      // The error body is already in hand here, so naming its type for the
+      // activity line costs one bounded parse and touches nothing the client
+      // gets: the status and headers are out already (noteErrorType). A stream
+      // is never buffered for this.
+      noteErrorType(ctx, upstreamRes.status, buf, contentType);
       extractUsageFromBody(buf, account.index, accountManager, ctx.onUsage, ctx.pinKey, ctx.model, ctx.onMessage, ctx.onTokens);
       const l = getLog();
       if (l) { l.body('RESPONSE BODY', buf, contentType); l.end(); }

@@ -4,7 +4,8 @@ import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { refreshAccessToken } from '../src/oauth.js';
 import { refreshCodexToken } from '../src/codex-auth.js';
-import { boundedBody, withoutSecrets, ERROR_BODY_MAX } from '../src/safe-text.js';
+import { boundedBody, withoutSecrets, keepBody, keptBody, ERROR_BODY_MAX } from '../src/safe-text.js';
+import util from 'node:util';
 
 // Flow 28aa7826: a refused refresh's error message carried the token endpoint's
 // WHOLE body, and ensureTokenFresh logged it. A body that echoes the refresh
@@ -142,10 +143,8 @@ test('r1 #1: an access token the endpoint cap would halve is still cut whole: no
     // The endpoint's own message does hold the fragment (it never saw the access token) ...
     const err = await refreshAccessToken(RT, ep.url).catch((e) => e);
     assert.ok(err.message.includes(AT.slice(0, 10)), 'the capped message halves the trailing AT (the hazard)');
-    // ... but its whole body rides along, not enumerable, so it never serializes.
-    assert.equal(typeof err.bodyText, 'string');
-    assert.equal(Object.keys(err).includes('bodyText'), false);
-    assert.equal(JSON.stringify(err).includes('bodyText'), false);
+    // ... but its raw body is kept beside the error (keptBody), not on it.
+    assert.equal(keptBody(err), body);
     assert.equal(JSON.stringify({ ...err }).includes(AT.slice(0, 4)), false);
 
     const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: AT, refreshToken: RT, expiresAt: Date.now() - 1000 }], 0.98,
@@ -165,14 +164,13 @@ test('r1 #1: an access token the endpoint cap would halve is still cut whole: no
   }
 });
 
-test('r1 #1: the Codex refresh carries its whole body the same way', async () => {
-  const ep = await endpoint(400, `${RT} ${'q'.repeat(400)}`);
+test('r1 #1: the Codex refresh keeps its raw body the same way', async () => {
+  const body = `${RT} ${'q'.repeat(400)}`;
+  const ep = await endpoint(400, body);
   try {
     const err = await refreshCodexToken(RT, ep.url).catch((e) => e);
-    assert.equal(typeof err.bodyText, 'string');
-    assert.equal(err.bodyText.includes(RT), false);
-    assert.equal(Object.keys(err).includes('bodyText'), false);
-    assert.equal(err.bodyText.length > ERROR_BODY_MAX, true, 'uncapped');
+    assert.equal(keptBody(err), body, 'raw and uncapped, for the manager to cut');
+    clean(err.message, 'codex err.message');
   } finally {
     ep.srv.close();
   }
@@ -211,5 +209,65 @@ test('r1 #3: the parsed fields read the whole body: decisive fields past charact
     } finally {
       ep.srv.close();
     }
+  }
+});
+
+// ── xreview r2 (gpt-6.1-sol, on 7bdd849) ─────────────────────────────────────
+
+// Real-length tokens whose occurrences overlap in the body: the refresh token's
+// tail is the access token's head ('abcdefghi' with 'abcdef' and 'defghi').
+const SHARED = 'sk-ant-oat01-SHAREDoverlap0123456789';
+const RT_OV = 'sk-ant-ort01-REFRESHhead0123456789' + SHARED;
+const AT_OV = SHARED + 'ACCESStail9876543210abcdef';
+// The body holds RT_OV followed by the rest of AT_OV, then padding, then a
+// marker only the raw body (past every cap) holds.
+const BODY_OV = '{"error":"invalid_request","error_description":"echo ' + RT_OV + 'ACCESStail9876543210abcdef end"}' + ' pad'.repeat(200) + ' TAILMARKERrawOnly';
+
+test('r2 #1: a refresh token and an access token that overlap in the body are cut as one span, endpoint to manager', async () => {
+  assert.ok(BODY_OV.includes(RT_OV) && BODY_OV.includes(AT_OV) && BODY_OV.indexOf(AT_OV) < BODY_OV.indexOf(RT_OV) + RT_OV.length, 'the two overlap');
+  const ep = await endpoint(400, BODY_OV);
+  /** @type {string[]} */
+  const journal = [];
+  const was = console.error;
+  console.error = (/** @type {any[]} */ ...a) => { journal.push(a.join(' ')); };
+  try {
+    const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: AT_OV, refreshToken: RT_OV, expiresAt: Date.now() - 1000 }], 0.98,
+      { refreshFn: (/** @type {string} */ rt) => refreshAccessToken(rt, ep.url) });
+    await am.ensureTokenFresh(0);
+    const reason = am.accounts[0]._lastRefreshFailure?.reason ?? '';
+    assert.match(reason, /^Token refresh failed \(400\): \{"error":"invalid_request","error_description":"echo \[redacted\] end"\}/);
+    const lines = journal.filter((l) => l.includes('Token refresh failed for "a"'));
+    assert.equal(lines.length, 1);
+    for (const piece of ['sk-ant', 'REFRESHhead', 'SHAREDoverlap', 'ACCESStail']) {
+      assert.equal(reason.includes(piece), false, `reason holds ${piece}`);
+      for (const line of journal) assert.equal(line.includes(piece), false, `journal holds ${piece}`);
+    }
+    assert.ok(reason.length <= ERROR_BODY_MAX);
+  } finally {
+    console.error = was;
+    ep.srv.close();
+  }
+});
+
+test('r2 #2: the raw body is kept off the error: no serializer, property walk or inspect reaches it', async () => {
+  const ep = await endpoint(400, BODY_OV);
+  try {
+    const err = await refreshAccessToken(RT_OV, ep.url).catch((e) => e);
+    // Positive control: the body is there, beside the error.
+    assert.ok(keptBody(err)?.includes('TAILMARKERrawOnly'));
+    assert.equal(keptBody(new Error('other')), undefined);
+    assert.equal(keptBody(null), undefined);
+    // Nothing that walks the error finds it.
+    assert.equal(JSON.stringify(err, ['bodyText']), '{}');
+    assert.equal(JSON.stringify(err).includes('TAILMARKER'), false);
+    const names = Object.getOwnPropertyNames(err);
+    assert.equal(names.includes('bodyText'), false);
+    for (const n of names) assert.equal(String(/** @type {any} */ (err)[n]).includes('TAILMARKER'), false, `own property ${n}`);
+    assert.equal(Object.getOwnPropertySymbols(err).length, 0);
+    assert.equal(util.inspect(err, { showHidden: true, depth: 5 }).includes('TAILMARKER'), false);
+    // keepBody ignores what it cannot key on.
+    assert.equal(keepBody(/** @type {any} */ (null), 'x'), null);
+  } finally {
+    ep.srv.close();
   }
 });

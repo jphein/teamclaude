@@ -75,21 +75,36 @@ export function withoutSecrets(text, secrets) {
   return out + s.slice(pos);
 }
 
+// A token endpoint's raw error body, kept beside its error and NOT on it: a
+// module-private WeakMap, so nothing that walks the error object (a
+// serializer, getOwnPropertyNames, util.inspect with hidden properties) can
+// reach it, and it goes when the error does (Flow 28aa7826 xreview r2 #2).
+/** @type {WeakMap<object, string>} */
+const keptBodies = new WeakMap();
+
 /**
- * Put a token endpoint's whole body on its error, with `secrets` cut out, as
- * `bodyText`: NOT enumerable, so it never serializes (JSON.stringify, a
- * structured log, an IPC payload) and only a caller that asks for it by name
- * reads it. The message carries the body capped; a cap is lossy, so a token
- * the endpoint does not know (the access token) can be cut in half by it and
- * then no longer matched. The account manager cuts the tokens it holds from
- * this whole body before it caps (Flow 28aa7826 xreview r1 #1).
- * @param {Error} err
+ * Keep a token endpoint's RAW body (nothing cut) for the error it raised. The
+ * message carries the body capped, and a cap is lossy: a token the endpoint
+ * does not hold (the access token) can be halved by it and then no longer be
+ * matched, and cutting the refresh token first can leave the tail of an
+ * overlapping access token (xreview r1 #1, r2 #1). The account manager reads
+ * the raw body back with keptBody and cuts every token it holds in ONE pass
+ * before it caps.
+ * @param {object} err
  * @param {string} text
- * @param {Array<string|null|undefined>} secrets
  */
-export function attachBodyText(err, text, secrets) {
-  Object.defineProperty(err, 'bodyText', { value: withoutSecrets(text, secrets), enumerable: false, writable: false, configurable: true });
+export function keepBody(err, text) {
+  if (err && typeof err === 'object' && typeof text === 'string') keptBodies.set(err, text);
   return err;
+}
+
+/**
+ * The raw body keepBody kept for this error, or undefined.
+ * @param {unknown} err
+ * @returns {string|undefined}
+ */
+export function keptBody(err) {
+  return err && typeof err === 'object' ? keptBodies.get(err) : undefined;
 }
 
 /** How much of a token endpoint's error body an error message carries. */

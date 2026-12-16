@@ -40,7 +40,7 @@ import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { ClaudeResetRedeemer } from './claude-resets.js';
 import { WindowLedger, ResetsProbe, seatRows } from './seat-resets.js';
 import { requestLedgerFrom } from './request-ledger.js';
-import { reportResetRuleAttempt, reportResetRuleFailure } from './reset-rule-audit.js';
+import { reportResetRuleAttempt, reportResetRuleFailure, quietRefusalCounts } from './reset-rule-audit.js';
 import { drain, drainMsFrom, DRAIN_MARKER } from './drain.js';
 import { ruleFor, atWall } from './reset-rules.js';
 import { Warmer, warmApplicable } from './warmer.js';
@@ -1016,6 +1016,9 @@ async function serverCommand() {
   // reset-rule attempt writes a row there too.
   /** @type {import('./request-ledger.js').RequestLedger|null} */
   let ruleLedger = null;
+  // How often the rules were turned away locally (hold, cooldown, spacing, lock, off) since this process
+  // started: no line or row for those, one counter each, in GET /teamclaude/resets (Sen 2026-12-16 06:34).
+  const ruleQuietRefusals = quietRefusalCounts();
   const probeResetsQuietly = () => resetsProbe.probe().then(() => resetRulesAfterProbe()).catch((/** @type {any} */ e) => console.error(`[TeamClaude] Seat resets probe failed: ${e?.message || e}`));
   setTimeout(probeResetsQuietly, 60_000).unref?.();
   // every 30 min (Sen 2026-11-16, JP's reset strategy item 1): one zero-spend usage read per seat
@@ -1047,10 +1050,11 @@ async function serverCommand() {
     if (!pick) return;
     // The audit fields (Flow c72cd862): when the attempt began and the pool's live_seats then, from the same
     // function /teamclaude/quota reads. Taken before the live read and any spend; the decision above is unchanged.
-    const audit = { rule: pick.rule, seat: account.name, at: new Date().toISOString(), liveSeats: accountManager.liveSeats().live_seats, ledger: ruleLedger };
+    const audit = { rule: pick.rule, seat: account.name, at: new Date().toISOString(), liveSeats: accountManager.liveSeats().live_seats, ledger: ruleLedger, quiet: ruleQuietRefusals };
     claudeRedeemer.redeemByRule(account, pick.rule, pick.reason, { pool5h: servable5h }).then((r) => {
       // the cheap refusals (hold, cooldown, spacing, lock) would log on every response; a live read's
-      // verdict, a spend or a no-verdict always logs, with a request-ledger row (src/reset-rule-audit.js)
+      // verdict, a spend or a no-verdict always logs, with a request-ledger row; the cheap ones are counted
+      // (src/reset-rule-audit.js)
       reportResetRuleAttempt({ ...audit, r });
       if (r.redeemed) probeResetsQuietly();
     }).catch((/** @type {any} */ e) => reportResetRuleFailure({ ...audit, error: e }));
@@ -1064,7 +1068,7 @@ async function serverCommand() {
     if (probe) await resetsProbe.probe();
     const seats = seatView({ dryRun });
     if (dryRun) for (const r of seats) console.log(`[TeamClaude] Resets dry run: "${r.name}" would ${r.redeem?.would ? '' : 'NOT '}redeem: ${r.redeem?.reason}`);
-    return { armed: config.autoRedeemResets === true, probedAt: resetsProbe.lastProbeAt ? new Date(resetsProbe.lastProbeAt).toISOString() : null, seats };
+    return { armed: config.autoRedeemResets === true, probedAt: resetsProbe.lastProbeAt ? new Date(resetsProbe.lastProbeAt).toISOString() : null, ruleQuietRefusals: { ...ruleQuietRefusals }, seats };
   };
   // The operator's single-seat spend (POST /teamclaude/resets/redeem, `teamclaude resets redeem <seat>`).
   // One line in the journal per call, with the weekly use before and after; a real spend refreshes the

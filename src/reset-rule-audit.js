@@ -18,11 +18,47 @@
 // Which attempts are reported is unchanged: a verdict from a live read, a spend, or a no-verdict always; the
 // cheap local refusals (hold, cooldown, 24 h spacing, the in-flight lock, switched off) never, since they fire on
 // every response and neither read nor spend anything upstream. A thrown attempt is reported as `failed`.
+//
+// The quiet refusals are COUNTED instead (Sen 2026-12-16 06:34, follow-up 1): one counter per reason since the
+// process started, in GET /teamclaude/resets `ruleQuietRefusals` ({ since, hold, cooldown, spacing, lock, off }).
+// Not persisted: they say how often the rules were turned away locally in this run, nothing more.
 
 import { safeLine } from './safe-text.js';
 
-// The cheap refusals named above, by the reason redeemByRule gives them (claude-resets.js).
-const QUIET = /^(holding off|cooling down|a rule already spent|another reset attempt|auto-redeem is switched off)/;
+// The cheap refusals named above, by the reason redeemByRule gives them (claude-resets.js), and the counter
+// each one adds to.
+/** @type {ReadonlyArray<readonly [RegExp, QuietReason]>} */
+const QUIET = [
+  [/^holding off/, 'hold'],
+  [/^cooling down/, 'cooldown'],
+  [/^a rule already spent/, 'spacing'],
+  [/^another reset attempt/, 'lock'],
+  [/^auto-redeem is switched off/, 'off'],
+];
+
+/** @typedef {'hold'|'cooldown'|'spacing'|'lock'|'off'} QuietReason */
+/** @typedef {{ since: string, hold: number, cooldown: number, spacing: number, lock: number, off: number }} QuietRefusalCounts */
+
+/**
+ * Fresh counters, all zero, stamped with when counting began.
+ * @param {Date} [now]
+ * @returns {QuietRefusalCounts}
+ */
+export function quietRefusalCounts(now = new Date()) {
+  return { since: now.toISOString(), hold: 0, cooldown: 0, spacing: 0, lock: 0, off: 0 };
+}
+
+/**
+ * Which quiet refusal a result is, or null for one that is reported (a spend, a no-verdict, any other reason).
+ * @param {{ redeemed?: boolean, maybeSpent?: boolean, reason?: string }} r
+ * @returns {QuietReason|null}
+ */
+export function quietReason(r) {
+  if (r.redeemed || r.maybeSpent) return null;
+  const reason = r.reason || '';
+  for (const [re, key] of QUIET) if (re.test(reason)) return key;
+  return null;
+}
 
 /** @param {number|null|undefined} v */
 const pct = (v) => (v == null ? '?' : `${Math.round(v * 100)}%`);
@@ -41,7 +77,7 @@ export function ruleVerdict(r) {
  * @param {{ redeemed?: boolean, maybeSpent?: boolean, reason?: string }} r
  */
 export function isReported(r) {
-  return !!(r.redeemed || r.maybeSpent || !QUIET.test(r.reason || ''));
+  return quietReason(r) === null;
 }
 
 /**
@@ -58,13 +94,17 @@ export function resetRuleLine({ rule, seat, at, liveSeats, r }) {
  */
 
 /**
- * Report a finished attempt: the journal line and the ledger row, or nothing for a quiet refusal.
+ * Report a finished attempt: the journal line and the ledger row; a quiet refusal only adds one to its counter.
  * @param {{ rule: string, seat: string, at: string, liveSeats: number|null, r: Record<string, any>,
- *   log?: (line: string) => void, ledger?: RuleLedger|null }} a
+ *   log?: (line: string) => void, ledger?: RuleLedger|null, quiet?: QuietRefusalCounts|null }} a
  * @returns {boolean} whether it was reported
  */
-export function reportResetRuleAttempt({ rule, seat, at, liveSeats, r, log = (l) => console.log(l), ledger = null }) {
-  if (!isReported(r)) return false;
+export function reportResetRuleAttempt({ rule, seat, at, liveSeats, r, log = (l) => console.log(l), ledger = null, quiet = null }) {
+  const q = quietReason(r);
+  if (q) {
+    if (quiet) quiet[q] += 1;
+    return false;
+  }
   log(resetRuleLine({ rule, seat, at, liveSeats, r }));
   ledger?.recordResetRule({ at, seat, rule, grant: r.grantId ?? null, verdict: ruleVerdict(r), liveSeats });
   return true;

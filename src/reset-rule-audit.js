@@ -49,6 +49,20 @@ export function quietRefusalCounts(now = new Date()) {
 }
 
 /**
+ * The `teamclaude resets` text line for the counters GET /teamclaude/resets returns, or null when the
+ * response carries none (a proxy older than the counters). `when` formats the `since` time.
+ * @param {Partial<QuietRefusalCounts>|null|undefined} q
+ * @param {(iso: string) => string} [when]
+ * @returns {string|null}
+ */
+export function quietRefusalsLine(q, when = (iso) => iso) {
+  if (!q || typeof q !== 'object') return null;
+  const n = (/** @type {unknown} */ v) => (Number.isFinite(v) ? Number(v) : 0);
+  const since = typeof q.since === 'string' ? when(q.since) : '?';
+  return `  rule refusals since ${since}: hold ${n(q.hold)} · cooldown ${n(q.cooldown)} · spacing ${n(q.spacing)} · lock ${n(q.lock)} · off ${n(q.off)}`;
+}
+
+/**
  * Which quiet refusal a result is, or null for one that is reported (a spend, a no-verdict, any other reason).
  * @param {{ redeemed?: boolean, maybeSpent?: boolean, reason?: string }} r
  * @returns {QuietReason|null}

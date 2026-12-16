@@ -40,7 +40,7 @@ import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { ClaudeResetRedeemer } from './claude-resets.js';
 import { WindowLedger, ResetsProbe, seatRows } from './seat-resets.js';
 import { requestLedgerFrom } from './request-ledger.js';
-import { reportResetRuleAttempt, reportResetRuleFailure, quietRefusalCounts } from './reset-rule-audit.js';
+import { reportResetRuleAttempt, reportResetRuleFailure, quietRefusalCounts, quietRefusalsLine } from './reset-rule-audit.js';
 import { drain, drainMsFrom, DRAIN_MARKER } from './drain.js';
 import { ruleFor, atWall } from './reset-rules.js';
 import { Warmer, warmApplicable } from './warmer.js';
@@ -2119,6 +2119,9 @@ async function resetsCommand() {
   if (args.includes('--json')) { await writeStdout(`${JSON.stringify(data, null, 2)}\n`); return; }
   const t = (/** @type {string|null} */ v) => (v ? new Date(v).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' }) : '-');
   const lines = [`Banked resets ${data.armed ? 'auto-redeem ARMED' : 'auto-redeem off (dry run only)'} · probed ${data.probedAt ? t(data.probedAt) : 'not yet'}`];
+  // The rules' quiet local refusals since the proxy started (no journal line or ledger row for those).
+  const refusals = quietRefusalsLine(data.ruleQuietRefusals, t);
+  if (refusals) lines.push(refusals);
   for (const r of data.seats || []) {
     const rs = r.resets;
     const resets = !rs ? (r.resetsError || 'unknown') : !rs.eligible ? `ineligible (${rs.ineligibleReason || '?'})` : `${rs.available} left${rs.applicable !== rs.available ? `, ${rs.applicable} usable now` : ''}${rs.expiresAt ? `, expires ${t(rs.expiresAt)}` : ''}`;

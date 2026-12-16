@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { ruleVerdict, isReported, resetRuleLine, reportResetRuleAttempt, reportResetRuleFailure, quietReason, quietRefusalCounts } from '../src/reset-rule-audit.js';
+import { ruleVerdict, isReported, resetRuleLine, reportResetRuleAttempt, reportResetRuleFailure, quietReason, quietRefusalCounts, quietRefusalsLine } from '../src/reset-rule-audit.js';
 import { AccountManager } from '../src/account-manager.js';
 import { ClaudeResetRedeemer } from '../src/claude-resets.js';
 
@@ -177,4 +177,16 @@ test('index.js counts the quiet refusals into the object GET /teamclaude/resets 
   assert.match(src, /const ruleQuietRefusals = quietRefusalCounts\(\);/);
   assert.match(src, /ledger: ruleLedger, quiet: ruleQuietRefusals \};/);
   assert.match(src, /ruleQuietRefusals: \{ \.\.\.ruleQuietRefusals \}, seats \};/);
+});
+
+test('the `teamclaude resets` text line for the counters, and none from a proxy that sends none', () => {
+  const q = { ...quietRefusalCounts(new Date(AT)), hold: 1, cooldown: 7, lock: 2 };
+  assert.equal(quietRefusalsLine(q), `  rule refusals since ${AT}: hold 1 · cooldown 7 · spacing 0 · lock 2 · off 0`);
+  assert.equal(quietRefusalsLine(q, () => 'Wed 06:00'), '  rule refusals since Wed 06:00: hold 1 · cooldown 7 · spacing 0 · lock 2 · off 0');
+  assert.equal(quietRefusalsLine(undefined), null);
+  assert.equal(quietRefusalsLine(null), null);
+  // A garbled response prints zeros and '?', never NaN or a crash.
+  assert.equal(quietRefusalsLine(/** @type {any} */ ({ hold: 'x', since: 5 })), '  rule refusals since ?: hold 0 · cooldown 0 · spacing 0 · lock 0 · off 0');
+  const src = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
+  assert.match(src, /const refusals = quietRefusalsLine\(data\.ruleQuietRefusals, t\);\n  if \(refusals\) lines\.push\(refusals\);/);
 });

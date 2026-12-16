@@ -537,7 +537,9 @@ export class Warmer {
       // account's tokens cut, from a refresh's kept raw body when the error is
       // a refresh's (Flow 81ec0088). ensureTokenFresh does not throw its own
       // failures today; this holds if anything on this path ever does.
-      const failed = refreshFailureText(err, [account.refreshToken, account.credential]);
+      // Every token on the account object: the credential, and an accessToken
+      // that differs from it (xreview r1 #3).
+      const failed = refreshFailureText(err, [account.refreshToken, account.credential, account.accessToken]);
       this._record(account, {
         status: 'error',
         error: failed,

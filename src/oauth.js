@@ -8,7 +8,7 @@ import { proxyFetch } from './upstream-fetch.js';
 import { envVar } from './brand.js';
 import { creditCount } from './codex-usage.js';
 import { LOGIN_TIMEOUT_MS, codeRace, openBrowser, pasteFromTerminal } from './login-flow.js';
-import { safeLine, boundedBody, keepBody, refreshFailureText } from './safe-text.js';
+import { safeLine, boundedBody, keepBody, refreshFailureText, withoutSecrets, carriesEncodedSecret } from './safe-text.js';
 import { holdAppealUrl } from './account-refusal.js';
 import { refreshTokenExpiryFromResponse, withFamilyExpiry, signInRefreshTokenExpiry, statesRefreshTokenLifetime } from './refresh-token-expiry.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
@@ -200,15 +200,27 @@ function oauthErrorOf(text) {
  * shape, see oauthErrorOf). Status carries it beside a `refresh_rejected`
  * error (upstream e5f9eb5, #629), so only the code and the description (or,
  * nested, the message) go there, each bounded: never the rest of the body.
+ * The description is read DECODED (JSON.parse), so the given secrets are cut
+ * from the decoded text before its cap: a token escaped in the body
+ * (\u0073...) is whole only once parsed, and a cap first would leave its head
+ * where no cut can match it (Flow 81ec0088 xreview r1 #2). A description that
+ * still carries a secret in an encoded form once cut is withheld whole.
  * @param {string} text
+ * @param {Array<string|null|undefined>} [secrets]
  * @returns {string|undefined}
  */
-export function oauthErrorSummary(text) {
+export function oauthErrorSummary(text, secrets = []) {
   const oauth = oauthErrorOf(text);
   const code = oauth?.code;
   if (typeof code !== 'string' || !/^[A-Za-z0-9_.-]{1,40}$/.test(code)) return undefined;
   const said = typeof oauth?.description === 'string' ? oauth.description : oauth?.message;
-  const desc = typeof said === 'string' ? safeLine(said, 100) : '';
+  let desc = '';
+  if (typeof said === 'string') {
+    const cut = withoutSecrets(said, secrets);
+    desc = carriesEncodedSecret(cut, secrets)
+      ? 'description withheld: it carries a credential in an encoded form'
+      : safeLine(cut, 100);
+  }
   return desc ? `${code}: ${desc}` : code;
 }
 
@@ -327,7 +339,9 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
           const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
           if (retryAfterMs !== undefined) /** @type {any} */ (err).retryAfterMs = retryAfterMs;
         }
-        const oauthError = oauthErrorSummary(text);
+        // The refresh token that was sent cut from the decoded description
+        // before its cap (xreview r1 #2).
+        const oauthError = oauthErrorSummary(text, [refreshToken]);
         if (oauthError) /** @type {any} */ (err).oauthError = oauthError;
         // Whether this answer is the endpoint refusing the refresh token itself
         // (see isRefreshRejection).

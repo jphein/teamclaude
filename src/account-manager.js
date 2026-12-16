@@ -6432,11 +6432,14 @@ export class AccountManager {
           // different follow-ups (upstream e5f9eb5, #629). Bounded by oauthErrorSummary.
           // It becomes errorReason.detail, which status shows and the state file
           // keeps, so it is summarised again from the kept RAW body with every
-          // token this account holds cut first: err.oauthError's own cap can
-          // halve an echoed access token (Flow 81ec0088).
+          // token this account holds cut: err.oauthError's own cap can halve an
+          // echoed access token (Flow 81ec0088). The body is parsed FIRST and
+          // the tokens cut from the decoded description before its cap: a cut
+          // of the raw text misses a token escaped in it, which parsing makes
+          // whole again (xreview r1 #2); one still encoded is withheld.
           const held = [sent, account.refreshToken, account.credential];
           const raw = keptBody(err);
-          const summary = typeof raw === 'string' ? oauthErrorSummary(withoutSecrets(raw, held)) : err.oauthError;
+          const summary = typeof raw === 'string' ? oauthErrorSummary(raw, held) : err.oauthError;
           const why = typeof summary === 'string' ? ` ${safeLine(withoutSecrets(summary, held), 140)}` : '';
           this._needsLogin(account, 'refresh_rejected', `upstream rejected its refresh token (${err.status}${why})`);
           if (!account.hold) console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: teamclaude login`);

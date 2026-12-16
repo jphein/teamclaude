@@ -110,18 +110,96 @@ export function keptBody(err) {
 /** How much of a token endpoint's error body an error message carries. */
 export const ERROR_BODY_MAX = 300;
 
+/** What stands in for a text that carries a held token in an encoded form. */
+export const ENCODED_WITHHELD = 'body withheld: it carries a credential in an encoded form';
+
+// The decoders a token endpoint's text can hide a token behind: percent
+// escapes (%73), JSON string escapes (s, \/), and HTML character
+// references (&#115; &#x73;). Each is applied on its own and in turn, to a
+// fixed point (a double-encoded %2573 too), bounded by DECODE_ROUNDS.
+const DECODE_ROUNDS = 4;
+/** @param {string} s */
+const percentDecoded = (s) => s.replace(/%([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+/** @type {Record<string, string>} */
+const JSON_ESCAPES = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
+/** @param {string} s */
+const jsonUnescaped = (s) => s.replace(/\\u([0-9a-fA-F]{4})|\\(["\\/bfnrt])/g,
+  (_, hex, c) => (hex ? String.fromCharCode(parseInt(hex, 16)) : JSON_ESCAPES[c] ?? c));
+/** @param {string} s */
+const htmlUnescaped = (s) => s.replace(/&#(?:x([0-9a-fA-F]{1,6})|([0-9]{1,7}));/g, (m, hex, dec) => {
+  const code = hex ? parseInt(hex, 16) : parseInt(dec, 10);
+  return code <= 0x10ffff ? String.fromCodePoint(code) : m;
+});
+
+/**
+ * Every decoded view of `text` a token could be read back from: the text after
+ * each decoder alone and after all of them, repeated, and, for a JSON body,
+ * every string it parses to (keys too).
+ * @param {string} text
+ * @returns {string[]}
+ */
+function decodedViews(text) {
+  const views = new Set();
+  /** @param {string} s */
+  const expand = (s) => {
+    let t = s;
+    for (let round = 0; round < DECODE_ROUNDS; round++) {
+      for (const view of [percentDecoded(t), jsonUnescaped(t), htmlUnescaped(t)]) views.add(view);
+      const next = htmlUnescaped(jsonUnescaped(percentDecoded(t)));
+      if (next === t) break;
+      views.add(next);
+      t = next;
+    }
+  };
+  expand(text);
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { parsed = undefined; }
+  if (parsed !== undefined) {
+    /** @type {string[]} */
+    const strings = [];
+    /** @param {unknown} v */
+    const walk = (v) => {
+      if (typeof v === 'string') strings.push(v);
+      else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) { strings.push(k); walk(x); }
+    };
+    walk(parsed);
+    for (const s of strings) { views.add(s); expand(s); }
+  }
+  views.delete(text);
+  return [...views];
+}
+
+/**
+ * Whether `text`, with every literal occurrence of the secrets already cut
+ * (withoutSecrets), still carries one of them in an encoded form: a decoded
+ * view of it holds a whole secret the literal cut could not see (Flow 81ec0088
+ * xreview r1 #1). A cut text that does is withheld whole, never cut short: a
+ * cap would keep the encoded head of the token beside the literal rest.
+ * @param {string} cutText
+ * @param {Array<string|null|undefined>} secrets
+ */
+export function carriesEncodedSecret(cutText, secrets) {
+  const list = secrets.filter(/** @returns {x is string} */ (x) => typeof x === 'string' && x !== '');
+  if (!list.length) return false;
+  return decodedViews(String(cutText)).some((view) => list.some((secret) => view.includes(secret)));
+}
+
 /**
  * A response body as it may appear in an error message, a log line or status:
  * the given secrets cut out FIRST (so a cap cannot leave half a token), then
  * one line, at most `max` characters (Flow 28aa7826). The token endpoints
  * answer whatever they answer; an echo of the refresh token that was sent, a
- * multi-line page or ten kilobytes of it must not reach the journal as is.
+ * multi-line page or ten kilobytes of it must not reach the journal as is. A
+ * body that still carries one of the secrets in an encoded form once the
+ * literal ones are cut (percent, JSON or HTML escapes) is withheld whole
+ * (ENCODED_WITHHELD; Flow 81ec0088 xreview r1 #1).
  * @param {unknown} text
  * @param {Array<string|null|undefined>} secrets
  * @param {number} [max]
  */
 export function boundedBody(text, secrets, max = ERROR_BODY_MAX) {
-  return safeLine(withoutSecrets(text, secrets), max);
+  const cut = withoutSecrets(text, secrets);
+  return carriesEncodedSecret(cut, secrets) ? ENCODED_WITHHELD : safeLine(cut, max);
 }
 
 /**
@@ -133,7 +211,9 @@ export function boundedBody(text, secrets, max = ERROR_BODY_MAX) {
  * error goes through this, with the tokens it knows: the endpoint's own
  * message has only the refresh token cut, and its cap can halve an echoed
  * access token that could then no longer be matched (Flow 28aa7826 r1, r2;
- * Flow 81ec0088).
+ * Flow 81ec0088). Either text, if it still carries a secret in an encoded form
+ * once the literal ones are cut, is withheld whole (xreview r1 #1). Any other
+ * error comes out sanitised and capped too: one line, at most `max`.
  * @param {unknown} err
  * @param {Array<string|null|undefined>} secrets
  * @param {number} [max]
@@ -142,7 +222,15 @@ export function refreshFailureText(err, secrets, max = ERROR_BODY_MAX) {
   const message = String(/** @type {any} */ (err)?.message || err);
   const cut = message.indexOf('): ');
   const raw = keptBody(err);
-  return typeof raw === 'string' && cut !== -1
-    ? safeLine(`${safeLine(message.slice(0, cut + 2), 80)} ${boundedBody(raw, secrets, max)}`, max)
-    : safeLine(withoutSecrets(message, secrets), max);
+  if (typeof raw === 'string' && cut !== -1) {
+    const head = message.slice(0, cut + 2);
+    const said = carriesEncodedSecret(withoutSecrets(head, secrets), secrets)
+      ? 'error text withheld: it carries a credential in an encoded form'
+      : safeLine(withoutSecrets(head, secrets), 80);
+    return safeLine(`${said} ${boundedBody(raw, secrets, max)}`, max);
+  }
+  const whole = withoutSecrets(message, secrets);
+  return carriesEncodedSecret(whole, secrets)
+    ? 'error text withheld: it carries a credential in an encoded form'
+    : safeLine(whole, max);
 }

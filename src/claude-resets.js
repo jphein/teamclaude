@@ -642,7 +642,9 @@ export class ClaudeResetRedeemer {
       // This account's tokens cut from a refresh's kept raw body BEFORE the 80-character
       // cap, never after it (Flow 81ec0088). ensureTokenFresh does not throw its own
       // failures today; this holds if it ever does.
-      const failed = refreshFailureText(err, [account.refreshToken, account.credential]);
+      // Every token on the account object: the credential, and an accessToken
+      // that differs from it (xreview r1 #3).
+      const failed = refreshFailureText(err, [account.refreshToken, account.credential, /** @type {any} */ (account).accessToken]);
       return { error: `token refresh failed (${safeLine(failed, 80)})` };
     } finally { clearTimeout(timer); }
     if (!refreshed || this.now() >= deadline) return { error: 'token refresh did not finish within the redeem budget' };

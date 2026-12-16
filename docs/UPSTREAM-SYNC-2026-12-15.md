@@ -52,7 +52,7 @@ security-scan fixes F1-F42 (PRs 136-175). Owner of every row: the teamclaude lan
 - **W2d bounds and Hardening** (due Tue 12-22): `607ecd2`, `f3e6742`, `76293c2`, `f20abf7`, `b0ee7ba`, `bddaaab`, `1d0cabc`, `f7ef17a`, `905fa4f`
 - **W2e MITM leaf naming** (due Tue 12-22): `b266547`, `8d52fb0`
 - **W2f control plane, client keys, credential confinement** (due Wed 12-23): `19a8fb9`, `186ba30`, `5040639`, `80719eb`, `f3babcc`, `f17ea4f`, `2b9a169`, `c6601fd`, then `fa6b673` (from W2b; needs `186ba30`). One PR (PR 180). Deviation: `5040639` relays the control-plane calls on the client's credential only when the client sent its own Bearer; serialhub, gpu0 and gpu1 have no login, so their calls keep a pooled seat (see its row)
-- **W2g quota, family buckets, resets** (due Wed 12-23): `62b4980`, `ac2a42f`, `9b546ec`, `76ec879`, `7386a9b`, `73d3e14`, `d230e1d`
+- **W2g quota, family buckets, resets** (due Wed 12-23): `62b4980`, `ac2a42f`, `9b546ec`, `76ec879`, `7386a9b`. Moved to W3 (W2g PR): `73d3e14`, which is written against `9aec4b1`'s Fable-reset count, and `d230e1d`, which is written against `5d95d42` (it adds `src/reset-actions.js`) and `a02ce29`
 - **W2h probe** (due Wed 12-23): none left; `9563ecc` and `3ff61c2` moved to W2b (PR 179)
 - **W2i config writers and removal** (due Wed 12-23): `ff5d2c4`, `e73b898`, `51eeb84`, `6b21b3c`
 - **W3** (72, due Wed 12-30): decide each; this file is updated with the outcome. JP turned per-seat caps off on 11-07,
@@ -182,8 +182,8 @@ security-scan fixes F1-F42 (PRs 136-175). Owner of every row: the teamclaude lan
 | `e73b898` Hardening #22: fix(sync, cli): config writers keep each other's changes (#722) | new | CONFLICT | W2 | Hardening #22 config writers keep each other's changes (sync + cli); with ff5d2c4 (W2), against fork atomicConfigUpdate |
 | `11d4a23` fix(codex): a second ChatGPT workspace on the same email is its own account (#741) | new | CLEAN | SKIP | Codex: a second ChatGPT workspace is its own account |
 | `22426fd` feat(tui): quotaBarStretch, to keep a lone quota bar in its own column (#729) | new | CONFLICT | W3 | TUI quotaBarStretch |
-| `73d3e14` fix(resets): date general and Fable resets apart (#731) | new | CONFLICT | W2 | date general and Fable resets apart; the fork redeems banked resets (auto-redeem ARMED) |
-| `d230e1d` Hardening #23: fix(resets): a banked reset is spent only where it serves (#723) | new | CONFLICT | W2 | Hardening #23 a banked reset is spent only where it serves; auto-redeem is armed here |
+| `73d3e14` fix(resets): date general and Fable resets apart (#731) | new | CONFLICT | W3 | date general and Fable resets apart; the fork redeems banked resets (auto-redeem ARMED). After `9aec4b1` (W2g PR) |
+| `d230e1d` Hardening #23: fix(resets): a banked reset is spent only where it serves (#723) | new | CONFLICT | W3 | Hardening #23 a banked reset is spent only where it serves; auto-redeem is armed here. After `5d95d42` and `a02ce29` (W2g PR) |
 | `6f01d07` Hardening #28: fix(routing): a poll's session-reset switch moves only its own provider's cursor (#733) | new | CONFLICT | W3 | Hardening #28 a poll's session-reset switch moves only its provider's cursor; fork serves one provider (with 5831c18) |
 | `cf58c63` Hardening #24: fix(routing): the extra-usage preference on every path (#724) | new | CONFLICT | W3 | Hardening #24 extra-usage preference on every path |
 | `51eeb84` Hardening #30: fix(server): a request keeps its accounts, pin and hop across an account removal (#737) | new | CONFLICT | W2 | Hardening #30 a request keeps its accounts, pin and hop across a removal; follows 7d3afd8 (taken), against fork guarded removal |

@@ -8,7 +8,7 @@ import { proxyFetch } from './upstream-fetch.js';
 import { envVar } from './brand.js';
 import { creditCount } from './codex-usage.js';
 import { LOGIN_TIMEOUT_MS, codeRace, openBrowser, pasteFromTerminal } from './login-flow.js';
-import { safeLine } from './safe-text.js';
+import { safeLine, boundedBody, keepBody } from './safe-text.js';
 import { holdAppealUrl } from './account-refusal.js';
 import { refreshTokenExpiryFromResponse, withFamilyExpiry, signInRefreshTokenExpiry, statesRefreshTokenLifetime } from './refresh-token-expiry.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
@@ -307,7 +307,15 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
           continue;
         }
         const text = await res.text();
-        const err = /** @type {CodedError} */ (new Error(`Token refresh failed (${res.status}): ${text}`));
+        // The body as the message carries it: the refresh token that was sent
+        // cut out, one line, bounded (Flow 28aa7826). The parsed fields below
+        // read the whole body.
+        const err = /** @type {CodedError} */ (new Error(`Token refresh failed (${res.status}): ${boundedBody(text, [refreshToken])}`));
+        // And the raw body, kept OFF the error (a private WeakMap): for
+        // ensureTokenFresh to cut every token it holds in one pass before it
+        // caps (xreview r1 #1, r2). err.message itself is capped but cut of
+        // the refresh token only; its other readers are tracked separately.
+        keepBody(err, text);
         // Surface the HTTP status so callers can distinguish a genuine auth
         // rejection (the refresh token is dead — re-login needed) from a
         // transient server error. 5xx is retried above; reaching here with a 5xx

@@ -927,7 +927,7 @@ async function serverCommand() {
   const redeemer = new ResetCreditRedeemer(accountManager, { config });
   // Banked Claude usage-limit resets, armed by the same switch (autoRedeemResets).
   const claudeRedeemer = new ClaudeResetRedeemer(accountManager, { config, persist: () => saveState({ quota: accountManager.exportQuotaState(), clients: clientUsage.exportState(), usageDimensions: dimensionUsage.exportState() }) });
-  hooks.redeemClaudeResetForPool = (/** @type {Record<string, any>[]} */ accounts) => claudeRedeemer.maybeRedeemForPool(accounts);
+  hooks.redeemClaudeResetForPool = (/** @type {Record<string, any>[]} */ accounts, /** @type {{ model?: string|null }} */ opts = {}) => claudeRedeemer.maybeRedeemForPool(accounts, opts);
   hooks.redeemCodexResetForPool = (/** @type {Record<string, any>[]} */ accounts) => redeemer.maybeRedeemForPool(accounts);
   hooks.getStatusExtra = () => ({
     // Read live from the shared config (not a startup snapshot) so the TUI's

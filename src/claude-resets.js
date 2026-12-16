@@ -27,6 +27,7 @@
 import { randomUUID } from 'node:crypto';
 import { atWall } from './reset-rules.js';
 
+import { weeklyBucketForModel } from './model.js';
 import { USAGE_URL, OAUTH_USAGE_BETA, USAGE_USER_AGENT, normalizeUsagePayload } from './oauth.js';
 import { isClaudeSeat, issuedByAnthropic } from './provider.js';
 import { safeLine } from './safe-text.js';
@@ -188,13 +189,24 @@ export async function claimClaudeReset(account, { grantId, requestId }, { fetchI
  * windows it has spent. The pool-dry walk spends on the account that would wait
  * longest, since a reset there buys the most.
  *
+ * With a model, only the windows that bar that model count: the 5-hour, the
+ * shared weekly and the model's own family weekly. An Opus request is not barred
+ * by a spent Fable weekly, so that window must not rank the account for it
+ * (upstream d230e1d). A window counts as spent at upstream's wall (0.98 or more):
+ * the fork spends a reset only at a real wall, never at the proxy's own switch
+ * threshold (Sen 2026-12-15 21:48, upstream a02ce29 not taken).
+ *
  * @param {Record<string, any>} account
  * @param {number} now
+ * @param {{ model?: string|null }} [opts]
  */
-export function blockedUntil(account, now = Date.now()) {
+export function blockedUntil(account, now = Date.now(), { model = null } = {}) {
   const q = account?.quota || {};
+  const family = model ? weeklyBucketForModel(model) : null;
   let until = 0;
-  for (const [use, reset] of [['unified5h', 'unified5hReset'], ['unified7d', 'unified7dReset'], ['unified7dFable', 'unified7dFableReset'], ['unified7dSonnet', 'unified7dSonnetReset']]) {
+  for (const use of ['unified5h', 'unified7d', 'unified7dFable', 'unified7dSonnet']) {
+    if (family && use !== 'unified5h' && use !== 'unified7d' && use !== family) continue;
+    const reset = `${use}Reset`;
     if (q[use] != null && q[use] >= 0.98 && q[reset] > now) until = Math.max(until, q[reset]);
   }
   return until;
@@ -220,7 +232,7 @@ function fiveHourOf(usage) {
   return typeof u === 'number' && Number.isFinite(u) ? u : null;
 }
 
-/** @typedef {{ redeemed: boolean, reason: string, account?: string, result?: string|null, resetsLeft?: number|null, cleared?: string[], maybeSpent?: boolean }} ClaudeRedeemResult */
+/** @typedef {{ redeemed: boolean, reason: string, account?: string, result?: string|null, resetsLeft?: number|null, cleared?: string[], maybeSpent?: boolean, available?: boolean }} ClaudeRedeemResult */
 
 export class ClaudeResetRedeemer {
   /**
@@ -241,17 +253,22 @@ export class ClaudeResetRedeemer {
     this.state = new WeakMap();
     /** @type {Promise<ClaudeRedeemResult>|null} */
     this.inFlight = null;
+    // The latest fleet hold this process armed. An account removed while its claim was in flight takes
+    // its saved stamp out of the fleet; this keeps the hold in force anyway (upstream d230e1d).
+    this.heldUntil = 0;
   }
 
   /**
    * The fleet hold: armed by a reset that landed or may have, it stops the next
    * refusal — and the rest of this one's walk — spending a sibling's reset on
-   * top of it. Kept on the accounts' saved quota (`claudeResetHoldUntil`), so a
-   * restart minutes after a claim that may have landed does not spend another;
-   * the latest any account carries holds them all.
+   * top of it. Kept on the saved quota (`claudeResetHoldUntil`) of EVERY Claude
+   * account (upstream e49cfdc), so a restart minutes after a claim that may have
+   * landed does not spend another even when the claimed account was removed; the
+   * latest any account carries holds them all. The latest this process armed
+   * counts as well, for when no listed account carries it.
    */
   get fleetHoldUntil() {
-    let until = 0;
+    let until = this.heldUntil;
     for (const account of this.am.accounts || []) {
       const held = account.quota?.claudeResetHoldUntil;
       if (Number.isFinite(held)) until = Math.max(until, held);
@@ -260,12 +277,42 @@ export class ClaudeResetRedeemer {
   }
 
   /**
+   * Arm the fleet hold until `until` (never shortening one already longer) on every listed Claude account
+   * and on `account` itself. Returns what it replaced, for `_releaseHold`.
+   *
    * @param {Record<string, any>} account
    * @param {number} until
+   * @returns {{ until: number, heldUntil: number, prev: Map<Record<string, any>, any> }}
    */
   _holdFleet(account, until) {
-    const held = account.quota.claudeResetHoldUntil;
-    account.quota.claudeResetHoldUntil = Number.isFinite(held) ? Math.max(held, until) : until;
+    const fleetUntil = Math.max(this.fleetHoldUntil, until);
+    /** @type {Map<Record<string, any>, any>} */
+    const prev = new Map();
+    const stamp = (/** @type {Record<string, any>} */ a) => {
+      if (prev.has(a)) return;
+      a.quota ??= {};
+      prev.set(a, a.quota.claudeResetHoldUntil);
+      a.quota.claudeResetHoldUntil = fleetUntil;
+    };
+    for (const a of this.am.accounts || []) if (this._isClaude(a)) stamp(a);
+    stamp(account);
+    const snap = { until: fleetUntil, heldUntil: this.heldUntil, prev };
+    this.heldUntil = fleetUntil;
+    return snap;
+  }
+
+  /**
+   * Give back a hold `_holdFleet` armed (a rule reservation nothing was spent on). Only stamps still
+   * carrying that hold are restored, so a later, longer hold is never undone.
+   *
+   * @param {{ until: number, heldUntil: number, prev: Map<Record<string, any>, any> }|null} snap
+   */
+  _releaseHold(snap) {
+    if (!snap) return;
+    for (const [a, was] of snap.prev) {
+      if (a.quota?.claudeResetHoldUntil === snap.until) a.quota.claudeResetHoldUntil = was;
+    }
+    if (this.heldUntil === snap.until) this.heldUntil = snap.heldUntil;
   }
 
   /** @param {object} account */
@@ -286,20 +333,27 @@ export class ClaudeResetRedeemer {
    * switch as the Codex redeemer (`autoRedeemResets`), read off the shared
    * config per refusal so a toggle applies at once.
    *
+   * `model` is the refused request's model: it ranks the walk on the windows that bar that model, and
+   * lets a fresh read that shows an account can serve it after all end the walk with nothing spent.
+   *
    * @param {Record<string, any>[]} accounts
+   * @param {{ model?: string|null }} [opts]
    * @returns {Promise<ClaudeRedeemResult>}
    */
-  async maybeRedeemForPool(accounts) {
+  async maybeRedeemForPool(accounts, { model = null } = {}) {
     if (this.config?.autoRedeemResets !== true) return { redeemed: false, reason: 'auto-redeem is switched off' };
     if (!accounts?.length) return { redeemed: false, reason: 'no candidate accounts' };
     if (this.inFlight) return this.inFlight;
-    const attempt = this._attempt(accounts).finally(() => { this.inFlight = null; });
+    const attempt = this._attempt(accounts, { model }).finally(() => { this.inFlight = null; });
     this.inFlight = attempt;
     return attempt;
   }
 
-  /** @param {Record<string, any>[]} accounts */
-  async _attempt(accounts) {
+  /**
+   * @param {Record<string, any>[]} accounts
+   * @param {{ model?: string|null }} [opts]
+   */
+  async _attempt(accounts, { model = null } = {}) {
     const now = this.now();
     if (now < this.fleetHoldUntil) return { redeemed: false, reason: 'holding off after a recent Claude reset attempt' };
     const deadline = now + this.timeoutMs;
@@ -307,12 +361,14 @@ export class ClaudeResetRedeemer {
       .filter(a => this._isClaude(a) && a.orgUuid && !a.disabled && a.autoRedeemReset !== false)
       .filter(a => a.quota?.resetCredits?.available !== 0)
       .filter(a => now >= this._stateFor(a).cooldownUntil)
-      .sort((a, b) => blockedUntil(b, now) - blockedUntil(a, now));
+      .sort((a, b) => blockedUntil(b, now, { model }) - blockedUntil(a, now, { model }));
     let reason = 'no Claude account holds a usable reset';
     for (const account of candidates) {
       if (this.now() >= deadline) { reason = 'ran out of the redeem budget'; break; }
-      const r = await this._redeem(account, deadline, { auto: true });
-      if (r.redeemed) return r;
+      const r = await this._redeem(account, deadline, { auto: true, model });
+      // A fresh read shows this account can serve the refused request: the pool is not dry, so the walk
+      // ends with nothing spent and the server selects again (upstream d230e1d).
+      if (r.redeemed || r.available) return r;
       reason = r.reason;
       if (this.now() < this.fleetHoldUntil) break;
     }
@@ -425,24 +481,49 @@ export class ClaudeResetRedeemer {
   /**
    * @param {Record<string, any>} account
    * @param {number} deadline
-   * @param {{ why?: string, dryRun?: boolean, rule?: 'expiry'|'five-hour'|null, auto?: boolean, pool5h?: () => number|null, observe?: { weeklyBefore: number|null, weeklyAfter: number|null, fiveHourBefore?: number|null, fiveHourAfter?: number|null, grantId?: string|null }|null }} [opts]
+   * @param {{ why?: string, dryRun?: boolean, rule?: 'expiry'|'five-hour'|null, auto?: boolean, model?: string|null, pool5h?: () => number|null, observe?: { weeklyBefore: number|null, weeklyAfter: number|null, fiveHourBefore?: number|null, fiveHourAfter?: number|null, grantId?: string|null }|null }} [opts]
    * @returns {Promise<ClaudeRedeemResult & { wouldRedeem?: boolean }>}
    */
-  async _redeem(account, deadline, { why = 'no Claude account can serve the request', dryRun = false, rule = null, auto = false, pool5h = () => null, observe = null } = {}) {
+  async _redeem(account, deadline, { why = 'no Claude account can serve the request', dryRun = false, rule = null, auto = false, model = null, pool5h = () => null, observe = null } = {}) {
     const name = safeLine(account.name, 64);
     const state = this._stateFor(account);
     const now = this.now();
-    try { await this.am.ensureTokenFresh(account.index); } catch (/** @type {any} */ err) {
+    const left = () => Math.max(1, deadline - this.now());
+    // ensureTokenFresh takes no timeout and joins any refresh already running: race it against the
+    // attempt's budget, and never act on a refresh that lands late (upstream d230e1d).
+    /** @type {ReturnType<typeof setTimeout>|undefined} */
+    let refreshTimer;
+    let refreshed;
+    try {
+      refreshed = await Promise.race([
+        Promise.resolve().then(() => this.am.ensureTokenFresh(account.index)).then(() => true),
+        new Promise(resolve => { refreshTimer = setTimeout(() => resolve(false), left()); }),
+      ]);
+    } catch (/** @type {any} */ err) {
       state.cooldownUntil = now + DECLINED_COOLDOWN_MS; // never a refresh per response
       return { redeemed: false, account: name, reason: `token refresh failed (${safeLine(err?.message || String(err), 80)})` };
+    } finally { clearTimeout(refreshTimer); }
+    if (!refreshed) {
+      state.cooldownUntil = now + DECLINED_COOLDOWN_MS;
+      return { redeemed: false, account: name, reason: 'token refresh did not finish within the redeem budget' };
     }
-    const left = () => Math.max(1, deadline - this.now());
     const read = await this.statusFn(account, { timeoutMs: left() });
     if (read?.error) {
       state.cooldownUntil = now + DECLINED_COOLDOWN_MS;
       return { redeemed: false, account: name, reason: `could not read reset status (${read.error})` };
     }
     if (observe) { observe.weeklyBefore = weeklyOf(read.usage); observe.fiveHourBefore = fiveHourOf(read.usage); }
+    // The pool-dry walk (auto, no rule): apply the fresh reading first. If it shows this account can
+    // serve the refused request after all (the reading the proxy held had gone stale), the pool is not
+    // dry: spend nothing and let the server select again (upstream d230e1d). An account the proxy holds
+    // out at its own switch threshold still reads unavailable here and is judged below as before, where
+    // only an upstream weekly wall is ever spent on (Sen 2026-12-15 21:48).
+    if (auto && !rule && model && read.usage && !read.usage.error && (this.am.accounts || []).includes(account)) {
+      try { this.am.applyUsageData(account.index, read.usage); } catch { /* judged on what the proxy already held */ }
+      if (this.am.unavailableReason?.(account, model) == null) {
+        return { redeemed: false, available: true, account: name, reason: 'a fresh read shows it can serve the request; nothing spent' };
+      }
+    }
     const status = read.reset;
     if (!status || !status.eligible) {
       state.cooldownUntil = now + NOTHING_COOLDOWN_MS;
@@ -519,13 +600,14 @@ export class ClaudeResetRedeemer {
     // The fleet hold goes on disk with it (a crash after the claim must not free a sibling to spend on
     // top of it); a definite refusal or decline gives both back.
     const prevRuleAt = account.quota.claudeResetRuleAt;
-    const prevHold = account.quota.claudeResetHoldUntil;
+    /** @type {ReturnType<ClaudeResetRedeemer['_holdFleet']>|null} */
+    let ruleHold = null;
     if (rule) {
       account.quota.claudeResetRuleAt = deadline;
-      this._holdFleet(account, now + UNKNOWN_HOLD_MS);
+      ruleHold = this._holdFleet(account, now + UNKNOWN_HOLD_MS);
       try { await this.persist(); } catch {
         account.quota.claudeResetRuleAt = prevRuleAt;
-        account.quota.claudeResetHoldUntil = prevHold;
+        this._releaseHold(ruleHold);
         state.cooldownUntil = now + DECLINED_COOLDOWN_MS;
         return { redeemed: false, account: name, reason: 'could not save the rule reservation; nothing spent' };
       }
@@ -536,7 +618,7 @@ export class ClaudeResetRedeemer {
     const release = async () => {
       if (!rule) return;
       account.quota.claudeResetRuleAt = prevRuleAt;
-      account.quota.claudeResetHoldUntil = prevHold;
+      this._releaseHold(ruleHold);
       try { await this.persist(); } catch { /* the next periodic save writes it */ }
     };
     const refuse = async (/** @type {string} */ reason) => {
@@ -552,6 +634,9 @@ export class ClaudeResetRedeemer {
     }
     // The reservation covers the claim only while the attempt is inside its deadline.
     if (rule && this.now() >= deadline) return refuse('ran out of time before the claim');
+    // Every path asks again right before the irreversible claim: an account removed during the refresh,
+    // the read or the save (CLI, management tools, a sync, a reload) is declined (upstream d230e1d).
+    if (!(this.am.accounts || []).includes(account)) return refuse('the account was removed during the attempt; nothing spent');
     state.requestId ||= randomUUID();
     this.log(`[TeamClaude] Redeeming a banked Claude usage-limit reset on "${name}" (grant ${grant.id}) — ${why}`);
     const r = await this.claimFn(account, { grantId: grant.id, requestId: state.requestId }, { timeoutMs: left() });

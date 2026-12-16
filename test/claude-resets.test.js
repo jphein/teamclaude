@@ -298,7 +298,7 @@ test('an unread claim whose grant is no longer listed fails closed: no second sp
   for (const dryRun of [true, false]) {
     const r = await redeemer.redeemNamed('a', { dryRun });
     assert.equal(r.redeemed, false);
-    assert.equal(r.maybeSpent, true);
+    assert.match(r.reason, /no verdict/);
     assert.match(r.reason, /no longer listed/);
   }
   assert.deepEqual(grants, ['grant-a'], 'grant-b was never claimed');
@@ -651,4 +651,142 @@ test('an account the request already tried is not offered for a reset', async ()
     assert.deepEqual(seen, ['t-a'], 'the fixture must send the request to a alone');
     assert.deepEqual(asked, [['b']]);
   } finally { proxy.close(); upstream.close(); }
+});
+
+// ── W3r: a banked reset is spent only where it serves (upstream d230e1d, e49cfdc, fitted) ──────────
+// The fork spends only at a real upstream wall (Sen 2026-12-15 21:48: upstream a02ce29's "parked at the
+// switch threshold counts as walled" is not taken), so these cases keep that and add the parts of
+// d230e1d and e49cfdc that only narrow where a reset is spent.
+
+/** A fresh read that says what the proxy already holds, so the walk judges the account as held. */
+function heldUsage(account) {
+  const q = account.quota;
+  return { fiveHour: { utilization: q.unified5h ?? 0 }, sevenDay: { utilization: q.unified7d ?? 0 }, sevenDayFable: { utilization: q.unified7dFable ?? 0 } };
+}
+
+function heldHarness({ accounts, claim = () => ({ result: 'reset', reason: null, resetsLeft: 0, cleared: ['five_hour', 'seven_day', 'seven_day_overage_included'], cooldownUntil: null }), timeoutMs, onStatus = () => {} } = {}) {
+  const am = new AccountManager(accounts, 0.98);
+  const calls = { status: 0, claim: [] };
+  const redeemer = new ClaudeResetRedeemer(am, {
+    config: { ...ARMED }, log: () => {}, ...(timeoutMs ? { timeoutMs } : {}),
+    statusFn: async (account) => { calls.status++; onStatus(account, am); return { reset: parseResetStatus(block()), usage: heldUsage(account) }; },
+    claimFn: async (account, c) => { calls.claim.push(account.name); return claim(calls.claim.length, c, am); },
+  });
+  am.ensureTokenFresh = async () => {};
+  return { am, redeemer, calls };
+}
+
+test('W3r: the walk ranks on the windows that bar the refused model, not on another family\'s weekly', async () => {
+  const now = Date.now();
+  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('x'), oauth('y')] });
+  // x: its 5-hour window is spent (back in 2 h) and its Fable weekly too (back in 6 days).
+  Object.assign(am.accounts[0].quota, { unified5h: 1, unified5hReset: now + 2 * H, unified7d: 0.5, unified7dFable: 1, unified7dFableReset: now + 6 * DAY });
+  // y: the shared weekly is spent, back in 2 days.
+  Object.assign(am.accounts[1].quota, { unified5h: 0.2, unified7d: 1, unified7dReset: now + 2 * DAY, unified7dFable: 0.3 });
+  assert.equal(blockedUntil(am.accounts[0], now), now + 6 * DAY, 'with no model every window counts');
+  assert.equal(blockedUntil(am.accounts[0], now, { model: 'claude-fable-5-1' }), now + 6 * DAY);
+  assert.equal(blockedUntil(am.accounts[0], now, { model: 'claude-opus-5-5' }), now + 2 * H, 'a Fable weekly does not bar Opus');
+  const r = await redeemer.maybeRedeemForPool(am.accounts, { model: 'claude-opus-5-5' });
+  assert.equal(r.redeemed, true);
+  assert.deepEqual(calls.claim, ['y'], 'for Opus, y waits 2 days and x only 2 hours');
+});
+
+test('W3r: a fresh read that shows the refused model can be served ends the walk with nothing spent', async () => {
+  const { am, redeemer, calls } = harness({ accounts: [oauth('a'), oauth('b')] });
+  // harness(): both accounts held at their Fable limit, but the fresh read says 0 everywhere.
+  const r = await redeemer.maybeRedeemForPool(am.accounts, { model: 'claude-fable-5-1' });
+  assert.equal(r.redeemed, false);
+  assert.equal(r.available, true);
+  assert.equal(calls.status, 1, 'the walk stops at the first account that can serve');
+  assert.deepEqual(calls.claim, []);
+});
+
+test('W3r: an account removed during the read is never claimed on', async () => {
+  const { am, redeemer, calls } = heldHarness({
+    accounts: [oauth('a')],
+    onStatus: (account, mgr) => { mgr.removeAccount(mgr.accounts.indexOf(account)); },
+  });
+  Object.assign(am.accounts[0].quota, { unified7d: 1, unified7dReset: Date.now() + DAY });
+  const r = await redeemer.maybeRedeemForPool(am.accounts, { model: 'claude-opus-5-5' });
+  assert.equal(r.redeemed, false);
+  assert.match(r.reason, /removed/);
+  assert.deepEqual(calls.claim, []);
+});
+
+test('W3r: a hold armed on a claim whose account was removed mid-claim still holds the fleet', async () => {
+  const { am, redeemer, calls } = heldHarness({
+    accounts: [oauth('a')],
+    claim: (_n, _c, mgr) => { mgr.removeAccount(0); return { error: 'socket hang up' }; },
+  });
+  Object.assign(am.accounts[0].quota, { unified7d: 1, unified7dReset: Date.now() + DAY });
+  const r = await redeemer.maybeRedeemForPool(am.accounts, { model: 'claude-opus-5-5' });
+  assert.match(r.reason, /no verdict/);
+  assert.deepEqual(calls.claim, ['a']);
+  assert.equal(am.accounts.length, 0);
+  assert.ok(redeemer.fleetHoldUntil > Date.now(), 'the hold outlives the account it was armed on');
+});
+
+test('W3r: the fleet hold is saved on every Claude account, so removing the claimed one and restarting does not lift it', async () => {
+  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('a'), oauth('b')] });
+  for (const a of am.accounts) Object.assign(a.quota, { unified7d: 1, unified7dReset: Date.now() + DAY });
+  am.accounts[1].quota.unified7dReset = Date.now() + 3 * DAY; // b waits longest, so b is spent on
+  assert.equal((await redeemer.maybeRedeemForPool(am.accounts, { model: 'claude-opus-5-5' })).redeemed, true);
+  assert.deepEqual(calls.claim, ['b']);
+  const held = am.accounts[1].quota.claudeResetHoldUntil;
+  assert.ok(held > Date.now());
+  assert.equal(am.accounts[0].quota.claudeResetHoldUntil, held, 'the sibling carries the same hold');
+  // Restart with b removed: only a's saved quota is left.
+  const am2 = new AccountManager([oauth('a')], 0.98);
+  am2.accounts[0].quota.claudeResetHoldUntil = am.accounts[0].quota.claudeResetHoldUntil;
+  const r2 = new ClaudeResetRedeemer(am2, { config: { ...ARMED }, log: () => {}, statusFn: async () => { throw new Error('must not read'); }, claimFn: async () => { throw new Error('must not claim'); } });
+  const again = await r2.maybeRedeemForPool(am2.accounts, { model: 'claude-opus-5-5' });
+  assert.equal(again.redeemed, false);
+  assert.match(again.reason, /holding off/);
+});
+
+test('W3r: a token refresh that outlasts the redeem budget is not acted on', { timeout: 5000 }, async () => {
+  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('a')], timeoutMs: 50 });
+  Object.assign(am.accounts[0].quota, { unified7d: 1, unified7dReset: Date.now() + DAY });
+  am.ensureTokenFresh = () => new Promise(() => {});
+  const r = await redeemer.maybeRedeemForPool(am.accounts, { model: 'claude-opus-5-5' });
+  assert.equal(r.redeemed, false);
+  assert.equal(calls.status, 0);
+  assert.deepEqual(calls.claim, []);
+});
+
+async function refusedFableThroughProxy({ accounts, hook }) {
+  let hits = 0;
+  const upstream = http.createServer((_req, res) => { hits++; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true}'); });
+  const port = await new Promise(r => upstream.listen(0, '127.0.0.1', () => r(upstream.address().port)));
+  const am = new AccountManager(accounts, 0.98);
+  for (const a of am.accounts) fableSpent(a, 3 * DAY);
+  am._nextProbeAt = Date.now() + H;
+  const asked = [];
+  const hooks = { redeemClaudeResetForPool: async (cands, opts) => { asked.push({ names: cands.map(a => a.name), model: opts?.model ?? null }); return hook(cands, am); } };
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${port}` }, hooks);
+  const pport = await new Promise(r => proxy.listen(0, '127.0.0.1', () => r(proxy.address().port)));
+  try {
+    const res = await fetch(`http://127.0.0.1:${pport}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'claude-fable-5-1', max_tokens: 1, messages: [] }) });
+    await res.text();
+    return { status: res.status, hits, asked };
+  } finally { proxy.close(); upstream.close(); }
+}
+
+test('W3r: a dry pool is offered only the accounts the model\'s route allows, with the model', async () => {
+  const r = await refusedFableThroughProxy({
+    accounts: [oauth('a', { models: ['claude-fable-5-1'] }), oauth('b')],
+    hook: async () => ({ redeemed: false, reason: 'test' }),
+  });
+  assert.deepEqual(r.asked, [{ names: ['a'], model: 'claude-fable-5-1' }], 'b does not own Fable: its reset would buy this request nothing');
+  assert.equal(r.hits, 0);
+});
+
+test('W3r: an "available" answer selects again once and serves, with nothing spent', async () => {
+  const r = await refusedFableThroughProxy({
+    accounts: [oauth('a'), oauth('b')],
+    hook: async (cands) => { Object.assign(cands[0].quota, { unified7dFable: 0.2, unified7d: 0.2 }); return { redeemed: false, available: true, reason: 'a fresh read shows it can serve the request; nothing spent' }; },
+  });
+  assert.equal(r.asked.length, 1);
+  assert.equal(r.status, 200);
+  assert.equal(r.hits, 1);
 });

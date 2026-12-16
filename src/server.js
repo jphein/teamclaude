@@ -5545,7 +5545,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         // A third-party backend is an Anthropic-shaped account with no Anthropic
         // reset to spend; Codex rows never carry one, so the test is Claude's alone.
         && !(resetProvider === DEFAULT_PROVIDER && a.upstream)
-        && clears.has(accountManager.unavailableReason(a, ctx.model) ?? ''))
+        && clears.has(accountManager.unavailableReason(a, ctx.model) ?? '')
+        // unavailableReason names `quota` ahead of `route`, so an account the
+        // request's model route excludes would read as resettable, and its reset
+        // could be spent while the request still got a 429 (upstream d230e1d).
+        && (!ctx.model || accountManager._routeAllows(a, ctx.model)))
       : [];
     if (resettable.length) {
       // Once per request, whatever it decides: a redemption that reports success
@@ -5554,7 +5558,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       ctx.resetRedeemTried = true;
       let redeemed = false;
       try {
-        redeemed = !!(await redeemHook?.(resettable))?.redeemed;
+        const r = await redeemHook?.(resettable, { model: ctx.model ?? null });
+        // `available`: a fresh read showed an account can serve this request after
+        // all (its held reading had gone stale), so nothing was spent; select again.
+        redeemed = !!r?.redeemed || !!r?.available;
       } catch { /* a failed redemption must leave the refusal exactly as it was */ }
       if (redeemed) {
         // No upstream attempt was made, so this costs no retry from the budget:

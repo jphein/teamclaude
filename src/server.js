@@ -249,6 +249,19 @@ function upstreamErrorMessage(body) {
   }
 }
 
+// The activity line's and the ledger's name for an upstream error (W3e, ec8c975):
+// only for a non-2xx JSON answer the proxy already holds whole, at most
+// ERROR_BODY_INSPECTION_LIMIT bytes, and only its plain `error.type` word
+// (src/error-type.js). It reads `body` and never changes it, so what the client
+// gets is untouched. Every terminal branch that relays such a buffered body
+// calls this one guard (xreview r1 #2: the family-403 branch did not).
+/** @param {any} ctx @param {number} status @param {Uint8Array|null|undefined} body @param {string|null|undefined} contentType */
+function noteErrorType(ctx, status, body, contentType) {
+  if (status >= 400 && body && body.byteLength <= ERROR_BODY_INSPECTION_LIMIT && isJsonContentType(contentType)) {
+    ctx.errorType = upstreamErrorType(body);
+  }
+}
+
 // Error payloads are normally tiny, but an alternate upstream is configurable.
 // Bound the diagnostic read so a hostile chunked 403 cannot make the proxy buffer
 // an arbitrary response merely to decide whether it should quarantine an account.
@@ -5294,6 +5307,8 @@ async function relayOnClientCredential(req, res, upstream, sx, route, ctx) {
     if (!target) { ctx.status = 400; refuseOffOrigin(req, res); return; }
     // One more upstream send of this request, counted like every other (f3babcc).
     ctx.attempt = (ctx.attempt || 0) + 1;
+    // And, like every other send, no error type from an earlier one (W3e r1 #5).
+    ctx.errorType = null;
     const upstreamRes = await upstreamFetch(target.href, {
       method: 'GET',
       headers: clientCredentialHeaders(req.headers, ctx.stripHeaders, ctx.proxyConfig),
@@ -6364,6 +6379,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
           // Nothing to move to: the client gets upstream's own answer.
           logRequestHead();
           ctx.status = upstreamRes.status;
+          noteErrorType(ctx, upstreamRes.status, responseBody, upstreamRes.headers.get('content-type'));
           res.writeHead(upstreamRes.status, { 'Content-Type': 'application/json' });
           res.end(responseBody ?? '');
           return;
@@ -6630,13 +6646,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       const buf = await readResponseBytes(upstreamRes, undefined, { method: req.method, idleMs: resolveHeldAnswerIdleTimeout(account) });   // bounded (scan F7) and timed (607ecd2); a native fetch Response too
       // The error body is already in hand here, so naming its type for the
       // activity line costs one bounded parse and touches nothing the client
-      // gets: `buf` is read, never changed, and the status and headers are out
-      // already. A JSON error only, its plain `error.type` word only; past the
-      // inspection limit it is left unread (W3e, ec8c975). A stream is never
-      // buffered for this.
-      if (upstreamRes.status >= 400 && buf.length <= ERROR_BODY_INSPECTION_LIMIT && isJsonContentType(contentType)) {
-        ctx.errorType = upstreamErrorType(buf);
-      }
+      // gets: the status and headers are out already (noteErrorType). A stream
+      // is never buffered for this.
+      noteErrorType(ctx, upstreamRes.status, buf, contentType);
       extractUsageFromBody(buf, account.index, accountManager, ctx.onUsage, ctx.pinKey, ctx.model, ctx.onMessage, ctx.onTokens);
       const l = getLog();
       if (l) { l.body('RESPONSE BODY', buf, contentType); l.end(); }

@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
-import { createProxyServer } from '../src/server.js';
+import { createProxyServer, forwardRequest } from '../src/server.js';
+import { providerForPath } from '../src/provider.js';
 import { createRequestLedger } from '../src/request-ledger.js';
 import { upstreamErrorType, statusLabel, plainErrorType, isJsonContentType, ERROR_TYPE_MAX } from '../src/error-type.js';
 
@@ -191,5 +192,116 @@ test('the ledger checks the type again: a caller cannot write body text through 
     assert.equal(rows.some(r => JSON.stringify(r).includes('diary')), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ── xreview r1 (gpt-6.1-sol, PR 194) ─────────────────────────────────────────
+
+test('r1 #4: a type with a trailing line terminator (\\n, \\r, U+2028, U+2029) is null, never cleaned up', () => {
+  for (const t of ['api_error\n', 'api_error\r', 'api_error\r\n', 'api_error ', 'api_error ', '\napi_error', 'api_\nerror']) {
+    assert.equal(plainErrorType(t), null, JSON.stringify(t));
+    assert.equal(upstreamErrorType(json({ error: { type: t } })), null, JSON.stringify(t));
+    assert.equal(statusLabel(500, t), '500', JSON.stringify(t));
+  }
+});
+
+/**
+ * forwardRequest itself, with a ctx whose errorType is already set (as an earlier attempt of the same request
+ * would leave it), against an upstream that answers `status`, `headers`, `raw`. Returns the ctx's errorType after.
+ * @param {number} status @param {Record<string, string>} headers @param {Buffer|string[]} raw  an array is streamed, one write each
+ */
+async function forwardWithStaleType(status, headers, raw) {
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', async () => {
+      res.writeHead(status, headers);
+      if (Array.isArray(raw)) {
+        for (const part of raw) { res.write(part); await new Promise(r => setTimeout(r, 2)); }
+        res.end();
+      } else res.end(raw);
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([{ name: 'a', type: 'apikey', apiKey: 'k-a' }], 0.98);
+  const REQUEST_BODY = JSON.stringify({ model: 'claude-x-1', messages: [] });
+  /** @type {any} */
+  let seen;
+  const host = http.createServer(async (req, res) => {
+    const ctx = {
+      account: null, status: null, tried: new Set(), reauthed: new Set(),
+      model: 'claude-x-1', advisorModel: null, pinnedIndex: null,
+      provider: providerForPath(req.url), holdBudgetMs: 0, sessionId: null, client: null,
+      delivered: false, abandoned: false, onUsage: () => {}, stripHeaders: null, logLevel: 'off',
+      errorType: 'stale_error',   // what an earlier attempt of this request named
+    };
+    try {
+      await forwardRequest(req, res, Buffer.from(REQUEST_BODY), am, `http://127.0.0.1:${upstreamPort}`, 0, {}, 'req-r1', ctx, null, null, undefined);
+    } finally {
+      seen = ctx;
+      if (!res.writableEnded) res.end();
+    }
+  });
+  const hostPort = await listen(host);
+  try {
+    const res = await fetch(`http://127.0.0.1:${hostPort}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: REQUEST_BODY });
+    await res.arrayBuffer();
+    await new Promise(r => setTimeout(r, 20));
+    return { errorType: seen?.errorType, status: seen?.status };
+  } finally {
+    host.close();
+    upstream.close();
+  }
+}
+
+test('r1 #1: forwardRequest clears an earlier attempt\'s type: a 2xx, a stream, a non-JSON error and an oversized error end with none', async () => {
+  const cases = [
+    ['2xx JSON', 200, { 'content-type': 'application/json' }, json({ type: 'message', error: { type: 'not_found_error' }, usage: { input_tokens: 1, output_tokens: 1 } })],
+    ['streamed', 200, { 'content-type': 'text/event-stream' }, [
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'm', usage: { input_tokens: 1, output_tokens: 1 } } })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`]],
+    ['non-JSON 502', 502, { 'content-type': 'text/html' }, Buffer.from('<html>Bad Gateway</html>')],
+    ['oversized JSON 404', 404, { 'content-type': 'application/json' }, json({ error: { type: 'not_found_error' }, pad: 'x'.repeat(70 * 1024) })],
+  ];
+  for (const [what, status, headers, raw] of cases) {
+    const got = await forwardWithStaleType(/** @type {number} */ (status), /** @type {any} */ (headers), /** @type {any} */ (raw));
+    assert.equal(got.status, status, `${what}: status`);
+    assert.equal(got.errorType, null, `${what}: the stale type is gone`);
+  }
+  // Control: the same path still names a fresh JSON error, replacing the stale one.
+  const named = await forwardWithStaleType(404, { 'content-type': 'application/json' }, json({ error: { type: 'not_found_error' } }));
+  assert.equal(named.errorType, 'not_found_error');
+});
+
+test('r1 #2: a family 403 relayed as it came (no other account, no fallback) names permission_error, and the client gets it unchanged', async () => {
+  const MYTHOS = 'claude-mythos-5-1';
+  const payload = { type: 'error', error: { type: 'permission_error', message: `This organization does not have access to model ${MYTHOS}` } };
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => { res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify(payload)); });
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: 't-a', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }], 0.98);
+  /** @type {any[]} */
+  const ends = [];
+  const logs = [];
+  const orig = console.log;
+  console.log = (/** @type {any[]} */ ...a) => { logs.push(a.join(' ')); };
+  const proxy = createProxyServer(am, { proxy: {}, upstream: `http://127.0.0.1:${upstreamPort}` }, { onRequestEnd: (/** @type {any} */ _id, /** @type {any} */ info) => ends.push(info) });
+  const port = await listen(proxy);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: MYTHOS, max_tokens: 5, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    const text = await res.text();
+    assert.equal(res.status, 403);
+    assert.equal(text, JSON.stringify(payload), 'the client gets upstream\'s own answer');
+    assert.ok(logs.some((l) => /refused on "a" \(403\)/.test(l)), `the family-403 branch ran: ${logs.join(' | ')}`);
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(ends.at(-1)?.status, 403);
+    assert.equal(ends.at(-1)?.errorType, 'permission_error');
+  } finally {
+    console.log = orig;
+    proxy.close();
+    upstream.close();
   }
 });

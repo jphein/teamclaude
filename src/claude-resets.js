@@ -915,6 +915,13 @@ export class ClaudeResetRedeemer {
       const clears = verdict === null ? !poolWalk : typeof verdict === 'string' && RESET_CLEARS_VERDICTS.has(verdict);
       if (!clears) return refuse(`a reset would not return it to service (${safeLine(String(verdict), 40)}); nothing spent`);
     }
+    // The pool walk asks the model's route again on its own: routes can change while the status read
+    // is out, and the verdict above names `quota` ahead of `route`, so it cannot see that. `_routeAllows`
+    // is the manager's whole answer: an exclusive route's account list, else the account's own `models`
+    // claim. No answer, no spend.
+    if (poolWalk && !(typeof this.am._routeAllows === 'function' && this.am._routeAllows(account, model))) {
+      return refuse(`the model's route no longer allows this seat; nothing spent`);
+    }
     // Every path, not only a rule's reservation: nothing is claimed once the attempt's budget is spent.
     if (expired()) return refuse('ran out of time before the claim; nothing spent');
     // Every path asks again right before the irreversible claim: an account removed during the refresh,

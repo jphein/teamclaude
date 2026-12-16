@@ -1399,3 +1399,34 @@ test('W3r r6: control: through the proxy, a sibling still spend-capped after its
   assert.equal(r.status, 200, 'selected again against a, cleared, and served');
   assert.equal(r.hits, 1);
 });
+
+// ── W3r xreview round 7: the route is asked again right before the claim ─────────────────────────
+// a is walled on Fable and holds a usable reset; b is walled too and holds none. While the status
+// reads are out, the routing changes so that Fable may no longer go to a. (A `models` claim bars a
+// seat only while another seat claims the model, hence b owning Fable in the second case.)
+const OWNS_FABLE = { models: ['claude-fable-5-1'] };
+for (const [label, aExtra, bExtra, change] of [
+  ['an exclusive route moves Fable to another seat', {}, {}, (am) => am.setRoutes([{ name: 'fable-elsewhere', match: ['claude-fable-*'], accounts: ['b'] }])],
+  ['its own models claim drops Fable while another seat still claims it', OWNS_FABLE, OWNS_FABLE, (am) => { am.accounts[0].models = ['claude-opus-5-5']; }],
+]) {
+  test(`W3r r7: ${label} during the status read: no claim`, async () => {
+    const { am, redeemer, calls } = heldHarness({ accounts: [oauth('a', aExtra), oauth('b', bExtra)], onStatus: (_acc, mgr) => { change(mgr); return null; } });
+    fableSpent(am.accounts[0], 6 * DAY);
+    fableSpent(am.accounts[1], DAY);
+    am.accounts[1].quota.resetCredits = { available: 0, applicable: 0, seenAt: Date.now() };
+    assert.equal(am._routeAllows(am.accounts[0], FABLE.model), true, 'allowed when the walk starts');
+    const r = await redeemer.maybeRedeemForPool(am.accounts, FABLE);
+    assert.equal(am.unavailableReason(am.accounts[0], FABLE.model), 'quota', 'the verdict still names the window, not the route');
+    assert.equal(r.redeemed, false);
+    assert.match(r.reason, /route no longer allows this seat/);
+    assert.deepEqual(calls.claim, []);
+  });
+}
+
+test('W3r r7: control: the route unchanged during the status read, a is claimed on', async () => {
+  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('a')], onStatus: () => null });
+  fableSpent(am.accounts[0], 6 * DAY);
+  const r = await redeemer.maybeRedeemForPool(am.accounts, FABLE);
+  assert.equal(r.redeemed, true);
+  assert.deepEqual(calls.claim, ['a']);
+});

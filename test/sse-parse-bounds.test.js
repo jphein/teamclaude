@@ -87,7 +87,7 @@ test('a stream with no blank line is relayed in full and does not accumulate', a
     },
   });
 
-  await streamResponse(stream, res, 0, am, null, null, null, null);
+  await streamResponse(stream, res, { index: 0 }, am, null, null, null, null);
 
   assert.equal(total, N * (1 << 20) + tail.length, 'every byte was relayed');
   assert.equal(written.length, N + 1, 'relayed chunk by chunk, never re-buffered');
@@ -119,7 +119,7 @@ test('well-formed events still yield their usage line by line', async () => {
   let i = 0;
   const stream = new ReadableStream({ pull(c) { if (i < parts.length) c.enqueue(enc.encode(parts[i++])); else c.close(); } });
 
-  await streamResponse(stream, res, 0, am, null, null, null, null);
+  await streamResponse(stream, res, { index: 0 }, am, null, null, null, null);
 
   assert.deepEqual(calls, [[12, 0], [0, 500]]);
   assert.deepEqual(recorded, [{ input_tokens: 12, output_tokens: 500 }]);
@@ -152,7 +152,7 @@ test('a data line without the space after the colon is read the same', async () 
   let sent = false;
   const stream = new ReadableStream({ pull(c) { if (!sent) { c.enqueue(new TextEncoder().encode(body)); sent = true; } else c.close(); } });
 
-  await streamResponse(stream, res, 0, am, null, null, null, null);
+  await streamResponse(stream, res, { index: 0 }, am, null, null, null, null);
 
   assert.deepEqual(calls, [[91, 0], [0, 42]]);
   assert.deepEqual(recorded, [{ input_tokens: 91, output_tokens: 42 }]);

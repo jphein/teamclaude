@@ -1268,3 +1268,81 @@ test('W3r r4: a verdict the redeemer does not know fails closed: no claim', asyn
   assert.match(r.reason, /some-future-reason.*not one the redeemer can judge/);
   assert.deepEqual(h.calls.claim, []);
 });
+
+// ── W3r xreview round 5 ──────────────────────────────────────────────────────────────────────────
+// The claimed target itself: walled on Fable (at 1) with a grant that clears every window, and an
+// operator cap that a reset does not lift. A reset would leave it out of service: no claim.
+const targetCaps = [
+  ['spend-capped', { maxSpend: 10 }, (a) => { a.quota.spend = { enabled: true, usedMinor: 1200, limitMinor: 5000, currency: 'USD', exponent: 2 }; }],
+  ['capped', { maxUsage: 0.5 }, () => {}], // fableSpent leaves the shared weekly at 0.5, its cap
+];
+for (const [verdict, extra, setup] of targetCaps) {
+  test(`W3r r5: a walled target that is also ${verdict} is not spent on`, async () => {
+    const { am, redeemer, calls } = heldHarness({ accounts: [oauth('a', extra)] });
+    fableSpent(am.accounts[0], 6 * DAY);
+    setup(am.accounts[0]);
+    assert.equal(am.unavailableReason(am.accounts[0], FABLE.model), verdict);
+    const r = await redeemer.maybeRedeemForPool(am.accounts, FABLE);
+    assert.equal(r.redeemed, false);
+    assert.match(r.reason, /would not return it to service|operator cap/);
+    assert.deepEqual(calls.claim, []);
+  });
+}
+
+test('W3r r5: control: the same walled target with no cap is spent on', async () => {
+  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('a')] });
+  fableSpent(am.accounts[0], 6 * DAY);
+  assert.equal(am.unavailableReason(am.accounts[0], FABLE.model), 'quota');
+  const r = await redeemer.maybeRedeemForPool(am.accounts, FABLE);
+  assert.equal(r.redeemed, true);
+  assert.deepEqual(calls.claim, ['a']);
+});
+
+test('W3r r5: a binding cap is refused even when the verdict names a window', async () => {
+  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('a', { maxSpend: 10 })] });
+  const a = am.accounts[0];
+  fableSpent(a, 6 * DAY);
+  a.quota.spend = { enabled: true, usedMinor: 1200, limitMinor: 5000, currency: 'USD', exponent: 2 };
+  const real = am.unavailableReason.bind(am);
+  am.unavailableReason = (acc, ...rest) => (acc === a ? 'quota' : real(acc, ...rest)); // a manager naming the window first
+  assert.equal(am.capExceeded(a, FABLE.model), 'spend');
+  const r = await redeemer.maybeRedeemForPool(am.accounts, FABLE);
+  assert.equal(r.redeemed, false);
+  assert.match(r.reason, /operator cap \(spend\) still bars it after a reset/);
+  assert.deepEqual(calls.claim, []);
+});
+
+test('W3r r5: a rule does not spend on a capped seat; the same seat uncapped is spent on', async () => {
+  const ruleSeat = (extra) => {
+    const h = heldHarness({
+      accounts: [oauth('a', extra)],
+      status: () => block({ at_limit: false, exhausted: [] }, { clears: ['seven_day'], ends_at: new Date(Date.now() + 2 * DAY).toISOString() }),
+      usage: () => ({ fiveHour: { utilization: 0.1 }, sevenDay: { utilization: 0.7, resetAt: Date.now() + 5 * DAY } }),
+    });
+    Object.assign(h.am.accounts[0].quota, { unified5h: 0.1, unified7d: 0.7, unified7dReset: Date.now() + 5 * DAY });
+    return h;
+  };
+  const capped = ruleSeat({ maxUsage: 0.5 });
+  assert.equal(capped.am.unavailableReason(capped.am.accounts[0]), 'capped');
+  const no = await capped.redeemer.redeemByRule(capped.am.accounts[0], 'expiry');
+  assert.equal(no.redeemed, false);
+  assert.match(no.reason, /would not return it to service \(capped\)/);
+  assert.deepEqual(capped.calls.claim, []);
+  assert.equal(capped.am.accounts[0].quota.claudeResetRuleAt, undefined, 'the reservation was given back');
+  const free = ruleSeat({});
+  const yes = await free.redeemer.redeemByRule(free.am.accounts[0], 'expiry');
+  assert.equal(yes.redeemed, true, yes.reason);
+  assert.deepEqual(free.calls.claim, ['a']);
+});
+
+test('W3r r5: a walled target held as exhausted is not spent on: nothing a reset does clears that status', async () => {
+  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('a')] });
+  fableSpent(am.accounts[0], 6 * DAY);
+  am.accounts[0].status = 'exhausted';
+  assert.equal(am.unavailableReason(am.accounts[0], FABLE.model), 'exhausted');
+  assert.equal(am.capExceeded(am.accounts[0], FABLE.model), null, 'no cap binds: only the verdict check stops it');
+  const r = await redeemer.maybeRedeemForPool(am.accounts, FABLE);
+  assert.equal(r.redeemed, false);
+  assert.match(r.reason, /would not return it to service \(exhausted\)/);
+  assert.deepEqual(calls.claim, []);
+});

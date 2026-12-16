@@ -251,6 +251,15 @@ const SWEEP_READ_REASONS = new Set(['quota', 'exhausted', 'throttled', 'upstream
  * nothing is spent.
  */
 const USAGE_BLIND_REASONS = new Set(['disabled', 'entitlement', 'model-denied', 'routing', 'credential', 'route', 'error']);
+/**
+ * The verdicts a reset clears on the account it is spent on: the quota windows (`quota`), upstream's
+ * own `rejected` verdict and the proxy's 429 hold, both of which `_reapply` drops after a claim
+ * (`clearUpstreamRejected`, `clearRateLimited`). The same set as the server's CLAUDE_RESET_CLEARS.
+ * Not `exhausted`: nothing a reset does clears that status. Not the operator's caps (`capped`,
+ * `spend-capped`): a reset clears windows, not a budget. An automatic spend on a target with any
+ * other verdict buys it nothing.
+ */
+const RESET_CLEARS_VERDICTS = new Set(['quota', 'throttled', 'upstream-rejected']);
 /** How long a walk that spent nothing answers the same refusal (same model, same offer) without reading again. */
 export const NOTHING_REUSE_MS = 60_000;
 
@@ -509,6 +518,10 @@ export class ClaudeResetRedeemer {
       if (!id) return `its ${label} weekly is at the wall, and no reset limit id is known for it; nothing spent`;
       if (!grant.clears.includes(id)) return `its reset would leave the ${label} weekly barring the request (it does not clear ${id}); nothing spent`;
     }
+    // A reset clears windows, never the operator's budget: a usage or money cap that binds still bars
+    // the request afterwards, whatever reason string the manager gives first.
+    const capped = typeof this.am.capExceeded === 'function' ? this.am.capExceeded(account, model) : 'unknown';
+    if (capped) return `an operator cap (${safeLine(String(capped), 40)}) still bars it after a reset; nothing spent`;
     return null;
   }
 
@@ -893,6 +906,14 @@ export class ClaudeResetRedeemer {
     if (rule === 'five-hour') {
       const pool = pool5h();
       if (pool == null || !(pool < 0.2)) return refuse('the pool\'s 5-hour headroom recovered');
+    }
+    // Automatic paths: the target's verdict right now must be one a reset clears, or it would stay out
+    // of service after the spend. A rule may also spend on a seat still serving (an expiring grant, the
+    // 5-hour wall coming). A manual redeem is the operator's explicit call and is not judged here.
+    if (auto) {
+      const verdict = typeof this.am.unavailableReason === 'function' ? this.am.unavailableReason(account, poolWalk ? model : null) : 'unknown';
+      const clears = verdict === null ? !poolWalk : typeof verdict === 'string' && RESET_CLEARS_VERDICTS.has(verdict);
+      if (!clears) return refuse(`a reset would not return it to service (${safeLine(String(verdict), 40)}); nothing spent`);
     }
     // Every path, not only a rule's reservation: nothing is claimed once the attempt's budget is spent.
     if (expired()) return refuse('ran out of time before the claim; nothing spent');

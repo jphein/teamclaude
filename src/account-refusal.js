@@ -28,12 +28,16 @@ export const ACCOUNT_ON_HOLD = 'account_on_hold';
 export const DEFAULT_APPEAL_URL = 'https://claude.ai/restricted';
 
 // A link is shown to the operator as upstream's, so only a plain https link on
-// Anthropic's own hosts: no port, credentials or fragment, and not too long.
+// Anthropic's own hosts: no port or credentials, and not too long. Only its
+// scheme, host and path are kept: a query or fragment is dropped, since an
+// allowed host says nothing about what the rest of the URL carries (xreview
+// r1 #1); the caller also refuses a path holding a token it sent.
 const LINK_HOSTS = new Set(['claude.ai', 'platform.claude.com', 'portal.anthropic.com']);
 const LINK_DOMAINS = ['claude.ai', 'anthropic.com'];
 
 /**
- * `candidate` as a link to show the operator, or null when it is not one.
+ * `candidate` as a link to show the operator (scheme, host and path only), or
+ * null when it is not one.
  * @param {unknown} candidate
  * @returns {string|null}
  */
@@ -43,8 +47,35 @@ export function anthropicLink(candidate) {
   try { url = new URL(candidate); } catch { return null; }
   const host = url.hostname;
   const anthropic = LINK_HOSTS.has(host) || LINK_DOMAINS.some(d => host === d || host.endsWith(`.${d}`));
-  const plain = url.protocol === 'https:' && !url.username && !url.password && !url.port && !url.hash;
-  return anthropic && plain && url.href.length <= 2048 ? url.href : null;
+  const plain = url.protocol === 'https:' && !url.username && !url.password && !url.port;
+  const link = `https://${host}${url.pathname}`;
+  return anthropic && plain && link.length <= 2048 ? link : null;
+}
+
+/**
+ * The link to show for a hold, or the default one when it holds any of
+ * `secrets` (the tokens that were sent): a path on an allowed host can still
+ * carry one (xreview r1 #1).
+ * @param {string} link
+ * @param {Array<string|null|undefined>} secrets
+ * @returns {string}
+ */
+export function appealLinkWithout(link, secrets) {
+  const safe = anthropicLink(link);
+  if (!safe) return DEFAULT_APPEAL_URL;
+  return secrets.some((s) => typeof s === 'string' && s !== '' && safe.includes(s)) ? DEFAULT_APPEAL_URL : safe;
+}
+
+/**
+ * `since` when it makes a valid Date, else `now`: a stored hold is read from
+ * outside this process, and 1e300 is a finite number that no Date can hold
+ * (toISOString throws; xreview r1 #2).
+ * @param {unknown} since
+ * @param {number} now
+ * @returns {number}
+ */
+function validSince(since, now) {
+  return typeof since === 'number' && Number.isFinite(new Date(since).getTime()) ? since : now;
 }
 
 /**
@@ -74,7 +105,8 @@ export function holdAppealUrl(oauth) {
  * @returns {AccountHold}
  */
 export function accountHold(link, grant, now = Date.now()) {
-  return { code: ACCOUNT_ON_HOLD, detail: `Your account is on hold and can't use Claude Code. View details or appeal: ${link}`, link, since: now, grant };
+  const since = validSince(now, Date.now());
+  return { code: ACCOUNT_ON_HOLD, detail: `Your account is on hold and can't use Claude Code. View details or appeal: ${link}`, link, since, grant };
 }
 
 /**
@@ -88,7 +120,7 @@ export function knownHold(value) {
   if (!h || h.code !== ACCOUNT_ON_HOLD) return null;
   const link = anthropicLink(h.link) ?? DEFAULT_APPEAL_URL;
   const grant = h.grant === 'access_denied' ? 'access_denied' : 'invalid_grant';
-  return { ...accountHold(link, grant, Number.isFinite(h.since) ? h.since : Date.now()) };
+  return { ...accountHold(link, grant, validSince(h.since, Date.now())) };
 }
 
 /**

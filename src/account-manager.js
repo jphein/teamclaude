@@ -15,7 +15,7 @@ import { OutsideSpendTracker, OUTSIDE_SPEND_STATES, OUTSIDE_SPEND_SETTLE_MS, out
 import { forecastWindow } from './forecast.js';
 import { safeLine } from './safe-text.js';
 import { knownRefreshTokenExpiry, setRefreshTokenExpiry, withFamilyExpiry, expiryAfterReplacement, loginCommandFor } from './refresh-token-expiry.js';
-import { accountHold, knownHold } from './account-refusal.js';
+import { accountHold, knownHold, appealLinkWithout } from './account-refusal.js';
 import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
 import { isSelfProxy } from './upstream-proxy.js';
 import { envVar } from './brand.js';
@@ -6375,7 +6375,9 @@ export class AccountManager {
         const onHold = err?.accountOnHold;
         if (onHold && account.refreshToken === sent) {
           const known = account.hold;
-          account.hold = accountHold(onHold.link, onHold.grant === 'access_denied' ? 'access_denied' : 'invalid_grant');
+          // Never a link holding a token this account sent or holds (xreview r1 #1).
+          const link = appealLinkWithout(onHold.link, [sent, account.credential, account.refreshToken]);
+          account.hold = accountHold(link, onHold.grant === 'access_denied' ? 'access_denied' : 'invalid_grant');
           if (known) account.hold.since = known.since;
           if (!known) console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" is on hold upstream (${onHold.grant === 'access_denied' ? 'access_denied' : 'invalid_grant'}): ${account.hold.detail} — a re-login does not lift it`);
         }

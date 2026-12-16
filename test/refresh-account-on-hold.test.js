@@ -7,6 +7,8 @@ import { unavailableLine, holdLine, renderStatus } from '../src/status-renderer.
 import { problems } from '../src/dashboard.js';
 import { anthropicLink, holdAppealUrl, knownHold, holdText, DEFAULT_APPEAL_URL } from '../src/account-refusal.js';
 import { exhaustedMessage } from '../src/server.js';
+import { createToolSet } from '../src/mcp-tools.js';
+import { readFileSync } from 'node:fs';
 
 // Upstream ef77a3c (#614), adapted for the fork (W3c): a refresh refused because
 // the account is on hold is NAMED as a hold: status, the dashboard, MCP
@@ -90,7 +92,7 @@ test('naming the hold changes nothing about the token: grantRefused stays invali
 
 test('an appeal link off Anthropic\'s hosts is replaced by the default one', async () => {
   for (const uri of [undefined, 'http://claude.ai/restricted', 'https://claude.ai.example.com/x', 'https://user@claude.ai/x',
-    'https://claude.ai:8443/x', 'https://claude.ai/x#y', `https://claude.ai/${'a'.repeat(2048)}`]) {
+    'https://claude.ai:8443/x', `https://claude.ai/${'a'.repeat(2048)}`]) {
     const err = await refreshError(400, { ...HOLD, error_uri: uri });
     assert.equal(err.accountOnHold.link, DEFAULT_APPEAL_URL, String(uri));
   }
@@ -241,4 +243,126 @@ test('the client is told the account is on hold, not to re-login', async () => {
   const msg = exhaustedMessage(am.accounts, null, 0);
   assert.match(msg, /account "a" is on hold upstream \(see: teamclaude status\)/);
   assert.doesNotMatch(msg, /re-login/);
+});
+
+// ── xreview r1 (gpt-6.1-sol, on 948b53f) ─────────────────────────────────────
+
+const AT = 'sk-ant-oat01-ACCESSsecretVALUE0123456789';
+const RT = 'sk-ant-ort01-REFRESHsecretVALUE0123456789';
+
+test('r1 #1: a link keeps its scheme, host and path only', () => {
+  assert.equal(anthropicLink('https://claude.ai/restricted?refresh_token=x&a=1#frag'), 'https://claude.ai/restricted');
+  assert.equal(anthropicLink('https://support.anthropic.com/appeal/case?id=9'), 'https://support.anthropic.com/appeal/case');
+  assert.equal(anthropicLink('https://claude.ai/x#y'), 'https://claude.ai/x');
+  // An HTML-shaped link reaches nobody as markup: the URL parser percent-encodes it.
+  assert.equal(anthropicLink('https://claude.ai/"><img src=x onerror=alert(1)>'), 'https://claude.ai/%22%3E%3Cimg%20src=x%20onerror=alert(1)%3E');
+});
+
+test('r1 #1: an error_uri carrying the account\'s real tokens puts no token text in status, MCP, the dashboard or the journal', async () => {
+  for (const uri of [
+    `https://claude.ai/restricted?refresh_token=${RT}&access_token=${AT}#${AT}`,
+    `https://claude.ai/appeal/${RT}`,
+    `https://claude.ai/appeal/${AT}/x`,
+  ]) {
+    const ep = await tokenServer(400, { ...HOLD, error_uri: uri });
+    /** @type {string[]} */
+    const journal = [];
+    const was = console.error;
+    console.error = (/** @type {any[]} */ ...a) => { journal.push(a.join(' ')); };
+    try {
+      const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: AT, refreshToken: RT, expiresAt: Date.now() - 1000 }], 0.98,
+        { refreshFn: (/** @type {string} */ rt) => refreshAccessToken(rt, ep.endpoint) });
+      await am.ensureTokenFresh(0);
+      assert.ok(am.accounts[0].hold, uri);
+      const status = am.getStatus();
+      const tools = createToolSet('read', { accountManager: am, config: { proxy: { mcp: 'read' } }, hooks: {}, client: 'ci' });
+      const mcp = await tools.call('get_status', {});
+      const seen = [
+        JSON.stringify(status.accounts[0].hold),
+        renderStatus(status, { color: false }),
+        JSON.stringify(mcp),
+        JSON.stringify(problems(status)),
+        journal.filter((l) => /on hold/.test(l)).join('\n'),
+        JSON.stringify(am.exportQuotaState()),
+      ];
+      assert.ok(journal.some((l) => /is on hold upstream/.test(l)), 'the journal line was written');
+      for (const text of seen) {
+        assert.equal(text.includes(AT), false, `access token shown (${uri})`);
+        assert.equal(text.includes(RT), false, `refresh token shown (${uri})`);
+      }
+      assert.ok(['https://claude.ai/restricted', 'https://claude.ai/appeal/x'].includes(am.accounts[0].hold.link) || am.accounts[0].hold.link === DEFAULT_APPEAL_URL);
+    } finally {
+      console.error = was;
+      ep.srv.close();
+    }
+  }
+});
+
+test('r1 #2: a restored hold whose since makes no Date reads as now, and MCP get_status does not throw', async () => {
+  const { am } = await held(400, HOLD);
+  const saved = am.exportQuotaState();
+  for (const since of [1e300, -1e300, 8.64e15 + 1, NaN, 'soon']) {
+    saved[0].rejected.hold.since = since;
+    const fresh = new AccountManager([expiring()], 0.98);
+    const before = Date.now();
+    fresh.restoreQuotaState(saved);
+    assert.ok(fresh.accounts[0].hold.since >= before && fresh.accounts[0].hold.since <= Date.now(), String(since));
+    const tools = createToolSet('read', { accountManager: fresh, config: { proxy: { mcp: 'read' } }, hooks: {}, client: 'ci' });
+    const res = await tools.call('get_status', {});
+    assert.notEqual(res.isError, true, String(since));
+    assert.equal(res.structuredContent.accounts[0].hold.since, new Date(fresh.accounts[0].hold.since).toISOString());
+  }
+  assert.equal(knownHold({ code: 'account_on_hold', since: 1e300 })?.since !== 1e300, true);
+});
+
+test('r1 #3: a 429 keeps an ordinary account in error (no hold), and a new refresh token brings it back', async () => {
+  // refresh_rejected, through the real endpoint's invalid_grant.
+  const ep = await tokenServer(400, { error: 'invalid_grant', error_description: 'Refresh token not found or invalid' });
+  try {
+    const am = new AccountManager([expiring()], 0.98, { refreshFn: (/** @type {string} */ rt) => refreshAccessToken(rt, ep.endpoint) });
+    await am.ensureTokenFresh(0);
+    assert.equal(am.accounts[0].status, 'error');
+    assert.equal(am.accounts[0].errorReason.code, 'refresh_rejected');
+    assert.equal(am.accounts[0].hold, null);
+    am.markRateLimited(0, 30);
+    assert.equal(am.accounts[0].status, 'error', 'a 429 in flight does not make it throttled');
+    assert.equal(am.accounts[0].rateLimitedUntil ?? null, null);
+    am.updateAccountTokens(0, { accessToken: 'at-new', refreshToken: 'rt-new', expiresAt: Date.now() + 3600_000 });
+    assert.equal(am.accounts[0].status, 'active', 'a sign-in brings it back');
+  } finally {
+    ep.srv.close();
+  }
+  // credential_rejected: a 401 on a refresh-less token.
+  const am = new AccountManager([{ name: 'b', type: 'oauth', accessToken: 'at-b', expiresAt: Date.now() + 3600_000 }], 0.98);
+  am.markCredentialRejected(0, 'upstream answered 401');
+  assert.equal(am.accounts[0].status, 'error');
+  assert.equal(am.accounts[0].errorReason.code, 'credential_rejected');
+  am.markRateLimited(0, 30);
+  assert.equal(am.accounts[0].status, 'error');
+  am.updateAccountTokens(0, { accessToken: 'at-b2', refreshToken: 'rt-b2', expiresAt: Date.now() + 3600_000 });
+  assert.equal(am.accounts[0].status, 'active');
+  // And an active account is still throttled by a 429, as before.
+  am.markRateLimited(0, 30);
+  assert.equal(am.accounts[0].status, 'throttled');
+});
+
+test('r1 #4: both dashboards put the problems() text in the DOM as text, never as markup', () => {
+  // The two sinks of problems(): the standalone page and the inline dashboard.
+  const page = readFileSync(new URL('../src/web/index.html', import.meta.url), 'utf8');
+  const pageFn = page.slice(page.indexOf('function renderProblems('), page.indexOf('function renderRoutes('));
+  assert.match(pageFn, /wrap\.appendChild\(el\('div', \{ class: p\.severity, text: p\.text \}\)\)/);
+  assert.doesNotMatch(pageFn, /innerHTML|insertAdjacentHTML|outerHTML/);
+  const pageEl = page.slice(page.indexOf('function el(tag, attrs = {}, children = [])'), page.indexOf('function el(tag, attrs = {}, children = [])') + 600);
+  assert.match(pageEl, /else if \(k === 'text'\) node\.textContent = v;/);
+
+  const dash = readFileSync(new URL('../src/dashboard.js', import.meta.url), 'utf8');
+  const dashFn = dash.slice(dash.indexOf('function renderProblems(s) {\n    var wrap'), dash.indexOf('function render(s) {'));
+  assert.match(dashFn, /wrap\.appendChild\(el\('div', p\.severity, p\.text\)\)/);
+  assert.doesNotMatch(dashFn, /innerHTML|insertAdjacentHTML|outerHTML/);
+  assert.match(dash, /function el\(tag, cls, text\) \{\n\s+var e = document\.createElement\(tag\);\n\s+if \(cls\) e\.className = cls;\n\s+if \(text != null\) e\.textContent = text;/);
+
+  // And what it is handed for an adversarial link holds no markup at all.
+  const hold = knownHold({ code: 'account_on_hold', link: 'https://claude.ai/"><script>alert(1)</script>', since: Date.now() });
+  const text = problems({ accounts: [{ name: 'a', unavailable: 'error', hold }] }).find((p) => p.kind === 'account')?.text ?? '';
+  assert.doesNotMatch(text, /[<>"]/);
 });

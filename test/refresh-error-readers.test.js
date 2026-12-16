@@ -355,8 +355,8 @@ test('non-refresh: profile import (a network error) is sanitised, masked and cap
     const creds = { accessToken: AT, refreshToken: RT, expiresAt: Date.now() - 1000 };
     const { profile } = await profileForCredentials(creds, null, { renew: async () => { throw new Error(msg); } });
     const why = profile.error.slice(profile.error.indexOf('token refresh failed: ') + 'token refresh failed: '.length);
-    // A host name of 16+ such characters is masked too: the contract's readability cost.
-    assert.equal(why, ('getaddrinfo ENOTFOUND … ' + 'q '.repeat(250)).slice(0, ERROR_BODY_MAX));
+    // A known host standing alone is shown (r4); the line is still sanitised and capped.
+    assert.equal(why, ('getaddrinfo ENOTFOUND platform.claude.com ' + 'q '.repeat(250)).slice(0, ERROR_BODY_MAX));
   } finally { globalThis.fetch = real; }
 });
 
@@ -543,4 +543,65 @@ test('r3 #4: a refused body is read bounded at both endpoints: an endless one is
   assert.deepEqual(await readRefreshErrorBody({ body: stalled }, { timeoutMs: 50 }), { text: null, line: '(body unreadable after 3 bytes, not shown)' });
   assert.ok(await waitFor(() => stopped, 1000), 'the stalled read was cancelled');
   assert.deepEqual(await readRefreshErrorBody({ body: new globalThis.Response('{"error":"invalid_grant"}').body }), { text: '{"error":"invalid_grant"}', line: null });
+});
+
+// r4: a fixed list of known hosts is shown as it is, by exact whole-run
+// equality only; everything else of 16+ is still masked, and a held token is
+// still cut beside one.
+const KNOWN = ['api.anthropic.com', 'platform.claude.com', 'console.anthropic.com', 'auth.openai.com'];
+const LOOKALIKES = [
+  'evil-api.anthropic.com', 'evil.api.anthropic.com', 'xapi.anthropic.com',
+  'api.anthropic.com.evil', 'platform.claude.com.evil', 'api.anthropic.co', 'api.anthropic.net',
+  'platform.claude.co', 'platform.claude.cn', 'console.anthropic.co', 'auth.openai.com.evil',
+  'API.ANTHROPIC.COM', 'api-anthropic.com.x', 'platform.claude.comm', 'api.anthropic.com-',
+];
+
+test('r4: getaddrinfo ENOTFOUND <known host> shows the host, at the no-status path, in a description and as the prefix', async () => {
+  for (const host of KNOWN) {
+    assert.equal(refreshFailureText(new Error(`getaddrinfo ENOTFOUND ${host}`), [RT, AT]), `getaddrinfo ENOTFOUND ${host}`);
+    assert.equal(refreshBodySummary(JSON.stringify({ error: 'invalid_request', error_description: `upstream ${host} said no` }), [RT, AT]),
+      `error invalid_request: upstream ${host} said no`);
+    assert.equal(refreshFailureText(new Error(`Token refresh failed via ${host} (502): {}`), [RT, AT]), `Token refresh failed via ${host} (502): (2 bytes, not shown)`);
+    // with a port, in parentheses, or after a colon: the run is still the host alone
+    assert.equal(refreshFailureText(new Error(`connect ETIMEDOUT ${host}:443 (${host})`), []), `connect ETIMEDOUT ${host}:443 (${host})`);
+  }
+  const { lines } = await amAfterRefusal(null, { refreshFn: async () => { throw new Error('getaddrinfo ENOTFOUND platform.claude.com'); } });
+  assert.ok(lines.join('\n').includes('getaddrinfo ENOTFOUND platform.claude.com'), 'the console line shows the known host');
+});
+
+test('r4: a lookalike host (a label before, a suffix after, another TLD, another case) stays masked whole', () => {
+  for (const host of LOOKALIKES) {
+    assert.equal(refreshFailureText(new Error(`getaddrinfo ENOTFOUND ${host}`), []), 'getaddrinfo ENOTFOUND …', host);
+    assert.equal(refreshBodySummary(JSON.stringify({ error: 'invalid_request', error_description: `via ${host} x` }), []), 'error invalid_request: via … x', host);
+  }
+  // inside a URL the known host is part of one longer run: masked
+  assert.equal(refreshFailureText(new Error('fetch failed https://api.anthropic.com/v1/oauth/token'), []), 'fetch failed https:…');
+});
+
+test('r4: a token glued to a known host is masked with it; a held token beside one is cut and the host stays', async () => {
+  const opaque = 'Zq9' + 'x'.repeat(30);
+  for (const host of KNOWN) {
+    for (const glued of [`${host}${opaque}`, `${opaque}${host}`, `${host}.${opaque}`, `${opaque}.${host}`, `${host}/${opaque}`, `${host}${AT.slice(0, 20)}`]) {
+      const text = refreshFailureText(new Error(`getaddrinfo ENOTFOUND ${glued}`), []);
+      assert.equal(text, 'getaddrinfo ENOTFOUND …', glued);
+    }
+    // a held token, glued on either side: cut, host shown
+    assert.equal(refreshFailureText(new Error(`ENOTFOUND ${host}${AT}`), [RT, AT]), `ENOTFOUND ${host}[redacted]`);
+    assert.equal(refreshFailureText(new Error(`ENOTFOUND ${RT}${host}`), [RT, AT]), `ENOTFOUND [redacted]${host}`);
+    assert.equal(refreshBodySummary(JSON.stringify({ error: 'invalid_grant', error_description: `${host}${AT}` }), [RT, AT]), `error invalid_grant: ${host}[redacted]`);
+    // a short held token (under 16) glued to a host: cut, not left to the mask
+    assert.equal(refreshFailureText(new Error(`ENOTFOUND ${host}short9tok`), ['short9tok']), `ENOTFOUND ${host}[redacted]`);
+  }
+  // every sink: a body naming a known host with a held token glued on holds no piece of the token
+  await everySink(JSON.stringify({ error: 'invalid_grant', error_description: `api.anthropic.com${AT} and ${RT}platform.claude.com` }), noRun);
+});
+
+test('r4: a cap that cuts a known host short masks what is left; the list is exactly the four hosts', () => {
+  const pad = 'q '.repeat(140);
+  const text = refreshFailureText(new Error(`${pad}console.anthropic.com`), []);
+  assert.equal(text.length <= ERROR_BODY_MAX, true);
+  assert.ok(!text.includes('console.anthro'), text.slice(-40));
+  assert.ok(text.endsWith('…'), text.slice(-40));
+  // claude.ai / chatgpt.com are under 16 characters: shown anyway, not because of the list
+  assert.equal(refreshFailureText(new Error('ENOTFOUND claude.ai chatgpt.com'), []), 'ENOTFOUND claude.ai chatgpt.com');
 });

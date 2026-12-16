@@ -110,7 +110,7 @@ export function keptBody(err) {
 /** How much of a refresh failure a reader's line carries. */
 export const ERROR_BODY_MAX = 300;
 
-// ── What a refresh failure may show (Flow 81ec0088; xreview r2, r3) ──────────
+// ── What a refresh failure may show (Flow 81ec0088; xreview r2, r3, r4) ──────
 //
 // A token endpoint's error body is never shown as it came, and neither is any
 // refresh error's message. A list of what to cut cannot be finished (a token
@@ -137,12 +137,25 @@ export const ERROR_BODY_MAX = 300;
 // MASKED means, in this order: control characters and escape sequences become
 // one space (sanitizeText); every literal occurrence of each token the reader
 // holds is cut (withoutSecrets, union of spans: `[redacted]`); every run of 16
-// or more characters from [A-Za-z0-9%+/=_\-.~\\] becomes `…`; the line is
-// capped; and the mask is applied once more after the cap.
+// or more characters from [A-Za-z0-9%+/=_\-.~\\] becomes `…`, unless the whole
+// run IS one of KNOWN_HOSTS; the line is capped; and the mask is applied once
+// more after the cap.
 //
-// So no run of 16+ token-like characters reaches a line: neither a whole token
-// nor a piece of one of that length, literal or percent-, base64-, base64url-
-// or backslash-encoded.
+// KNOWN_HOSTS is a fixed list, the hosts the fork's own code sends requests to
+// for a token, a profile or the API: api.anthropic.com, platform.claude.com,
+// console.anthropic.com (the token endpoint before platform.claude.com, still
+// the manual login's redirect host) and auth.openai.com (refreshCodexToken's
+// token endpoint). A run is kept only when it EQUALS one of them, character for
+// character: never by pattern, suffix or case-folding. A label before one
+// (`evil-api.anthropic.com`, `x.api.anthropic.com`), anything after one
+// (`api.anthropic.com.evil`, a token glued on), another TLD or a lookalike is
+// a different run and is masked whole. A held token is cut BEFORE this step,
+// so one beside a known host is `[redacted]` and the host stays readable; a
+// cap that cuts a known host short leaves a run that equals none, masked.
+//
+// So no run of 16+ token-like characters reaches a line, other than those four
+// public names: neither a whole token nor a piece of one of that length,
+// literal or percent-, base64-, base64url- or backslash-encoded.
 //
 // KNOWN GAPS
 //   - a piece of a token SHORTER than 16 characters that stands apart in prose
@@ -150,7 +163,10 @@ export const ERROR_BODY_MAX = 300;
 //   - a token the reader does not hold is cut only by the mask, so a piece of
 //     it under 16 characters can be shown, as above;
 //   - a URL, path or long identifier of 16+ such characters in a description
-//     is masked too (readability, not safety).
+//     is masked too (readability, not safety), a known host inside a URL
+//     (`https://api.anthropic.com/v1/...` is one run) included; only a known
+//     host standing alone is shown, e.g. `getaddrinfo ENOTFOUND
+//     platform.claude.com`.
 
 /** The largest body read at all; a larger one is only counted. */
 export const REFRESH_BODY_MAX_BYTES = 64 * 1024;
@@ -173,6 +189,12 @@ const NOT_SHOWN = /^\((?:no body|\d{1,12} bytes, not shown|over \d{1,12} bytes, 
 // What a token, or an encoding of one (percent, base64, base64url, JSON or
 // backslash escapes), is made of.
 const OPAQUE_RUN = /[A-Za-z0-9%+/=_\-.~\\]{16,}/g;
+// The only runs shown as they are (header: exact equality, nothing else).
+const KNOWN_HOSTS = new Set(['api.anthropic.com', 'platform.claude.com', 'console.anthropic.com', 'auth.openai.com']);
+/** Every 16+ run masked, except a run that is a known host, whole. @param {string} text */
+function maskRuns(text) {
+  return text.replace(OPAQUE_RUN, (run) => (KNOWN_HOSTS.has(run) ? run : '…'));
+}
 
 /**
  * The OAuth error fields of a token endpoint's body, from fixed places only.
@@ -197,14 +219,15 @@ function oauthFields(raw) {
 
 /**
  * Text as it may be shown (MASKED, see the header): normalised FIRST, then the
- * held secrets cut, then 16+ runs masked, then capped, then masked again.
+ * held secrets cut, then 16+ runs masked (a known host, whole, is kept), then
+ * capped, then masked again.
  * @param {unknown} text
  * @param {Array<string|null|undefined>} secrets
  * @param {number} [max]
  */
 export function maskedDescription(text, secrets, max = DESCRIPTION_MAX) {
-  const masked = withoutSecrets(sanitizeText(text), secrets).replace(OPAQUE_RUN, '…');
-  return safeLine(masked, max).replace(OPAQUE_RUN, '…');
+  const masked = maskRuns(withoutSecrets(sanitizeText(text), secrets));
+  return maskRuns(safeLine(masked, max));
 }
 
 /**
@@ -256,5 +279,5 @@ export function refreshFailureText(err, secrets, max = ERROR_BODY_MAX) {
   if (cut === -1) return maskedDescription(message, secrets, max);
   const raw = keptBody(err);
   const head = maskedDescription(message.slice(0, cut + 2), secrets, 80);
-  return safeLine(`${head} ${refreshBodySummary(typeof raw === 'string' ? raw : message.slice(cut + 3), secrets)}`, max).replace(OPAQUE_RUN, '…');
+  return maskRuns(safeLine(`${head} ${refreshBodySummary(typeof raw === 'string' ? raw : message.slice(cut + 3), secrets)}`, max));
 }

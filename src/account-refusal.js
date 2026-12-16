@@ -1,0 +1,106 @@
+// An account Anthropic has put on hold (upstream ef77a3c, #614; adapted, W3c).
+//
+// The token endpoint refuses the refresh of a held account with an OAuth error
+// whose `error_description` is `account_on_hold`, under `invalid_grant` or
+// `access_denied`, and an `error_uri` to appeal at. A re-login does not lift a
+// hold, so status, the dashboard, MCP get_status and the client's error say
+// "on hold" with the appeal link, not "needs a re-login".
+//
+// Fork: the hold is a NAME only. What happens to the token is unchanged (Sen
+// 2026-12-15 09:09): under `invalid_grant` it is taken for dead, as every
+// invalid_grant is; under `access_denied` it is kept, and its renewal paused
+// as for any 4xx that does not refuse the grant (oauth.js isRefreshRejection).
+// The account carries the hold beside `errorReason` (`account.hold`, status
+// `accounts[].hold`), so `errorReason.code` keeps meaning what it did for the
+// readers that key on it (the reauth-ask timer, the persisted rejection).
+//
+// Not ported from upstream's module: accountRefusal / isRefused /
+// markRefused, which take an account out of rotation over a 400 or 403 the
+// MESSAGES API answers (server.js forwardRequest). That changes serving, and
+// is outside W3c's row.
+
+import { safeLine } from './safe-text.js';
+
+/** The OAuth `error_description` of a hold. */
+export const ACCOUNT_ON_HOLD = 'account_on_hold';
+
+/** Where to appeal when upstream names no usable link (as Claude Code does). */
+export const DEFAULT_APPEAL_URL = 'https://claude.ai/restricted';
+
+// A link is shown to the operator as upstream's, so only a plain https link on
+// Anthropic's own hosts: no port, credentials or fragment, and not too long.
+const LINK_HOSTS = new Set(['claude.ai', 'platform.claude.com', 'portal.anthropic.com']);
+const LINK_DOMAINS = ['claude.ai', 'anthropic.com'];
+
+/**
+ * `candidate` as a link to show the operator, or null when it is not one.
+ * @param {unknown} candidate
+ * @returns {string|null}
+ */
+export function anthropicLink(candidate) {
+  if (typeof candidate !== 'string') return null;
+  let url;
+  try { url = new URL(candidate); } catch { return null; }
+  const host = url.hostname;
+  const anthropic = LINK_HOSTS.has(host) || LINK_DOMAINS.some(d => host === d || host.endsWith(`.${d}`));
+  const plain = url.protocol === 'https:' && !url.username && !url.password && !url.port && !url.hash;
+  return anthropic && plain && url.href.length <= 2048 ? url.href : null;
+}
+
+/**
+ * The appeal link of a token-endpoint refusal that says the account is on
+ * hold, or null when it does not say so. `oauth` is the parsed OAuth error
+ * (oauth.js oauthErrorOf, either shape).
+ * @param {{ code: unknown, description: unknown, uri: unknown }|null|undefined} oauth
+ * @returns {string|null}
+ */
+export function holdAppealUrl(oauth) {
+  if (!oauth || (oauth.code !== 'invalid_grant' && oauth.code !== 'access_denied') || oauth.description !== ACCOUNT_ON_HOLD) return null;
+  return anthropicLink(oauth.uri) ?? DEFAULT_APPEAL_URL;
+}
+
+/**
+ * @typedef {{ code: 'account_on_hold', detail: string, link: string, since: number, grant: 'invalid_grant'|'access_denied' }} AccountHold
+ * `grant`: the OAuth error it came under, which says what became of the token
+ * (invalid_grant: dead, a sign-in is needed once the hold lifts; access_denied:
+ * kept, and its renewal is tried again).
+ */
+
+/**
+ * The hold an account carries, from the link its refusal gave.
+ * @param {string} link
+ * @param {'invalid_grant'|'access_denied'} grant
+ * @param {number} [now]
+ * @returns {AccountHold}
+ */
+export function accountHold(link, grant, now = Date.now()) {
+  return { code: ACCOUNT_ON_HOLD, detail: `Your account is on hold and can't use Claude Code. View details or appeal: ${link}`, link, since: now, grant };
+}
+
+/**
+ * A saved or reported hold, checked, or null when it is not one: the state
+ * file and the status payload are read from outside this process.
+ * @param {unknown} value
+ * @returns {AccountHold|null}
+ */
+export function knownHold(value) {
+  const h = /** @type {Record<string, any>|null} */ (value && typeof value === 'object' ? value : null);
+  if (!h || h.code !== ACCOUNT_ON_HOLD) return null;
+  const link = anthropicLink(h.link) ?? DEFAULT_APPEAL_URL;
+  const grant = h.grant === 'access_denied' ? 'access_denied' : 'invalid_grant';
+  return { ...accountHold(link, grant, Number.isFinite(h.since) ? h.since : Date.now()) };
+}
+
+/**
+ * The words status and the client's error use for a held account.
+ * @param {{ hold?: AccountHold|null, errorReason?: { remedy?: string }|null }} account
+ * @returns {string|null}
+ */
+export function holdText(account) {
+  const hold = knownHold(account?.hold);
+  if (!hold) return null;
+  const after = hold.grant === 'invalid_grant'
+    ? `once it is lifted, run: ${safeLine(account.errorReason?.remedy || 'teamclaude login', 40)}`
+    : 'its token is kept, and renewal is tried again';
+  return `on hold upstream: ${safeLine(hold.detail, 200)} — ${after}`;
+}

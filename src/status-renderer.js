@@ -1,6 +1,7 @@
 import { formatMoney } from './oauth.js';
 import { findFamilyBlock, modelGlobOverlaps, gatingUtilization, resolveMaxUsage, resolveSwitchThreshold, resolveFleetThreshold, switchThresholdDiffs, resolveMaxSpendMinor, spendCapReached } from './model.js';
 import { safeLine } from './safe-text.js';
+import { holdText } from './account-refusal.js';
 import { ROUTE_COLORS } from './config-ops.js';
 import { describeRouting } from './account-routing.js';
 import { accountRefreshTokenExpiry, loginCommandFor } from './refresh-token-expiry.js';
@@ -81,6 +82,8 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
     if (egress) lines.push(`  ${egress}`);
     const why = unavailableLine(account, paint);
     if (why) lines.push(`  ${why}`);
+    const hold = holdLine(account, paint);
+    if (hold) lines.push(`  ${hold}`);
     const denied = entitlementLine(account, now, paint);
     if (denied) lines.push(`  ${denied}`);
     const login = loginExpiryLine(account, paint, now);
@@ -416,13 +419,28 @@ function lastGoodRefresh(account, err) {
   return `; last good refresh ${formatAgo(account.lastRefreshAt, Date.now())}`;
 }
 
+/**
+ * The Hold row of an account upstream put on hold that is NOT out as `error`
+ * (a hold under access_denied keeps its token: W3c); one in error says it on
+ * its Blocked row instead. Null otherwise.
+ * @param {any} account
+ * @param {ReturnType<typeof colors>} paint
+ */
+export function holdLine(account, paint) {
+  if (account?.unavailable === 'error') return null;
+  const text = holdText(account);
+  return text ? `${paint.dim('Hold'.padEnd(8))} ${paint.yellow(text)}` : null;
+}
+
 export function unavailableLine(account, paint) {
   const reason = account?.unavailable;
   if (!reason) return null;
   const err = reason === 'error' ? account.errorReason : null;
-  const text = err
+  // A hold is named over the error it came with: a re-login does not lift it.
+  const held = reason === 'error' ? holdText(account) : null;
+  const text = held ?? (err
     ? `needs a re-login: ${safeLine(err.detail, 120)}${lastGoodRefresh(account, err)} — run: ${safeLine(err.remedy, 40)}`
-    : UNAVAILABLE_TEXT[reason] || safeLine(reason, 64);
+    : UNAVAILABLE_TEXT[reason] || safeLine(reason, 64));
   // An account serving as the extra-usage fallback reads as out of quota like
   // any other, yet is taking traffic and billing for it. Say so on the line
   // that would otherwise tell the operator it is idle.

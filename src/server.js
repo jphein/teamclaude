@@ -4834,6 +4834,9 @@ export function exhaustedMessage(candidates, model, retryAfter) {
     : ' Retry shortly.';
 
   const dead = eligible.filter(a => a.status === 'error');
+  // An account on hold is in error too, but a re-login does not bring it back (W3c, ef77a3c).
+  const held = dead.filter(a => a.hold);
+  const relogin = dead.filter(a => !a.hold);
   const now = Date.now();
   const unreachable = eligible.filter(a => a.status !== 'error' && a.routingFailedUntil > now);
   if (!dead.length && !unreachable.length) {
@@ -4851,7 +4854,8 @@ export function exhaustedMessage(candidates, model, retryAfter) {
     return `${list.length === 1 ? 'account' : 'accounts'} ${shown}${unnamed ? ` and ${unnamed} more` : ''}`;
   };
   const blockers = [];
-  if (dead.length) blockers.push(`${named(dead)} ${dead.length === 1 ? 'needs' : 'need'} re-login (run: teamclaude login)`);
+  if (relogin.length) blockers.push(`${named(relogin)} ${relogin.length === 1 ? 'needs' : 'need'} re-login (run: teamclaude login)`);
+  if (held.length) blockers.push(`${named(held)} ${held.length === 1 ? 'is' : 'are'} on hold upstream (see: teamclaude status)`);
   if (unreachable.length) {
     blockers.push(`${named(unreachable)} cannot reach ${unreachable.length === 1 ? 'its' : 'their'} routing proxy (see: teamclaude routing <name>)`);
   }
@@ -5105,12 +5109,12 @@ export async function peekStreamFailure(stream, bounds = {}) {
  * AccountManager.ensureTokenFresh). A failed renewal's status alone does not
  * say so, since a 400, 401 or 403 that was not the endpoint's own refusal
  * leaves the token in place (oauth.js isRefreshRejection; upstream 38fa86d).
- * Upstream also excludes an account hold here (isRefused, from ef77a3c, wave
- * W3), which the fork does not have.
+ * Nor does it bring back an account on hold (account-refusal.js; ef77a3c, W3c),
+ * whatever became of its token.
  * @param {Record<string, any>|undefined} account
  */
 function fixedByReLogin(account) {
-  return !!account?._deadRefreshToken && account._deadRefreshToken === account.refreshToken;
+  return !account?.hold && !!account?._deadRefreshToken && account._deadRefreshToken === account.refreshToken;
 }
 
 /**
@@ -5147,6 +5151,8 @@ function refusalMessage(refused, statuses, holds) {
       const url = holds.get(account);
       return `upstream requires identity verification for account "${name}", whose credential itself is valid, so re-adding it will not help${url ? ` — complete it at ${url}` : ''}`;
     }
+    // On hold upstream: its words and the appeal link say what to do (W3c).
+    if (account.hold) return `upstream has put account "${name}" on hold: ${safeLine(account.hold.detail, 200)}`;
     const failure = account._lastRefreshFailure;
     // A refresh token the endpoint rejected IS fixed by a re-login; say so then.
     if (failure) return `the token of "${name}" could not be renewed: ${failure.reason}${fixedByReLogin(account) ? `. ${reLoginAdvice(account)}` : ''}`;

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, isRefreshRejection, formatMoney } from './oauth.js';
+import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, isRefreshRejection, oauthErrorSummary, formatMoney } from './oauth.js';
 import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider } from './provider.js';
 import { refreshCodexToken } from './codex-auth.js';
 import { parseCodexQuota, parseCodexPlanType, parseCodexActiveLimit } from './codex-quota.js';
@@ -13,7 +13,7 @@ import { decideBand, pressureOf, pressureRank, assertNever } from './band-decisi
 import { BurnRateLearner, ConcurrencyLearner, scoreCandidate } from './adaptive-distribution.js';
 import { OutsideSpendTracker, OUTSIDE_SPEND_STATES, OUTSIDE_SPEND_SETTLE_MS, outsideSpendKey } from './outside-spend.js';
 import { forecastWindow } from './forecast.js';
-import { safeLine, withoutSecrets, boundedBody, keptBody, ERROR_BODY_MAX } from './safe-text.js';
+import { safeLine, withoutSecrets, keptBody, refreshFailureText } from './safe-text.js';
 import { knownRefreshTokenExpiry, setRefreshTokenExpiry, withFamilyExpiry, expiryAfterReplacement, loginCommandFor } from './refresh-token-expiry.js';
 import { accountHold, knownHold, appealLinkWithout } from './account-refusal.js';
 import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
@@ -6351,14 +6351,9 @@ export class AccountManager {
         // (which can halve an echoed access token) nor an earlier cut of the
         // refresh token alone (which can leave the tail of an overlapping
         // access token) leaves a piece (xreview r1 #1, r2 #1). Any other error
-        // is cut and bounded from its message.
-        const secrets = [sent, account.refreshToken, account.credential];
-        const message = String(err?.message || err);
-        const cut = message.indexOf('): ');
-        const raw = keptBody(err);
-        const failed = typeof raw === 'string' && cut !== -1
-          ? safeLine(`${safeLine(message.slice(0, cut + 2), 80)} ${boundedBody(raw, secrets)}`, ERROR_BODY_MAX)
-          : safeLine(withoutSecrets(message, secrets), ERROR_BODY_MAX);
+        // is cut and bounded from its message (refreshFailureText, which every
+        // other reader of a refresh error uses too: Flow 81ec0088).
+        const failed = refreshFailureText(err, [sent, account.refreshToken, account.credential]);
         console.error(`[TeamClaude] Token refresh failed for "${safeLine(account.name, 64)}": ${failed}`);
         // Why, until a refresh succeeds: what the client is told when this
         // account then fails its request (the coordinator's reason, a 429).
@@ -6435,7 +6430,14 @@ export class AccountManager {
           // The endpoint's own reason tells an expired token (idle too long)
           // from a revoked or rotated one (a login elsewhere), which need
           // different follow-ups (upstream e5f9eb5, #629). Bounded by oauthErrorSummary.
-          const why = typeof err.oauthError === 'string' ? ` ${safeLine(withoutSecrets(err.oauthError, [sent, account.credential]), 140)}` : '';
+          // It becomes errorReason.detail, which status shows and the state file
+          // keeps, so it is summarised again from the kept RAW body with every
+          // token this account holds cut first: err.oauthError's own cap can
+          // halve an echoed access token (Flow 81ec0088).
+          const held = [sent, account.refreshToken, account.credential];
+          const raw = keptBody(err);
+          const summary = typeof raw === 'string' ? oauthErrorSummary(withoutSecrets(raw, held)) : err.oauthError;
+          const why = typeof summary === 'string' ? ` ${safeLine(withoutSecrets(summary, held), 140)}` : '';
           this._needsLogin(account, 'refresh_rejected', `upstream rejected its refresh token (${err.status}${why})`);
           if (!account.hold) console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: teamclaude login`);
           this._onAccountError?.(account);

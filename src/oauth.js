@@ -8,7 +8,7 @@ import { proxyFetch } from './upstream-fetch.js';
 import { envVar } from './brand.js';
 import { creditCount } from './codex-usage.js';
 import { LOGIN_TIMEOUT_MS, codeRace, openBrowser, pasteFromTerminal } from './login-flow.js';
-import { safeLine, boundedBody, keepBody } from './safe-text.js';
+import { safeLine, boundedBody, keepBody, refreshFailureText } from './safe-text.js';
 import { holdAppealUrl } from './account-refusal.js';
 import { refreshTokenExpiryFromResponse, withFamilyExpiry, signInRefreshTokenExpiry, statesRefreshTokenLifetime } from './refresh-token-expiry.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
@@ -544,14 +544,18 @@ export async function profileForCredentials(creds, routing = null, { renew = (c)
     if (profile.status !== 401) return { creds, profile };
     const e = /** @type {CodedError} */ (err);
     const rejected = isRefreshRejection(e);
+    // The refresh's words as this error carries them, with both tokens these
+    // credentials hold cut from the endpoint's RAW body before any cap: the
+    // profile error is printed when an import fails (Flow 81ec0088).
+    const why = refreshFailureText(e, [creds.refreshToken, creds.accessToken]);
     return {
       creds,
       profile: rejected
-        ? { ...profile, error: `${profile.error}; token refresh rejected: ${e.message}` }
+        ? { ...profile, error: `${profile.error}; token refresh rejected: ${why}` }
         // Not a verdict: the refresh token may well be good, so this is the
         // unreachable shape, carrying the token endpoint's status if it gave
         // one, but a 401 as none: that one isTokenRejection takes for a verdict.
-        : { error: `${profile.error}; token refresh failed: ${e.message}`, status: e.status === 401 ? null : e.status ?? null },
+        : { error: `${profile.error}; token refresh failed: ${why}`, status: e.status === 401 ? null : e.status ?? null },
     };
   }
 

@@ -123,3 +123,26 @@ export const ERROR_BODY_MAX = 300;
 export function boundedBody(text, secrets, max = ERROR_BODY_MAX) {
   return safeLine(withoutSecrets(text, secrets), max);
 }
+
+/**
+ * A failed refresh as any reader may log or keep it: the error's own prefix
+ * (`Token refresh failed (400):`), then the token endpoint's RAW body kept for
+ * it (keepBody) with every given secret cut in ONE pass before any cap, one
+ * line, at most `max` characters. An error with no kept body (any other
+ * failure) is cut and bounded from its message. Every reader of a refresh
+ * error goes through this, with the tokens it knows: the endpoint's own
+ * message has only the refresh token cut, and its cap can halve an echoed
+ * access token that could then no longer be matched (Flow 28aa7826 r1, r2;
+ * Flow 81ec0088).
+ * @param {unknown} err
+ * @param {Array<string|null|undefined>} secrets
+ * @param {number} [max]
+ */
+export function refreshFailureText(err, secrets, max = ERROR_BODY_MAX) {
+  const message = String(/** @type {any} */ (err)?.message || err);
+  const cut = message.indexOf('): ');
+  const raw = keptBody(err);
+  return typeof raw === 'string' && cut !== -1
+    ? safeLine(`${safeLine(message.slice(0, cut + 2), 80)} ${boundedBody(raw, secrets, max)}`, max)
+    : safeLine(withoutSecrets(message, secrets), max);
+}

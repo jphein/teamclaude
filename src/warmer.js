@@ -244,11 +244,13 @@ export class Warmer {
         const reset = Number(account.quota?.unified5hReset);
         why = Number.isFinite(reset) && reset > now ? `window running until ${new Date(reset).toLocaleTimeString()}` : 'not eligible';
       }
-      skipped.push(`"${account.name}" (${why})`);
+      skipped.push(`"${safeLine(account.name, 64)}" (${why})`);
     }
-    const who = targets.length ? targets.map((/** @type {any} */ a) => `"${a.name}"`).join(', ') : 'nobody';
+    // Account names are user-set and synced: each one bounded and one line, and
+    // the trigger too (exhaustion:<name>, window-start:<name>) (W3w xreview r1 #2).
+    const who = targets.length ? targets.map((/** @type {any} */ a) => `"${safeLine(a.name, 64)}"`).join(', ') : 'nobody';
     const rest = skipped.length ? `; leaving ${skipped.join(', ')}` : '';
-    return `[TeamClaude] Keep-warm (${trigger}): warming ${who}${rest}`;
+    return `[TeamClaude] Keep-warm (${safeLine(trigger, 96)}): warming ${who}${rest}`;
   }
 
   /** Change interval at runtime (0 = off). Warms once immediately when turned on. */
@@ -390,7 +392,12 @@ export class Warmer {
     // still hold it from a list read before. Its warm-up pin then names no
     // account, or resolves to another one (one sharing its accountUuid while its
     // orgUuid is not known yet, or one whose name, without its org suffix, is
-    // its name), and the warm-up is spent there.
+    // its name), and the warm-up is spent there. This is the warmer's last
+    // check, made again after the token refresh, just before the transport is
+    // invoked: it holds for an account removed (or replaced, disabled, barred,
+    // denied) BEFORE that point. The pin is resolved later, by the proxy, like
+    // any other pinned request's, with no warm-up check of its own, so a change
+    // between this check and that resolution is not covered (W3w xreview r1 #1).
     if (am.accounts[account.index] !== account) return 'account removed';
     if (!this._isWarmCandidate(account)) return 'no longer eligible';
     // Nor while the account sits out an entitlement cooldown (an OAuth policy
@@ -487,13 +494,15 @@ export class Warmer {
         if (abort.signal.aborted || !canContinue()) break;
         const isStillEligible = () => this._isWarmTarget(account);
         if (!isStillEligible()) continue;
+        let sent = false;
         const outcome = await this.warmAccount(
           account,
           abort.signal,
           canContinue,
           isStillEligible,
+          () => { sent = true; },
         );
-        outcomes?.push({ account, outcome });
+        outcomes?.push({ account, outcome, sent });
       }
       return true;
     } finally {
@@ -532,7 +541,7 @@ export class Warmer {
         this._logDroppedDeferral(account, reason);
         return;
       }
-      /** @type {{account: any, outcome: string}[]} */
+      /** @type {{account: any, outcome: string, sent: boolean}[]} */
       const outcomes = [];
       await this._warmTargets([account], {
         generation,
@@ -541,15 +550,19 @@ export class Warmer {
         deadline,
         outcomes: /** @type {any} */ (outcomes),
       });
-      // warmAccount says 'skipped' when it stood down with the status put back;
-      // any other outcome is a warm-up sent, or a failure it recorded.
-      if (outcomes.some(o => o.outcome !== 'skipped')) return;
+      // Went out only if a transport was invoked: an outcome alone does not say
+      // so, since a refresh that left the account in error, or a spawn spec that
+      // could not be built, records a failure without sending anything (W3w
+      // xreview r1 #3).
+      const ran = outcomes.find(o => o.account === account);
+      if (ran?.sent) return;
       this._logDroppedDeferral(account,
-        this._deferredDropReason(account, generation, deadline, manual) || 'no longer a warm target');
+        this._deferredDropReason(account, generation, deadline, manual)
+        || (ran && ran.outcome !== 'skipped' ? 'failed before sending; see its keep-warm status' : 'no longer a warm target'));
     }, delay);
     this._deferredWarmups.set(account, timer);
     timer.unref?.();
-    this.log(`[TeamClaude] Keep-warm delaying "${account.name}" until ${new Date(runAt).toISOString()} (5h reset within 2m)`);
+    this.log(`[TeamClaude] Keep-warm delaying "${safeLine(account.name, 64)}" until ${new Date(runAt).toISOString()} (5h reset within 2m)`);
   }
 
   /** Why a delayed warm-up of `account` cannot go out now, or null when it can.
@@ -585,7 +598,11 @@ export class Warmer {
     this._deferredWarmups.clear();
   }
 
-  async warmAccount(account, signal, shouldContinue = () => true, isStillEligible = () => true) {
+  /** `onSend` is called just before a transport is invoked: what tells a
+   *  warm-up sent (successful or not) from one that ended before sending.
+   *  @param {any} account @param {AbortSignal} [signal] @param {() => boolean} [shouldContinue]
+   *  @param {() => boolean} [isStillEligible] @param {() => void} [onSend] */
+  async warmAccount(account, signal, shouldContinue = () => true, isStillEligible = () => true, onSend = () => {}) {
     const startedAt = Date.now();
     const previousStatus = this.accountStatus.get(account.name);
     this._record(account, { status: 'running', startedAt });
@@ -612,10 +629,13 @@ export class Warmer {
       }
       let error = null;
       if (this.transport === 'direct') {
+        onSend();
         const status = await this._directWarm(account, signal);
         if (status < 200 || status >= 300) error = `HTTP ${status}`;
       } else {
-        const code = await this.spawnFn(this._spawnSpec(account, signal));
+        const spec = this._spawnSpec(account, signal);
+        onSend();
+        const code = await this.spawnFn(spec);
         if (code !== 0) error = `claude exited ${code}`;
       }
       const finishedAt = Date.now();

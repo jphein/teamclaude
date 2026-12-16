@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnServer } from '../test-helpers/spawn-server.js';
+import { createRollingWarmupSchedule } from '../src/warmup-schedule.js';
 
 // The warm-up schedule, end to end through the real server: restored from the
 // config at startup, exposed through /teamclaude/quota, and replaced live by the
@@ -116,6 +117,44 @@ test('an invalid schedule reload preserves the live schedule and quota endpoint'
     assert.equal(res.status, 200);
     assert.equal(body.warmup.timezone, 'Europe/Moscow');
     assert.equal(body.warmup.resetTime, '15:30');
+  } finally {
+    await s.cleanup();
+  }
+});
+
+// W3w xreview r1 #4 (port of upstream c046e14's server test): every reload
+// re-reads the whole file, whatever changed in it, and one that leaves the
+// schedule as it is must not reschedule it (index.js calls
+// warmer.reloadSchedule). The warmer logs "Keep-warm scheduled for" each time
+// it arms a schedule, so after a reload of the file as it was and one that
+// moves the anchor, the line is there twice: at startup and for the change.
+// The second reload's own line, read off the warmer's status, is what the test
+// waits for (the output is one ordered stream, so a line from the first reload
+// would already be in it). The anchor is the one `warmup rolling` would save
+// six hours from now: no slot comes due during the test. The wait and the
+// requests end with the test (t.signal), so a line that never comes fails the
+// test at its timeout and the finally still stops the server.
+test('a reload that leaves the schedule as it is does not reschedule it (index.js reloadSchedule)', async (t) => {
+  const schedule = createRollingWarmupSchedule({ resetTime: '15:30', timezone: 'Europe/Moscow' }, Date.now() + 6 * 60 * 60 * 1000);
+  const moved = new Date(Date.parse(schedule.anchorResetAt) + 24 * 60 * 60 * 1000).toISOString();
+  const s = await serverWith({ warmupSchedule: schedule }, 'teamclaude-schedule-same-');
+  try {
+    const headers = { 'x-api-key': 'tc-test' };
+    const reload = () => fetch(`http://127.0.0.1:${s.port}/teamclaude/reload`, { method: 'POST', headers, signal: t.signal });
+    assert.equal((await reload()).status, 200);
+    await writeFile(s.configPath, JSON.stringify({ ...s.config, warmupSchedule: { ...schedule, anchorResetAt: moved } }));
+    assert.equal((await reload()).status, 200);
+    const status = await (await fetch(`http://127.0.0.1:${s.port}/teamclaude/status`, { headers, signal: t.signal })).json();
+    const changed = `Keep-warm scheduled for ${status.warm.nextWarmupAt}`;
+    await new Promise((resolve, reject) => {
+      const stop = () => { s.child.stdout?.off('data', check); t.signal.removeEventListener('abort', abort); };
+      const check = () => { if (s.output().includes(changed)) { stop(); resolve(undefined); } };
+      const abort = () => { stop(); reject(t.signal.reason); };
+      s.child.stdout?.on('data', check);
+      t.signal.addEventListener('abort', abort, { once: true });
+      check();
+    });
+    assert.equal(s.output().split('Keep-warm scheduled for').length - 1, 2, s.output());
   } finally {
     await s.cleanup();
   }

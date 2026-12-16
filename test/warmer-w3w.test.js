@@ -226,3 +226,105 @@ test('reload: an invalid schedule throws and the running one stays', async () =>
   assert.equal(t.warmer._scheduleGeneration, generation);
   assert.deepEqual(t.warmer.schedule, ROLLING);
 });
+
+// ── xreview r1 ──────────────────────────────────────────────────────────────
+
+const HOSTILE = 'near\nFORGED [TeamClaude] line\u001b[2J' + 'x'.repeat(200);
+/** Every log line that names the hostile account is one plain line with the name bounded. @param {string[]} logs */
+function assertHostileSafe(logs, /** @type {RegExp} */ shape) {
+  const named = logs.filter((l) => l.includes('near'));
+  assert.ok(named.length > 0, 'the account is named');
+  for (const line of named) {
+    assert.equal(/[\r\n\u001b]/.test(line), false, `one plain line: ${JSON.stringify(line.slice(0, 80))}`);
+    assert.equal(line.includes('x'.repeat(65)), false, 'the name is bounded');
+  }
+  assert.ok(named.some((l) => shape.test(l)), `a line like ${shape}`);
+}
+
+test('r1 #2: the delaying line and the drop line both carry a hostile name as one bounded line', async () => {
+  const t = await deferredNear([HOSTILE, 'idle']);
+  assertHostileSafe(t.logs, /Keep-warm delaying "near FORGED/);
+  t.warmer.stop();
+  assertHostileSafe(t.logs, /Keep-warm dropped the delayed warm-up of "near FORGED/);
+  assert.equal(t.logs.filter((l) => l.includes('Keep-warm delaying')).length, 1);
+  assert.equal(dropped(t.logs).length, 1);
+});
+
+test('r1 #2: the sweep line names targets, the accounts it leaves and the trigger as bounded lines', async () => {
+  const am = new AccountManager([oauth(HOSTILE), oauth(HOSTILE + 'busy')], 0.98);
+  am.accounts[1].quota.unified5hReset = Date.now() + 3600_000; // left: window running
+  /** @type {string[]} */ const logs = [];
+  const warmer = new Warmer(am, { intervalMs: 0, transport: 'claude', port: 3456, apiKey: 'tc-key', spawnFn: fakeSpawner(), log: (/** @type {string} */ l) => logs.push(l) });
+  await quiet(() => warmer.warmAll(`exhaustion:${HOSTILE}`));
+  assertHostileSafe(logs, /Keep-warm \(exhaustion:near FORGED.*\): warming "near FORGED.*; leaving "near FORGED/);
+});
+
+test('r1 #3: a delayed warm-up whose refresh is rejected logs its drop and sends nothing', async () => {
+  const t = await deferredNear();
+  // A rejected refresh: ensureTokenFresh puts the account in error and returns (it never rethrows).
+  t.am.ensureTokenFresh = /** @type {any} */ (async (/** @type {number} */ i) => { t.am.accounts[i].status = 'error'; });
+  t.setNow(AFTER_RESET);
+  await quiet(() => t.deferred.fn());
+  assert.equal(sentTo(t.spawn, 'near'), false);
+  assert.equal(t.warmer.accountStatus.get('near')?.status, 'error', 'the failure is recorded');
+  assert.deepEqual(dropped(t.logs), ['[TeamClaude] Keep-warm dropped the delayed warm-up of "near" (no longer eligible)']);
+});
+
+test('r1 #3: a delayed warm-up whose spawn spec cannot be built logs its drop', async () => {
+  const t = await deferredNear();
+  t.warmer._spawnSpec = () => { throw new Error('no claude binary'); };
+  t.setNow(AFTER_RESET);
+  await quiet(() => t.deferred.fn());
+  assert.equal(sentTo(t.spawn, 'near'), false);
+  assert.deepEqual(dropped(t.logs), ['[TeamClaude] Keep-warm dropped the delayed warm-up of "near" (failed before sending; see its keep-warm status)']);
+});
+
+test('r1 #3 (guard): a delayed warm-up sent and failed (exit 1) is not a drop', async () => {
+  const t = await deferredNear();
+  t.warmer.spawnFn = async (/** @type {any} */ spec) => { t.spawn.calls.push(spec); return 1; };
+  t.setNow(AFTER_RESET);
+  await quiet(() => t.deferred.fn());
+  assert.equal(sentTo(t.spawn, 'near'), true);
+  assert.deepEqual(dropped(t.logs), []);
+});
+
+test('r1 #4: AccountManager.isEntitlementDenied answers on its own clock, whatever a caller passes', async () => {
+  const am = new AccountManager([oauth('a')], 0.98);
+  await quiet(() => am.markEntitlementDenied(0, { seconds: 300 }));
+  const until = am.accounts[0].entitlementDeniedUntil;
+  // A caller clock 10 minutes ahead: still denied, and the cooldown is not cleared by the read.
+  assert.equal(await quiet(() => /** @type {any} */ (am).isEntitlementDenied(0, Date.now() + 10 * 60_000)), true);
+  assert.equal(am.accounts[0].entitlementDeniedUntil, until);
+  // Over on the manager's clock, a caller clock 10 minutes behind: not denied.
+  am.accounts[0].entitlementDeniedUntil = Date.now() - 1;
+  assert.equal(await quiet(() => /** @type {any} */ (am).isEntitlementDenied(0, Date.now() - 10 * 60_000)), false);
+});
+
+// #5: the account changes while its own token refresh is pending, the last await
+// before the transport. The warmer's check after the refresh must stand down.
+const DURING_REFRESH = /** @type {const} */ ([
+  ['removed', (/** @type {any} */ am) => am.removeAccount(0)],
+  ['replaced in its slot', (/** @type {any} */ am) => { am.accounts[0] = { ...am.accounts[0] }; }],
+  ['disabled', (/** @type {any} */ am) => am.setDisabled(0, true)],
+  ['weekly-barred', (/** @type {any} */ am) => { const a = am.accounts[0]; am.weekBarred = (/** @type {any} */ x) => x === a; }],
+  ['entitlement-denied', (/** @type {any} */ am) => am.markEntitlementDenied(0, { seconds: 600 })],
+  ['a 5h window started', (/** @type {any} */ am) => { am.accounts[0].quota.unified5hReset = Date.now() + 3600_000; }],
+  ['nothing (guard)', () => {}],
+]);
+for (const [what, mutate] of DURING_REFRESH) {
+  test(`r1 #5: an account ${what} while its token refresh is pending ${what.startsWith('nothing') ? 'is warmed' : 'is not warmed'}`, async () => {
+    const am = new AccountManager([oauth('a')], 0.98);
+    const spawn = fakeSpawner();
+    /** @type {(v?: unknown) => void} */ let release = () => {};
+    /** @type {(v?: unknown) => void} */ let entered = () => {};
+    const inRefresh = new Promise((r) => { entered = r; });
+    am.ensureTokenFresh = /** @type {any} */ (() => { entered(); return new Promise((r) => { release = r; }); });
+    const warmer = new Warmer(am, { intervalMs: 0, transport: 'claude', port: 3456, apiKey: 'tc-key', spawnFn: spawn, log: () => {} });
+    const sweep = quiet(() => warmer.warmAll('manual'));
+    await inRefresh;
+    await quiet(() => mutate(am));
+    release();
+    await sweep;
+    assert.equal(spawn.calls.length, what.startsWith('nothing') ? 1 : 0, what);
+  });
+}

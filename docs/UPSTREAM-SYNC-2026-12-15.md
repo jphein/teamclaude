@@ -318,7 +318,7 @@ Facts the verdicts rest on, read from the VM on 2026-12-15 (counts and knobs onl
 
 - **`a02ce29`, SKIP:** a seat parked at its switch threshold still has headroom, so spending a banked reset on it wastes one. Spend only at a real wall (`live_seats` 0).
 - **`e921834`, SKIP:** a one-year token per seat is a long-lived credential the fleet does not need while OAuth refresh works.
-- **`a24dadc`, SKIP:** caps stay off until the usage database exists; a row is opened if that is wanted.
+- **`a24dadc`, SKIP:** the per-key weekly limit is declined. It needs upstream's usage and pricing subsystem, which the fork does not have; a row is opened if it is wanted. This does not change per-seat `maxUsage` caps (off since JP 11-07).
 - **`eb01368`, SKIP:** silently serving a different model than the one asked for hides the substitution and breaks the model policy's accounting. A fable request with no fable seat fails loudly.
 
 ### Per commit

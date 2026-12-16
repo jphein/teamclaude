@@ -5,7 +5,8 @@ import { Warmer } from '../src/warmer.js';
 
 // W3w (upstream c046e14, Hardening #29), as the fork takes it:
 // - the entitlement cooldown is asked on the account manager's clock, not the warmer's;
-// - an account removed since it was picked (index -1 after #187) is never warmed;
+// - an account removed or replaced (index -1 after #187) before the warmer's last check is not warmed;
+//   a change after that check, while the proxy resolves the pin, is not caught here;
 // - every delayed warm-up that ends unsent says so, once, with its reason, its name one bounded line;
 // - a config reload with an unchanged schedule leaves it running (reloadSchedule).
 

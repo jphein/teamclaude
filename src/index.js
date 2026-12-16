@@ -4,10 +4,9 @@ import { dialAddress, resolveClientDialHost, urlHost } from './bind-host.js';
 import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createWriteStream } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import net from 'node:net';
 import { addressKey, canTellLoopbackPeer, isLocalAddress, judgeListeners, listenerUids } from './loopback-peer.js';
-import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, saveConfig, atomicConfigUpdate, getConfigPath, getCrashLogPath, loadState, saveState } from './config.js';
+import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, loadState, saveState } from './config.js';
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode, accountRouting } from './account-manager.js';
 import { validateAdaptiveConfig } from './adaptive-distribution.js';
@@ -33,7 +32,7 @@ import { providerOf } from './provider.js';
 import { syncAccountsFromDisk } from './sync-accounts.js';
 import { publicSettings, saveSettings } from './settings.js';
 import { mergeAccountsForSave, syncRefreshedTokens, removedAccountIds, clearRemovedAccountIds, clearAddedAccountIds, markAccountRemoved, configIndexFor } from './account-pairing.js';
-import { ensureAccountIds, accountIdsComplete } from './account-id.js';
+import { ensureAccountIds } from './account-id.js';
 import * as alias from './alias.js';
 import { ensureCerts, clientCa, mitmHosts, rotateMitm, probeProxyListening } from './mitm.js';
 import { Prober, probeApplicable } from './prober.js';
@@ -355,10 +354,9 @@ async function serverCommand() {
     && process.stdout.isTTY && process.stdin.isTTY;
   const earlyConsole = tuiExpected ? captureEarlyConsole() : null;
 
-  const config = await loadOrCreateConfig();
   // Token writes below pair rows by entry id against a re-read of the file, so
   // the ids have to be on disk before the first refresh, not just in memory.
-  await persistMintedAccountIds(config);
+  const config = await loadConfigWithIdsOnDisk();
 
   // --log-to <dir>
   const logTo = argValue('--log-to');
@@ -2419,7 +2417,9 @@ async function switchSessionCommand(base, headers, name) {
 // ── accounts ────────────────────────────────────────────────
 
 async function accountsCommand() {
-  const config = await loadOrCreateConfig();
+  // Both writes below pair rows by entry id against a fresh read of the file,
+  // so a file written before ids existed needs its ids on disk first.
+  const config = await loadConfigWithIdsOnDisk();
   const verbose = args.includes('-v') || args.includes('--verbose');
 
   if (config.accounts.length === 0) {
@@ -2427,10 +2427,6 @@ async function accountsCommand() {
     console.log('Add one with: teamclaude import, teamclaude login, or teamclaude login --api');
     return;
   }
-
-  // Both writes below pair rows by entry id against a fresh read of the file,
-  // so a file written before ids existed needs its ids on disk first.
-  await persistMintedAccountIds(config);
 
   // The renewal and the profile read below are Anthropic's endpoints, so only a
   // Claude login's tokens may go there: a Codex row holds OpenAI's tokens, and a
@@ -2783,12 +2779,11 @@ async function probeCommand() {
     }
   }
 
-  applyOrExit(() => setProbeSeconds(config, seconds));
-  await saveConfig(config);
+  const { config: saved } = await updateConfigOrExit(disk => setProbeSeconds(disk, seconds));
   console.log(seconds > 0
     ? `Quota probe set to every ${seconds}s (reads /api/oauth/usage; does not spend quota).`
     : 'Quota probe disabled (passive only).');
-  await notifyRunningServer(config);
+  await notifyRunningServer(saved);
 }
 
 // ── warmup ──────────────────────────────────────────────────
@@ -2820,12 +2815,13 @@ async function warmupCommand() {
       console.error('Usage: teamclaude warmup align [on|off]');
       process.exit(1);
     }
-    config.warmOnExhaustion = v === 'on';
-    await saveConfig(config);
-    console.log(config.warmOnExhaustion
+    // Fork-only verb, written the way ff5d2c4 writes the others: on a fresh
+    // read under the config lock, so a token the server rotated meanwhile is kept.
+    const { config: saved } = await updateConfigOrExit(disk => { disk.warmOnExhaustion = v === 'on'; });
+    console.log(saved.warmOnExhaustion
       ? 'Align enabled: whenever any account starts a fresh 5h window or uses one up, every cold account gets a minimal request so all windows run on the same clock (spends a little quota).'
       : 'Align disabled.');
-    await notifyRunningServer(config);
+    await notifyRunningServer(saved);
     return;
   }
 
@@ -2837,10 +2833,9 @@ async function warmupCommand() {
       console.error(`Usage: teamclaude warmup ${arg} HH:MM --timezone Area/City`);
       process.exit(1);
     }
-    applyOrExit(() => setWarmupSchedule(config, arg, { resetTime, timezone }));
-    await saveConfig(config);
-    console.log(formatWarmupScheduleConfirmation(config.warmupSchedule));
-    await notifyRunningServer(config);
+    const { config: saved } = await updateConfigOrExit(disk => setWarmupSchedule(disk, arg, { resetTime, timezone }));
+    console.log(formatWarmupScheduleConfirmation(saved.warmupSchedule));
+    await notifyRunningServer(saved);
     return;
   }
 
@@ -2855,13 +2850,14 @@ async function warmupCommand() {
     }
   }
 
-  applyOrExit(() => setWarmupSeconds(config, seconds));
-  if (config.warmupSeconds === 0) config.warmOnExhaustion = false; // fork: `off` means off — every trigger, align too
-  await saveConfig(config);
+  const { config: saved } = await updateConfigOrExit(disk => {
+    setWarmupSeconds(disk, seconds);
+    if (disk.warmupSeconds === 0) disk.warmOnExhaustion = false; // fork: `off` means off — every trigger, align too
+  });
   console.log(seconds > 0
     ? `Keep-warm set to every ${seconds}s (sends a minimal request per idle account; spends a little quota).`
     : 'Keep-warm disabled.');
-  await notifyRunningServer(config);
+  await notifyRunningServer(saved);
 }
 
 // ── threshold ───────────────────────────────────────────────
@@ -2904,13 +2900,14 @@ async function thresholdCommand() {
       console.error(THRESHOLD_USAGE);
       process.exit(1);
     }
-    const { dropped } = applyOrExit(() => setThreshold(config, rest[0]));
-    await saveConfig(config);
+    // What it dropped is read off the file as it is now, not off the copy
+    // loaded above: a table set since then is dropped too, and named.
+    const { config: saved, result: { dropped } } = await updateConfigOrExit(disk => setThreshold(disk, rest[0]));
     if (dropped.length) {
       console.log(`Dropped the per-bucket thresholds (${dropped.join(', ')}) — one number governs every bucket.`);
     }
-    console.log(`Switch threshold set to ${formatPercent(config.switchThreshold)}.`);
-    await notifyRunningServer(config);
+    console.log(`Switch threshold set to ${formatPercent(saved.switchThreshold)}.`);
+    await notifyRunningServer(saved);
     return;
   }
 
@@ -2926,10 +2923,9 @@ async function thresholdCommand() {
     console.error(THRESHOLD_USAGE);
     process.exit(1);
   }
-  applyOrExit(() => setBucketThresholds(config, pairs));
-  await saveConfig(config);
-  printThresholds(config.switchThreshold);
-  await notifyRunningServer(config);
+  const { config: saved } = await updateConfigOrExit(disk => setBucketThresholds(disk, pairs));
+  printThresholds(saved.switchThreshold);
+  await notifyRunningServer(saved);
 }
 
 // ── distribute ──────────────────────────────────────────────
@@ -2965,9 +2961,21 @@ async function distributeCommand() {
   // An unchanged setting is not rewritten — the config file is a
   // read-modify-write shared with the running server — but the server is still
   // notified, so a config that already says `on` can be made to take effect.
-  if (setDistribution(config, next)) await saveConfig(config);
+  // Whether it is unchanged is judged on the file as it is under the lock, and
+  // the updater throwing is what leaves that file alone.
+  const unchanged = new Error('unchanged');
+  /** @type {any} */
+  let saved = config;
+  try {
+    await atomicConfigUpdate((/** @type {any} */ disk) => {
+      saved = disk;
+      if (!setDistribution(disk, next)) throw unchanged;
+    });
+  } catch (err) {
+    if (err !== unchanged) throw err;
+  }
   console.log(DISTRIBUTE_MODES[next].said);
-  await notifyRunningServer(config);
+  await notifyRunningServer(saved);
 }
 
 // ── update ──────────────────────────────────────────────────
@@ -3149,8 +3157,28 @@ function resolveAccount(accounts, query, orgFilter) {
   process.exit(1);
 }
 
+/**
+ * resolveAccount for use inside a config update: the same two refusals, in the
+ * same words, thrown rather than printed. Thrown, the update is abandoned with
+ * the file untouched, the lock is released, and updateConfigOrExit prints the
+ * message. Exiting there would leave the lock file behind for the next writer
+ * to find its holder gone and break (config.js).
+ * @param {any[]} accounts
+ * @param {string} query
+ * @param {string|null} orgFilter
+ */
+function requireAccount(accounts, query, orgFilter) {
+  const matches = matchAccounts(accounts, query, orgFilter);
+  if (matches.length === 1) return matches[0];
+  if (matches.length === 0) throw new ConfigOpError(`Account "${query}" not found`);
+  throw new ConfigOpError([
+    `"${query}" matches ${matches.length} accounts — disambiguate with --org <name|uuid>:`,
+    ...matches.map((/** @type {any} */ a) => `  - ${a.name}${a.orgName ? `  (org: ${a.orgName})` : ''}`),
+  ].join('\n'));
+}
+
 async function removeCommand() {
-  const config = await loadOrCreateConfig();
+  await loadOrCreateConfig();
   const name = args[1];
 
   if (!name) {
@@ -3158,14 +3186,15 @@ async function removeCommand() {
     process.exit(1);
   }
 
-  const account = resolveAccount(config.accounts, name, argValue('--org'));
-  if (!account) {
-    console.error(`Account "${name}" not found`);
-    process.exit(1);
-  }
-
-  config.accounts.splice(config.accounts.indexOf(account), 1);
-  await saveConfig(config);
+  // The row is found in, and taken out of, the file as it is under the lock.
+  // Saving the copy loaded at the start of the command would also put back
+  // every other row as it was then, undoing a refresh token the running server
+  // rotated in between (#675).
+  const { config, result: account } = await updateConfigOrExit(disk => {
+    const found = requireAccount(disk.accounts, name, argValue('--org'));
+    disk.accounts.splice(disk.accounts.indexOf(found), 1);
+    return found;
+  });
   console.log(`Removed account "${account.name}"`);
   // The tombstone first, then the server: told of the removal, it finds the
   // tombstone already there and leaves it alone, or, when that one attempt
@@ -3207,19 +3236,17 @@ async function routeCommand() {
       console.error(ROUTE_USAGE);
       process.exit(1);
     }
-    const { route, updated, unknownAccounts } = applyOrExit(() => upsertRoute(config, { name, match, accounts, bucket, color }));
+    const { config: saved, result: { route, updated, unknownAccounts } } = await updateConfigOrExit(disk => upsertRoute(disk, { name, match, accounts, bucket, color }));
     for (const a of unknownAccounts) console.error(`Warning: no account named "${a}" (yet)`);
     console.log(`${updated ? 'Updated' : 'Added'} route "${route.name}"`);
-    await saveConfig(config);
-    await notifyRunningServer(config);
+    await notifyRunningServer(saved);
     return;
   }
 
   if (sub === 'rm' || sub === 'remove' || sub === 'delete') {
     const name = args[2];
-    applyOrExit(() => removeRoute(config, name));
-    await saveConfig(config);
-    await notifyRunningServer(config);
+    const { config: saved } = await updateConfigOrExit(disk => removeRoute(disk, name));
+    await notifyRunningServer(saved);
     console.log(`Removed route "${name}"`);
     return;
   }
@@ -3231,7 +3258,7 @@ async function routeCommand() {
 // ── priority ────────────────────────────────────────────────
 
 async function priorityCommand() {
-  const config = await loadOrCreateConfig();
+  await loadOrCreateConfig();
   const name = args[1];
 
   if (!name) {
@@ -3241,38 +3268,44 @@ async function priorityCommand() {
     process.exit(1);
   }
 
-  const account = resolveAccount(config.accounts, name, argValue('--org'));
-  if (!account) {
-    console.error(`Account "${name}" not found`);
-    process.exit(1);
-  }
-
-  const priorities = config.accounts.map(a => a.priority || 0);
-  let priority;
+  const orgFilter = argValue('--org');
+  /** @type {{ priority?: number, place?: 'first'|'last', orgFilter?: string }} */
+  const spec = { orgFilter: orgFilter ?? undefined };
   if (args.includes('--first')) {
-    priority = Math.min(0, ...priorities) - 1;
+    spec.place = 'first';
   } else if (args.includes('--last')) {
-    priority = Math.max(0, ...priorities) + 1;
+    spec.place = 'last';
   } else {
     // Accept the integer in any position (e.g. after --org) — first int-looking token.
     const numTok = args.slice(2).find(t => /^-?\d+$/.test(t));
-    priority = numTok != null ? parseInt(numTok, 10) : NaN;
-    if (Number.isNaN(priority)) {
-      console.error('Provide an integer priority, or --first / --last.');
-      process.exit(1);
-    }
+    if (numTok != null) spec.priority = parseInt(numTok, 10);
   }
 
-  account.priority = priority;
-  await saveConfig(config);
-  console.log(`Set priority of "${account.name}" to ${priority} (lower = preferred)`);
+  // Applied to the file as it is under the config lock, the way the dashboard's
+  // POST /teamclaude/priority does it. Saving the copy loaded at the start of
+  // the command put every other field back as it was then, and a refresh token
+  // the running server rotated in between was lost with them (#691). --first
+  // and --last are worked out from that same fresh read.
+  const { config, result } = await updateConfigOrExit(disk => {
+    // An unknown account is reported before a missing number, as it always was.
+    requireAccount(disk.accounts, name, orgFilter);
+    // A number outside the safe-integer range is refused here too, in the
+    // CLI's own words: setAccountPriority's refusal names the `priority` and
+    // `place` fields that POST /teamclaude/priority (the dashboard's call)
+    // sends, which no one typed.
+    if (!spec.place && !Number.isSafeInteger(spec.priority)) {
+      throw new ConfigOpError('Provide an integer priority, or --first / --last.');
+    }
+    return setAccountPriority(disk, name, spec);
+  });
+  console.log(`Set priority of "${result.name}" to ${result.priority} (lower = preferred)`);
   await notifyRunningServer(config);
 }
 
 // ── rename ──────────────────────────────────────────────────
 
 async function renameCommand() {
-  const config = await loadOrCreateConfig();
+  await loadOrCreateConfig();
   const name = args[1];
   const newName = args[2];
 
@@ -3281,8 +3314,7 @@ async function renameCommand() {
     process.exit(1);
   }
 
-  const renamed = applyOrExit(() => renameAccount(config, name, newName, { orgFilter: argValue('--org') ?? undefined }));
-  await saveConfig(config);
+  const { config, result: renamed } = await updateConfigOrExit(disk => renameAccount(disk, name, newName, { orgFilter: argValue('--org') ?? undefined }));
   const routes = renamed.routes.length ? ` (updated route${renamed.routes.length > 1 ? 's' : ''}: ${renamed.routes.join(', ')})` : '';
   console.log(`Renamed "${renamed.from}" to "${renamed.name}"${routes}`);
   await notifyRunningServer(config);
@@ -3291,7 +3323,7 @@ async function renameCommand() {
 // ── enable / disable ────────────────────────────────────────
 
 async function setDisabledCommand(disabled) {
-  const config = await loadOrCreateConfig();
+  await loadOrCreateConfig();
   const name = args[1];
   const verb = disabled ? 'disable' : 'enable';
 
@@ -3300,18 +3332,11 @@ async function setDisabledCommand(disabled) {
     process.exit(1);
   }
 
-  const account = resolveAccount(config.accounts, name, argValue('--org'));
-  if (!account) {
-    console.error(`Account "${name}" not found`);
-    process.exit(1);
-  }
-
-  if (disabled) {
-    account.disabled = true;
-  } else {
-    delete account.disabled;
-  }
-  await saveConfig(config);
+  const orgFilter = argValue('--org');
+  const { config, result: account } = await updateConfigOrExit(disk => {
+    requireAccount(disk.accounts, name, orgFilter);
+    return setAccountDisabled(disk, name, disabled, { orgFilter: orgFilter ?? undefined });
+  });
   console.log(`${disabled ? 'Disabled' : 'Enabled'} account "${account.name}"`);
   await notifyRunningServer(config);
 }
@@ -3327,15 +3352,29 @@ async function routingCommand() {
     process.exit(1);
   }
 
+  // The URL is positional, like priority's number; a flag here would only
+  // collide with --org.
+  const value = args[2] && !args[2].startsWith('--') ? args[2] : null;
+
+  // Fork (W2i xreview r2): clearing needs no proxy check, so nothing about the
+  // account is read before the lock: the row is found on the fresh read alone,
+  // where an account added or a name made unique meanwhile is seen.
+  if (value && /^(none|off|-)$/i.test(value)) {
+    const { config: saved, result: cleared } = await updateConfigOrExit(disk => {
+      const found = requireAccount(disk.accounts, name, argValue('--org'));
+      delete found.routing;
+      return found;
+    });
+    console.log(`Cleared routing for "${cleared.name}" — it now uses the fleet egress`);
+    await notifyRunningServer(saved);
+    return;
+  }
+
   const account = resolveAccount(config.accounts, name, argValue('--org'));
   if (!account) {
     console.error(`Account "${name}" not found`);
     process.exit(1);
   }
-
-  // The URL is positional, like priority's number; a flag here would only
-  // collide with --org.
-  const value = args[2] && !args[2].startsWith('--') ? args[2] : null;
 
   const upstreamUrl = upstreamFor(account, config.upstream);
 
@@ -3357,14 +3396,6 @@ async function routingCommand() {
     return;
   }
 
-  if (/^(none|off|-)$/i.test(value)) {
-    delete account.routing;
-    await saveConfig(config);
-    console.log(`Cleared routing for "${account.name}" — it now uses the fleet egress`);
-    await notifyRunningServer(config);
-    return;
-  }
-
   /** @type {import('./account-routing.js').RoutingProxy|null} */
   let routing = null;
   try {
@@ -3382,11 +3413,26 @@ async function routingCommand() {
   // Before the save, not after: on a running server the change is live at
   // once, and a mistyped password would take a working account out of rotation.
   await requireWorkingRouting(routing, upstreamUrl);
-  // Canonical form on disk: defaults spelled out, credentials percent-encoded.
-  account.routing = routingToUrl(routing);
-  await saveConfig(config);
-  console.log(`Routing "${account.name}" via ${describeRouting(routing)} — all of its traffic now tunnels through this proxy`);
-  await notifyRunningServer(config);
+  const checked = !args.includes('--no-check');
+  // The proxy check above can take seconds, and the running server may rotate a
+  // refresh token meanwhile, so the account is looked up again in a fresh read
+  // of the file and only its routing is set there.
+  const { config: saved, result: routed } = await updateConfigOrExit(disk => {
+    const found = requireAccount(disk.accounts, name, argValue('--org'));
+    // Fork: the check passed against the endpoint read before it. If the row
+    // the name picks now uses another endpoint (its own upstream moved, or the
+    // fleet's), that pass says nothing about the routing being saved: refuse,
+    // and let the next run check against what is on disk then. Not by entry
+    // id: a file without ids gets fresh ones on each read until one is saved.
+    if (checked && upstreamFor(found, disk.upstream) !== upstreamUrl) {
+      throw new ConfigOpError(`"${name}" changed while its routing proxy was being checked. Nothing was changed; run the command again.`);
+    }
+    // Canonical form on disk: defaults spelled out, credentials percent-encoded.
+    found.routing = routingToUrl(routing);
+    return found;
+  });
+  console.log(`Routing "${routed.name}" via ${describeRouting(routing)} — all of its traffic now tunnels through this proxy`);
+  await notifyRunningServer(saved);
 }
 
 // ── help ────────────────────────────────────────────────────
@@ -3756,7 +3802,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
  *
  * The id is exact and survives the refresh that rewrites the credential. A file
  * written before the field existed gets its ids persisted at startup
- * (persistMintedAccountIds), so the in-memory ids are the on-disk ids.
+ * (loadConfigWithIdsOnDisk), so the in-memory ids are the on-disk ids.
  */
 function findConfigAccount(diskConfig, account) {
   if (!account?.id) return -1;
@@ -3764,23 +3810,25 @@ function findConfigAccount(diskConfig, account) {
 }
 
 /**
- * Persist the entry ids loadConfig just minted, if the file did not carry them.
+ * The config, with any entry id the file lacked written to it first, so the ids
+ * in the copy handed out are the ids on disk; a first run creates the file.
  *
  * Every later token write pairs its row by id and re-reads the file to do it. A
  * config written before the field existed has ids in memory only, and the
  * re-read would mint a second, different set — nothing would pair until the
- * next start, and refreshed tokens would never reach disk. One save up front
- * makes the in-memory ids the on-disk ids. A file that already carries a
- * complete, unique set is left alone.
+ * next start, and refreshed tokens would never reach disk. A file that already
+ * carries a complete, unique set is not written, and its read takes no lock.
+ *
+ * Through loadConfigEnsuringIds, which writes missing ids under the config lock
+ * and hands out the read it wrote. This used to save the copy loaded first,
+ * read outside the lock, over the whole file, and whatever another writer had
+ * saved since that read was lost: a refresh token the running server had
+ * rotated went back to its old, dead value.
  */
-async function persistMintedAccountIds(config) {
-  let raw;
-  try {
-    raw = JSON.parse(await readFile(getConfigPath(), 'utf-8'));
-  } catch {
-    return; // nothing on disk to reconcile with (or unreadable — the next save will tell)
-  }
-  if (!accountIdsComplete(raw?.accounts)) await saveConfig(config);
+async function loadConfigWithIdsOnDisk() {
+  // null when there is no file: the one created then has no accounts, so no
+  // id to write.
+  return (await loadConfigEnsuringIds()) ?? await loadOrCreateConfig();
 }
 
 // ── helpers ─────────────────────────────────────────────────
@@ -3806,14 +3854,27 @@ function argValue(flag) {
 }
 
 /**
- * Apply a settings change, exiting with its message when the change is refused.
+ * Apply a settings change to the config as it is on disk now, and save it.
+ *
+ * The change runs inside atomicConfigUpdate, on a fresh read taken under the
+ * config lock. A command that changed the copy it loaded at its start and saved
+ * that replaced the whole file with it, and a refresh token the running server
+ * had rotated in between went back to its old, dead value: the account failed
+ * with invalid_grant at the next restart (#675, #691).
+ *
+ * A refused change exits with its message. The updater throwing is what leaves
+ * the file unwritten, and the lock is released before the exit; so `change`
+ * must throw a ConfigOpError rather than exit itself.
  * @template T
- * @param {() => T} change
- * @returns {T}
+ * @param {(disk: any) => T} change
+ * @returns {Promise<{ config: any, result: T }>} the config as written, and what `change` returned
  */
-function applyOrExit(change) {
+async function updateConfigOrExit(change) {
+  /** @type {any} */
+  let result;
   try {
-    return change();
+    const config = await atomicConfigUpdate((/** @type {any} */ disk) => { result = change(disk); });
+    return { config, result };
   } catch (err) {
     if (!(err instanceof ConfigOpError)) throw err;
     console.error(err.message);

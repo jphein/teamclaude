@@ -3352,15 +3352,29 @@ async function routingCommand() {
     process.exit(1);
   }
 
+  // The URL is positional, like priority's number; a flag here would only
+  // collide with --org.
+  const value = args[2] && !args[2].startsWith('--') ? args[2] : null;
+
+  // Fork (W2i xreview r2): clearing needs no proxy check, so nothing about the
+  // account is read before the lock: the row is found on the fresh read alone,
+  // where an account added or a name made unique meanwhile is seen.
+  if (value && /^(none|off|-)$/i.test(value)) {
+    const { config: saved, result: cleared } = await updateConfigOrExit(disk => {
+      const found = requireAccount(disk.accounts, name, argValue('--org'));
+      delete found.routing;
+      return found;
+    });
+    console.log(`Cleared routing for "${cleared.name}" — it now uses the fleet egress`);
+    await notifyRunningServer(saved);
+    return;
+  }
+
   const account = resolveAccount(config.accounts, name, argValue('--org'));
   if (!account) {
     console.error(`Account "${name}" not found`);
     process.exit(1);
   }
-
-  // The URL is positional, like priority's number; a flag here would only
-  // collide with --org.
-  const value = args[2] && !args[2].startsWith('--') ? args[2] : null;
 
   const upstreamUrl = upstreamFor(account, config.upstream);
 
@@ -3379,17 +3393,6 @@ async function routingCommand() {
         process.exit(1);
       }
     }
-    return;
-  }
-
-  if (/^(none|off|-)$/i.test(value)) {
-    const { config: saved, result: cleared } = await updateConfigOrExit(disk => {
-      const found = requireAccount(disk.accounts, name, argValue('--org'));
-      delete found.routing;
-      return found;
-    });
-    console.log(`Cleared routing for "${cleared.name}" — it now uses the fleet egress`);
-    await notifyRunningServer(saved);
     return;
   }
 

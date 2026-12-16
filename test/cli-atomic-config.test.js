@@ -455,3 +455,30 @@ test('routing <url> is refused when the account\'s endpoint moved while the prox
     proxy.close();
   }
 });
+
+// Fork (W2i xreview r2): `routing none` checks nothing, so it reads nothing
+// about the account before the lock: an account the server added meanwhile, or
+// a name it made unique, is cleared on the fresh read rather than refused.
+test('routing none clears an account the server added meanwhile', async () => {
+  const { saved, res } = await runAcrossRace(['routing', 'c@example.com', 'none'], config => {
+    config.accounts.push({
+      id: 'c-id', name: 'c@example.com', type: 'oauth', accountUuid: 'uc', orgUuid: 'oc', routing: 'http://127.0.0.1:9',
+      accessToken: 'c-at-rotated', refreshToken: 'c-rt-rotated', expiresAt: Date.now() + 3_600_000,
+    });
+  });
+  assert.equal('routing' in byId(saved, 'c-id'), false);
+  assert.match(res.stdout, /Cleared routing for "c@example\.com"/);
+});
+
+test('routing none resolves a name the server made unambiguous meanwhile', async () => {
+  const { saved } = await runAcrossRace(['routing', 'x@example.com', 'none'], config => {
+    config.accounts[0].name = 'x@example.com';
+    config.accounts[0].routing = 'http://127.0.0.1:9';
+  }, config => {
+    config.accounts[0].name = 'x@example.com (Org A)';
+    config.accounts[0].orgName = 'Org A';
+    config.accounts[1].name = 'x@example.com (Org B)';
+    config.accounts[1].orgName = 'Org B';
+  });
+  assert.equal('routing' in byId(saved, 'a-id'), false);
+});

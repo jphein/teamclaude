@@ -61,6 +61,10 @@ const ORDINARY = '{"error":"invalid_grant","error_description":"Refresh token ex
 
 // Every body the r1 and r2 reviews named, and then some. None may leave a piece of a token at any reader.
 const NESTED = '['.repeat(200_000) + ']'.repeat(200_000);
+// An OAuth error under 64 KiB with 30 000 levels beside it: JSON.parse takes it, a recursive walk of it overflows the stack.
+const DEEP_OAUTH = '{"error":"invalid_request","error_description":"x","deep":' + '['.repeat(30_000) + ']'.repeat(30_000) + '}';
+// The token in pieces of 15, under the mask's 16: only reading what the allowlist does not read shows them.
+const SPLIT = [AT.slice(0, 15), AT.slice(15, 30), AT.slice(30)];
 const ADVERSARIAL = /** @type {const} */ ([
   ['literal straddling the cap', `echo ${RT} ` + 'p'.repeat(270) + AT + ' tail'],
   ['percent', `echo ${pct(AT)} tail`],
@@ -73,9 +77,10 @@ const ADVERSARIAL = /** @type {const} */ ([
   ['mixed: an HTML-escaped percent sign', oauthBody('echo ', '&#37;73' + AT.slice(1))],
   ['all but the last character', oauthBody('echo ', AT.slice(0, -1))],
   ['all but the last character, percent', oauthBody('echo ', pct(AT.slice(0, -1)))],
-  ['split across a JSON array', JSON.stringify({ error: 'invalid_request', error_description: 'see parts', parts: [AT.slice(0, 24), AT.slice(24)] })],
-  ['the description an array', JSON.stringify({ error: 'invalid_request', error_description: [AT.slice(0, 24), AT.slice(24)] })],
-  ['a top-level array', JSON.stringify([AT.slice(0, 24), AT.slice(24)])],
+  ['split across a JSON array', JSON.stringify({ error: 'invalid_request', error_description: 'see parts', parts: SPLIT })],
+  ['split across top-level fields', JSON.stringify({ error: 'invalid_request', error_description: 'see a, b, c', a: SPLIT[0], b: SPLIT[1], c: SPLIT[2] })],
+  ['the description an array', JSON.stringify({ error: 'invalid_request', error_description: SPLIT })],
+  ['a top-level array', JSON.stringify(SPLIT)],
   ['base64', oauthBody('token ', Buffer.from(AT).toString('base64'))],
   ['base64url', oauthBody('token ', Buffer.from(AT).toString('base64url'))],
   ['the code carrying it', JSON.stringify({ error: AT, error_description: 'x' })],
@@ -187,6 +192,15 @@ test('allowlist: what is not one JSON OAuth error is only counted; no body is "(
   const big = JSON.stringify({ error: 'invalid_grant', error_description: 'word '.repeat(REFRESH_BODY_MAX_BYTES / 5) });
   assert.ok(Buffer.byteLength(big) > REFRESH_BODY_MAX_BYTES);
   assert.equal(refreshBodySummary(big, []), `(${Buffer.byteLength(big)} bytes, not shown)`);
+});
+
+test('allowlist: an OAuth error with 30 000 levels of nesting beside it is read from its fixed fields, never walked, never thrown on', async () => {
+  assert.ok(Buffer.byteLength(DEEP_OAUTH) < REFRESH_BODY_MAX_BYTES, 'under the cap: it is parsed');
+  assert.equal(refreshBodySummary(DEEP_OAUTH, [RT, AT]), 'error invalid_request: x');
+  const err = await refreshError(DEEP_OAUTH);
+  assert.equal(refreshFailureText(err, [RT, AT]), 'Token refresh failed (400): error invalid_request: x');
+  const { a } = await amAfterRefusal(DEEP_OAUTH);
+  assert.equal(a._lastRefreshFailure?.reason, 'Token refresh failed (400): error invalid_request: x');
 });
 
 test('allowlist: a 1 MB body and a deeply nested one are counted, never thrown on, at every reader', async () => {

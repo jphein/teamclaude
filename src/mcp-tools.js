@@ -20,6 +20,8 @@ import {
 import { matchAccounts } from './identity.js';
 import { McpError, serveMcp } from './mcp.js';
 import { WEEKLY_BUCKET_KEYS } from './model.js';
+import { providerOf } from './provider.js';
+import { loginExpiry } from './refresh-token-expiry.js';
 import { sanitizeText } from './safe-text.js';
 import { currentVersion } from './updater.js';
 import { upstreamPoolStatus } from './upstream-fetch.js';
@@ -108,6 +110,12 @@ function fleetStatus({ accountManager, hooks }) {
     accounts: status.accounts.map((a, index) => {
       const quota = Object.fromEntries(Object.entries(a.quota)
         .filter(([, value]) => value != null && !(typeof value === 'object' && Object.keys(value).length === 0)));
+      // The running account, by the index the payload was built in: the
+      // payload carries no `upstream`, which is what marks a third-party
+      // backend's key in an OAuth-typed row. Such a row has no sign-in to lapse.
+      const running = accountManager.accounts[index];
+      const signsIn = a.type === 'oauth' && !(providerOf(running) !== 'codex' && running?.upstream);
+      const loginEnd = loginExpiry(a);
       return {
         // Verbatim, as in /teamclaude/status: these are what a caller hands
         // back to name an account, and the match is exact.
@@ -118,6 +126,11 @@ function fleetStatus({ accountManager, hooks }) {
         priority: a.priority,
         disabled: a.disabled,
         status: a.status,
+        // When its login lapses and a new sign-in is due, the date status's
+        // Login row counts down to (ISO time). On every Claude or Codex
+        // sign-in, null when no date is known; an API key or a third-party
+        // backend has no sign-in and no key.
+        ...(signsIn ? { loginExpiresAt: loginEnd == null ? null : new Date(loginEnd).toISOString() } : {}),
         // Already password-masked by the status payload.
         ...(a.routing ? { routing: a.routing } : {}),
         current: index === accountManager.currentIndex,
@@ -159,7 +172,7 @@ const READ_TOOLS = [
   {
     name: 'get_status',
     title: 'Fleet status',
-    description: 'The running proxy at a glance: server version and uptime, the account in use, and for every account its priority, whether it is disabled, whether rotation can use it right now (and why not), its session count and its known quota windows.',
+    description: 'The running proxy at a glance: server version and uptime, the account in use, and for every account its priority, whether it is disabled, whether rotation can use it right now (and why not), its session count, its known quota windows, and for a subscription login when it lapses and needs a new sign-in (loginExpiresAt, null when no date is known).',
     run: (_args, ctx) => fleetStatus(ctx),
   },
   {

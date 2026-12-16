@@ -6316,9 +6316,16 @@ export class AccountManager {
           console.log(`[TeamClaude] Discarding refresh result for account "${safeLine(account.name, 64)}" — its tokens were replaced while the refresh was in flight`);
           return;
         }
-        // Before the token changes: a token the coordinator took from the
-        // store is not a rotation of ours, and brings its own date or none.
-        const refreshTokenExpiresAt = expiryAfterReplacement(account, newTokens);
+        // Before the token changes. A refresh made here (`minted`) already
+        // carries its family's date, settled by withFamilyExpiry against the
+        // date held when it was sent: install that as it is. Merging it with
+        // the held date again would put back a passed date the refresh just
+        // disproved, whenever the token did not rotate (the same refresh
+        // token, or refreshAccessToken's previousRefreshToken fallback), and
+        // let that passed date beat a fresh stated one (xreview r1 #1). A token
+        // the coordinator took from the store is not a rotation of ours, and
+        // brings its own date or none (expiryAfterReplacement).
+        const refreshTokenExpiresAt = minted ? knownRefreshTokenExpiry(newTokens.refreshTokenExpiresAt) : expiryAfterReplacement(account, newTokens);
         account.credential = newTokens.accessToken;
         account.refreshToken = newTokens.refreshToken;
         account.expiresAt = newTokens.expiresAt;

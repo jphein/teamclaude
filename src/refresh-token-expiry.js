@@ -86,6 +86,19 @@ export function refreshTokenExpiryFromResponse(data, now = Date.now()) {
 }
 
 /**
+ * Whether a token-endpoint response STATES a refresh-token lifetime at all,
+ * believable or not. A sign-in assumes 30 days only when it states none: one
+ * that states a lifetime refreshTokenExpiryFromResponse cannot believe (zero,
+ * further out than ten years, more than a day past) records no date, not an
+ * assumed one (xreview r1 #2; docs/accounts.md "records none").
+ * @param {any} data  the parsed response body
+ * @returns {boolean}
+ */
+export function statesRefreshTokenLifetime(data) {
+  return !!data && typeof data === 'object' && (data.refresh_token_expires_in != null || data.refresh_token_expires_at != null);
+}
+
+/**
  * How long a Claude refresh token is taken to live when the sign-in that issued
  * it stated no lifetime: 30 days, the figure Claude Code itself falls back to
  * for `refreshTokenExpiresAt` at login (and only at login). The accounts
@@ -97,6 +110,8 @@ export const ASSUMED_SIGN_IN_LIFETIME_MS = 30 * DAY_MS;
  * The tokens a Claude SIGN-IN returned, with the date its refresh token lapses:
  * the one the response stated, else 30 days from now, as Claude Code records
  * it. Tokens with no refresh token have nothing to lapse and get no date.
+ * Called only for a response that stated no lifetime at all
+ * (statesRefreshTokenLifetime): a stated but unbelievable one gets none.
  *
  * An assumed date that turns out wrong corrects itself: a refresh that succeeds
  * after it drops it (withFamilyExpiry).

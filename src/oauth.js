@@ -9,7 +9,7 @@ import { envVar } from './brand.js';
 import { creditCount } from './codex-usage.js';
 import { LOGIN_TIMEOUT_MS, codeRace, openBrowser, pasteFromTerminal } from './login-flow.js';
 import { safeLine } from './safe-text.js';
-import { refreshTokenExpiryFromResponse, withFamilyExpiry, signInRefreshTokenExpiry } from './refresh-token-expiry.js';
+import { refreshTokenExpiryFromResponse, withFamilyExpiry, signInRefreshTokenExpiry, statesRefreshTokenLifetime } from './refresh-token-expiry.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
 const execFileAsync = promisify(execFile);
@@ -884,8 +884,12 @@ export async function exchangeCodeForTokens(code, state, codeVerifier, redirectU
   }
 
   // A sign-in dates its refresh token even when the response does not, as
-  // Claude Code does; see signInRefreshTokenExpiry.
-  return signInRefreshTokenExpiry(tokenPairFromResponse(await tokenRes.json()));
+  // Claude Code does; see signInRefreshTokenExpiry. Only when it states NO
+  // lifetime: one it states but that cannot be believed (zero, eleven years,
+  // a date long past) leaves no date rather than the assumed 30 days.
+  const data = await tokenRes.json();
+  const tokens = tokenPairFromResponse(data);
+  return statesRefreshTokenLifetime(data) ? tokens : signInRefreshTokenExpiry(tokens);
 }
 
 /**

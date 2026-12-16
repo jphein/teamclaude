@@ -22,7 +22,7 @@ import {
   REFRESH_TOKEN_WARN_DAYS, refreshTokenExpiryFromResponse, earlierRefreshTokenExpiry, withFamilyExpiry,
   expiryAfterReplacement, setRefreshTokenExpiry, refreshTokenExpiryView, accountRefreshTokenExpiry,
   refreshTokenExpiryWarning, createRefreshTokenExpiryWarner, localDate, knownRefreshTokenExpiry,
-  signInRefreshTokenExpiry, ASSUMED_SIGN_IN_LIFETIME_MS, loginExpiry,
+  signInRefreshTokenExpiry, ASSUMED_SIGN_IN_LIFETIME_MS, loginExpiry, statesRefreshTokenLifetime,
 } from '../src/refresh-token-expiry.js';
 
 const NOW = 1_700_000_000_000;
@@ -522,4 +522,77 @@ test('a refresh that succeeds after the held date drops that date', () => {
 test('a stored value that is not epoch milliseconds is not a date', () => {
   for (const bad of [1796083200, 1e300, 8.64e15 + 1, -1, NaN, '1796083200000']) assert.equal(knownRefreshTokenExpiry(bad), null, String(bad));
   assert.equal(knownRefreshTokenExpiry(1796083200000), 1796083200000);
+});
+
+// ── xreview r1 (gpt-6.1-sol, de02ac8) ───────────────────────────────────────
+
+test('r1 #1: a refresh that keeps the same refresh token and succeeds after the held date drops it on the account', async () => {
+  const yesterday = Date.now() - DAY;
+  // No rotation: the endpoint hands back the very refresh token that was sent.
+  const same = refreshing(due({ refreshTokenExpiresAt: yesterday }), { accessToken: 'at-2', refreshToken: 'rt-1', expiresAt: Date.now() + 8 * H });
+  await same.am.ensureTokenFresh(0);
+  assert.equal(same.am.accounts[0].credential, 'at-2', 'the refresh landed');
+  assert.equal(same.am.accounts[0].refreshToken, 'rt-1');
+  assert.equal(same.am.accounts[0].refreshTokenExpiresAt, null, 'the passed date is gone from the account');
+  assert.equal('refreshTokenExpiresAt' in same.handed[0], false, 'and is not persisted');
+  assert.equal('refreshTokenExpiresAt' in same.am.getStatus().accounts[0], false, 'and status shows none');
+
+  // The same, with a future date stated: the stated date wins over the passed one.
+  const future = Date.now() + 25 * DAY;
+  const stated = refreshing(due({ refreshTokenExpiresAt: yesterday }), { accessToken: 'at-2', refreshToken: 'rt-1', expiresAt: Date.now() + 8 * H, refreshTokenExpiresAt: future });
+  await stated.am.ensureTokenFresh(0);
+  assert.equal(stated.am.accounts[0].refreshTokenExpiresAt, future);
+  assert.equal(stated.handed[0].refreshTokenExpiresAt, future);
+
+  // A held date still ahead is kept against a later stated one, the token unchanged (the family rule stands).
+  const ahead = Date.now() + 3 * DAY;
+  const kept = refreshing(due({ refreshTokenExpiresAt: ahead }), { accessToken: 'at-2', refreshToken: 'rt-1', expiresAt: Date.now() + 8 * H, refreshTokenExpiresAt: future });
+  await kept.am.ensureTokenFresh(0);
+  assert.equal(kept.am.accounts[0].refreshTokenExpiresAt, ahead);
+});
+
+test('r1 #1: the previousRefreshToken fallback (no refresh_token in the response) drops a passed date too', async () => {
+  const yesterday = Date.now() - DAY;
+  await withTokenEndpoint({ access_token: 'at-2', expires_in: 28800 }, async (url) => {
+    const am = new AccountManager([due({ refreshTokenExpiresAt: yesterday })], 0.98, { refreshFn: (/** @type {string} */ rt) => refreshAccessToken(rt, url) });
+    /** @type {Record<string, any>[]} */
+    const handed = [];
+    am.onTokenRefresh((_idx, tokens) => handed.push(tokens));
+    await am.ensureTokenFresh(0);
+    assert.equal(am.accounts[0].credential, 'at-2');
+    assert.equal(am.accounts[0].refreshToken, 'rt-1', 'the fallback kept the token that was sent');
+    assert.equal(am.accounts[0].refreshTokenExpiresAt, null);
+    assert.equal('refreshTokenExpiresAt' in handed[0], false);
+  });
+});
+
+test('r1 #2: whether a response states a lifetime at all, believable or not', () => {
+  assert.equal(statesRefreshTokenLifetime({ access_token: 'a' }), false);
+  assert.equal(statesRefreshTokenLifetime({ refresh_token_expires_in: null }), false);
+  assert.equal(statesRefreshTokenLifetime(null), false);
+  for (const v of [0, -5, 'soon', 400_000_000]) assert.equal(statesRefreshTokenLifetime({ refresh_token_expires_in: v }), true, String(v));
+  assert.equal(statesRefreshTokenLifetime({ refresh_token_expires_at: '2001-01-01T00:00:00Z' }), true);
+});
+
+test('r1 #2: a sign-in that states an unbelievable lifetime records no date, not the assumed 30 days', async () => {
+  const base = { access_token: 'at', refresh_token: 'rt', expires_in: 28800 };
+  const signIn = (/** @type {Record<string, any>} */ body) => withTokenEndpoint({ ...base, ...body },
+    (url) => exchangeCodeForTokens('code', 'state', 'verifier', 'http://localhost/cb', url));
+  const cases = {
+    'expires_in 0': { refresh_token_expires_in: 0 },
+    'expires_in eleven years': { refresh_token_expires_in: 11 * 365 * 86400 },
+    'expires_at two days past (epoch s)': { refresh_token_expires_at: Math.floor((Date.now() - 2 * DAY) / 1000) },
+    'expires_at two days past (ISO)': { refresh_token_expires_at: new Date(Date.now() - 2 * DAY).toISOString() },
+    'expires_in not a number': { refresh_token_expires_in: 'soon' },
+  };
+  for (const [label, body] of Object.entries(cases)) {
+    const t = await signIn(body);
+    assert.equal(t.refreshToken, 'rt', label);
+    assert.equal('refreshTokenExpiresAt' in t, false, `${label}: no date`);
+  }
+  // Absent still gets the 30 days, and a believable stated one stands (unchanged).
+  const absent = await signIn({});
+  assert.ok(Math.abs(absent.refreshTokenExpiresAt - (Date.now() + 30 * DAY)) < 60_000);
+  const good = await signIn({ refresh_token_expires_in: 7 * 86400 });
+  assert.ok(Math.abs(good.refreshTokenExpiresAt - (Date.now() + 7 * DAY)) < 60_000);
 });

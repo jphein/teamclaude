@@ -1206,3 +1206,65 @@ test('W3r r3: a same-model answer stays cached for the minute and is read again 
   assert.equal(calls.status, 2, 'from a fresh read');
   assert.deepEqual(calls.claim, []);
 });
+
+// ── W3r xreview round 4 ──────────────────────────────────────────────────────────────────────────
+// a is walled on Fable and holds a reset whose grant clears it; b is the sibling under test.
+function capSiblings({ b = {}, bRead = null, setup = () => {} } = {}) {
+  const h = heldHarness({ accounts: [oauth('a'), oauth('b', b)], onStatus: (acc) => (acc.name === 'b' ? bRead : null) });
+  fableSpent(h.am.accounts[0], 6 * DAY);
+  h.am.accounts[1].quota.resetCredits = { available: 0, applicable: 0, seenAt: Date.now() };
+  setup(h.am.accounts[1], h.am);
+  return h;
+}
+const usageCapped = (b) => Object.assign(b.quota, { unified5h: 0.6, unified5hReset: Date.now() + 2 * H, unified7d: 0.3, unified7dFable: 0.1 });
+const spendCapped = (b) => { b.quota.spend = { enabled: true, usedMinor: 1200, limitMinor: 5000, currency: 'USD', exponent: 2 }; };
+
+for (const [verdict, b, setup] of [['capped', { maxUsage: 0.5 }, usageCapped], ['spend-capped', { maxSpend: 10 }, spendCapped]]) {
+  test(`W3r r4: a sibling held as ${verdict} whose fresh usage is not applied leaves the pool unproven`, async () => {
+    const h = capSiblings({ b, bRead: { reset: parseResetStatus(block()) }, setup });
+    assert.equal(h.am.unavailableReason(h.am.accounts[1], FABLE.model), verdict, `b is ${verdict}`);
+    const r = await h.redeemer.maybeRedeemForPool(h.am.accounts, FABLE);
+    assert.equal(r.redeemed, false);
+    assert.equal(r.account, 'b');
+    assert.match(r.reason, /carried no usage.*not known to be dry/);
+    assert.ok(h.calls.read.includes('b'), 'the capped sibling is read');
+    assert.deepEqual(h.calls.claim, []);
+  });
+}
+
+test('W3r r4: a capped sibling whose fresh reading puts it under its cap answers available, nothing spent', async () => {
+  const h = capSiblings({ b: { maxUsage: 0.5 }, bRead: { reset: parseResetStatus(block()), usage: headroom }, setup: usageCapped });
+  assert.equal(h.am.unavailableReason(h.am.accounts[1], FABLE.model), 'capped');
+  const r = await h.redeemer.maybeRedeemForPool(h.am.accounts, FABLE);
+  assert.equal(r.redeemed, false);
+  assert.equal(r.available, true);
+  assert.equal(r.account, 'b');
+  assert.deepEqual(h.calls.claim, []);
+});
+
+// Declined from the review (coordinator, #189 round 4): a usage-blind verdict does not block the spend.
+// A disabled (or re-login) seat cannot serve whatever its usage says; were it to block, one disabled
+// seat in the pool would switch automatic resets off for good.
+for (const [label, setup] of [['disabled', (b) => { b.disabled = true; }], ['in error (needs a re-login)', (b) => { b.status = 'error'; }]]) {
+  test(`W3r r4: a sibling that is ${label} neither is read nor blocks the spend on the walled seat`, async () => {
+    const h = capSiblings({ setup });
+    const r = await h.redeemer.maybeRedeemForPool(h.am.accounts, FABLE);
+    assert.equal(r.redeemed, true);
+    assert.deepEqual(h.calls.claim, ['a']);
+    assert.ok(!h.calls.read.includes('b'), 'a usage-blind sibling is not read');
+  });
+}
+
+test('W3r r4: a verdict the redeemer does not know fails closed: no claim', async () => {
+  const h = capSiblings({
+    setup: (b, am) => {
+      const real = am.unavailableReason.bind(am);
+      am.unavailableReason = (acc, ...rest) => (acc === b ? 'some-future-reason' : real(acc, ...rest));
+    },
+  });
+  const r = await h.redeemer.maybeRedeemForPool(h.am.accounts, FABLE);
+  assert.equal(r.redeemed, false);
+  assert.equal(r.account, 'b');
+  assert.match(r.reason, /some-future-reason.*not one the redeemer can judge/);
+  assert.deepEqual(h.calls.claim, []);
+});

@@ -236,8 +236,21 @@ const WALL = 0.98;
  */
 const FAMILY_CLEAR_ID = { unified7dFable: 'seven_day_overage_included', unified7dSonnet: 'seven_day_sonnet' };
 
-/** The pool walk's sweep reads an account held out for one of these (or one that serves already). */
-const SWEEP_READ_REASONS = new Set(['quota', 'exhausted', 'throttled', 'upstream-rejected']);
+/**
+ * Verdicts a fresh reading can change: the pool walk's sweep reads an account held out for one of
+ * these (or one that serves already), and counts it toward "dry" only once that reading is applied.
+ * `capped` (the operator's maxUsage) and `spend-capped` (`_spendCapBinds`) are judged on usage too.
+ */
+const SWEEP_READ_REASONS = new Set(['quota', 'exhausted', 'throttled', 'upstream-rejected', 'capped', 'spend-capped']);
+/**
+ * Verdicts no reading changes: such an account cannot serve whatever its usage says, so it neither
+ * needs a read nor blocks a spend. `error` is a needed re-login: set by `_needsLogin` (a rejected
+ * refresh or credential, or the dead-token guard in ensureTokenFresh) and `_restoreRejection`, and
+ * cleared only by re-enabling (`setDisabled`) or new tokens (`updateAccountTokens`); a token refresh,
+ * a status read or a usage read never clears it. A verdict in neither set is not understood here, and
+ * nothing is spent.
+ */
+const USAGE_BLIND_REASONS = new Set(['disabled', 'entitlement', 'model-denied', 'routing', 'credential', 'route', 'error']);
 /** How long a walk that spent nothing answers the same refusal (same model, same offer) without reading again. */
 export const NOTHING_REUSE_MS = 60_000;
 
@@ -578,10 +591,14 @@ export class ClaudeResetRedeemer {
       if (v === 'serves') return { redeemed: false, available: true, account: name, reason: 'a fresh read shows it can serve the request; nothing spent' };
       if (v === 'unknown') return { redeemed: false, account: name, reason: 'its availability could not be judged; nothing spent' };
       const why = this.am.unavailableReason(a, model);
-      // Every verdict that counts toward "dry" (quota, exhausted, throttled, upstream-rejected) needs this
-      // attempt's fresh reading applied, the walk's own target included: without it the verdict may rest
-      // on stale readings, so the pool is not known to be dry.
-      if (unapplied && why !== null && SWEEP_READ_REASONS.has(why)) {
+      // A verdict this redeemer does not know (a reason added later) fails closed.
+      if (why === null || (!SWEEP_READ_REASONS.has(why) && !USAGE_BLIND_REASONS.has(why))) {
+        return { redeemed: false, account: name, reason: `its verdict (${safeLine(String(why), 40)}) is not one the redeemer can judge, so the pool is not known to be dry; nothing spent` };
+      }
+      // Every verdict that counts toward "dry" (SWEEP_READ_REASONS) needs this attempt's fresh reading
+      // applied, the walk's own target included: without it the verdict may rest on stale readings, so
+      // the pool is not known to be dry. A usage-blind verdict needs none.
+      if (unapplied && SWEEP_READ_REASONS.has(why)) {
         return { redeemed: false, account: name, reason: `${unapplied}, so the pool is not known to be dry; nothing spent` };
       }
       // Held out only by the proxy's own threshold: it has headroom, so this is no real wall.

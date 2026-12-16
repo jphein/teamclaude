@@ -412,6 +412,8 @@ Bodies are truncated past a size cap, and files older than the retention window 
 
 `--activity-log FILE` appends the TUI activity lines to a file instead, and works in headless mode too.
 
+A request line whose response was a JSON error from the upstream names its type after the status: `(404 not_found_error, 0.3s)`. The name is the body's `error.type`, kept only if it is a plain lowercase word (letters and `_`) and cut to 32 characters; nothing else from the body is shown, and what the client receives is unchanged. Errors the proxy answers itself, streamed responses, non-JSON errors and bodies over 64 KiB are shown with the status alone.
+
 Claude Code's telemetry (`/api/event_logging/*`) is high-volume activity-log noise and is hidden from the log by default; see [`eventLogging`](configuration.md#fields) to block or show it instead.
 
 ## Request correlation

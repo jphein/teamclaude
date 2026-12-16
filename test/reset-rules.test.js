@@ -221,11 +221,18 @@ test('the reservation covers the claim time: it records the attempt deadline, ne
 
 // ---------- xreview round 3 (reset rules)
 test('final checks: an attempt past its deadline, or a seat disabled/exempted meanwhile, spends nothing; every release is written', async () => {
-  const late = rig();
   let t = Date.now();
+  // W3r r1: a refresh that lands after the deadline is not acted on at all: no read, no reservation.
+  const lateRefresh = rig();
+  lateRefresh.redeemer.now = () => t;
+  lateRefresh.am.ensureTokenFresh = async () => { t += 60_000; }; // the refresh alone outlasts the 45 s budget
+  assert.equal((await lateRefresh.redeemer.redeemByRule(lateRefresh.am.accounts[0], 'expiry')).reason, 'token refresh did not finish within the redeem budget');
+  assert.equal(lateRefresh.calls.claim.length, 0);
+  assert.equal(lateRefresh.calls.persisted, undefined, 'nothing reserved, so nothing written');
+  // The save of the reservation outlasting the budget: checked again right before the claim.
+  const late = rig({ persist: async () => { t += 60_000; } });
   late.redeemer.now = () => t;
-  late.am.ensureTokenFresh = async () => { t += 60_000; }; // the refresh alone outlasts the 45 s budget
-  assert.equal((await late.redeemer.redeemByRule(late.am.accounts[0], 'expiry')).reason, 'ran out of time before the claim');
+  assert.equal((await late.redeemer.redeemByRule(late.am.accounts[0], 'expiry')).reason, 'ran out of time before the claim; nothing spent');
   assert.equal(late.calls.claim.length, 0);
   assert.equal(late.am.accounts[0].quota.claudeResetRuleAt, undefined);
   assert.equal(late.calls.persisted, 2, 'the reservation, then its release, both written');

@@ -5539,14 +5539,23 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     const redeemHook = resetProvider === 'codex' ? hooks.redeemCodexResetForPool
       : resetProvider === DEFAULT_PROVIDER ? hooks.redeemClaudeResetForPool : null;
     const clears = resetProvider === 'codex' ? RESET_CLEARS : CLAUDE_RESET_CLEARS;
-    const resettable = redeemHook && !ctx.resetRedeemTried
+    // The request's offer: every account the re-selection below could pick for
+    // this request — the provider's own, not already tried, Anthropic's (not a
+    // third-party backend), and one the request's model route allows (that also
+    // covers the per-account `models` claim). `accountManager.accounts` holds no
+    // removed account.
+    const offer = redeemHook && !ctx.resetRedeemTried
       ? accountManager.accounts.filter((/** @type {Record<string, any>} */ a) =>
         providerOf(a) === resetProvider && !ctx.tried.has(a)
         // A third-party backend is an Anthropic-shaped account with no Anthropic
         // reset to spend; Codex rows never carry one, so the test is Claude's alone.
         && !(resetProvider === DEFAULT_PROVIDER && a.upstream)
-        && clears.has(accountManager.unavailableReason(a, ctx.model) ?? ''))
+        // unavailableReason names `quota` ahead of `route`, so an account the
+        // request's model route excludes would read as resettable, and its reset
+        // could be spent while the request still got a 429 (upstream d230e1d).
+        && (!ctx.model || accountManager._routeAllows(a, ctx.model)))
       : [];
+    const resettable = offer.filter((/** @type {Record<string, any>} */ a) => clears.has(accountManager.unavailableReason(a, ctx.model) ?? ''));
     if (resettable.length) {
       // Once per request, whatever it decides: a redemption that reports success
       // but leaves the account unselectable (upstream not yet caught up with its
@@ -5554,7 +5563,15 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       ctx.resetRedeemTried = true;
       let redeemed = false;
       try {
-        redeemed = !!(await redeemHook?.(resettable))?.redeemed;
+        // The Claude redeemer gets the whole offer, not just the resettable
+        // part: before spending it must prove every seat that could serve this
+        // request dry on fresh data, a capped one included (a fresh reading can
+        // lift a usage or money cap), and it keeps reset eligibility to itself
+        // (W3r xreview r6). The Codex redeemer keeps its resettable offer.
+        const r = await redeemHook?.(resetProvider === DEFAULT_PROVIDER ? offer : resettable, { model: ctx.model ?? null });
+        // `available`: a fresh read showed an account can serve this request after
+        // all (its held reading had gone stale), so nothing was spent; select again.
+        redeemed = !!r?.redeemed || !!r?.available;
       } catch { /* a failed redemption must leave the refusal exactly as it was */ }
       if (redeemed) {
         // No upstream attempt was made, so this costs no retry from the budget:

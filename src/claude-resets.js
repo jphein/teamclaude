@@ -227,6 +227,15 @@ function sameSet(a, b) {
 /** A reading at or past this is upstream's own wall, not the proxy's switch threshold. */
 const WALL = 0.98;
 
+/**
+ * The reset limit id that clears each family weekly, as a grant's `clears` names it. Fable's is
+ * `seven_day_overage_included` (upstream d230e1d's docs, from the live redemption of 2026-10-10);
+ * Sonnet's is `seven_day_sonnet`, the usage payload's own key for it. Matched exactly, so a grant that
+ * never names it is never spent on for that wall. A learned scoped bucket has no known id: declined.
+ * @type {Record<string, string>}
+ */
+const FAMILY_CLEAR_ID = { unified7dFable: 'seven_day_overage_included', unified7dSonnet: 'seven_day_sonnet' };
+
 /** The pool walk's sweep reads an account held out for one of these (or one that serves already). */
 const SWEEP_READ_REASONS = new Set(['quota', 'exhausted', 'throttled', 'upstream-rejected']);
 /** How long a walk that spent nothing answers the same refusal (same model, same offer) without reading again. */
@@ -466,8 +475,9 @@ export class ClaudeResetRedeemer {
    *   `five_hour`, the shared weekly needs `seven_day`. A family or scoped weekly parked below the wall
    *   is not in upstream's `exhausted` list, so no grant is known to clear it: declined.
    *
-   * A family weekly AT the wall is taken to be one of upstream's exhausted limits, which the caller has
-   * already required the grant to clear; its name there is upstream's own (not mapped here).
+   * - A family weekly AT the wall must map to the limit id a grant names when it clears that family
+   *   (`FAMILY_CLEAR_ID`), and the grant must name it. It is never assumed to be one of upstream's
+   *   `exhausted` limits: a family with no known id (a learned scoped bucket) is declined.
    *
    * @param {Record<string, any>} account @param {string} model @param {{ clears: string[] }} grant
    * @returns {string|null}
@@ -481,6 +491,11 @@ export class ClaudeResetRedeemer {
     if (w.fiveBars && !grant.clears.includes('five_hour')) return 'its reset would leave the 5-hour window barring the request; nothing spent';
     if (w.sharedBars && !grant.clears.includes('seven_day')) return 'its reset would leave the shared weekly barring the request; nothing spent';
     if (w.famBars && w.fam < WALL) return `its ${label} weekly is parked at the switch threshold, and no reset is known to clear that; nothing spent`;
+    if (w.famBars) {
+      const id = w.bucket !== 'unified7d' ? FAMILY_CLEAR_ID[w.bucket] : undefined;
+      if (!id) return `its ${label} weekly is at the wall, and no reset limit id is known for it; nothing spent`;
+      if (!grant.clears.includes(id)) return `its reset would leave the ${label} weekly barring the request (it does not clear ${id}); nothing spent`;
+    }
     return null;
   }
 
@@ -544,17 +559,29 @@ export class ClaudeResetRedeemer {
     for (const a of offered) {
       if (!(this.am.accounts || []).includes(a)) continue; // removed meanwhile: it serves nothing
       const got = fresh.get(a);
-      if (got?.read?.usage && !got.read.usage.error) {
-        try { this.am.applyUsageData(a.index, got.read.usage); } catch { /* judged on what the proxy already held */ }
+      // Proof needs a fresh usage reading that was APPLIED: a read with no usage, one whose usage
+      // carries an error, or one the manager failed to apply leaves the quota as the proxy held it.
+      /** @type {string|null} */
+      let unapplied = null;
+      const usage = got?.read?.usage;
+      if (got?.error) unapplied = `could not read it fresh (${got.error})`;
+      else if (!got?.read) unapplied = 'it was not read fresh';
+      else if (!usage) unapplied = 'its fresh read carried no usage';
+      else if (usage.error) unapplied = `its fresh usage read failed (${safeLine(String(usage.error), 80)})`;
+      else {
+        try { this.am.applyUsageData(a.index, usage); } catch (/** @type {any} */ err) {
+          unapplied = `its fresh usage could not be applied (${safeLine(err?.message || String(err), 80)})`;
+        }
       }
       const v = this._verdict(a, model);
       const name = safeLine(a.name, 64);
       if (v === 'serves') return { redeemed: false, available: true, account: name, reason: 'a fresh read shows it can serve the request; nothing spent' };
       if (v === 'unknown') return { redeemed: false, account: name, reason: 'its availability could not be judged; nothing spent' };
       const why = this.am.unavailableReason(a, model);
-      // Held out on its quota with no fresh reading: that reading may be stale, so the pool is not known dry.
-      if (got?.error && why === 'quota') {
-        return { redeemed: false, account: name, reason: `could not read it fresh (${got.error}), so the pool is not known to be dry; nothing spent` };
+      // Held out on its quota without a fresh reading applied: that reading may be stale, so the pool
+      // is not known to be dry.
+      if (unapplied && why === 'quota') {
+        return { redeemed: false, account: name, reason: `${unapplied}, so the pool is not known to be dry; nothing spent` };
       }
       // Held out only by the proxy's own threshold: it has headroom, so this is no real wall.
       if (why === 'quota' && this._parkedOnly(a, model)) {
@@ -725,7 +752,9 @@ export class ClaudeResetRedeemer {
       // with no such read has it applied here. Should it show the account can serve the refused model,
       // the pool is not dry: spend nothing, the server selects again (upstream d230e1d).
       if (!preRead && read.usage && !read.usage.error && (this.am.accounts || []).includes(account)) {
-        try { this.am.applyUsageData(account.index, read.usage); } catch { /* judged on what the proxy already held */ }
+        try { this.am.applyUsageData(account.index, read.usage); } catch {
+          return { redeemed: false, account: name, reason: 'its fresh usage could not be applied; nothing spent' };
+        }
       }
       const v = this._verdict(account, /** @type {string} */ (model));
       if (v === 'serves') return { redeemed: false, available: true, account: name, reason: 'a fresh read shows it can serve the request; nothing spent' };

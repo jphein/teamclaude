@@ -952,7 +952,8 @@ test('W3r r1: a shared wall with the Fable weekly parked at 0.90 is declined: no
 
 test('W3r r1: a route that moves Opus onto the Sonnet weekly ranks and judges by that bucket', async () => {
   const now = Date.now();
-  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('x'), oauth('y')] });
+  // W3r r2: the grant names the Sonnet wall it must lift; without it, see the next test.
+  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('x'), oauth('y')], status: () => block({}, { clears: CLEARS_SONNET }) });
   am.setRoutes([{ name: 'opus-on-sonnet', match: ['claude-opus-*'], bucket: 'unified7dSonnet' }]);
   // x: its Sonnet weekly is spent for 5 days (which, by the route, governs Opus); y: shared, 2 days.
   Object.assign(am.accounts[0].quota, { unified5h: 0.1, unified7d: 0.5, unified7dSonnet: 1, unified7dSonnetReset: now + 5 * DAY });
@@ -963,6 +964,16 @@ test('W3r r1: a route that moves Opus onto the Sonnet weekly ranks and judges by
   const r = await redeemer.maybeRedeemForPool(am.accounts, OPUS);
   assert.equal(r.redeemed, true);
   assert.deepEqual(calls.claim, ['x'], 'x waits 5 days under the route, y only 2');
+});
+
+test('W3r r2: under that route, a grant that does not clear the Sonnet wall makes no claim', async () => {
+  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('x')] });
+  am.setRoutes([{ name: 'opus-on-sonnet', match: ['claude-opus-*'], bucket: 'unified7dSonnet' }]);
+  sonnetWalled(am.accounts[0]);
+  const r = await redeemer.maybeRedeemForPool(am.accounts, OPUS);
+  assert.equal(r.redeemed, false);
+  assert.match(r.reason, /does not clear seven_day_sonnet/);
+  assert.deepEqual(calls.claim, []);
 });
 
 test('W3r r1: a token refresh that lands after the deadline is not acted on: no read, no claim', async () => {
@@ -1035,8 +1046,93 @@ test('W3r r1: a walk that found nothing answers the same refusal for a minute wi
   assert.equal(calls.status, 1);
   assert.equal(await redeemer.maybeRedeemForPool(am.accounts, FABLE), first);
   assert.equal(calls.status, 1, 'the same refusal within a minute reads nothing');
+  // W3r r2: another model's refusal within the minute is not answered from it: it reads afresh.
+  const other = await redeemer.maybeRedeemForPool(am.accounts, OPUS);
+  assert.notEqual(other, first);
+  assert.equal(calls.status, 2, 'another model within the minute reads again');
+  assert.equal(other.available, true, 'a is walled on Fable only, so it serves Opus');
   clock += NOTHING_REUSE_MS;
   await redeemer.maybeRedeemForPool(am.accounts, FABLE);
-  assert.equal(calls.status, 2, 'after a minute it reads again');
+  assert.equal(calls.status, 3, 'after a minute it reads again');
+  assert.deepEqual(calls.claim, []);
+});
+
+// ── W3r xreview round 2 ──────────────────────────────────────────────────────────────────────────
+const SONNET = { model: 'claude-sonnet-5-5' };
+const CLEARS_SONNET = ['five_hour', 'seven_day', 'seven_day_sonnet', 'seven_day_overage_included'];
+
+// The review's counterexample: a is walled on Fable and ranks first; b holds no reset and the proxy
+// still holds it walled, but it has headroom now. Without b's fresh usage APPLIED the pool is not
+// proven dry, so nothing is spent on a.
+async function unprovenSibling(bRead, { applyThrows = false } = {}) {
+  const h = heldHarness({ accounts: [oauth('a'), oauth('b')], onStatus: (acc) => (acc.name === 'b' ? bRead : null) });
+  fableSpent(h.am.accounts[0], 6 * DAY);
+  fableSpent(h.am.accounts[1], DAY);
+  h.am.accounts[1].quota.resetCredits = { available: 0, applicable: 0, seenAt: Date.now() };
+  if (applyThrows) {
+    const real = h.am.applyUsageData.bind(h.am);
+    h.am.applyUsageData = (index, usage) => { if (h.am.accounts[index]?.name === 'b') throw new Error('bad payload'); return real(index, usage); };
+  }
+  const r = await h.redeemer.maybeRedeemForPool(h.am.accounts, FABLE);
+  return { r, calls: h.calls };
+}
+const headroom = { fiveHour: { utilization: 0.1 }, sevenDay: { utilization: 0.3 }, sevenDayFable: { utilization: 0.1 } };
+
+test('W3r r2: a quota-held sibling whose status read carries no usage leaves the pool unproven', async () => {
+  const { r, calls } = await unprovenSibling({ reset: parseResetStatus(block()) });
+  assert.equal(r.redeemed, false);
+  assert.match(r.reason, /carried no usage.*not known to be dry/);
+  assert.deepEqual(calls.claim, []);
+});
+
+test('W3r r2: a quota-held sibling whose usage read failed leaves the pool unproven', async () => {
+  const { r, calls } = await unprovenSibling({ reset: parseResetStatus(block()), usage: { error: 'HTTP 500' } });
+  assert.equal(r.redeemed, false);
+  assert.match(r.reason, /usage read failed.*not known to be dry/);
+  assert.deepEqual(calls.claim, []);
+});
+
+test('W3r r2: a quota-held sibling whose fresh usage cannot be applied leaves the pool unproven', async () => {
+  const { r, calls } = await unprovenSibling({ reset: parseResetStatus(block()), usage: headroom }, { applyThrows: true });
+  assert.equal(r.redeemed, false);
+  assert.match(r.reason, /could not be applied.*not known to be dry/);
+  assert.deepEqual(calls.claim, []);
+});
+
+test('W3r r2: the same sibling, its fresh usage applied, shows headroom: available, nothing spent', async () => {
+  const { r, calls } = await unprovenSibling({ reset: parseResetStatus(block()), usage: headroom });
+  assert.equal(r.available, true);
+  assert.equal(r.account, 'b');
+  assert.deepEqual(calls.claim, []);
+});
+
+function sonnetWalled(account) {
+  Object.assign(account.quota, { unified5h: 0.1, unified7d: 0.5, unified7dSonnet: 1, unified7dSonnetReset: Date.now() + 5 * DAY });
+}
+
+test('W3r r2: a Sonnet wall is not spent on with a grant that clears only Fable and the shared weekly', async () => {
+  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('a')] });
+  sonnetWalled(am.accounts[0]);
+  const r = await redeemer.maybeRedeemForPool(am.accounts, SONNET);
+  assert.equal(r.redeemed, false);
+  assert.match(r.reason, /does not clear seven_day_sonnet/);
+  assert.deepEqual(calls.claim, []);
+});
+
+test('W3r r2: a Sonnet wall is spent on with a grant that names seven_day_sonnet', async () => {
+  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('a')], status: () => block({}, { clears: CLEARS_SONNET }) });
+  sonnetWalled(am.accounts[0]);
+  const r = await redeemer.maybeRedeemForPool(am.accounts, SONNET);
+  assert.equal(r.redeemed, true);
+  assert.deepEqual(calls.claim, ['a']);
+});
+
+test('W3r r2: a learned scoped weekly at the wall has no known reset id: declined', async () => {
+  const { am, redeemer, calls } = heldHarness({ accounts: [oauth('a')], status: () => block({}, { clears: [...CLEARS_SONNET, 'seven_day_opus'] }) });
+  Object.assign(am.accounts[0].quota, { unified5h: 0.1, unified7d: 0.5, scopedWeekly: { opus: { utilization: 1, resetAt: Date.now() + 4 * DAY } } });
+  assert.notEqual(am.unavailableReason(am.accounts[0], 'claude-opus-5-5'), null, 'the scoped weekly bars Opus');
+  const r = await redeemer.maybeRedeemForPool(am.accounts, OPUS);
+  assert.equal(r.redeemed, false);
+  assert.match(r.reason, /no reset limit id is known/);
   assert.deepEqual(calls.claim, []);
 });

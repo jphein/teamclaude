@@ -40,6 +40,7 @@ import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { ClaudeResetRedeemer } from './claude-resets.js';
 import { WindowLedger, ResetsProbe, seatRows } from './seat-resets.js';
 import { requestLedgerFrom } from './request-ledger.js';
+import { reportResetRuleAttempt, reportResetRuleFailure, quietRefusalCounts, quietRefusalsLine } from './reset-rule-audit.js';
 import { drain, drainMsFrom, DRAIN_MARKER } from './drain.js';
 import { ruleFor, atWall } from './reset-rules.js';
 import { Warmer, warmApplicable } from './warmer.js';
@@ -68,6 +69,7 @@ import { envVar } from './brand.js';
 import { resolveSecretArg, fromEnvSpelling, urlHasCredentials, inlineSecretWarning, ArgvSecretError } from './argv-secret.js';
 import { loginCallback, loadCallbackToken, saveCallbackToken, callbackWhoami, logoutCallback, callbackClientId, getCallbackAuthPath } from './callback-auth.js';
 import { CredentialSync, refreshOutsideProxy } from './credential-sync.js';
+import { setRefreshTokenExpiry, createRefreshTokenExpiryWarner } from './refresh-token-expiry.js';
 
 // The server's credential sync, once it runs; a CLI command that changes an
 // account on disk talks to the store through a sync of its own instead.
@@ -443,6 +445,10 @@ async function serverCommand() {
     saveState({ quota: accountManager.exportQuotaState(), clients: clientUsage.exportState(), usageDimensions: dimensionUsage.exportState() })
       .catch(err => console.error(`[TeamClaude] Failed to save quota state: ${err.message}`));
   let quotaSaveInterval = null;
+  // On that minute tick too: one line a day for an account whose refresh token
+  // is known to lapse within days, so the re-login is planned, not discovered
+  // (upstream 1ffac30, #706).
+  const warnRefreshTokenExpiry = createRefreshTokenExpiryWarner();
 
   // An account admitted from somewhere other than this install's config: the
   // callback.net credential store (credential-sync.js). Same three lists the
@@ -523,6 +529,9 @@ async function serverCommand() {
         diskConfig.accounts[cfgIdx].accessToken = newTokens.accessToken;
         diskConfig.accounts[cfgIdx].refreshToken = newTokens.refreshToken;
         diskConfig.accounts[cfgIdx].expiresAt = newTokens.expiresAt;
+        // With the token it describes: the date the manager settled on for this
+        // refresh token, or no key when it knows none.
+        setRefreshTokenExpiry(diskConfig.accounts[cfgIdx], newTokens.refreshTokenExpiresAt);
       } else {
         // Said out loud: the account keeps serving on the new token, so nothing
         // else shows that the file still holds the old one until a restart
@@ -1003,6 +1012,13 @@ async function serverCommand() {
     applyUsage: (account, usage) => accountManager.applyUsageData(account.index, usage),
   });
   let resetRulesAfterProbe = () => {};
+  // The request ledger, once it exists (it is opened further down, before the server listens): each reported
+  // reset-rule attempt writes a row there too.
+  /** @type {import('./request-ledger.js').RequestLedger|null} */
+  let ruleLedger = null;
+  // How often the rules were turned away locally (hold, cooldown, spacing, lock, off) since this process
+  // started: no line or row for those, one counter each, in GET /teamclaude/resets (Sen 2026-12-16 06:34).
+  const ruleQuietRefusals = quietRefusalCounts();
   const probeResetsQuietly = () => resetsProbe.probe().then(() => resetRulesAfterProbe()).catch((/** @type {any} */ e) => console.error(`[TeamClaude] Seat resets probe failed: ${e?.message || e}`));
   setTimeout(probeResetsQuietly, 60_000).unref?.();
   // every 30 min (Sen 2026-11-16, JP's reset strategy item 1): one zero-spend usage read per seat
@@ -1032,16 +1048,16 @@ async function serverCommand() {
     const pool5hRemaining = (account.quota?.unified5h ?? 0) >= atWall(fiveHourWall) ? servable5h() : null;
     const pick = ruleFor(account, { now: Date.now(), kept, idleMs, pool5hRemaining, fiveHourWall });
     if (!pick) return;
+    // The audit fields (Flow c72cd862): when the attempt began and the pool's live_seats then, from the same
+    // function /teamclaude/quota reads. Taken before the live read and any spend; the decision above is unchanged.
+    const audit = { rule: pick.rule, seat: account.name, at: new Date().toISOString(), liveSeats: accountManager.liveSeats().live_seats, ledger: ruleLedger, quiet: ruleQuietRefusals };
     claudeRedeemer.redeemByRule(account, pick.rule, pick.reason, { pool5h: servable5h }).then((r) => {
-      const pct = (/** @type {number|null|undefined} */ v) => (v == null ? '?' : `${Math.round(v * 100)}%`);
       // the cheap refusals (hold, cooldown, spacing, lock) would log on every response; a live read's
-      // verdict, a spend or a no-verdict always logs
-      const quiet = /^(holding off|cooling down|a rule already spent|another reset attempt|auto-redeem is switched off)/.test(r.reason || '');
-      if (r.redeemed || r.maybeSpent || !quiet) {
-        console.log(`[TeamClaude] Reset rule ${pick.rule} on "${safeLine(account.name, 64)}" (grant ${r.grantId ?? '?'}): ${r.redeemed ? `REDEEMED (${r.result}, ${r.resetsLeft ?? '?'} left)` : r.maybeSpent ? 'NO VERDICT (may be spent)' : 'not redeemed'} — ${r.reason}; weekly ${pct(r.weeklyBefore)} → ${pct(r.weeklyAfter)}, 5h ${pct(r.fiveHourBefore)} → ${pct(r.fiveHourAfter)}`);
-      }
+      // verdict, a spend or a no-verdict always logs, with a request-ledger row; the cheap ones are counted
+      // (src/reset-rule-audit.js)
+      reportResetRuleAttempt({ ...audit, r });
       if (r.redeemed) probeResetsQuietly();
-    }).catch((/** @type {any} */ e) => console.error(`[TeamClaude] Reset rule failed: ${e?.message || e}`));
+    }).catch((/** @type {any} */ e) => reportResetRuleFailure({ ...audit, error: e }));
   };
   accountManager.onSeatRequest(({ account, idleMs }) => tryResetRule(account, idleMs));
   // After each probe: the 5-hour rule only (idle 0 is never a work-block start, so the expiry rule waits
@@ -1052,7 +1068,7 @@ async function serverCommand() {
     if (probe) await resetsProbe.probe();
     const seats = seatView({ dryRun });
     if (dryRun) for (const r of seats) console.log(`[TeamClaude] Resets dry run: "${r.name}" would ${r.redeem?.would ? '' : 'NOT '}redeem: ${r.redeem?.reason}`);
-    return { armed: config.autoRedeemResets === true, probedAt: resetsProbe.lastProbeAt ? new Date(resetsProbe.lastProbeAt).toISOString() : null, seats };
+    return { armed: config.autoRedeemResets === true, probedAt: resetsProbe.lastProbeAt ? new Date(resetsProbe.lastProbeAt).toISOString() : null, ruleQuietRefusals: { ...ruleQuietRefusals }, seats };
   };
   // The operator's single-seat spend (POST /teamclaude/resets/redeem, `teamclaude resets redeem <seat>`).
   // One line in the journal per call, with the weekly use before and after; a real spend refreshes the
@@ -1143,6 +1159,7 @@ async function serverCommand() {
   // moves or shortens it. Read at start only: a reload does not move it.
   const requestLedger = requestLedgerFrom(config.requestLedger, getConfigPath());
   if (requestLedger) console.log(`[TeamClaude] Request ledger: ${requestLedger.stats().dir}`);
+  ruleLedger = requestLedger;
   const server = createProxyServer(accountManager, config, hooks, sx, clientUsage, dimensionUsage, { bindHost, requestLedger });
 
   // Optional TLS listener (proxy.tls): a second port serving the same handlers
@@ -1248,7 +1265,11 @@ async function serverCommand() {
   const stopTitle = startTerminalTitleUpdater(accountManager);
 
   // Persist quota every minute; unref so it never keeps the process alive.
-  quotaSaveInterval = setInterval(persistQuotaState, 60_000);
+  warnRefreshTokenExpiry(accountManager.accounts);
+  quotaSaveInterval = setInterval(() => {
+    persistQuotaState();
+    warnRefreshTokenExpiry(accountManager.accounts);
+  }, 60_000);
   quotaSaveInterval.unref?.();
 
   // Start the opt-in quota probe (no-op when quotaProbeSeconds is 0).
@@ -1388,6 +1409,8 @@ async function importCommand() {
         accessToken: data.accessToken,
         refreshToken: data.refreshToken,
         expiresAt: data.expiresAt,
+        // As importCredentials does for a file: only when the source states it.
+        ...(data.refreshTokenExpiresAt != null && { refreshTokenExpiresAt: data.refreshTokenExpiresAt }),
       };
     } catch {
       // Not err.message: JSON.parse quotes the text it failed on, and that text holds the tokens (xreview PR 166 r1).
@@ -1612,6 +1635,8 @@ async function upsertCodexAccount(requestedName, creds, routing = null, storeRou
       // had, instead of silently clearing it.
       ...(routing && storeRouting ? { routing: routingToUrl(routing) } : {}),
     };
+    // When the refresh token lapses, if these credentials came with it.
+    setRefreshTokenExpiry(account, creds.refreshTokenExpiresAt);
 
     // Identity for a Codex account is its ChatGPT account id and user id; fall
     // back to the display name when upstream did not supply one.
@@ -1621,6 +1646,9 @@ async function upsertCodexAccount(requestedName, creds, routing = null, storeRou
     if (idx >= 0) {
       const prev = config.accounts[idx];
       config.accounts[idx] = { ...prev, ...account, name: prev.name };
+      // A new sign-in is a new refresh token: the date the row held was about
+      // the old one, so it is replaced by what this response stated, or dropped.
+      setRefreshTokenExpiry(config.accounts[idx], creds.refreshTokenExpiresAt);
       outcome = { action: 'updated', name: prev.name };
       if (storeRouting && !routing) delete config.accounts[idx].routing; // --routing none
       console.log(`Updated account "${prev.name}"`);
@@ -2091,6 +2119,9 @@ async function resetsCommand() {
   if (args.includes('--json')) { await writeStdout(`${JSON.stringify(data, null, 2)}\n`); return; }
   const t = (/** @type {string|null} */ v) => (v ? new Date(v).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' }) : '-');
   const lines = [`Banked resets ${data.armed ? 'auto-redeem ARMED' : 'auto-redeem off (dry run only)'} · probed ${data.probedAt ? t(data.probedAt) : 'not yet'}`];
+  // The rules' quiet local refusals since the proxy started (no journal line or ledger row for those).
+  const refusals = quietRefusalsLine(data.ruleQuietRefusals, t);
+  if (refusals) lines.push(refusals);
   for (const r of data.seats || []) {
     const rs = r.resets;
     const resets = !rs ? (r.resetsError || 'unknown') : !rs.eligible ? `ineligible (${rs.ineligibleReason || '?'})` : `${rs.available} left${rs.applicable !== rs.available ? `, ${rs.applicable} usable now` : ''}${rs.expiresAt ? `, expires ${t(rs.expiresAt)}` : ''}`;
@@ -2451,6 +2482,9 @@ async function accountsCommand() {
       a.accessToken = newTokens.accessToken;
       a.refreshToken = newTokens.refreshToken;
       a.expiresAt = newTokens.expiresAt;
+      // refreshOutsideProxy hands back the date this token now goes by (the
+      // earlier one after a rotation; another install's own after an adoption).
+      setRefreshTokenExpiry(a, newTokens.refreshTokenExpiresAt);
       refreshed.push(a);
     } catch {
       // refresh failed — fetchProfile will report the specific error
@@ -2468,6 +2502,7 @@ async function accountsCommand() {
         disk.accounts[i].accessToken = a.accessToken;
         disk.accounts[i].refreshToken = a.refreshToken;
         disk.accounts[i].expiresAt = a.expiresAt;
+        setRefreshTokenExpiry(disk.accounts[i], a.refreshTokenExpiresAt);
       }
     });
   }
@@ -3673,7 +3708,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
   // signed in there: the token being imported may be one the store holds, and
   // so one other installs hold too.
   const identified = await profileForCredentials(creds, routing, {
-    renew: (c) => refreshOutsideProxy({ name: name || 'imported account', type: 'oauth', accessToken: c.accessToken, refreshToken: c.refreshToken, expiresAt: c.expiresAt }, (o) => refreshAccessToken(c.refreshToken, undefined, routing, o), { force: true })
+    renew: (c) => refreshOutsideProxy({ name: name || 'imported account', type: 'oauth', accessToken: c.accessToken, refreshToken: c.refreshToken, expiresAt: c.expiresAt, refreshTokenExpiresAt: c.refreshTokenExpiresAt }, (o) => refreshAccessToken(c.refreshToken, undefined, routing, o), { force: true })
       .then((t) => t ?? Promise.reject(new Error('token not renewed'))),
   });
   creds = identified.creds;
@@ -3740,6 +3775,8 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
       // the entry already had survives instead of being silently cleared.
       ...(routing && storeRouting ? { routing: routingToUrl(routing) } : {}),
     };
+    // When the refresh token lapses, if these credentials came with it.
+    setRefreshTokenExpiry(account, creds.refreshTokenExpiresAt);
 
     // Deduplicate by account+org identity (same email in a different org is a
     // distinct account), then by name — but only where the name is not standing in
@@ -3751,6 +3788,10 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
       // display name, entry id, and any disk-only fields (e.g. importFrom).
       const prev = config.accounts[idx];
       config.accounts[idx] = updateAccountEntry(prev, account);
+      // A sign-in or an import is a new refresh token: the date the row held
+      // was about the old one, so it is replaced by the one these credentials
+      // came with (the login response, the credential file), or dropped.
+      setRefreshTokenExpiry(config.accounts[idx], creds.refreshTokenExpiresAt);
       outcome = { action: 'updated', name: prev.name };
       if (storeRouting && !routing) delete config.accounts[idx].routing; // --routing none
       console.log(`Updated account "${prev.name}"`);

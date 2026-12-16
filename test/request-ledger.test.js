@@ -356,6 +356,44 @@ async function through({ stream = true, path: reqPath = '/v1/messages', ledger, 
   }
 }
 
+// Flow c72cd862 (Sen 2026-12-16): a banked-reset RULE attempt writes a row of its own to the same day file, with
+// when it began and the pool's live_seats then, so the five-hour spends can be audited against a wall.
+test('RULE: a reset-rule attempt is one row with kind reset_rule, beside the request rows, every field named', () => {
+  const dir = tmpdir();
+  const l = createRequestLedger({ dir, now: at('2026-12-16T14:02:12.000Z') });
+  l.record(REC);
+  l.recordResetRule({ at: '2026-12-16T14:02:11.123Z', seat: 'claude3', rule: 'five-hour', grant: 'g-1', verdict: 'redeemed', liveSeats: 0 });
+  l.close();
+  const got = lines(path.join(dir, 'requests-2026-12-16.jsonl'));
+  assert.equal(got.length, 2);
+  assert.equal('kind' in got[0], false, 'a request row has no kind');
+  assert.deepEqual(got[1], { t: '2026-12-16T14:02:12.000Z', kind: 'reset_rule', at: '2026-12-16T14:02:11.123Z',
+    seat: 'claude3', rule: 'five-hour', grant: 'g-1', verdict: 'redeemed', live_seats: 0 });
+});
+
+test('RULE: odd values are null, never free text: an unknown verdict, a non-ISO time, a count that is not a whole number', () => {
+  const dir = tmpdir();
+  const l = createRequestLedger({ dir, now: at('2026-12-16T14:02:12.000Z') });
+  l.recordResetRule({ at: 'yesterday\nnoon', seat: 7, rule: 'expiry', grant: null, verdict: 'REDEEMED (ok)', liveSeats: 1.5 });
+  l.recordResetRule({ at: '2026-12-16T14:02:11.123Z', seat: 'jp', rule: 'expiry', verdict: 'failed', liveSeats: -1 });
+  for (const verdict of ['no_verdict', 'not_redeemed']) l.recordResetRule({ verdict, liveSeats: 3 });
+  l.close();
+  const got = lines(path.join(dir, 'requests-2026-12-16.jsonl'));
+  assert.deepEqual(got[0], { t: '2026-12-16T14:02:12.000Z', kind: 'reset_rule', at: null, seat: null, rule: 'expiry', grant: null, verdict: null, live_seats: null });
+  assert.equal(got[1].verdict, 'failed');
+  assert.equal(got[1].live_seats, null);
+  assert.deepEqual(got.slice(2).map(r => [r.verdict, r.live_seats]), [['no_verdict', 3], ['not_redeemed', 3]]);
+});
+
+test('RULE: a reset-rule row or a malformed record never throws into its caller; it is counted as an error', () => {
+  const dir = tmpdir();
+  const l = createRequestLedger({ dir, log: () => {} });
+  assert.doesNotThrow(() => l.record(/** @type {any} */ (null)));
+  assert.doesNotThrow(() => l.recordResetRule(/** @type {any} */ (null)));
+  assert.equal(l.stats().errors, 2);
+  l.close();
+});
+
 test('PROXY: a streaming turn writes one record with the seat, session, model, status and the merged usage', async () => {
   const dir = tmpdir();
   const ledger = createRequestLedger({ dir });

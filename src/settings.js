@@ -326,8 +326,9 @@ export const ACCOUNT_FIELDS = [
     help: 'Set false to exempt this account from auto-redeeming reset credits.' },
 ];
 
-/** Identity fields shown read-only (set from the OAuth profile). */
-export const ACCOUNT_READONLY = ['accountUuid', 'orgUuid', 'orgName'];
+/** Fields shown read-only: identity from the OAuth profile, and the
+ *  refresh-token expiry the proxy writes (a date, never a credential). */
+export const ACCOUNT_READONLY = ['accountUuid', 'orgUuid', 'orgName', 'refreshTokenExpiresAt'];
 
 /** Deprecated per-account fields: kept working, not offered for editing. */
 export const ACCOUNT_DEPRECATED = ['models'];

@@ -518,3 +518,23 @@ test('every write is logged with the tool, the caller and what changed', async (
   assert.equal(lines.some(l => l.startsWith('forged')), false, 'a client name cannot start a line of its own');
   assert.ok(lines.some(l => l.includes('ci forged')), lines.join('\n'));
 });
+
+test('get_status names an account upstream put on hold, with its appeal link, and no other (W3c, ef77a3c)', async () => {
+  const H = 3_600_000;
+  const fleet = () => [
+    { id: 'h', name: 'held', type: 'oauth', accessToken: 'at-held', refreshToken: 'rt-held', expiresAt: Date.now() + H },
+    { id: 'o', name: 'ok', type: 'oauth', accessToken: 'at-ok', refreshToken: 'rt-ok', expiresAt: Date.now() + H },
+  ];
+  const { tools, am } = await fixture({ mode: 'read', fleet });
+  const since = Date.UTC(2026, 11, 16, 17);
+  am.accounts[0].status = 'error';
+  am.accounts[0].errorReason = { code: 'refresh_rejected', detail: 'x', since, remedy: 'teamclaude login' };
+  am.accounts[0].hold = { code: 'account_on_hold', detail: "Your account is on hold and can't use Claude Code. View details or appeal: https://claude.ai/restricted", link: 'https://claude.ai/restricted', since, grant: 'invalid_grant' };
+  const result = await tools.call('get_status', {});
+  const byName = Object.fromEntries(result.structuredContent.accounts.map((/** @type {any} */ a) => [a.name, a]));
+  assert.deepEqual(byName.held.hold, { detail: am.accounts[0].hold.detail, link: 'https://claude.ai/restricted', since: new Date(since).toISOString() });
+  assert.equal(byName.held.reason, 'on hold upstream (a re-login does not lift it)');
+  assert.equal('hold' in byName.ok, false);
+  const text = JSON.stringify(result);
+  for (const token of ['at-held', 'rt-held', 'at-ok', 'rt-ok']) assert.equal(text.includes(token), false, token);
+});

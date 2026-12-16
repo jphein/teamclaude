@@ -826,7 +826,8 @@ export function problems(status) {
   // `throttled`, and none of them wants a person.
   var ATTENTION = { error: 'needs a re-login', disabled: 'is disabled' };
   (s.accounts || []).forEach(function (a) {
-    var why = ATTENTION[a.unavailable];
+    // A hold (W3c, ef77a3c) is not lifted by a re-login: it is named, in any state.
+    var why = a.hold && a.hold.code === 'account_on_hold' ? 'is on hold upstream (appeal: ' + a.hold.link + ')' : ATTENTION[a.unavailable];
     if (why) out.push({ severity: 'warn', kind: 'account', text: 'Account ' + a.name + ' ' + why + '.' });
   });
 

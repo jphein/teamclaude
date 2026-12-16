@@ -131,6 +131,9 @@ function fleetStatus({ accountManager, hooks }) {
         // sign-in, null when no date is known; an API key or a third-party
         // backend has no sign-in and no key.
         ...(signsIn ? { loginExpiresAt: loginEnd == null ? null : new Date(loginEnd).toISOString() } : {}),
+        // Upstream put it on hold: Anthropic's words and the appeal link. A
+        // re-login does not lift it (W3c, ef77a3c). Only while it holds.
+        ...(a.hold ? { hold: { detail: a.hold.detail, link: a.hold.link, since: new Date(a.hold.since).toISOString() } } : {}),
         // Already password-masked by the status payload.
         ...(a.routing ? { routing: a.routing } : {}),
         current: index === accountManager.currentIndex,
@@ -172,7 +175,7 @@ const READ_TOOLS = [
   {
     name: 'get_status',
     title: 'Fleet status',
-    description: 'The running proxy at a glance: server version and uptime, the account in use, and for every account its priority, whether it is disabled, whether rotation can use it right now (and why not), its session count, its known quota windows, and for a subscription login when it lapses and needs a new sign-in (loginExpiresAt, null when no date is known).',
+    description: 'The running proxy at a glance: server version and uptime, the account in use, and for every account its priority, whether it is disabled, whether rotation can use it right now (and why not), its session count, its known quota windows, and for a subscription login when it lapses and needs a new sign-in (loginExpiresAt, null when no date is known), and an account upstream put on hold (hold: its message and appeal link; a re-login does not lift it).',
     run: (_args, ctx) => fleetStatus(ctx),
   },
   {

@@ -9,6 +9,7 @@ import { envVar } from './brand.js';
 import { creditCount } from './codex-usage.js';
 import { LOGIN_TIMEOUT_MS, codeRace, openBrowser, pasteFromTerminal } from './login-flow.js';
 import { safeLine } from './safe-text.js';
+import { holdAppealUrl } from './account-refusal.js';
 import { refreshTokenExpiryFromResponse, withFamilyExpiry, signInRefreshTokenExpiry, statesRefreshTokenLifetime } from './refresh-token-expiry.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
@@ -240,10 +241,11 @@ function refusesGrant(text) {
  * judged by its status alone, as before (upstream 38fa86d, Hardening #13).
  *
  * Fork: upstream also counts an account hold (`account_on_hold` under
- * `access_denied`) as a refusal; that rests on its account-refusal feature
- * (ef77a3c, wave W3), so here such an answer keeps the token and is recorded
- * as a failed renewal instead (Sen 2026-12-15 09:09). A hold sent under
- * `invalid_grant` still counts, as invalid_grant.
+ * `access_denied`) as a refusal. Here such an answer keeps the token and is
+ * recorded as a failed renewal (Sen 2026-12-15 09:09); a hold sent under
+ * `invalid_grant` still counts, as invalid_grant. Either way the error carries
+ * `accountOnHold` (the appeal link and the grant error), which only NAMES the
+ * hold (account-refusal.js; ef77a3c, W3c): it decides nothing about the token.
  * @param {any} err
  */
 export function isRefreshRejection(err) {
@@ -322,6 +324,10 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
         // Whether this answer is the endpoint refusing the refresh token itself
         // (see isRefreshRejection).
         /** @type {any} */ (err).grantRefused = refusesGrant(text);
+        // An account on hold (ef77a3c): named, not judged; see isRefreshRejection.
+        const oauth = oauthErrorOf(text);
+        const appeal = holdAppealUrl(oauth);
+        if (appeal) /** @type {any} */ (err).accountOnHold = { link: appeal, grant: oauth?.code };
         throw err;
       }
 

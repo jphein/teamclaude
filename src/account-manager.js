@@ -15,6 +15,7 @@ import { OutsideSpendTracker, OUTSIDE_SPEND_STATES, OUTSIDE_SPEND_SETTLE_MS, out
 import { forecastWindow } from './forecast.js';
 import { safeLine } from './safe-text.js';
 import { knownRefreshTokenExpiry, setRefreshTokenExpiry, withFamilyExpiry, expiryAfterReplacement, loginCommandFor } from './refresh-token-expiry.js';
+import { accountHold, knownHold, appealLinkWithout } from './account-refusal.js';
 import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
 import { isSelfProxy } from './upstream-proxy.js';
 import { envVar } from './brand.js';
@@ -754,6 +755,12 @@ function makeAccount(acct, index, listener = null) {
     // Why the account last went to 'error' (see _needsLogin); read only while
     // status is 'error', so a recovery path need not clear it.
     errorReason: /** @type {{ code: string, detail: string, since: number, remedy: string }|null} */ (null),
+    // Upstream put the account on hold (account-refusal.js; ef77a3c, W3c): the
+    // token endpoint refused its renewal with `account_on_hold`. Beside
+    // errorReason, not in it: it names WHY, and leaves what errorReason.code
+    // says about the token as it was. Cleared by a renewal that works or a
+    // different refresh token (a sign-in); the same token re-imported keeps it.
+    hold: /** @type {import('./account-refusal.js').AccountHold|null} */ (null),
     // No quota is known at startup, so start probing: the first response for
     // an account reveals its weekly limit and triggers re-evaluation.
     probing: true,
@@ -3463,7 +3470,7 @@ export class AccountManager {
     // are only consulted once it has actually said no.
     if (!this._isAvailable(account)) {
       if (account.disabled) return { eligible: false, reason: 'disabled' };
-      if (account.status === 'error') return { eligible: false, reason: 'in an error state and needs a re-login' };
+      if (account.status === 'error') return { eligible: false, reason: account.hold ? 'on hold upstream (a re-login does not lift it)' : 'in an error state and needs a re-login' };
       if (account.status === 'exhausted') return { eligible: false, reason: 'out of quota' };
       if (account.status === 'throttled') return { eligible: false, reason: 'rate-limited' };
       // Fork: no cordons, so no cordoned line here.
@@ -6108,6 +6115,9 @@ export class AccountManager {
     // Same guard as pauseAccount: a NaN hold would throttle the account with a
     // rateLimitedUntil that never compares as expired.
     if (!Number.isFinite(retryAfterSeconds) || retryAfterSeconds <= 0) return;
+    // A 429 from a request already in flight must not turn an account in error
+    // into a hold that lapses on its own (upstream ef77a3c).
+    if (account.status === 'error') return;
     account.status = 'throttled';
     account.rateLimitedUntil = Date.now() + (retryAfterSeconds * 1000);
     // Marks when the hold was (re-)armed: a revalidation probe is allowed only
@@ -6232,7 +6242,9 @@ export class AccountManager {
     if (account._deadRefreshToken && account._deadRefreshToken === account.refreshToken) {
       if (account.status !== 'error') {
         this._needsLogin(account, 'refresh_rejected', 'its refresh token was already rejected');
-        console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" still holds a rejected refresh token — run: teamclaude login`);
+        console.error(account.hold
+          ? `[TeamClaude] Account "${safeLine(account.name, 64)}" still holds the refresh token refused while it was on hold — once the hold is lifted, run: teamclaude login`
+          : `[TeamClaude] Account "${safeLine(account.name, 64)}" still holds a rejected refresh token — run: teamclaude login`);
       }
       return;
     }
@@ -6335,6 +6347,8 @@ export class AccountManager {
         account._refreshHeldUntil = null;
         account._refreshHeldToken = null;
         account._lastRefreshFailure = null;
+        // A renewal that works is the hold lifted.
+        account.hold = null;
         // Set before the listener runs: it is what lets the sync store them.
         account._minted = minted;
         console.log(`[TeamClaude] Token refreshed for account "${safeLine(account.name, 64)}"`);
@@ -6354,6 +6368,18 @@ export class AccountManager {
         // from this when the tokens that arrived have expired too.
         if (account.refreshToken === sent || err?.status === 429 || isRoutingFailure(err)) {
           account._lastRefreshFailure = { at: Date.now(), reason: safeLine(String(err?.message || err), 300), status: err?.status };
+        }
+        // An account on hold (ef77a3c, W3c): named, for the token it still
+        // holds only. What becomes of the token is decided below, exactly as
+        // for any other answer under the same OAuth error.
+        const onHold = err?.accountOnHold;
+        if (onHold && account.refreshToken === sent) {
+          const known = account.hold;
+          // Never a link holding a token this account sent or holds (xreview r1 #1).
+          const link = appealLinkWithout(onHold.link, [sent, account.credential, account.refreshToken]);
+          account.hold = accountHold(link, onHold.grant === 'access_denied' ? 'access_denied' : 'invalid_grant');
+          if (known) account.hold.since = known.since;
+          if (!known) console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" is on hold upstream (${onHold.grant === 'access_denied' ? 'access_denied' : 'invalid_grant'}): ${account.hold.detail} — a re-login does not lift it`);
         }
         // The refresh never reached the token endpoint: the account's own
         // routing proxy is down. The forward that follows would fail the same
@@ -6408,7 +6434,7 @@ export class AccountManager {
           // different follow-ups (upstream e5f9eb5, #629). Bounded by oauthErrorSummary.
           const why = typeof err.oauthError === 'string' ? ` ${safeLine(withoutSecrets(err.oauthError, [sent, account.credential]), 140)}` : '';
           this._needsLogin(account, 'refresh_rejected', `upstream rejected its refresh token (${err.status}${why})`);
-          console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: teamclaude login`);
+          if (!account.hold) console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: teamclaude login`);
           this._onAccountError?.(account);
         }
       } finally {
@@ -6523,6 +6549,9 @@ export class AccountManager {
     if (!account || account.type !== 'oauth') return;
 
     account.refreshTokenExpiresAt = expiryAfterReplacement(account, { refreshToken, refreshTokenExpiresAt });
+    // A different refresh token is a new sign-in, which a hold that is still
+    // in place refuses again on its first renewal; the same one keeps it.
+    if (refreshToken && refreshToken !== account.refreshToken) account.hold = null;
 
     if (accessToken) account.credential = accessToken;
     if (refreshToken) account.refreshToken = refreshToken;
@@ -6684,7 +6713,7 @@ export class AccountManager {
       // therefore stop restoring Codex quota, which is re-learned from traffic.
       const outsideSpend = this.outsideSpend.export(a.index);
       const rejected = a.status === 'error' && a.errorReason && PERSISTED_ERROR_CODES.has(a.errorReason.code)
-        ? { ...a.errorReason, token: tokenFingerprint(a) } : null;
+        ? { ...a.errorReason, token: tokenFingerprint(a), ...(a.hold ? { hold: { ...a.hold } } : {}) } : null;
       return { accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend, ...(rejected ? { rejected } : {}) };
     });
   }
@@ -6708,6 +6737,8 @@ export class AccountManager {
     };
     // As after the rejection itself: the dead refresh token is not sent again.
     if (r.code === 'refresh_rejected' && account.refreshToken) account._deadRefreshToken = account.refreshToken;
+    // And the hold it was refused over is still the reason (W3c).
+    account.hold = knownHold(r.hold);
   }
 
   /**
@@ -6905,6 +6936,9 @@ export class AccountManager {
         openStreams: a.activityOpen || 0,
         // What put it in 'error' and what brings it back; null in every other state.
         errorReason: a.status === 'error' && a.errorReason ? { ...a.errorReason } : null,
+        // Upstream put the account on hold ({ code: 'account_on_hold', detail,
+        // link, since, grant }), in any state; null otherwise (W3c, ef77a3c).
+        hold: a.hold ? { ...a.hold } : null,
         // The last refresh that worked, in this process (null until one has):
         // beside a refresh_rejected error it tells a token that died after
         // days idle from one rotated away by another client (upstream e5f9eb5, #629).

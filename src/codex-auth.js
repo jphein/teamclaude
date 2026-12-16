@@ -15,7 +15,7 @@ import { homedir } from 'node:os';
 import { randomBytes, createHash } from 'node:crypto';
 import http from 'node:http';
 import { proxyFetch } from './upstream-fetch.js';
-import { tokenPairFromResponse } from './oauth.js';
+import { tokenPairFromResponse, readRefreshErrorBody } from './oauth.js';
 import { envVar } from './brand.js';
 import { LOGIN_TIMEOUT_MS, codeRace, openBrowser, pasteFromTerminal } from './login-flow.js';
 import { safeLine, sanitizeText, refreshBodySummary, keepBody } from './safe-text.js';
@@ -107,10 +107,11 @@ export async function refreshCodexToken(refreshToken, endpoint = TOKEN_ENDPOINT,
   });
 
   if (!res.ok) {
-    const text = await res.text();
-    // Through the allowlist the Anthropic refresh's goes through (Flow 81ec0088 xreview r2).
-    const err = /** @type {CodedError} */ (new Error(`Codex token refresh failed (${res.status}): ${refreshBodySummary(text, [refreshToken])}`));
-    keepBody(err, text);
+    // Read bounded, as the Anthropic refresh's is (xreview r3 #4), and through
+    // the same allowlist (r2).
+    const read = await readRefreshErrorBody(res, { timeoutMs });
+    const err = /** @type {CodedError} */ (new Error(`Codex token refresh failed (${res.status}): ${read.text === null ? read.line : refreshBodySummary(read.text, [refreshToken])}`));
+    if (read.text !== null) keepBody(err, read.text);
     // Surfaced so callers can tell a dead refresh token (re-login needed) from
     // a transient server error, as the Anthropic path does, but by the status
     // alone: the body goes into the message unparsed, so the error carries no

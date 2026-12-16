@@ -8,7 +8,7 @@ import { proxyFetch } from './upstream-fetch.js';
 import { envVar } from './brand.js';
 import { creditCount } from './codex-usage.js';
 import { LOGIN_TIMEOUT_MS, codeRace, openBrowser, pasteFromTerminal } from './login-flow.js';
-import { safeLine, keepBody, refreshFailureText, refreshBodySummary, refreshBodyFields } from './safe-text.js';
+import { safeLine, keepBody, refreshFailureText, refreshBodySummary, refreshBodyFields, REFRESH_BODY_MAX_BYTES } from './safe-text.js';
 import { holdAppealUrl } from './account-refusal.js';
 import { refreshTokenExpiryFromResponse, withFamilyExpiry, signInRefreshTokenExpiry, statesRefreshTokenLifetime } from './refresh-token-expiry.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
@@ -195,15 +195,72 @@ function oauthErrorOf(text) {
 }
 
 /**
+ * A refused refresh's body, read with a byte counter and a deadline (Flow
+ * 81ec0088 xreview r3 #4): at most `max` bytes are kept; past that the read is
+ * cancelled (the connection goes) and only "over <max> bytes" is said. A read
+ * that fails (a rejection mid-read, an abort) or is still going at
+ * `timeoutMs` is cancelled and said as "body unreadable after <n> bytes".
+ * Neither throws, so the protected refresh error is always the one raised;
+ * `text` is null for both, and `line` is what stands in for the body (a shape
+ * refreshBodySummary passes as it is).
+ * @param {any} res
+ * @param {{ max?: number, timeoutMs?: number }} [opts]
+ * @returns {Promise<{ text: string, line: null }|{ text: null, line: string }>}
+ */
+export async function readRefreshErrorBody(res, { max = REFRESH_BODY_MAX_BYTES, timeoutMs = 30_000 } = {}) {
+  const over = `(over ${max} bytes, not shown)`;
+  const unreadable = (/** @type {number} */ n) => ({ text: null, line: `(body unreadable after ${n} bytes, not shown)` });
+  const wait = Number.isFinite(timeoutMs) ? Math.min(Math.max(0, timeoutMs), 2_147_483_647) : 30_000;
+  const body = res?.body;
+  if (!body || typeof body.getReader !== 'function') {
+    // A response with no stream (a test double): its text, measured after.
+    try {
+      const text = String(await res.text());
+      return Buffer.byteLength(text, 'utf8') > max ? { text: null, line: over } : { text, line: null };
+    } catch {
+      return unreadable(0);
+    }
+  }
+  /** @type {Buffer[]} */
+  const chunks = [];
+  let bytes = 0;
+  const reader = body.getReader();
+  /** @type {ReturnType<typeof setTimeout>|undefined} */
+  let timer;
+  /** @type {Promise<never>} */
+  const expired = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('body read timed out')), wait); });
+  expired.catch(() => {});
+  try {
+    for (;;) {
+      const { done, value } = await Promise.race([reader.read(), expired]);
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > max) {
+        reader.cancel().catch(() => {});
+        return { text: null, line: over };
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } catch {
+    reader.cancel().catch(() => {});
+    return unreadable(bytes);
+  } finally {
+    clearTimeout(timer);
+  }
+  return { text: Buffer.concat(chunks, bytes).toString('utf8'), line: null };
+}
+
+/**
  * The token endpoint's own reason for a refusal, as `invalid_grant: Refresh
  * token expired`, or undefined when the body is not an OAuth error (in either
  * shape, see oauthErrorOf). Status carries it beside a `refresh_rejected`
  * error (upstream e5f9eb5, #629), so only the code and the description (or,
  * nested, the message) go there, each bounded: never the rest of the body.
  * Read through the allowlist (refreshBodyFields, safe-text.js; Flow 81ec0088
- * xreview r2): the code only as a plain [a-z_] word, the description with the
- * given secrets cut and every run of 16+ token characters masked, at most 100;
- * a body over 64 KiB or not JSON is not read.
+ * xreview r2, r3): the code as one of KNOWN_CODES, any other string as
+ * `other`; the description normalised, the given secrets cut and every run of
+ * 16+ token characters masked, at most 100; a body over 64 KiB or not JSON is
+ * not read. The contract is in safe-text.js's header.
  * @param {string} text
  * @param {Array<string|null|undefined>} [secrets]
  * @returns {string|undefined}
@@ -308,17 +365,20 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
           await res.body?.cancel();
           continue;
         }
-        const text = await res.text();
+        // Read bounded: at most 64 KiB, and a read that fails or runs over is
+        // only said, never thrown (xreview r3 #4). A body not read has no fields.
+        const read = await readRefreshErrorBody(res, { timeoutMs: Math.min(timeoutMs, deadline - Date.now()) });
+        const text = read.text ?? '';
         // The body as the message carries it: only what the allowlist reads
         // (refreshBodySummary: the OAuth code and a masked description), the
         // refresh token that was sent cut (Flow 81ec0088 xreview r2). The
-        // parsed fields below read the whole body.
-        const err = /** @type {CodedError} */ (new Error(`Token refresh failed (${res.status}): ${refreshBodySummary(text, [refreshToken])}`));
+        // parsed fields below read the whole (bounded) body.
+        const err = /** @type {CodedError} */ (new Error(`Token refresh failed (${res.status}): ${read.text === null ? read.line : refreshBodySummary(read.text, [refreshToken])}`));
         // And the raw body, kept OFF the error (a private WeakMap): for
         // ensureTokenFresh to cut every token it holds in one pass before it
         // caps (xreview r1 #1, r2). err.message itself is capped but cut of
         // the refresh token only; its other readers are tracked separately.
-        keepBody(err, text);
+        if (read.text !== null) keepBody(err, read.text);
         // Surface the HTTP status so callers can distinguish a genuine auth
         // rejection (the refresh token is dead — re-login needed) from a
         // transient server error. 5xx is retried above; reaching here with a 5xx

@@ -80,7 +80,7 @@ test('the token endpoint reason is kept beside a rejected refresh token, bounded
   assert.equal(oauthErrorSummary('{"error":"invalid_grant","error_description":"Refresh token expired"}'), 'invalid_grant: Refresh token expired');
   assert.equal(oauthErrorSummary('{"error":"invalid_grant"}'), 'invalid_grant');
   assert.equal(oauthErrorSummary('not json'), undefined);
-  assert.equal(oauthErrorSummary('{"error":"<script>"}'), undefined, 'only an OAuth error code shape');
+  assert.equal(oauthErrorSummary('{"error":"<script>"}'), 'other', 'a code that is not a known one is "other" (Flow 81ec0088 r3)');
   assert.ok(oauthErrorSummary(`{"error":"invalid_grant","error_description":"${'x'.repeat(500)}"}`).length < 130);
 
   // The body kept for the error, as refreshAccessToken keeps it; an oauthError
@@ -104,7 +104,7 @@ test('the token endpoint reason nested as an Anthropic API error is kept too', (
   assert.equal(oauthErrorSummary('{"type":"error","error":{"type":"invalid_grant"},"error_description":"Refresh token expired"}'), 'invalid_grant: Refresh token expired');
   assert.equal(oauthErrorSummary('{"type":"error","error":{"type":"invalid_grant","error_description":"inside"},"error_description":"beside"}'), 'invalid_grant: inside', 'inside wins');
   assert.equal(oauthErrorSummary('{"type":"error","error":{"type":"invalid_grant"}}'), 'invalid_grant');
-  assert.equal(oauthErrorSummary('{"type":"error","error":{"type":"<script>"}}'), undefined, 'only an OAuth error code shape');
+  assert.equal(oauthErrorSummary('{"type":"error","error":{"type":"<script>"}}'), 'other', 'a code that is not a known one is "other"');
   assert.equal(oauthErrorSummary('{"type":"error","error":{"message":"no type"}}'), undefined);
   assert.ok(oauthErrorSummary(`{"type":"error","error":{"type":"invalid_grant","message":"${'x'.repeat(500)}"}}`).length < 130);
 });

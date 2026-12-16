@@ -2,11 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
-import { refreshAccessToken, profileForCredentials, oauthErrorSummary } from '../src/oauth.js';
+import { refreshAccessToken, profileForCredentials, oauthErrorSummary, readRefreshErrorBody } from '../src/oauth.js';
 import { refreshCodexToken } from '../src/codex-auth.js';
 import { Warmer } from '../src/warmer.js';
 import { ClaudeResetRedeemer } from '../src/claude-resets.js';
-import { refreshFailureText, refreshBodySummary, keepBody, ERROR_BODY_MAX, REFRESH_BODY_MAX_BYTES } from '../src/safe-text.js';
+import { refreshFailureText, refreshBodySummary, keepBody, ERROR_BODY_MAX, REFRESH_BODY_MAX_BYTES, KNOWN_CODES } from '../src/safe-text.js';
 import { setUpstreamProxy, resolveUpstreamProxy, resetUpstreamProxy } from '../src/upstream-proxy.js';
 
 // Flow 81ec0088: every reader of a refused refresh shows the token endpoint's
@@ -15,9 +15,10 @@ import { setUpstreamProxy, resolveUpstreamProxy, resetUpstreamProxy } from '../s
 // be finished (5 layers of %25, base64, a token split across JSON strings, all
 // but its last character), so nothing is decoded and nothing is walked: a body
 // over 64 KiB or not one JSON OAuth error is only counted; one that is shows
-// its `error` code as a plain [a-z_] word and its `error_description` with the
-// held tokens cut and every run of 16+ token characters masked. Every test
-// plants tokens in the endpoint's body and looks at each reader's sink.
+// its `error` code if it is a known one (else `other`, r3) and its
+// `error_description` normalised, with the held tokens cut and every run of
+// 16+ token characters masked. Every test plants tokens in the endpoint's body
+// and looks at each reader's sink. The contract is in safe-text.js's header.
 
 test.beforeEach(() => setUpstreamProxy(resolveUpstreamProxy({ upstreamProxy: false }, {})));
 test.afterEach(() => resetUpstreamProxy());
@@ -182,11 +183,13 @@ test('allowlist: an ordinary OAuth error reads well, at every reader', async () 
   assert.equal(refreshBodySummary(JSON.stringify({ error: 'access_denied', error_description: 'see https://claude.ai/restricted' }), []), 'error access_denied: see https:…');
 });
 
-test('allowlist: what is not one JSON OAuth error is only counted; no body is "(no body)"', () => {
+test('allowlist: what is not one JSON OAuth error is only counted; an unknown code is "other"; no body is "(no body)"', () => {
   assert.equal(refreshBodySummary('<html>bad gateway</html>', [RT]), '(24 bytes, not shown)');
-  assert.equal(refreshBodySummary('{"error":"<script>"}', []), '(20 bytes, not shown)', 'a code that is not a plain word, and no description');
-  assert.equal(refreshBodySummary(JSON.stringify({ error: 'x'.repeat(33) }), []), `(${JSON.stringify({ error: 'x'.repeat(33) }).length} bytes, not shown)`, 'a code over 32 is dropped, not cut');
-  assert.equal(refreshBodySummary(JSON.stringify({ error: 'Invalid-Grant', error_description: 'no' }), []), 'error: no', 'a code that is not [a-z_] is dropped');
+  assert.equal(refreshBodySummary('{"error":"<script>"}', []), 'error other', 'a code that is not a known one');
+  assert.equal(refreshBodySummary(JSON.stringify({ error: 'x'.repeat(33) }), []), 'error other');
+  assert.equal(refreshBodySummary(JSON.stringify({ error: 'Invalid-Grant', error_description: 'no' }), []), 'error other: no');
+  assert.equal(refreshBodySummary(JSON.stringify({ error: 7, error_description: 'no' }), []), '(36 bytes, not shown)', 'an error that is not a string or an object: neither shape');
+  assert.equal(refreshBodySummary(JSON.stringify({ error: {} }), []), '(12 bytes, not shown)', 'neither a code nor a description');
   assert.equal(refreshBodySummary(undefined, []), '(no body)');
   // Over 64 KiB: counted, never parsed, even if it is a perfectly good OAuth error.
   const big = JSON.stringify({ error: 'invalid_grant', error_description: 'word '.repeat(REFRESH_BODY_MAX_BYTES / 5) });
@@ -206,9 +209,10 @@ test('allowlist: an OAuth error with 30 000 levels of nesting beside it is read 
 test('allowlist: a 1 MB body and a deeply nested one are counted, never thrown on, at every reader', async () => {
   const mb = JSON.stringify({ error: 'invalid_grant', error_description: AT + ' '.repeat(1 << 20) });
   for (const [what, body] of /** @type {const} */ ([['1 MB', mb], ['deeply nested, no secret', NESTED]])) {
-    const size = `(${Buffer.byteLength(body)} bytes, not shown)`;
-    assert.equal(refreshBodySummary(body, [RT, AT]), size, what);
+    assert.equal(refreshBodySummary(body, [RT, AT]), `(${Buffer.byteLength(body)} bytes, not shown)`, what);
     assert.equal(oauthErrorSummary(body, [RT, AT]), undefined, what);
+    // The endpoint's reader stops at 64 KiB + 1 (r3 #4): it says so, not the size.
+    const size = `(over ${REFRESH_BODY_MAX_BYTES} bytes, not shown)`;
     const err = await refreshError(body);
     assert.equal(err.message, `Token refresh failed (400): ${size}`, what);
     const { a, lines } = await amAfterRefusal(body);
@@ -331,42 +335,212 @@ test('each reader cuts the tokens it knows: a short refresh token, credential an
 
 // ── errors that are not a refused refresh (r1 #4) ────────────────────────────
 
-test('non-refresh: an error with no "(status): " is our words: tokens cut, sanitised, capped at 300', () => {
-  const msg = 'connect ECONNREFUSED\n\u001b[2J' + 'z'.repeat(500);
+test('non-refresh: an error with no "(status): " is masked like a description: tokens cut, sanitised, 16+ runs masked, capped at 300', () => {
+  const msg = 'connect ECONNREFUSED\n\u001b[2J' + 'z '.repeat(250);
   const text = refreshFailureText(new Error(msg), [RT, AT]);
   assert.equal(text.length, ERROR_BODY_MAX);
   assert.equal(/[\r\n\u001b]/.test(text), false);
-  assert.ok(text.startsWith('connect ECONNREFUSED zzz'), 'the escape sequence goes whole');
+  assert.ok(text.startsWith('connect ECONNREFUSED z z'), 'the escape sequence goes whole');
+  assert.equal(refreshFailureText(new Error('boom ' + 'z'.repeat(500)), []), 'boom …', 'a 16+ run is masked here too');
   assert.equal(refreshFailureText(new Error(`odd ${AT}`), [AT]), 'odd [redacted]');
   // A kept body on a message without the "(status): " shape still goes by the message.
   assert.equal(refreshFailureText(keepBody(new Error(`odd ${AT}`), `body ${AT}`), [AT]), 'odd [redacted]');
 });
 
-test('non-refresh: profile import (a network error) is sanitised and capped at 300', async () => {
-  const msg = 'getaddrinfo ENOTFOUND\nplatform.claude.com ' + 'q'.repeat(500);
+test('non-refresh: profile import (a network error) is sanitised, masked and capped at 300', async () => {
+  const msg = 'getaddrinfo ENOTFOUND\nplatform.claude.com ' + 'q '.repeat(250);
   const real = globalThis.fetch;
   globalThis.fetch = /** @type {any} */ (async () => ({ ok: false, status: 401, json: async () => ({}), text: async () => '{}', headers: new globalThis.Headers() }));
   try {
     const creds = { accessToken: AT, refreshToken: RT, expiresAt: Date.now() - 1000 };
     const { profile } = await profileForCredentials(creds, null, { renew: async () => { throw new Error(msg); } });
     const why = profile.error.slice(profile.error.indexOf('token refresh failed: ') + 'token refresh failed: '.length);
-    assert.equal(why, msg.replace(/\s+/g, ' ').slice(0, ERROR_BODY_MAX));
+    // A host name of 16+ such characters is masked too: the contract's readability cost.
+    assert.equal(why, ('getaddrinfo ENOTFOUND … ' + 'q '.repeat(250)).slice(0, ERROR_BODY_MAX));
   } finally { globalThis.fetch = real; }
 });
 
 test('non-refresh: ensureTokenFresh logs a refresh that throws without a body sanitised and capped at 300', async () => {
-  const msg = 'socket hang up\n\u001b[2J' + 'h'.repeat(500);
+  const msg = 'socket hang up\n\u001b[2J' + 'h '.repeat(250);
   const { lines } = await amAfterRefusal(null, { refreshFn: async () => { throw new Error(msg); } });
   const line = lines.find((l) => l.includes('Token refresh failed for')) ?? '';
-  assert.equal(line.slice(line.indexOf('": ') + 3), 'socket hang up ' + 'h'.repeat(ERROR_BODY_MAX - 15));
+  assert.equal(line.slice(line.indexOf('": ') + 3), ('socket hang up ' + 'h '.repeat(250)).slice(0, ERROR_BODY_MAX));
 });
 
 test('non-refresh: warmer + redeemer (300; the redeemer 80)', async () => {
-  const msg = 'spawn claude ENOENT\n\u001b[2J' + 'y'.repeat(500);
+  const msg = 'spawn claude ENOENT\n\u001b[2J' + 'y '.repeat(250);
   const r = readersOver(new Error(msg), { accessToken: AT, refreshToken: RT, credential: AT });
   const { out, kept } = await r.warm();
-  const flat = 'spawn claude ENOENT ' + 'y'.repeat(500);
+  const flat = 'spawn claude ENOENT ' + 'y '.repeat(250);
   assert.equal(kept, flat.slice(0, ERROR_BODY_MAX));
   assert.equal(out, `error: ${kept}`);
   assert.equal(await r.redeem(), `token refresh failed (${flat.slice(0, 80)})`);
+});
+
+// ── xreview r3 ───────────────────────────────────────────────────────────────
+
+/** No 12-character run of either token, or of its base64, in the text or any view of it (pieces under 12 are the contract's gap). @param {string} text @param {string} where */
+function noRun(text, where) {
+  for (const v of views(String(text))) {
+    for (const tok of [RT, AT, Buffer.from(RT).toString('base64'), Buffer.from(AT).toString('base64')]) {
+      for (let i = 0; i + 12 <= tok.length; i++) {
+        assert.equal(v.includes(tok.slice(i, i + 12)), false, `${where} holds a run "${tok.slice(i, i + 12)}": ${v.slice(0, 160)}`);
+      }
+    }
+  }
+}
+
+/** Every sink a refused refresh with this body reaches, each checked by `check`. */
+async function everySink(/** @type {string} */ body, /** @type {(t: string, where: string) => void} */ check, { rt = RT, at = AT } = {}) {
+  check(refreshBodySummary(body, [rt, at]), 'refreshBodySummary');
+  check(String(oauthErrorSummary(body, [rt, at])), 'oauthErrorSummary');
+  const err = await refreshError(body, rt);
+  check(err.message, 'err.message');
+  check(String(err.oauthError), 'err.oauthError');
+  check(refreshFailureText(err, [rt, at]), 'refreshFailureText');
+  const { a, am, lines } = await amAfterRefusal(body, { rt, at });
+  check(lines.join('\n'), 'console');
+  check(a._lastRefreshFailure?.reason ?? '', '_lastRefreshFailure');
+  check(JSON.stringify(am.getStatus()), 'status');
+  check(JSON.stringify(am.exportQuotaState()), 'state file');
+  const r = readersOver(err, { accessToken: at, refreshToken: rt, credential: at });
+  const { out, kept } = await r.warm();
+  check(out, 'warmAccount result');
+  check(kept, 'warmer status');
+  check(await r.redeem(), 'redeemer');
+  check((await profileAfterRefusedRefresh(body, rt, at)).profile.error, 'profile');
+  const ep = await endpoint(400, body);
+  try { check((await refreshCodexToken(rt, ep.url).catch((e) => e)).message, 'codex'); } finally { ep.close(); }
+}
+
+// r3 #1: the code is shown only as one of the known codes; any other string is
+// `other`. A held token, or a lowercase piece of one, can be a plain [a-z_]
+// word of 32 or fewer, which the r2 pattern let through.
+const LOW_RT = 'held_refresh_token_word';
+const LOW_AT = 'lowercase_access_token_value_with_more_letters';
+test('r3 #1: a code that is a held token, or a lowercase piece of one, is "other" at every reader; the known codes read as they are', async () => {
+  for (const [what, code] of /** @type {const} */ ([['a held token', LOW_RT], ['a lowercase piece of one', LOW_AT.slice(4, 28)]])) {
+    assert.match(code, /^[a-z_]{1,32}$/, `${what} passes the r2 pattern`);
+    const body = JSON.stringify({ error: code, error_description: 'x' });
+    assert.equal(refreshBodySummary(body, [LOW_RT, LOW_AT]), 'error other: x', what);
+    assert.equal(oauthErrorSummary(body, [LOW_RT, LOW_AT]), 'other: x', what);
+    await everySink(body, (t, where) => assert.equal(String(t).includes(code), false, `${where} (${what}) shows the code: ${String(t).slice(0, 160)}`), { rt: LOW_RT, at: LOW_AT });
+  }
+  for (const code of KNOWN_CODES) assert.equal(refreshBodySummary(JSON.stringify({ error: code }), []), `error ${code}`, code);
+  for (const code of ['invalid_request', 'invalid_client', 'invalid_grant', 'unauthorized_client', 'unsupported_grant_type', 'invalid_scope',
+    'access_denied', 'server_error', 'temporarily_unavailable', 'invalid_token']) assert.ok(KNOWN_CODES.has(code), code);
+  assert.equal(refreshBodySummary('{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}', []), 'error overloaded_error: Overloaded');
+});
+
+// r3 #2: the description is normalised BEFORE the cut and the mask, and masked
+// again after the cap. (sanitizeText turns what it strips into one space, so
+// this escape sequence leaves the two pieces apart either way; the order is
+// what keeps it so if the sanitiser ever deletes - reversions O1/O2.)
+const REJOIN = AT.slice(0, 8) + '\u001b[2J' + AT.slice(8, 16);
+test('r3 #2: a token split by an escape sequence is never rejoined into a run, at every sink, with or without the status', async () => {
+  await everySink(JSON.stringify({ error: 'invalid_request', error_description: `echo ${REJOIN} end` }), noRun);
+  await everySink(JSON.stringify({ error: 'invalid_grant', error_description: `echo ${REJOIN} end` }), noRun);
+  noRun(refreshFailureText(new Error(`boom ${REJOIN}`), [RT, AT]), 'no-status helper');
+  const { lines } = await amAfterRefusal(null, { refreshFn: async () => { throw new Error(`boom ${REJOIN}`); } });
+  noRun(lines.join('\n'), 'no-status console');
+});
+
+// r3 #3: an error with no "(status): " gets the description's mask: the
+// punctuation of a message is not a trust boundary.
+test('r3 #3: an encoded token in an error with no "(status): " is not shown, at every reader, a kept body or not', async () => {
+  const boom = () => new Error('boom %73' + AT.slice(1));
+  assert.equal(refreshFailureText(boom(), [RT, AT]), 'boom …');
+  noPiece(refreshFailureText(boom(), [RT, AT]), 'helper');
+  noPiece(refreshFailureText(keepBody(boom(), ORDINARY), [RT, AT]), 'helper, a kept body');
+  const { a, am, lines } = await amAfterRefusal(null, { refreshFn: async () => { throw boom(); } });
+  for (const [where, t] of /** @type {const} */ ([['console', lines.join('\n')], ['_lastRefreshFailure', a._lastRefreshFailure?.reason ?? ''],
+    ['status', JSON.stringify(am.getStatus())], ['state file', JSON.stringify(am.exportQuotaState())]])) noPiece(t, where);
+  const r = readersOver(boom(), { accessToken: AT, refreshToken: RT, credential: AT });
+  const { out, kept } = await r.warm();
+  noPiece(out, 'warmAccount result');
+  noPiece(kept, 'warmer status');
+  noPiece(await r.redeem(), 'redeemer');
+  const real = globalThis.fetch;
+  globalThis.fetch = /** @type {any} */ (async () => ({ ok: false, status: 401, json: async () => ({}), text: async () => '{}', headers: new globalThis.Headers() }));
+  try {
+    const { profile } = await profileForCredentials({ accessToken: AT, refreshToken: RT, expiresAt: Date.now() - 1000 }, null, { renew: async () => { throw boom(); } });
+    noPiece(profile.error, 'profile');
+  } finally { globalThis.fetch = real; }
+});
+
+// r3 #4: the refused body is read with a byte counter and a deadline.
+/** A token endpoint that answers 400 and then: 'endless' (16 KiB chunks until the client goes), 'reset' (some bytes, then the socket is destroyed), 'stall' (some bytes, then nothing). */
+async function streamingEndpoint(/** @type {'endless'|'reset'|'stall'} */ mode) {
+  const state = { written: 0, closed: false };
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.on('close', () => { state.closed = true; });
+    if (mode === 'endless') {
+      const chunk = Buffer.alloc(16 * 1024, 'a');
+      const pump = () => {
+        while (!state.closed) {
+          state.written += chunk.length;
+          if (!res.write(chunk)) { res.once('drain', pump); return; }
+        }
+      };
+      pump();
+    } else {
+      res.write(`{"error":"invalid_grant","error_description":"${'d'.repeat(100)}`);
+      if (mode === 'reset') setTimeout(() => res.socket?.destroy(), 50);
+    }
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', () => r(undefined)));
+  const { port } = /** @type {import('node:net').AddressInfo} */ (srv.address());
+  return { state, url: `http://127.0.0.1:${port}/v1/oauth/token`, close: () => { srv.closeAllConnections(); srv.close(); } };
+}
+/** @param {() => boolean} ok @param {number} ms */
+async function waitFor(ok, ms) {
+  const until = Date.now() + ms;
+  while (!ok() && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+  return ok();
+}
+
+test('r3 #4: a refused body is read bounded at both endpoints: an endless one is cancelled past 64 KiB, one that fails or stalls is said, never thrown', async () => {
+  const over = `(over ${REFRESH_BODY_MAX_BYTES} bytes, not shown)`;
+  for (const [who, refresh, prefix] of /** @type {const} */ ([['anthropic', refreshAccessToken, 'Token refresh failed'], ['codex', refreshCodexToken, 'Codex token refresh failed']])) {
+    const head = `${prefix} (400): `;
+    let ep = await streamingEndpoint('endless');
+    try {
+      const err = await refresh(RT, ep.url, null, { budgetMs: 10_000 }).then(() => assert.fail('must fail'), (e) => e);
+      assert.equal(err.message, head + over, who);
+      assert.equal(err.status, 400, who);
+      assert.ok(await waitFor(() => ep.state.closed, 3000), `${who}: the read was cancelled, the connection dropped`);
+      assert.ok(ep.state.written < 8 << 20, `${who}: the endpoint stopped after ${ep.state.written} bytes`);
+    } finally { ep.close(); }
+    ep = await streamingEndpoint('reset');
+    try {
+      const err = await refresh(RT, ep.url, null, { budgetMs: 10_000 }).then(() => assert.fail('must fail'), (e) => e);
+      assert.match(err.message, /\(body unreadable after \d+ bytes, not shown\)$/, who);
+      assert.ok(err.message.startsWith(head), who);
+      assert.equal(err.status, 400, who);
+    } finally { ep.close(); }
+    ep = await streamingEndpoint('stall');
+    try {
+      const started = Date.now();
+      const err = await refresh(RT, ep.url, null, { budgetMs: 400 }).then(() => assert.fail('must fail'), (e) => e);
+      assert.match(err.message, /\(body unreadable after \d+ bytes, not shown\)$/, who);
+      assert.ok(err.message.startsWith(head), who);
+      assert.ok(Date.now() - started < 5000, `${who}: the stalled read ended with the refresh's own deadline`);
+    } finally { ep.close(); }
+  }
+  // The reader itself, on web streams.
+  let cancelled = false;
+  let pulls = 0;
+  const endless = new ReadableStream({ pull(c) { pulls++; c.enqueue(new Uint8Array(1024)); }, cancel() { cancelled = true; } });
+  assert.deepEqual(await readRefreshErrorBody({ body: endless }, { max: 4096 }), { text: null, line: '(over 4096 bytes, not shown)' });
+  assert.ok(await waitFor(() => cancelled, 1000), 'cancelled');
+  assert.ok(pulls <= 8, `${pulls} pulls`);
+  const failing = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([123])); }, pull(c) { c.error(new Error(`boom ${AT}`)); } });
+  assert.deepEqual(await readRefreshErrorBody({ body: failing }), { text: null, line: '(body unreadable after 1 bytes, not shown)' });
+  let stopped = false;
+  const stalled = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(3)); }, pull() { return new Promise(() => {}); }, cancel() { stopped = true; } });
+  assert.deepEqual(await readRefreshErrorBody({ body: stalled }, { timeoutMs: 50 }), { text: null, line: '(body unreadable after 3 bytes, not shown)' });
+  assert.ok(await waitFor(() => stopped, 1000), 'the stalled read was cancelled');
+  assert.deepEqual(await readRefreshErrorBody({ body: new globalThis.Response('{"error":"invalid_grant"}').body }), { text: '{"error":"invalid_grant"}', line: null });
 });

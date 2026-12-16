@@ -110,33 +110,73 @@ export function keptBody(err) {
 /** How much of a refresh failure a reader's line carries. */
 export const ERROR_BODY_MAX = 300;
 
-// A token endpoint's error body is never shown as it came. A list of what to
-// cut from it cannot be finished: a token can come back percent-encoded any
-// number of times, base64'd, split across JSON strings, or as all but one of
-// its characters (Flow 81ec0088 xreview r2). So what is shown is ALLOWED, not
-// cleaned: only the OAuth error fields, read from fixed places, never decoded
-// beyond the one JSON.parse, never walked (r2 redesign).
+// ── What a refresh failure may show (Flow 81ec0088; xreview r2, r3) ──────────
+//
+// A token endpoint's error body is never shown as it came, and neither is any
+// refresh error's message. A list of what to cut cannot be finished (a token
+// can come back percent-encoded any number of times, base64'd, split across
+// JSON strings, or as all but one of its characters), so what is shown is
+// ALLOWED, not cleaned:
+//
+// SHOWN
+//   - the error's own prefix, e.g. `Token refresh failed (400):` (the status);
+//   - from a body of at most REFRESH_BODY_MAX_BYTES that is one JSON object,
+//     read from fixed places only (top-level `error` / `error_description`, or
+//     the one nested `error` object: `type`, then `error_description`, else
+//     the top-level one, else `message`), never walked, never decoded beyond
+//     the one JSON.parse:
+//       * the code, only as one of KNOWN_CODES; any other string is `other`;
+//       * the description, MASKED (below), at most DESCRIPTION_MAX;
+//   - otherwise only the body's size: `(<n> bytes, not shown)`,
+//     `(over <max> bytes, not shown)`, `(body unreadable after <n> bytes, not
+//     shown)`, or `(no body)`.
+//   - an error that is not a refused refresh (no "(status): " in its message:
+//     a network or spawn error, or a refresh function's own words): its whole
+//     message, MASKED, at most ERROR_BODY_MAX. No branch trusts punctuation.
+//
+// MASKED means, in this order: control characters and escape sequences become
+// one space (sanitizeText); every literal occurrence of each token the reader
+// holds is cut (withoutSecrets, union of spans: `[redacted]`); every run of 16
+// or more characters from [A-Za-z0-9%+/=_\-.~\\] becomes `…`; the line is
+// capped; and the mask is applied once more after the cap.
+//
+// So no run of 16+ token-like characters reaches a line: neither a whole token
+// nor a piece of one of that length, literal or percent-, base64-, base64url-
+// or backslash-encoded.
+//
+// KNOWN GAPS
+//   - a piece of a token SHORTER than 16 characters that stands apart in prose
+//     (between spaces or punctuation outside the class) is shown;
+//   - a token the reader does not hold is cut only by the mask, so a piece of
+//     it under 16 characters can be shown, as above;
+//   - a URL, path or long identifier of 16+ such characters in a description
+//     is masked too (readability, not safety).
 
 /** The largest body read at all; a larger one is only counted. */
 export const REFRESH_BODY_MAX_BYTES = 64 * 1024;
 /** How much of an error_description is shown. */
 export const DESCRIPTION_MAX = 200;
-// The OAuth error code, shown only as a plain word: the rule of error-type.js
-// plainErrorType (W3e), held here until this branch is rebased past #194, and
-// stricter in one way: a longer value is dropped, not cut.
-const PLAIN_CODE = /^[a-z_]{1,32}$/;
+// The error codes shown as they are: RFC 6749 §5.2's token-endpoint codes, the
+// other OAuth codes the token endpoints answer (RFC 6749 §4.1.2.1, RFC 6750
+// §3.1), and the Anthropic API error types its nested shape carries. Any other
+// string, a held token that happens to be a lowercase word among them, is
+// `other` (xreview r3 #1: a [a-z_] pattern is not a credential guarantee).
+export const KNOWN_CODES = new Set([
+  'invalid_request', 'invalid_client', 'invalid_grant', 'unauthorized_client', 'unsupported_grant_type', 'invalid_scope',
+  'access_denied', 'server_error', 'temporarily_unavailable', 'invalid_token',
+  'invalid_request_error', 'authentication_error', 'permission_error', 'not_found_error', 'request_too_large',
+  'rate_limit_error', 'api_error', 'overloaded_error',
+]);
+// A refresh body as only its size, from refreshBodySummary or the bounded read:
+// passed through as it is, since nothing in this shape can hold a token.
+const NOT_SHOWN = /^\((?:no body|\d{1,12} bytes, not shown|over \d{1,12} bytes, not shown|body unreadable after \d{1,12} bytes, not shown)\)$/;
 // What a token, or an encoding of one (percent, base64, base64url, JSON or
-// backslash escapes), is made of. Any run of 16 or more of these in a
-// description is masked: no held token, whole or in part, encoded or not, is
-// shown beyond 15 characters, and plain prose keeps its words.
+// backslash escapes), is made of.
 const OPAQUE_RUN = /[A-Za-z0-9%+/=_\-.~\\]{16,}/g;
 
 /**
- * The OAuth error fields of a token endpoint's body, from fixed places only:
- * `error` (a string) and `error_description` at the top, or, for the nested
- * shape (upstream 38fa86d), `error.type` with `error.error_description`
- * (else the top-level one, else `error.message`). Null when the body is over
- * REFRESH_BODY_MAX_BYTES, not JSON, or neither shape.
+ * The OAuth error fields of a token endpoint's body, from fixed places only.
+ * Null when the body is over REFRESH_BODY_MAX_BYTES, not JSON, or neither shape.
  * @param {unknown} raw
  * @returns {{ code: unknown, description: unknown }|null}
  */
@@ -156,18 +196,20 @@ function oauthFields(raw) {
 }
 
 /**
- * An error description as it may be shown: the held secrets cut, every run of
- * 16+ token characters masked as "…", one line, at most `max`.
+ * Text as it may be shown (MASKED, see the header): normalised FIRST, then the
+ * held secrets cut, then 16+ runs masked, then capped, then masked again.
  * @param {unknown} text
  * @param {Array<string|null|undefined>} secrets
  * @param {number} [max]
  */
 export function maskedDescription(text, secrets, max = DESCRIPTION_MAX) {
-  return safeLine(withoutSecrets(text, secrets).replace(OPAQUE_RUN, '…'), max);
+  const masked = withoutSecrets(sanitizeText(text), secrets).replace(OPAQUE_RUN, '…');
+  return safeLine(masked, max).replace(OPAQUE_RUN, '…');
 }
 
 /**
- * The code and masked description a token endpoint's body allows, or null.
+ * The code (one of KNOWN_CODES, or `other`) and masked description a token
+ * endpoint's body allows, or null.
  * @param {unknown} raw
  * @param {Array<string|null|undefined>} secrets
  * @param {number} [max]
@@ -176,21 +218,21 @@ export function maskedDescription(text, secrets, max = DESCRIPTION_MAX) {
 export function refreshBodyFields(raw, secrets, max = DESCRIPTION_MAX) {
   const fields = oauthFields(raw);
   if (!fields) return null;
-  const code = typeof fields.code === 'string' && PLAIN_CODE.test(fields.code) ? fields.code : null;
+  const code = typeof fields.code !== 'string' || fields.code === '' ? null
+    : KNOWN_CODES.has(fields.code) ? fields.code : 'other';
   const description = typeof fields.description === 'string' ? maskedDescription(fields.description, secrets, max) : '';
   return code || description ? { code, description } : null;
 }
 
 /**
  * A token endpoint's error body as any reader may show it:
- * `error invalid_grant: Refresh token expired`. A body that is over 64 KiB,
- * not JSON, or not an OAuth error is `(<n> bytes, not shown)`; none at all is
- * `(no body)`.
+ * `error invalid_grant: Refresh token expired`, or its size only (header).
  * @param {unknown} raw
  * @param {Array<string|null|undefined>} secrets
  */
 export function refreshBodySummary(raw, secrets) {
   if (typeof raw !== 'string') return '(no body)';
+  if (NOT_SHOWN.test(raw)) return raw;
   const fields = refreshBodyFields(raw, secrets);
   if (!fields) return `(${Buffer.byteLength(raw, 'utf8')} bytes, not shown)`;
   const head = fields.code ? `error ${fields.code}` : 'error';
@@ -199,12 +241,11 @@ export function refreshBodySummary(raw, secrets) {
 
 /**
  * A failed refresh as any reader may log or keep it: the error's own prefix
- * (`Token refresh failed (400):`), then refreshBodySummary of the token
- * endpoint's RAW body kept for it (keepBody), with the given secrets. Without
- * a kept body, a message of that shape has its own body part summarised the
- * same way (it is never shown as is). Any other error - a network failure, a
- * spawn error, no "(status): " in it - is ours or node's words: the secrets
- * cut, one line, at most `max`.
+ * (`Token refresh failed (400):`), masked, then refreshBodySummary of the
+ * token endpoint's RAW body kept for it (keepBody) - or, without one, of the
+ * message's own body part - with the given secrets. Any other error (no
+ * "(status): " in its message) is its whole message MASKED, at most `max`:
+ * no branch trusts the message's punctuation (xreview r3 #3).
  * @param {unknown} err
  * @param {Array<string|null|undefined>} secrets
  * @param {number} [max]
@@ -212,8 +253,8 @@ export function refreshBodySummary(raw, secrets) {
 export function refreshFailureText(err, secrets, max = ERROR_BODY_MAX) {
   const message = String(/** @type {any} */ (err)?.message || err);
   const cut = message.indexOf('): ');
-  if (cut === -1) return safeLine(withoutSecrets(message, secrets), max);
+  if (cut === -1) return maskedDescription(message, secrets, max);
   const raw = keptBody(err);
-  const head = safeLine(withoutSecrets(message.slice(0, cut + 2), secrets).replace(OPAQUE_RUN, '…'), 80);
-  return safeLine(`${head} ${refreshBodySummary(typeof raw === 'string' ? raw : message.slice(cut + 3), secrets)}`, max);
+  const head = maskedDescription(message.slice(0, cut + 2), secrets, 80);
+  return safeLine(`${head} ${refreshBodySummary(typeof raw === 'string' ? raw : message.slice(cut + 3), secrets)}`, max).replace(OPAQUE_RUN, '…');
 }

@@ -31,7 +31,11 @@ export const DEFAULT_APPEAL_URL = 'https://claude.ai/restricted';
 // Anthropic's own hosts: no port or credentials, and not too long. Only its
 // scheme, host and path are kept: a query or fragment is dropped, since an
 // allowed host says nothing about what the rest of the URL carries (xreview
-// r1 #1); the caller also refuses a path holding a token it sent.
+// r1 #1); the caller also refuses a path holding a token it sent. The path
+// itself must be plain: letters, digits and / _ . - only, at most 200 of them,
+// so no percent escape (an encoded token compares unequal to the token: r2 #1)
+// and no markup can pass; anything else fails closed to the default link.
+const PLAIN_PATH = /^\/[A-Za-z0-9\/_.-]{0,200}$/;
 const LINK_HOSTS = new Set(['claude.ai', 'platform.claude.com', 'portal.anthropic.com']);
 const LINK_DOMAINS = ['claude.ai', 'anthropic.com'];
 
@@ -47,9 +51,8 @@ export function anthropicLink(candidate) {
   try { url = new URL(candidate); } catch { return null; }
   const host = url.hostname;
   const anthropic = LINK_HOSTS.has(host) || LINK_DOMAINS.some(d => host === d || host.endsWith(`.${d}`));
-  const plain = url.protocol === 'https:' && !url.username && !url.password && !url.port;
-  const link = `https://${host}${url.pathname}`;
-  return anthropic && plain && link.length <= 2048 ? link : null;
+  const plain = url.protocol === 'https:' && !url.username && !url.password && !url.port && PLAIN_PATH.test(url.pathname);
+  return anthropic && plain ? `https://${host}${url.pathname}` : null;
 }
 
 /**
@@ -63,7 +66,14 @@ export function anthropicLink(candidate) {
 export function appealLinkWithout(link, secrets) {
   const safe = anthropicLink(link);
   if (!safe) return DEFAULT_APPEAL_URL;
-  return secrets.some((s) => typeof s === 'string' && s !== '' && safe.includes(s)) ? DEFAULT_APPEAL_URL : safe;
+  // The link as shown and its path decoded: PLAIN_PATH already admits no
+  // escape, and this is the second lock on it (xreview r2 #1). A path that
+  // does not decode is refused too.
+  /** @type {string} */
+  let decoded;
+  try { decoded = decodeURIComponent(new URL(safe).pathname); } catch { return DEFAULT_APPEAL_URL; }
+  const holds = (/** @type {unknown} */ s) => typeof s === 'string' && s !== '' && (safe.includes(s) || decoded.includes(s));
+  return secrets.some(holds) ? DEFAULT_APPEAL_URL : safe;
 }
 
 /**

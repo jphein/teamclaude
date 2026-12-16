@@ -5,7 +5,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { refreshAccessToken, isRefreshRejection } from '../src/oauth.js';
 import { unavailableLine, holdLine, renderStatus } from '../src/status-renderer.js';
 import { problems } from '../src/dashboard.js';
-import { anthropicLink, holdAppealUrl, knownHold, holdText, DEFAULT_APPEAL_URL } from '../src/account-refusal.js';
+import { anthropicLink, holdAppealUrl, knownHold, holdText, appealLinkWithout, DEFAULT_APPEAL_URL } from '../src/account-refusal.js';
 import { exhaustedMessage } from '../src/server.js';
 import { createToolSet } from '../src/mcp-tools.js';
 import { readFileSync } from 'node:fs';
@@ -254,8 +254,13 @@ test('r1 #1: a link keeps its scheme, host and path only', () => {
   assert.equal(anthropicLink('https://claude.ai/restricted?refresh_token=x&a=1#frag'), 'https://claude.ai/restricted');
   assert.equal(anthropicLink('https://support.anthropic.com/appeal/case?id=9'), 'https://support.anthropic.com/appeal/case');
   assert.equal(anthropicLink('https://claude.ai/x#y'), 'https://claude.ai/x');
-  // An HTML-shaped link reaches nobody as markup: the URL parser percent-encodes it.
-  assert.equal(anthropicLink('https://claude.ai/"><img src=x onerror=alert(1)>'), 'https://claude.ai/%22%3E%3Cimg%20src=x%20onerror=alert(1)%3E');
+  // A path that is not plain (an escape, markup, too long) is no link at all (xreview r2 #1).
+  assert.equal(anthropicLink('https://claude.ai/"><img src=x onerror=alert(1)>'), null);
+  assert.equal(anthropicLink('https://claude.ai/appeal/%41bc'), null);
+  assert.equal(anthropicLink(`https://claude.ai/${'a'.repeat(201)}`), null);
+  assert.equal(anthropicLink(`https://claude.ai/${'a'.repeat(200)}`), `https://claude.ai/${'a'.repeat(200)}`);
+  assert.equal(anthropicLink('https://claude.ai/restricted'), 'https://claude.ai/restricted');
+  assert.equal(anthropicLink('https://claude.ai/appeal/abc'), 'https://claude.ai/appeal/abc');
 });
 
 test('r1 #1: an error_uri carrying the account\'s real tokens puts no token text in status, MCP, the dashboard or the journal', async () => {
@@ -362,7 +367,38 @@ test('r1 #4: both dashboards put the problems() text in the DOM as text, never a
   assert.match(dash, /function el\(tag, cls, text\) \{\n\s+var e = document\.createElement\(tag\);\n\s+if \(cls\) e\.className = cls;\n\s+if \(text != null\) e\.textContent = text;/);
 
   // And what it is handed for an adversarial link holds no markup at all.
+  // (xreview r2 #2: the problem must exist and carry the sanitized link before "no markup" means anything.)
   const hold = knownHold({ code: 'account_on_hold', link: 'https://claude.ai/"><script>alert(1)</script>', since: Date.now() });
-  const text = problems({ accounts: [{ name: 'a', unavailable: 'error', hold }] }).find((p) => p.kind === 'account')?.text ?? '';
-  assert.doesNotMatch(text, /[<>"]/);
+  const found = problems({ accounts: [{ name: 'a', unavailable: 'error', hold }] }).find((p) => p.kind === 'account');
+  assert.ok(found, 'the account problem is there');
+  assert.equal(found.text, 'Account a is on hold upstream (appeal: https://claude.ai/restricted).');
+  assert.doesNotMatch(found.text, /[<>"]/);
+});
+
+test('r2 #1: a percent-encoded token in the appeal path gives exactly the default link', async () => {
+  const enc = (/** @type {string} */ t) => `%${t.charCodeAt(0).toString(16)}${t.slice(1)}`; // %73k-ant-…
+  for (const uri of [
+    `https://claude.ai/appeal/${enc(RT)}`,
+    `https://claude.ai/appeal/${enc(AT)}`,
+    `https://claude.ai/appeal/${encodeURIComponent(RT).replace(/-/g, '%2D')}`,
+    'https://claude.ai/appeal/%E0%A4%A', // malformed escape
+  ]) {
+    const ep = await tokenServer(400, { ...HOLD, error_uri: uri });
+    const was = console.error;
+    console.error = () => {};
+    try {
+      const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: AT, refreshToken: RT, expiresAt: Date.now() - 1000 }], 0.98,
+        { refreshFn: (/** @type {string} */ rt) => refreshAccessToken(rt, ep.endpoint) });
+      await am.ensureTokenFresh(0);
+      assert.equal(am.accounts[0].hold?.link, 'https://claude.ai/restricted', uri);
+      assert.equal(am.getStatus().accounts[0].hold.detail, HOLD_TEXT, uri);
+    } finally {
+      console.error = was;
+      ep.srv.close();
+    }
+  }
+  // The second lock, on its own: a decoded path is compared too, and one that does not decode is refused.
+  assert.equal(appealLinkWithout('https://claude.ai/appeal/abc', [RT, AT]), 'https://claude.ai/appeal/abc');
+  assert.equal(appealLinkWithout('https://claude.ai/restricted', [RT, AT]), 'https://claude.ai/restricted');
+  assert.equal(appealLinkWithout(`https://claude.ai/appeal/${RT}`, [RT]), DEFAULT_APPEAL_URL);
 });

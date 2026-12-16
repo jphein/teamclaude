@@ -13,7 +13,7 @@ import { decideBand, pressureOf, pressureRank, assertNever } from './band-decisi
 import { BurnRateLearner, ConcurrencyLearner, scoreCandidate } from './adaptive-distribution.js';
 import { OutsideSpendTracker, OUTSIDE_SPEND_STATES, OUTSIDE_SPEND_SETTLE_MS, outsideSpendKey } from './outside-spend.js';
 import { forecastWindow } from './forecast.js';
-import { safeLine, withoutSecrets, ERROR_BODY_MAX } from './safe-text.js';
+import { safeLine, withoutSecrets, boundedBody, ERROR_BODY_MAX } from './safe-text.js';
 import { knownRefreshTokenExpiry, setRefreshTokenExpiry, withFamilyExpiry, expiryAfterReplacement, loginCommandFor } from './refresh-token-expiry.js';
 import { accountHold, knownHold, appealLinkWithout } from './account-refusal.js';
 import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
@@ -6345,10 +6345,18 @@ export class AccountManager {
       } catch (/** @type {any} */ err) {
         // The failure's words, once, for the journal and for what the client and
         // status are told: the tokens this account sent or holds cut out, one
-        // line, bounded (Flow 28aa7826). refreshAccessToken already bounds the
-        // endpoint's body; this also covers any other refresh function and the
-        // access token, which it never saw.
-        const failed = safeLine(withoutSecrets(String(err?.message || err), [sent, account.refreshToken, account.credential]), ERROR_BODY_MAX);
+        // line, bounded (Flow 28aa7826). A token endpoint's error carries its
+        // whole body (refresh token already cut) as the non-enumerable
+        // `bodyText`: the tokens held here are cut from THAT before any cap,
+        // since the message's own cap can halve an echoed access token, which
+        // could then no longer be matched (xreview r1 #1). Any other error is
+        // cut and bounded from its message.
+        const secrets = [sent, account.refreshToken, account.credential];
+        const message = String(err?.message || err);
+        const cut = message.indexOf('): ');
+        const failed = typeof err?.bodyText === 'string' && cut !== -1
+          ? safeLine(`${safeLine(message.slice(0, cut + 2), 80)} ${boundedBody(err.bodyText, secrets)}`, ERROR_BODY_MAX)
+          : safeLine(withoutSecrets(message, secrets), ERROR_BODY_MAX);
         console.error(`[TeamClaude] Token refresh failed for "${safeLine(account.name, 64)}": ${failed}`);
         // Why, until a refresh succeeds: what the client is told when this
         // account then fails its request (the coordinator's reason, a 429).

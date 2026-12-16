@@ -43,17 +43,53 @@ export function safeLine(value, max = 120) {
 
 // Upstream's own words about a refusal, with any of the given secrets (the
 // tokens that were sent) cut out: they become errorReason.detail, which status
-// shows and the state file keeps (xreview PR 179 r1, r2). Every non-empty
-// secret is cut, whatever its length, in one pass over the original text with
-// the longest first, so a secret that contains another is never left half shown.
+// shows and the state file keeps (xreview PR 179 r1, r2). Every occurrence of
+// every non-empty secret is found in the ORIGINAL text, and the union of those
+// spans is cut: overlapping occurrences merge into one `[redacted]`, so no
+// secret's head or tail survives beside another's (Flow 28aa7826 xreview r1
+// #2: `abcdefghi` with `abcdef` and `defghi` is `[redacted]`, not
+// `[redacted]ghi`). Occurrences that only touch stay two cuts, as before.
 // (Moved here from account-manager.js, Flow 28aa7826, so the token endpoints'
 // error messages are cut the same way.)
 /** @param {unknown} text @param {Array<string|null|undefined>} secrets */
 export function withoutSecrets(text, secrets) {
-  const list = [...new Set(secrets.filter(/** @returns {s is string} */ (s) => typeof s === 'string' && s !== ''))]
-    .sort((a, b) => b.length - a.length)
-    .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  return list.length ? String(text).replace(new RegExp(list.join('|'), 'g'), '[redacted]') : String(text);
+  const s = String(text);
+  const list = [...new Set(secrets.filter(/** @returns {x is string} */ (x) => typeof x === 'string' && x !== ''))];
+  /** @type {Array<[number, number]>} */
+  const spans = [];
+  for (const secret of list) {
+    for (let at = s.indexOf(secret); at !== -1; at = s.indexOf(secret, at + 1)) spans.push([at, at + secret.length]);
+  }
+  if (!spans.length) return s;
+  spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  let out = '';
+  let pos = 0;
+  for (let i = 0; i < spans.length;) {
+    const start = spans[i][0];
+    let end = spans[i][1];
+    // Every span that starts inside this one (overlaps it) is part of the cut.
+    for (i++; i < spans.length && spans[i][0] < end; i++) end = Math.max(end, spans[i][1]);
+    out += s.slice(pos, start) + '[redacted]';
+    pos = end;
+  }
+  return out + s.slice(pos);
+}
+
+/**
+ * Put a token endpoint's whole body on its error, with `secrets` cut out, as
+ * `bodyText`: NOT enumerable, so it never serializes (JSON.stringify, a
+ * structured log, an IPC payload) and only a caller that asks for it by name
+ * reads it. The message carries the body capped; a cap is lossy, so a token
+ * the endpoint does not know (the access token) can be cut in half by it and
+ * then no longer matched. The account manager cuts the tokens it holds from
+ * this whole body before it caps (Flow 28aa7826 xreview r1 #1).
+ * @param {Error} err
+ * @param {string} text
+ * @param {Array<string|null|undefined>} secrets
+ */
+export function attachBodyText(err, text, secrets) {
+  Object.defineProperty(err, 'bodyText', { value: withoutSecrets(text, secrets), enumerable: false, writable: false, configurable: true });
+  return err;
 }
 
 /** How much of a token endpoint's error body an error message carries. */

@@ -126,3 +126,90 @@ test('a refresh function that does not bound its own message is bounded by the m
     console.error = was;
   }
 });
+
+// ── xreview r1 (gpt-6.1-sol, on 1eee131) ─────────────────────────────────────
+
+test('r1 #1: an access token the endpoint cap would halve is still cut whole: no fragment in the journal or the reason', async () => {
+  // The reviewer's counterexample: three whole ATs, padding to 290, then an AT straddling character 300.
+  const body = AT.repeat(3) + 'x'.repeat(290 - 3 * AT.length) + AT;
+  assert.ok(body.length > ERROR_BODY_MAX && body.indexOf(AT, 290) === 290);
+  const ep = await endpoint(400, body);
+  /** @type {string[]} */
+  const journal = [];
+  const was = console.error;
+  console.error = (/** @type {any[]} */ ...a) => { journal.push(a.join(' ')); };
+  try {
+    // The endpoint's own message does hold the fragment (it never saw the access token) ...
+    const err = await refreshAccessToken(RT, ep.url).catch((e) => e);
+    assert.ok(err.message.includes(AT.slice(0, 10)), 'the capped message halves the trailing AT (the hazard)');
+    // ... but its whole body rides along, not enumerable, so it never serializes.
+    assert.equal(typeof err.bodyText, 'string');
+    assert.equal(Object.keys(err).includes('bodyText'), false);
+    assert.equal(JSON.stringify(err).includes('bodyText'), false);
+    assert.equal(JSON.stringify({ ...err }).includes(AT.slice(0, 4)), false);
+
+    const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: AT, refreshToken: RT, expiresAt: Date.now() - 1000 }], 0.98,
+      { refreshFn: (/** @type {string} */ rt) => refreshAccessToken(rt, ep.url) });
+    await am.ensureTokenFresh(0);
+    const reason = am.accounts[0]._lastRefreshFailure?.reason ?? '';
+    assert.match(reason, /^Token refresh failed \(400\): \[redacted\]\[redacted\]\[redacted\]x+\[redacted\]$/);
+    const fragment = AT.slice(0, 4); // 'sk-a': any piece of the AT's head
+    assert.equal(reason.includes(fragment), false, 'reason');
+    const lines = journal.filter((l) => l.includes('Token refresh failed for "a"'));
+    assert.equal(lines.length, 1);
+    for (const line of journal) assert.equal(line.includes(fragment), false, `journal: ${line.slice(0, 80)}`);
+    assert.ok(reason.length <= ERROR_BODY_MAX);
+  } finally {
+    console.error = was;
+    ep.srv.close();
+  }
+});
+
+test('r1 #1: the Codex refresh carries its whole body the same way', async () => {
+  const ep = await endpoint(400, `${RT} ${'q'.repeat(400)}`);
+  try {
+    const err = await refreshCodexToken(RT, ep.url).catch((e) => e);
+    assert.equal(typeof err.bodyText, 'string');
+    assert.equal(err.bodyText.includes(RT), false);
+    assert.equal(Object.keys(err).includes('bodyText'), false);
+    assert.equal(err.bodyText.length > ERROR_BODY_MAX, true, 'uncapped');
+  } finally {
+    ep.srv.close();
+  }
+});
+
+test('r1 #2: overlapping secrets are cut as the union of their spans', () => {
+  assert.equal(withoutSecrets('abcdefghi', ['abcdef', 'defghi']), '[redacted]');
+  assert.equal(withoutSecrets('xxabcdefghiyy', ['defghi', 'abcdef']), 'xx[redacted]yy');
+  // Nested, repeated, touching and none: as before.
+  // 'b' lies inside each 'abc': the union is the whole 'abc' (as the old longest-first pass gave too).
+  assert.equal(withoutSecrets('a abc b abc', ['abc', 'b']), 'a [redacted] [redacted] [redacted]');
+  assert.equal(withoutSecrets('abcabc', ['abc']), '[redacted][redacted]');
+  assert.equal(withoutSecrets('aaaa', ['aa']), '[redacted]');
+  assert.equal(withoutSecrets('nothing here', ['zz', '', null, undefined]), 'nothing here');
+  assert.equal(withoutSecrets('x', []), 'x');
+  assert.equal(withoutSecrets(`t ${RT}${AT} u`, [AT, RT]), 't [redacted][redacted] u');
+});
+
+test('r1 #3: the parsed fields read the whole body: decisive fields past character 300 still count', async () => {
+  const pad = 'p'.repeat(400);
+  const cases = [
+    { body: { pad, error: 'invalid_grant', error_description: 'Refresh token expired' }, oauthError: 'invalid_grant: Refresh token expired', grantRefused: true, hold: undefined },
+    { body: { pad, error: 'access_denied', error_description: 'account_on_hold', error_uri: 'https://claude.ai/restricted' }, oauthError: 'access_denied: account_on_hold', grantRefused: false, hold: { link: 'https://claude.ai/restricted', grant: 'access_denied' } },
+    { body: { pad, error: 'invalid_grant', error_description: 'account_on_hold' }, oauthError: 'invalid_grant: account_on_hold', grantRefused: true, hold: { link: 'https://claude.ai/restricted', grant: 'invalid_grant' } },
+  ];
+  for (const c of cases) {
+    const text = JSON.stringify(c.body);
+    assert.ok(text.indexOf('"error"') > ERROR_BODY_MAX, 'the decisive field is past the cap');
+    const ep = await endpoint(400, text);
+    try {
+      const err = await refreshAccessToken(RT, ep.url).catch((e) => e);
+      assert.equal(err.message.includes('"error"'), false, 'the capped message does not reach the field');
+      assert.equal(err.oauthError, c.oauthError);
+      assert.equal(err.grantRefused, c.grantRefused);
+      assert.deepEqual(err.accountOnHold, c.hold);
+    } finally {
+      ep.srv.close();
+    }
+  }
+});

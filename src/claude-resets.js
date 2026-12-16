@@ -196,21 +196,41 @@ export async function claimClaudeReset(account, { grantId, requestId }, { fetchI
  * the fork spends a reset only at a real wall, never at the proxy's own switch
  * threshold (Sen 2026-12-15 21:48, upstream a02ce29 not taken).
  *
+ * `bucket` is the weekly bucket that governs the model as the account manager sees it
+ * (`_weeklyBucketFor`, which honours a route's `bucket` override); without it the model's family
+ * default is used. A learned scoped weekly (e.g. Mythos) has no `*Reset` field here, so it does
+ * not rank; the walk still judges it before any claim (`_barsAfterReset`).
+ *
  * @param {Record<string, any>} account
  * @param {number} now
- * @param {{ model?: string|null }} [opts]
+ * @param {{ model?: string|null, bucket?: string|null }} [opts]
  */
-export function blockedUntil(account, now = Date.now(), { model = null } = {}) {
+export function blockedUntil(account, now = Date.now(), { model = null, bucket = null } = {}) {
   const q = account?.quota || {};
-  const family = model ? weeklyBucketForModel(model) : null;
+  const family = model ? (bucket || weeklyBucketForModel(model)) : null;
   let until = 0;
   for (const use of ['unified5h', 'unified7d', 'unified7dFable', 'unified7dSonnet']) {
     if (family && use !== 'unified5h' && use !== 'unified7d' && use !== family) continue;
     const reset = `${use}Reset`;
-    if (q[use] != null && q[use] >= 0.98 && q[reset] > now) until = Math.max(until, q[reset]);
+    if (q[use] != null && q[use] >= WALL && q[reset] > now) until = Math.max(until, q[reset]);
   }
   return until;
 }
+
+/** Whether two offers name the same accounts. @param {Set<any>|null} a @param {Set<any>|null} b */
+function sameSet(a, b) {
+  if (!a || !b || a.size !== b.size) return false;
+  for (const x of a) if (!b.has(x)) return false;
+  return true;
+}
+
+/** A reading at or past this is upstream's own wall, not the proxy's switch threshold. */
+const WALL = 0.98;
+
+/** The pool walk's sweep reads an account held out for one of these (or one that serves already). */
+const SWEEP_READ_REASONS = new Set(['quota', 'exhausted', 'throttled', 'upstream-rejected']);
+/** How long a walk that spent nothing answers the same refusal (same model, same offer) without reading again. */
+export const NOTHING_REUSE_MS = 60_000;
 
 /** The all-models weekly use (0..1) a normalized usage payload measured, or null. @param {any} usage */
 function weeklyOf(usage) {
@@ -251,8 +271,10 @@ export class ClaudeResetRedeemer {
     this.timeoutMs = timeoutMs;
     /** @type {WeakMap<object, { cooldownUntil: number, requestId: string|null, grantId: string|null }>} */
     this.state = new WeakMap();
-    /** @type {Promise<ClaudeRedeemResult>|null} */
+    /** @type {{ promise: Promise<ClaudeRedeemResult>, model: string|null, offer: Set<any>|null }|null} the attempt running now, with the refusal it answers (null for a manual or rule attempt) */
     this.inFlight = null;
+    /** @type {{ at: number, model: string, offer: Set<any>, r: ClaudeRedeemResult }|null} the last walk that found nothing to spend */
+    this.lastNothing = null;
     // The latest fleet hold this process armed. An account removed while its claim was in flight takes
     // its saved stamp out of the fleet; this keeps the hold in force anyway (upstream d230e1d).
     this.heldUntil = 0;
@@ -305,6 +327,13 @@ export class ClaudeResetRedeemer {
    * Give back a hold `_holdFleet` armed (a rule reservation nothing was spent on). Only stamps still
    * carrying that hold are restored, so a later, longer hold is never undone.
    *
+   * Ownership is the hold's timestamp, which is a stated limit rather than a token: another hold that
+   * landed on exactly the same millisecond would be given back with this one. Only this redeemer arms
+   * holds, its attempts never overlap (`inFlight`), and an attempt starts only once `fleetHoldUntil` has
+   * passed, so the hold it arms is strictly later than any before it; an equal value can only come from outside
+   * (a hand-edited or restored state file), and then the release errs toward a shorter hold, which the
+   * next attempt's fleet-hold check and per-seat cooldown still bound.
+   *
    * @param {{ until: number, heldUntil: number, prev: Map<Record<string, any>, any> }|null} snap
    */
   _releaseHold(snap) {
@@ -333,8 +362,14 @@ export class ClaudeResetRedeemer {
    * switch as the Codex redeemer (`autoRedeemResets`), read off the shared
    * config per refusal so a toggle applies at once.
    *
-   * `model` is the refused request's model: it ranks the walk on the windows that bar that model, and
-   * lets a fresh read that shows an account can serve it after all end the walk with nothing spent.
+   * The fork spends a banked reset only at a real wall: no offered account can serve THIS request's
+   * model on fresh data, and the account spent on can serve it once the reset lands (Sen 2026-12-15
+   * 21:48). `model` is that request's model, and it is required: with no model nothing is spent
+   * automatically, since a model-less availability verdict cannot see a family wall.
+   *
+   * Attempts never overlap. A refusal that arrives while one runs waits for it, then takes its answer
+   * only when it was for the same model and the same offered accounts, or when it spent a reset (the
+   * server then selects again for its own model). Otherwise it walks itself, behind the fleet hold.
    *
    * @param {Record<string, any>[]} accounts
    * @param {{ model?: string|null }} [opts]
@@ -343,36 +378,216 @@ export class ClaudeResetRedeemer {
   async maybeRedeemForPool(accounts, { model = null } = {}) {
     if (this.config?.autoRedeemResets !== true) return { redeemed: false, reason: 'auto-redeem is switched off' };
     if (!accounts?.length) return { redeemed: false, reason: 'no candidate accounts' };
-    if (this.inFlight) return this.inFlight;
-    const attempt = this._attempt(accounts, { model }).finally(() => { this.inFlight = null; });
-    this.inFlight = attempt;
-    return attempt;
+    if (typeof model !== 'string' || !model) return { redeemed: false, reason: 'no model named, so nothing is spent automatically' };
+    const offer = new Set(accounts);
+    while (this.inFlight) {
+      const running = this.inFlight;
+      const r = await running.promise.catch(() => null);
+      if (r && (r.redeemed || (running.model === model && sameSet(running.offer, offer)))) return r;
+      // Not this request's answer: loop, so a refusal that also waited does not start a second walk at once.
+    }
+    // A dry pool is refused once per request: a walk that just found nothing to spend for this model and
+    // this offer answers again for a minute, rather than reading every account per request. Never a
+    // spend, and never an "available" (that one the server must act on while it is true).
+    const last = this.lastNothing;
+    if (last && last.model === model && sameSet(last.offer, offer) && this.now() - last.at < NOTHING_REUSE_MS) return last.r;
+    const startedAt = this.now();
+    const promise = this._attempt(accounts, { model })
+      .then(r => {
+        // A walk that armed the fleet hold is answered by the hold itself, which says why.
+        this.lastNothing = !r.redeemed && !r.available && this.now() >= this.fleetHoldUntil ? { at: startedAt, model, offer, r } : null;
+        return r;
+      })
+      .finally(() => { if (this.inFlight?.promise === promise) this.inFlight = null; });
+    this.inFlight = { promise, model, offer };
+    return promise;
   }
 
   /**
    * @param {Record<string, any>[]} accounts
-   * @param {{ model?: string|null }} [opts]
+   * @param {{ model: string }} opts
    */
-  async _attempt(accounts, { model = null } = {}) {
+  async _attempt(accounts, { model }) {
     const now = this.now();
     if (now < this.fleetHoldUntil) return { redeemed: false, reason: 'holding off after a recent Claude reset attempt' };
     const deadline = now + this.timeoutMs;
-    const candidates = accounts
-      .filter(a => this._isClaude(a) && a.orgUuid && !a.disabled && a.autoRedeemReset !== false)
+    const listed = (/** @type {Record<string, any>} */ a) => (this.am.accounts || []).includes(a);
+    const offered = accounts.filter(a => this._isClaude(a) && listed(a));
+    // Fresh data for EVERY offered account before anything is spent, whether or not it could hold a
+    // usable reset: a seat skipped for reset eligibility can still serve the request (upstream d230e1d,
+    // widened to the whole offer).
+    /** @type {Map<Record<string, any>, { read?: any, error?: string }>} */
+    const fresh = new Map();
+    const sweep = await this._sweep(offered, model, deadline, fresh);
+    if (sweep) return sweep;
+    const bucket = this._bucketFor(model);
+    const candidates = offered
+      .filter(a => listed(a) && a.orgUuid && !a.disabled && a.autoRedeemReset !== false)
       .filter(a => a.quota?.resetCredits?.available !== 0)
       .filter(a => now >= this._stateFor(a).cooldownUntil)
-      .sort((a, b) => blockedUntil(b, now, { model }) - blockedUntil(a, now, { model }));
+      .sort((a, b) => blockedUntil(b, now, { model, bucket }) - blockedUntil(a, now, { model, bucket }));
     let reason = 'no Claude account holds a usable reset';
     for (const account of candidates) {
       if (this.now() >= deadline) { reason = 'ran out of the redeem budget'; break; }
-      const r = await this._redeem(account, deadline, { auto: true, model });
-      // A fresh read shows this account can serve the refused request: the pool is not dry, so the walk
-      // ends with nothing spent and the server selects again (upstream d230e1d).
+      const r = await this._redeem(account, deadline, { auto: true, model, preRead: fresh.get(account) || { error: 'no fresh read' } });
       if (r.redeemed || r.available) return r;
       reason = r.reason;
       if (this.now() < this.fleetHoldUntil) break;
     }
     return { redeemed: false, reason };
+  }
+
+  /** The weekly bucket that governs `model` as the account manager sees it (route overrides included). @param {string} model */
+  _bucketFor(model) {
+    return typeof this.am._weeklyBucketFor === 'function' ? this.am._weeklyBucketFor(model) : weeklyBucketForModel(model);
+  }
+
+  /**
+   * One explicit availability verdict: true only when the manager answers "no reason" (null). A
+   * missing method, or any other answer, is "cannot serve" for availability and "unsure" for spending.
+   * @param {Record<string, any>} account @param {string} model @returns {'serves'|'barred'|'unknown'}
+   */
+  _verdict(account, model) {
+    if (typeof this.am.unavailableReason !== 'function') return 'unknown';
+    const why = this.am.unavailableReason(account, model);
+    return why === null ? 'serves' : typeof why === 'string' ? 'barred' : 'unknown';
+  }
+
+  /**
+   * Why spending `grant` on `account` would not let it serve `model`, or null when it would. Judged on
+   * the account's (freshly applied) quota the way the manager bars a request: the 5-hour window against
+   * its threshold, and the shared weekly and the governing family or scoped weekly against the governing
+   * bucket's threshold (`_nearQuotaTrip`).
+   *
+   * - One weekly reading that bars the model must be at upstream's wall (>= WALL). A reading parked at
+   *   the switch threshold below it is headroom, not a wall, and a wall that does not bar this model
+   *   (a Fable weekly for an Opus request) buys this request nothing.
+   * - Every reading that bars the model must be one the reset clears: the 5-hour window needs
+   *   `five_hour`, the shared weekly needs `seven_day`. A family or scoped weekly parked below the wall
+   *   is not in upstream's `exhausted` list, so no grant is known to clear it: declined.
+   *
+   * A family weekly AT the wall is taken to be one of upstream's exhausted limits, which the caller has
+   * already required the grant to clear; its name there is upstream's own (not mapped here).
+   *
+   * @param {Record<string, any>} account @param {string} model @param {{ clears: string[] }} grant
+   * @returns {string|null}
+   */
+  _barsAfterReset(account, model, grant) {
+    const w = this._readings(account, model);
+    const label = w.bucket === 'unified7d' ? 'scoped' : w.bucket;
+    if (!((w.sharedBars && w.shared >= WALL) || (w.famBars && w.fam >= WALL))) {
+      return `no weekly wall bars ${safeLine(model, 64)} on it (a reading parked at the switch threshold is headroom, not a wall); nothing spent`;
+    }
+    if (w.fiveBars && !grant.clears.includes('five_hour')) return 'its reset would leave the 5-hour window barring the request; nothing spent';
+    if (w.sharedBars && !grant.clears.includes('seven_day')) return 'its reset would leave the shared weekly barring the request; nothing spent';
+    if (w.famBars && w.fam < WALL) return `its ${label} weekly is parked at the switch threshold, and no reset is known to clear that; nothing spent`;
+    return null;
+  }
+
+  /**
+   * The quota readings that bar `model` on `account`, judged as the manager judges them: the 5-hour
+   * window against its threshold, the shared weekly and the governing family or scoped weekly against
+   * the governing bucket's threshold.
+   * @param {Record<string, any>} account @param {string} model
+   */
+  _readings(account, model) {
+    const am = this.am;
+    const q = account.quota || {};
+    const bucket = this._bucketFor(model);
+    const thr = (/** @type {string} */ b) => (typeof am.thresholdFor === 'function' ? am.thresholdFor(b, account) : WALL);
+    const num = (/** @type {unknown} */ v) => typeof v === 'number' && Number.isFinite(v);
+    const tW = thr(bucket);
+    const shared = q.unified7d;
+    const fam = bucket !== 'unified7d' ? q[bucket]
+      : (typeof am._scopedWeekly === 'function' ? am._scopedWeekly(account, model)?.utilization : null);
+    const five = q.unified5h;
+    const sharedBars = num(shared) && shared >= tW;
+    const famBars = num(fam) && fam >= tW;
+    const fiveBars = num(five) && five >= thr('unified5h');
+    return { bucket, shared, fam, five, sharedBars, famBars, fiveBars };
+  }
+
+  /**
+   * Whether `account` is held out of `model` only by the proxy's own switch thresholds: every reading
+   * that bars it is below upstream's wall, so it still has headroom (Sen 2026-12-15 21:48). Such a seat
+   * means the pool is not at a real wall, and no reset is spent while it is offered.
+   * @param {Record<string, any>} account @param {string} model
+   */
+  _parkedOnly(account, model) {
+    const w = this._readings(account, model);
+    const bars = [[w.fiveBars, w.five], [w.sharedBars, w.shared], [w.famBars, w.fam]].filter(([b]) => b);
+    return bars.length > 0 && bars.every(([, v]) => /** @type {number} */ (v) < WALL);
+  }
+
+  /**
+   * Refresh and read every offered account (in parallel, inside the budget), apply each fresh reading,
+   * and answer before the walk: `available` when an offered account can serve `model` after all, or a
+   * refusal when the pool cannot be shown dry (a read failed on an account held out on its quota, whose
+   * reading could have gone stale). Null when the walk may go on. Reads land in `fresh` for the walk.
+   *
+   * @param {Record<string, any>[]} offered @param {string} model @param {number} deadline
+   * @param {Map<Record<string, any>, { read?: any, error?: string }>} fresh
+   * @returns {Promise<ClaudeRedeemResult|null>}
+   */
+  async _sweep(offered, model, deadline, fresh) {
+    // Only an account a reading can say something about is read: one that serves already, or one held out
+    // on its quota or on a verdict a reset clears. Disabled, routed-away, errored or capped accounts
+    // cannot serve whatever their usage says. Every read is this attempt's own: nothing is reused, so
+    // a spend never rests on an older reading (the read cost is bounded by NOTHING_REUSE_MS instead).
+    const toRead = offered.filter(a => {
+      const why = typeof this.am.unavailableReason === 'function' ? this.am.unavailableReason(a, model) : 'unknown';
+      return why === null || SWEEP_READ_REASONS.has(why);
+    });
+    const results = await Promise.all(toRead.map(a => this._freshRead(a, deadline)));
+    toRead.forEach((a, i) => fresh.set(a, results[i]));
+    if (this.now() >= deadline) return { redeemed: false, reason: 'ran out of the redeem budget before every account was read; nothing spent' };
+    for (const a of offered) {
+      if (!(this.am.accounts || []).includes(a)) continue; // removed meanwhile: it serves nothing
+      const got = fresh.get(a);
+      if (got?.read?.usage && !got.read.usage.error) {
+        try { this.am.applyUsageData(a.index, got.read.usage); } catch { /* judged on what the proxy already held */ }
+      }
+      const v = this._verdict(a, model);
+      const name = safeLine(a.name, 64);
+      if (v === 'serves') return { redeemed: false, available: true, account: name, reason: 'a fresh read shows it can serve the request; nothing spent' };
+      if (v === 'unknown') return { redeemed: false, account: name, reason: 'its availability could not be judged; nothing spent' };
+      const why = this.am.unavailableReason(a, model);
+      // Held out on its quota with no fresh reading: that reading may be stale, so the pool is not known dry.
+      if (got?.error && why === 'quota') {
+        return { redeemed: false, account: name, reason: `could not read it fresh (${got.error}), so the pool is not known to be dry; nothing spent` };
+      }
+      // Held out only by the proxy's own threshold: it has headroom, so this is no real wall.
+      if (why === 'quota' && this._parkedOnly(a, model)) {
+        return { redeemed: false, account: name, reason: 'it is parked at its switch threshold with headroom left, so the pool is not at a real wall; nothing spent' };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Refresh the token and read the reset block and usage, both inside the budget. A refresh or a read
+   * that finishes at or after the deadline is not acted on.
+   * @param {Record<string, any>} account @param {number} deadline
+   * @returns {Promise<{ read?: any, error?: string }>}
+   */
+  async _freshRead(account, deadline) {
+    if (this.now() >= deadline) return { error: 'out of budget' };
+    /** @type {ReturnType<typeof setTimeout>|undefined} */
+    let timer;
+    let refreshed;
+    try {
+      refreshed = await Promise.race([
+        Promise.resolve().then(() => this.am.ensureTokenFresh(account.index)).then(() => true),
+        new Promise(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - this.now())); }),
+      ]);
+    } catch (/** @type {any} */ err) {
+      return { error: `token refresh failed (${safeLine(err?.message || String(err), 80)})` };
+    } finally { clearTimeout(timer); }
+    if (!refreshed || this.now() >= deadline) return { error: 'token refresh did not finish within the redeem budget' };
+    const read = await this.statusFn(account, { timeoutMs: Math.max(1, deadline - this.now()) });
+    if (this.now() >= deadline) return { error: 'the status read finished after the redeem budget' };
+    if (read?.error) return { error: `could not read reset status (${read.error})` };
+    return { read };
   }
 
   /**
@@ -439,8 +654,9 @@ export class ClaudeResetRedeemer {
         if (dryRun) state.cooldownUntil = savedCooldown;
         return { ...r, ...observe, ...(holdBroken ? { holdBroken: true } : {}) };
       })
-      .finally(() => { this.inFlight = null; });
-    this.inFlight = attempt;
+      .finally(() => { if (this.inFlight?.promise === attempt) this.inFlight = null; });
+    // A pool refusal that waits on this takes its answer only if it spent a reset (model null matches none).
+    this.inFlight = { promise: attempt, model: null, offer: null };
     return attempt;
   }
 
@@ -473,56 +689,47 @@ export class ClaudeResetRedeemer {
     const observe = { weeklyBefore: /** @type {number|null} */ (null), weeklyAfter: /** @type {number|null} */ (null), fiveHourBefore: /** @type {number|null} */ (null), fiveHourAfter: /** @type {number|null} */ (null), grantId: /** @type {string|null} */ (null) };
     const attempt = this._redeem(account, now + CLAUDE_MANUAL_REDEEM_BUDGET_MS, { why: `rule ${rule}${why ? `: ${why}` : ''}`, rule, observe, auto: true, pool5h })
       .then(r => ({ ...r, rule, ...observe }))
-      .finally(() => { this.inFlight = null; });
-    this.inFlight = attempt;
+      .finally(() => { if (this.inFlight?.promise === attempt) this.inFlight = null; });
+    this.inFlight = { promise: attempt, model: null, offer: null };
     return attempt;
   }
 
   /**
    * @param {Record<string, any>} account
    * @param {number} deadline
-   * @param {{ why?: string, dryRun?: boolean, rule?: 'expiry'|'five-hour'|null, auto?: boolean, model?: string|null, pool5h?: () => number|null, observe?: { weeklyBefore: number|null, weeklyAfter: number|null, fiveHourBefore?: number|null, fiveHourAfter?: number|null, grantId?: string|null }|null }} [opts]
+   * @param {{ why?: string, dryRun?: boolean, rule?: 'expiry'|'five-hour'|null, auto?: boolean, model?: string|null, preRead?: { read?: any, error?: string }|null, pool5h?: () => number|null, observe?: { weeklyBefore: number|null, weeklyAfter: number|null, fiveHourBefore?: number|null, fiveHourAfter?: number|null, grantId?: string|null }|null }} [opts]
+   *   `preRead`: the pool walk's fresh read of this account (`_sweep`), already applied; no second read.
    * @returns {Promise<ClaudeRedeemResult & { wouldRedeem?: boolean }>}
    */
-  async _redeem(account, deadline, { why = 'no Claude account can serve the request', dryRun = false, rule = null, auto = false, model = null, pool5h = () => null, observe = null } = {}) {
+  async _redeem(account, deadline, { why = 'no Claude account can serve the request', dryRun = false, rule = null, auto = false, model = null, preRead = null, pool5h = () => null, observe = null } = {}) {
     const name = safeLine(account.name, 64);
     const state = this._stateFor(account);
     const now = this.now();
-    const left = () => Math.max(1, deadline - this.now());
-    // ensureTokenFresh takes no timeout and joins any refresh already running: race it against the
-    // attempt's budget, and never act on a refresh that lands late (upstream d230e1d).
-    /** @type {ReturnType<typeof setTimeout>|undefined} */
-    let refreshTimer;
-    let refreshed;
-    try {
-      refreshed = await Promise.race([
-        Promise.resolve().then(() => this.am.ensureTokenFresh(account.index)).then(() => true),
-        new Promise(resolve => { refreshTimer = setTimeout(() => resolve(false), left()); }),
-      ]);
-    } catch (/** @type {any} */ err) {
+    // Never hands out time past the deadline: every network step checks `expired()` after it lands,
+    // and the claim right before it starts, with only the time that is left (never a floor).
+    const left = () => Math.max(0, deadline - this.now());
+    const expired = () => this.now() >= deadline;
+    const poolWalk = auto && !rule;
+    if (poolWalk && (typeof model !== 'string' || !model)) return { redeemed: false, account: name, reason: 'no model named, so nothing is spent automatically' };
+    // ensureTokenFresh takes no timeout and joins any refresh already running: `_freshRead` races it
+    // against the budget, and a refresh or read that lands at or after the deadline is not acted on.
+    const got = preRead || await this._freshRead(account, deadline);
+    if (got.error || !got.read) {
       state.cooldownUntil = now + DECLINED_COOLDOWN_MS; // never a refresh per response
-      return { redeemed: false, account: name, reason: `token refresh failed (${safeLine(err?.message || String(err), 80)})` };
-    } finally { clearTimeout(refreshTimer); }
-    if (!refreshed) {
-      state.cooldownUntil = now + DECLINED_COOLDOWN_MS;
-      return { redeemed: false, account: name, reason: 'token refresh did not finish within the redeem budget' };
+      return { redeemed: false, account: name, reason: got.error || 'no reading' };
     }
-    const read = await this.statusFn(account, { timeoutMs: left() });
-    if (read?.error) {
-      state.cooldownUntil = now + DECLINED_COOLDOWN_MS;
-      return { redeemed: false, account: name, reason: `could not read reset status (${read.error})` };
-    }
+    const read = got.read;
     if (observe) { observe.weeklyBefore = weeklyOf(read.usage); observe.fiveHourBefore = fiveHourOf(read.usage); }
-    // The pool-dry walk (auto, no rule): apply the fresh reading first. If it shows this account can
-    // serve the refused request after all (the reading the proxy held had gone stale), the pool is not
-    // dry: spend nothing and let the server select again (upstream d230e1d). An account the proxy holds
-    // out at its own switch threshold still reads unavailable here and is judged below as before, where
-    // only an upstream weekly wall is ever spent on (Sen 2026-12-15 21:48).
-    if (auto && !rule && model && read.usage && !read.usage.error && (this.am.accounts || []).includes(account)) {
-      try { this.am.applyUsageData(account.index, read.usage); } catch { /* judged on what the proxy already held */ }
-      if (this.am.unavailableReason?.(account, model) == null) {
-        return { redeemed: false, available: true, account: name, reason: 'a fresh read shows it can serve the request; nothing spent' };
+    if (poolWalk) {
+      // The pool walk's sweep read and applied this account inside this attempt (`preRead`); a caller
+      // with no such read has it applied here. Should it show the account can serve the refused model,
+      // the pool is not dry: spend nothing, the server selects again (upstream d230e1d).
+      if (!preRead && read.usage && !read.usage.error && (this.am.accounts || []).includes(account)) {
+        try { this.am.applyUsageData(account.index, read.usage); } catch { /* judged on what the proxy already held */ }
       }
+      const v = this._verdict(account, /** @type {string} */ (model));
+      if (v === 'serves') return { redeemed: false, available: true, account: name, reason: 'a fresh read shows it can serve the request; nothing spent' };
+      if (v === 'unknown') return { redeemed: false, account: name, reason: 'its availability could not be judged; nothing spent' };
     }
     const status = read.reset;
     if (!status || !status.eligible) {
@@ -583,6 +790,14 @@ export class ClaudeResetRedeemer {
         state.cooldownUntil = now + DECLINED_COOLDOWN_MS;
         return { redeemed: false, account: name, reason: `its reset does not clear ${uncovered.join(', ')}` };
       }
+      // Upstream's wall must be one that bars THIS model, and once the reset lands the account must be
+      // able to serve it: a reading the proxy parks at its switch threshold is headroom, not a wall, and
+      // one the reset is not known to clear still bars the request (Sen 2026-12-15 21:48). The verdict
+      // depends on the model, so it sets no account-wide cooldown: another model's refusal is judged anew.
+      if (poolWalk) {
+        const no = this._barsAfterReset(account, /** @type {string} */ (model), grant);
+        if (no) return { redeemed: false, account: name, reason: no };
+      }
     }
     // Upstream already says a claim now would answer `cooldown`: save the POST.
     if (status.cooldownUntil != null && status.cooldownUntil > now) {
@@ -632,8 +847,8 @@ export class ClaudeResetRedeemer {
       const pool = pool5h();
       if (pool == null || !(pool < 0.2)) return refuse('the pool\'s 5-hour headroom recovered');
     }
-    // The reservation covers the claim only while the attempt is inside its deadline.
-    if (rule && this.now() >= deadline) return refuse('ran out of time before the claim');
+    // Every path, not only a rule's reservation: nothing is claimed once the attempt's budget is spent.
+    if (expired()) return refuse('ran out of time before the claim; nothing spent');
     // Every path asks again right before the irreversible claim: an account removed during the refresh,
     // the read or the save (CLI, management tools, a sync, a reload) is declined (upstream d230e1d).
     if (!(this.am.accounts || []).includes(account)) return refuse('the account was removed during the attempt; nothing spent');

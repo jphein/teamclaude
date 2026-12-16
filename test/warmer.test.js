@@ -349,9 +349,9 @@ test('a rolling slot defers an account until just after its near-future reset', 
 // The cooldown is asked about when the warm-up would be sent, not when the slot
 // is scheduled: a rolling slot still defers an account in a cooldown, and the
 // deferred warm-up asks again when it fires.
-for (const [what, cooldownMs, warmed] of [
-  ['has ended', 20_000, true],
-  ['is still running', 10 * 60_000, false],
+for (const [what, ended, warmed] of [
+  ['has ended', true, true],
+  ['is still running', false, false],
 ]) {
   test(`a rolling slot defers an account in its entitlement cooldown, and warms it only if the cooldown ${what}`, async () => {
     const am = new AccountManager([oauth('near'), oauth('idle')], 0.98);
@@ -372,12 +372,15 @@ for (const [what, cooldownMs, warmed] of [
     warmer.start();
 
     now = Date.parse('2030-09-01T07:30:00.001Z');
-    am.accounts[0].entitlementDeniedUntil = now + cooldownMs; // on the warmer's clock
+    // On the account manager's clock, as a refused request writes it, not on the
+    // warmer's injected one: the cooldown is the manager's to time (W3w, c046e14).
+    am.markEntitlementDenied(0, { seconds: 600 });
     await timers[0].fn();
     const deferred = timers.find(timer => timer.delay === 70_000);
     assert.ok(deferred, 'the near-reset account is still deferred until reset + 10s');
 
     now = Date.parse('2030-09-01T07:31:10.001Z');
+    if (ended) am.accounts[0].entitlementDeniedUntil = Date.now() - 1;
     const log = console.log;
     console.log = () => {};
     try { await deferred.fn(); } finally { console.log = log; }

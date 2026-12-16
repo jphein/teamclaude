@@ -13,7 +13,7 @@ import { decideBand, pressureOf, pressureRank, assertNever } from './band-decisi
 import { BurnRateLearner, ConcurrencyLearner, scoreCandidate } from './adaptive-distribution.js';
 import { OutsideSpendTracker, OUTSIDE_SPEND_STATES, OUTSIDE_SPEND_SETTLE_MS, outsideSpendKey } from './outside-spend.js';
 import { forecastWindow } from './forecast.js';
-import { safeLine } from './safe-text.js';
+import { safeLine, withoutSecrets, ERROR_BODY_MAX } from './safe-text.js';
 import { knownRefreshTokenExpiry, setRefreshTokenExpiry, withFamilyExpiry, expiryAfterReplacement, loginCommandFor } from './refresh-token-expiry.js';
 import { accountHold, knownHold, appealLinkWithout } from './account-refusal.js';
 import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
@@ -82,19 +82,6 @@ const MAX_RECENT_MODELS = 8;
 // rejected never works again, so the rejection outlives a restart for as long
 // as the account still holds that token (upstream 311c21d).
 const PERSISTED_ERROR_CODES = new Set(['credential_rejected', 'refresh_rejected']);
-
-// Upstream's own words about a refusal, with any of the given secrets (the
-// tokens that were sent) cut out: they become errorReason.detail, which status
-// shows and the state file keeps (xreview PR 179 r1, r2). Every non-empty
-// secret is cut, whatever its length, in one pass over the original text with
-// the longest first, so a secret that contains another is never left half shown.
-/** @param {string} text @param {Array<string|null|undefined>} secrets */
-function withoutSecrets(text, secrets) {
-  const list = [...new Set(secrets.filter(/** @returns {s is string} */ (s) => typeof s === 'string' && s !== ''))]
-    .sort((a, b) => b.length - a.length)
-    .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  return list.length ? String(text).replace(new RegExp(list.join('|'), 'g'), '[redacted]') : String(text);
-}
 
 // Which tokens an account holds, as a digest: the state file names the
 // rejected token without holding it.
@@ -6356,7 +6343,13 @@ export class AccountManager {
         // date the account now holds (no key: none, and none is saved).
         this._onTokenRefresh?.(account.index, setRefreshTokenExpiry({ ...newTokens }, refreshTokenExpiresAt));
       } catch (/** @type {any} */ err) {
-        console.error(`[TeamClaude] Token refresh failed for "${safeLine(account.name, 64)}": ${err.message}`);
+        // The failure's words, once, for the journal and for what the client and
+        // status are told: the tokens this account sent or holds cut out, one
+        // line, bounded (Flow 28aa7826). refreshAccessToken already bounds the
+        // endpoint's body; this also covers any other refresh function and the
+        // access token, which it never saw.
+        const failed = safeLine(withoutSecrets(String(err?.message || err), [sent, account.refreshToken, account.credential]), ERROR_BODY_MAX);
+        console.error(`[TeamClaude] Token refresh failed for "${safeLine(account.name, 64)}": ${failed}`);
         // Why, until a refresh succeeds: what the client is told when this
         // account then fails its request (the coordinator's reason, a 429).
         // Only while the account still holds the refresh token that was sent,
@@ -6367,7 +6360,7 @@ export class AccountManager {
         // token's reason: the request in flight among them, which is answered
         // from this when the tokens that arrived have expired too.
         if (account.refreshToken === sent || err?.status === 429 || isRoutingFailure(err)) {
-          account._lastRefreshFailure = { at: Date.now(), reason: safeLine(String(err?.message || err), 300), status: err?.status };
+          account._lastRefreshFailure = { at: Date.now(), reason: failed, status: err?.status };
         }
         // An account on hold (ef77a3c, W3c): named, for the token it still
         // holds only. What becomes of the token is decided below, exactly as

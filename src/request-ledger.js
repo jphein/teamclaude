@@ -35,6 +35,17 @@
 //   (stats().errors) and said ONCE, then once more when the ledger writes again.
 // - Strings are cut at 200 characters and must be strings; token counts must be finite and non-negative (else 0).
 //   JSON.stringify escapes what is left, so no field can break a line.
+//
+// - A banked-reset RULE attempt (src/reset-rules.js, via index.js) writes a row of its own to the same day file
+//   (Flow c72cd862, Sen 2026-12-16): the five-hour and expiry spends since 11-16 could not be audited, since the
+//   VM journal has no timestamps and nothing recorded the pool's live_seats when a rule spent.
+//
+//   {"t":"…Z","kind":"reset_rule","at":"…Z","seat":"claude3","rule":"five-hour","grant":"…",
+//    "verdict":"redeemed","live_seats":0}
+//
+//   `t` is when the row was written (as for every row), `at` when the attempt began and `live_seats` the pool's
+//   count at that moment (AccountManager.liveSeats, the /quota figure). `verdict` is redeemed, no_verdict (may be
+//   spent), not_redeemed or failed (the attempt threw). A request row has no `kind`; readers tell the two apart by it.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -77,11 +88,16 @@ const DAY_FILE = /^requests-(\d{4}-\d\d-\d\d)\.jsonl$/;
 const str = (v) => (typeof v === 'string' && v ? v.slice(0, MAX_STR) : null);
 /** @param {unknown} v */
 const count = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
+/** The verdicts a reset-rule row may carry; anything else is written as null. */
+const RULE_VERDICTS = new Set(['redeemed', 'no_verdict', 'not_redeemed', 'failed']);
+/** An ISO-8601 UTC time as Date#toISOString writes it, else null (never free text). @param {unknown} v */
+const isoOrNull = (v) => (typeof v === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(v) ? v : null);
 /** @param {unknown} v */
 const whole = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
 
 /**
  * @typedef {{ record: (rec: { seat?: unknown, client?: unknown, session?: unknown, model?: unknown, method?: unknown, path?: unknown, status?: unknown, ms?: unknown, usage?: Record<string, unknown>|null }) => void,
+ *   recordResetRule: (rec: { at?: unknown, seat?: unknown, rule?: unknown, grant?: unknown, verdict?: unknown, liveSeats?: unknown }) => void,
  *   stats: () => { dir: string, written: number, errors: number, dropped: number, day: string|null }, close: () => void }} RequestLedger
  */
 
@@ -207,18 +223,42 @@ export function createRequestLedger({ dir, keepDays = 30, maxDayBytes = 64 * 102
    *           usage?: Record<string, unknown>|null }} rec
    */
   function record(rec) {
-    try {
-      const t = now().toISOString();
-      const today = t.slice(0, 10);
-      if (day !== today || fd === null || !stillThere()) open(today);
+    append((t) => {
+      // Inside the builder, so a malformed record is an error the ledger counts, never one thrown at the caller.
       const u = rec.usage || {};
-      const buf = Buffer.from(JSON.stringify({
+      return {
         t, seat: str(rec.seat), client: str(rec.client), session: str(rec.session), model: str(rec.model),
         method: ledgerMethod(rec.method), route: ledgerRoute(rec.path),
         status: Number.isInteger(rec.status) ? rec.status : null, ms: whole(rec.ms),
         in: count(u.input_tokens), out: count(u.output_tokens),
         cache_read: count(u.cache_read_input_tokens), cache_creation: count(u.cache_creation_input_tokens),
-      }) + '\n');
+      };
+    });
+  }
+
+  /**
+   * One banked-reset rule attempt (see the header): which seat, rule and grant, the verdict, and the pool's
+   * live_seats when the attempt began. Same file, same guarantees and caps as a request row.
+   * @param {{ at?: unknown, seat?: unknown, rule?: unknown, grant?: unknown, verdict?: unknown, liveSeats?: unknown }} rec
+   */
+  function recordResetRule(rec) {
+    append((t) => ({
+      t, kind: 'reset_rule', at: isoOrNull(rec.at), seat: str(rec.seat), rule: str(rec.rule), grant: str(rec.grant),
+      verdict: RULE_VERDICTS.has(/** @type {string} */ (rec.verdict)) ? rec.verdict : null,
+      live_seats: Number.isInteger(rec.liveSeats) && /** @type {number} */ (rec.liveSeats) >= 0 ? rec.liveSeats : null,
+    }));
+  }
+
+  /**
+   * Write one JSON line built by `row` (handed the write time), never throwing into the caller.
+   * @param {(t: string) => Record<string, unknown>} row
+   */
+  function append(row) {
+    try {
+      const t = now().toISOString();
+      const today = t.slice(0, 10);
+      if (day !== today || fd === null || !stillThere()) open(today);
+      const buf = Buffer.from(JSON.stringify(row(t)) + '\n');
       if (dayBytes + buf.length > maxDayBytes) {
         dropped++;
         if (!capped) { capped = true; say(`[TeamClaude] Request ledger: ${file} reached ${maxDayBytes} bytes; further records today are counted, not written`); }
@@ -246,6 +286,7 @@ export function createRequestLedger({ dir, keepDays = 30, maxDayBytes = 64 * 102
 
   return {
     record,
+    recordResetRule,
     stats: () => ({ dir, written, errors, dropped, day }),
     close: shut,
   };

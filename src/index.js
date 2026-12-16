@@ -40,6 +40,7 @@ import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { ClaudeResetRedeemer } from './claude-resets.js';
 import { WindowLedger, ResetsProbe, seatRows } from './seat-resets.js';
 import { requestLedgerFrom } from './request-ledger.js';
+import { reportResetRuleAttempt, reportResetRuleFailure } from './reset-rule-audit.js';
 import { drain, drainMsFrom, DRAIN_MARKER } from './drain.js';
 import { ruleFor, atWall } from './reset-rules.js';
 import { Warmer, warmApplicable } from './warmer.js';
@@ -1011,6 +1012,10 @@ async function serverCommand() {
     applyUsage: (account, usage) => accountManager.applyUsageData(account.index, usage),
   });
   let resetRulesAfterProbe = () => {};
+  // The request ledger, once it exists (it is opened further down, before the server listens): each reported
+  // reset-rule attempt writes a row there too.
+  /** @type {import('./request-ledger.js').RequestLedger|null} */
+  let ruleLedger = null;
   const probeResetsQuietly = () => resetsProbe.probe().then(() => resetRulesAfterProbe()).catch((/** @type {any} */ e) => console.error(`[TeamClaude] Seat resets probe failed: ${e?.message || e}`));
   setTimeout(probeResetsQuietly, 60_000).unref?.();
   // every 30 min (Sen 2026-11-16, JP's reset strategy item 1): one zero-spend usage read per seat
@@ -1040,16 +1045,15 @@ async function serverCommand() {
     const pool5hRemaining = (account.quota?.unified5h ?? 0) >= atWall(fiveHourWall) ? servable5h() : null;
     const pick = ruleFor(account, { now: Date.now(), kept, idleMs, pool5hRemaining, fiveHourWall });
     if (!pick) return;
+    // The audit fields (Flow c72cd862): when the attempt began and the pool's live_seats then, from the same
+    // function /teamclaude/quota reads. Taken before the live read and any spend; the decision above is unchanged.
+    const audit = { rule: pick.rule, seat: account.name, at: new Date().toISOString(), liveSeats: accountManager.liveSeats().live_seats, ledger: ruleLedger };
     claudeRedeemer.redeemByRule(account, pick.rule, pick.reason, { pool5h: servable5h }).then((r) => {
-      const pct = (/** @type {number|null|undefined} */ v) => (v == null ? '?' : `${Math.round(v * 100)}%`);
       // the cheap refusals (hold, cooldown, spacing, lock) would log on every response; a live read's
-      // verdict, a spend or a no-verdict always logs
-      const quiet = /^(holding off|cooling down|a rule already spent|another reset attempt|auto-redeem is switched off)/.test(r.reason || '');
-      if (r.redeemed || r.maybeSpent || !quiet) {
-        console.log(`[TeamClaude] Reset rule ${pick.rule} on "${safeLine(account.name, 64)}" (grant ${r.grantId ?? '?'}): ${r.redeemed ? `REDEEMED (${r.result}, ${r.resetsLeft ?? '?'} left)` : r.maybeSpent ? 'NO VERDICT (may be spent)' : 'not redeemed'} — ${r.reason}; weekly ${pct(r.weeklyBefore)} → ${pct(r.weeklyAfter)}, 5h ${pct(r.fiveHourBefore)} → ${pct(r.fiveHourAfter)}`);
-      }
+      // verdict, a spend or a no-verdict always logs, with a request-ledger row (src/reset-rule-audit.js)
+      reportResetRuleAttempt({ ...audit, r });
       if (r.redeemed) probeResetsQuietly();
-    }).catch((/** @type {any} */ e) => console.error(`[TeamClaude] Reset rule failed: ${e?.message || e}`));
+    }).catch((/** @type {any} */ e) => reportResetRuleFailure({ ...audit, error: e }));
   };
   accountManager.onSeatRequest(({ account, idleMs }) => tryResetRule(account, idleMs));
   // After each probe: the 5-hour rule only (idle 0 is never a work-block start, so the expiry rule waits
@@ -1151,6 +1155,7 @@ async function serverCommand() {
   // moves or shortens it. Read at start only: a reload does not move it.
   const requestLedger = requestLedgerFrom(config.requestLedger, getConfigPath());
   if (requestLedger) console.log(`[TeamClaude] Request ledger: ${requestLedger.stats().dir}`);
+  ruleLedger = requestLedger;
   const server = createProxyServer(accountManager, config, hooks, sx, clientUsage, dimensionUsage, { bindHost, requestLedger });
 
   // Optional TLS listener (proxy.tls): a second port serving the same handlers

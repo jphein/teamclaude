@@ -113,6 +113,21 @@ export function scanPatterns(list) {
   }
   return out;
 }
+// (Sen 2026-12-17) identifiers kept in a vault password field are not credentials: forge-gateway's palace federation
+// ids (deploy/palace-ids.sh), the shapes its check-env.sh checks. collect reads each item's value against these and
+// keeps only the shape's NAME; judge accounts an item as an identifier only when vendorScan.identifiers lists its name
+// with that shape. A shape alone exempts nothing, and a listed name holding anything else still fails.
+export const ID_SHAPES = Object.freeze({
+  'anthropic-federation-rule': /^fdrl_[A-Za-z0-9]{8,64}$/,
+  'anthropic-service-account': /^svac_[A-Za-z0-9]{8,64}$/,
+  'anthropic-workspace': /^wrkspc_[A-Za-z0-9]{8,64}$/,
+  // a UUID cannot be told from a UUID-format key by its shape: the residual is in docs/CHECKS.md (xreview r1 #1)
+  uuid: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+});
+export function idShapeOf(v) {
+  if (typeof v !== 'string' || v.length > 80) return null;
+  return Object.keys(ID_SHAPES).find((k) => ID_SHAPES[k].test(v)) ?? null;
+}
 const VENDOR_ERRORS = /^(http [0-9]{1,3}|bad answer|no answer|key not read|bad probe spec|vault locked|no entra token|accepts a bad key)$/;
 // a vendor probe from the repo's config: https only, a plain header name, a known scheme, a fixed shape to expect
 export function vendorSpec(p) {
@@ -407,7 +422,8 @@ export async function collect() {
     const r = run('bw', ['list', 'items', '--nointeraction'], { timeout: 120_000, maxBuffer: 64 << 20, env: { ...scrubbed(), BW_NOINTERACTION: 'true' } });
     const all = r.status === 0 ? json(r.stdout) : null;
     if (Array.isArray(all)) inp.vaultItems = all.filter((i) => i?.type === 1 && typeof i?.login?.password === 'string' && i.login.password.length > 0)
-      .map((i) => ({ name: String(i.name ?? '').trim(), hosts: (Array.isArray(i.login.uris) ? i.login.uris : []).map((u) => hostOf(String(u?.uri ?? ''))).filter(Boolean) }));
+      .map((i) => ({ name: String(i.name ?? '').trim(), hosts: (Array.isArray(i.login.uris) ? i.login.uris : []).map((u) => hostOf(String(u?.uri ?? ''))).filter(Boolean),
+        idShape: idShapeOf(i.login.password) }));   // the shape's name only; the value stays here
   }
   inp.vendorProbes = {};
   let entraTok = tok && /^[A-Za-z0-9._-]{20,8192}$/.test(tok) ? tok : undefined;
@@ -665,12 +681,21 @@ export function judge(cfg, inp, nowMs) {
   const aiList = scanPatterns(scan.patterns || []), accountedRx = scanPatterns(Object.keys(scan.accountedPatterns || {}));
   const badScan = !aiList || !accountedRx;
   if (badScan) unlisted.push('config: a vendorScan pattern is not allowed (no quantifier, at most 40 characters)');
+  const ids = scan.identifiers === undefined ? {} : scan.identifiers;
+  // (xreview r1 #3) a shape name must be a string: hasOwn coerces, so ['uuid'] or {toString} would pass as 'uuid'
+  const badIds = !ids || typeof ids !== 'object' || Array.isArray(ids) || Object.values(ids).some((s) => typeof s !== 'string' || !Object.hasOwn(ID_SHAPES, s));
+  if (badIds) unlisted.push('config: a vendorScan identifier names an unknown shape');
+  const idWhy = 'identifiers, not credentials (each listed, holding its declared id shape)';
   const aiRx = !badScan && aiList.length ? { test: (t) => aiList.some((r) => r.test(String(t).slice(0, 200))) } : null;
   const vaultMatched = new Map();   // accounted-pattern reason -> count, for the page
   if (vendors.length || aiRx) {
     if (!inp.vaultItems) unread.push('vault item list (vault locked?)');
     else if (aiRx) for (const name of new Set(inp.vaultItems.filter((i) => aiRx.test(i.name) || i.hosts.some((h) => aiRx.test(h))).map((i) => i.name))) {
       if (accountedNames.has(name)) continue;
+      if (!badIds && Object.hasOwn(ids, name)) {
+        if (inp.vaultItems.filter((i) => i.name === name).every((i) => i.idShape === ids[name])) { vaultMatched.set(idWhy, (vaultMatched.get(idWhy) || 0) + 1); continue; }
+        unlisted.push(`vault:${safeName(name)} (not its declared id shape)`); continue;
+      }
       const hit = Object.keys(scan.accountedPatterns || {}).find((p, j) => accountedRx[j].test(name.slice(0, 200)));
       if (hit) { const why = scan.accountedPatterns[hit]; vaultMatched.set(why, (vaultMatched.get(why) || 0) + 1); continue; }
       unlisted.push(`vault:${safeName(name)}`);

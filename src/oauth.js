@@ -195,13 +195,17 @@ function oauthErrorOf(text) {
 }
 
 /**
- * A refused refresh's body, read with a byte counter and a deadline (Flow
- * 81ec0088 xreview r3 #4): at most `max` bytes are kept; past that the read is
- * cancelled (the connection goes) and only "over <max> bytes" is said. A read
- * that fails (a rejection mid-read, an abort) or is still going at
- * `timeoutMs` is cancelled and said as "body unreadable after <n> bytes".
- * Neither throws, so the protected refresh error is always the one raised;
- * `text` is null for both, and `line` is what stands in for the body (a shape
+ * A refused refresh's body, read from its stream with a byte counter and a
+ * deadline (Flow 81ec0088 xreview r3 #4): at most `max` bytes are kept; past
+ * that the read is cancelled (the connection goes) and only "over <max> bytes"
+ * is said. A read that fails (a rejection mid-read, an abort) or is still
+ * going at `timeoutMs` is cancelled and said as "body unreadable after <n>
+ * bytes". A response with no stream (`body` null or without getReader) is
+ * said the same way, after 0 bytes, and its text() is never called: no read
+ * here is unbounded (xreview r4 #4). fetch's Response and upstream-fetch's
+ * makeResponse both carry a stream whenever there is a body. None of these
+ * throws, so the protected refresh error is always the one raised; `text` is
+ * null for each, and `line` is what stands in for the body (a shape
  * refreshBodySummary passes as it is).
  * @param {any} res
  * @param {{ max?: number, timeoutMs?: number }} [opts]
@@ -212,15 +216,8 @@ export async function readRefreshErrorBody(res, { max = REFRESH_BODY_MAX_BYTES, 
   const unreadable = (/** @type {number} */ n) => ({ text: null, line: `(body unreadable after ${n} bytes, not shown)` });
   const wait = Number.isFinite(timeoutMs) ? Math.min(Math.max(0, timeoutMs), 2_147_483_647) : 30_000;
   const body = res?.body;
-  if (!body || typeof body.getReader !== 'function') {
-    // A response with no stream (a test double): its text, measured after.
-    try {
-      const text = String(await res.text());
-      return Buffer.byteLength(text, 'utf8') > max ? { text: null, line: over } : { text, line: null };
-    } catch {
-      return unreadable(0);
-    }
-  }
+  // No stream to count and time: said, never read whole (xreview r4 #4).
+  if (!body || typeof body.getReader !== 'function') return unreadable(0);
   /** @type {Buffer[]} */
   const chunks = [];
   let bytes = 0;
@@ -257,10 +254,10 @@ export async function readRefreshErrorBody(res, { max = REFRESH_BODY_MAX_BYTES, 
  * error (upstream e5f9eb5, #629), so only the code and the description (or,
  * nested, the message) go there, each bounded: never the rest of the body.
  * Read through the allowlist (refreshBodyFields, safe-text.js; Flow 81ec0088
- * xreview r2, r3): the code as one of KNOWN_CODES, any other string as
- * `other`; the description normalised, the given secrets cut and every run of
- * 16+ token characters masked, at most 100; a body over 64 KiB or not JSON is
- * not read. The contract is in safe-text.js's header.
+ * xreview r2, r3): the code as one of KNOWN_CODES that shares no text with a
+ * given secret, any other string as `other` (r4 #7); the description
+ * normalised, the given secrets cut and every run of 16+ token characters
+ * masked, at most 100; a body over 64 KiB or not JSON is not read. The contract is in safe-text.js's header.
  * @param {string} text
  * @param {Array<string|null|undefined>} [secrets]
  * @returns {string|undefined}

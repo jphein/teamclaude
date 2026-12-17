@@ -1,6 +1,6 @@
 import { formatMoney } from './oauth.js';
 import { findFamilyBlock, modelGlobOverlaps, gatingUtilization, resolveMaxUsage, resolveSwitchThreshold, resolveFleetThreshold, switchThresholdDiffs, resolveMaxSpendMinor, spendCapReached } from './model.js';
-import { safeLine } from './safe-text.js';
+import { safeLine, maskedLine } from './safe-text.js';
 import { holdText } from './account-refusal.js';
 import { ROUTE_COLORS } from './config-ops.js';
 import { describeRouting } from './account-routing.js';
@@ -438,8 +438,12 @@ export function unavailableLine(account, paint) {
   const err = reason === 'error' ? account.errorReason : null;
   // A hold is named over the error it came with: a re-login does not lift it.
   const held = reason === 'error' ? holdText(account) : null;
+  // A rejected refresh's detail is MASKED text (safe-text.js): its 120 cap is
+  // masked again after, so a known host cut short is not left as a fragment
+  // (xreview r4 #6). Other details are shown as before.
+  const detail = err?.code === 'refresh_rejected' ? maskedLine(err.detail, 120) : safeLine(err?.detail, 120);
   const text = held ?? (err
-    ? `needs a re-login: ${safeLine(err.detail, 120)}${lastGoodRefresh(account, err)} — run: ${safeLine(err.remedy, 40)}`
+    ? `needs a re-login: ${detail}${lastGoodRefresh(account, err)} — run: ${safeLine(err.remedy, 40)}`
     : UNAVAILABLE_TEXT[reason] || safeLine(reason, 64));
   // An account serving as the extra-usage fallback reads as out of quota like
   // any other, yet is taking traffic and billing for it. Say so on the line

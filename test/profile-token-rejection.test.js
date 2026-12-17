@@ -23,9 +23,12 @@ function withFetch(impl, fn) {
   return (async () => { try { return await fn(); } finally { globalThis.fetch = real; } })();
 }
 
+// With a body stream, as fetch gives: a refused refresh's body is read from
+// the stream only (oauth.js readRefreshErrorBody, xreview r4 #4).
 const reply = (status, body = {}) => ({
   ok: status >= 200 && status < 300,
   status,
+  body: new globalThis.Response(JSON.stringify(body)).body,
   json: async () => body,
   text: async () => JSON.stringify(body),
 });
@@ -200,7 +203,7 @@ test('a refresh that merely failed leaves the credential unreachable, not refuse
 // isTokenRejection reads a 401 as the upstream's verdict.
 test('a refresh answered by a page in front of the token endpoint leaves the credential unreachable, importable by name', async () => {
   for (const [status, body] of [[403, '<html><body>Access denied</body></html>'], [401, '']]) {
-    const page = () => ({ ok: false, status, json: async () => { throw new SyntaxError('not JSON'); }, text: async () => body });
+    const page = () => ({ ok: false, status, body: new globalThis.Response(body).body, json: async () => { throw new SyntaxError('not JSON'); }, text: async () => body });
     const up = upstream({ refresh: page });
     const creds = { accessToken: 'stale-at', refreshToken: 'maybe-good-rt', expiresAt: Date.now() - 60_000 };
     const { creds: saved, profile } = await withFetch(up.fetch, () => profileForCredentials(creds));

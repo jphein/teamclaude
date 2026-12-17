@@ -13,7 +13,7 @@ import { decideBand, pressureOf, pressureRank, assertNever } from './band-decisi
 import { BurnRateLearner, ConcurrencyLearner, scoreCandidate } from './adaptive-distribution.js';
 import { OutsideSpendTracker, OUTSIDE_SPEND_STATES, OUTSIDE_SPEND_SETTLE_MS, outsideSpendKey } from './outside-spend.js';
 import { forecastWindow } from './forecast.js';
-import { safeLine, withoutSecrets, keptBody, refreshFailureText, refreshBodySummary } from './safe-text.js';
+import { safeLine, maskedLine, withoutSecrets, keptBody, refreshFailureText, refreshBodySummary } from './safe-text.js';
 import { knownRefreshTokenExpiry, setRefreshTokenExpiry, withFamilyExpiry, expiryAfterReplacement, loginCommandFor } from './refresh-token-expiry.js';
 import { accountHold, knownHold, appealLinkWithout } from './account-refusal.js';
 import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
@@ -6436,13 +6436,14 @@ export class AccountManager {
           // xreview r2): the OAuth code and a masked description, nothing else.
           // Without a kept body, the message's own body part is summarised the
           // same way; err.oauthError (another producer's text) is never shown.
+          // The 140 cap is masked again after (maskedLine, xreview r4 #6).
           const held = [sent, account.refreshToken, account.credential];
           const raw = keptBody(err);
           const message = typeof err?.message === 'string' ? err.message : '';
           const source = typeof raw === 'string' ? raw
             : message.includes('): ') ? message.slice(message.indexOf('): ') + 3) : undefined;
           const summary = typeof source === 'string' ? oauthErrorSummary(source, held) : undefined;
-          const why = ` ${safeLine(summary ?? refreshBodySummary(source, held), 140)}`;
+          const why = ` ${maskedLine(summary ?? refreshBodySummary(source, held), 140)}`;
           this._needsLogin(account, 'refresh_rejected', `upstream rejected its refresh token (${err.status}${why})`);
           if (!account.hold) console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: teamclaude login`);
           this._onAccountError?.(account);

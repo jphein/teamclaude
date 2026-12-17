@@ -6,7 +6,8 @@ import { refreshAccessToken, profileForCredentials, oauthErrorSummary, readRefre
 import { refreshCodexToken } from '../src/codex-auth.js';
 import { Warmer } from '../src/warmer.js';
 import { ClaudeResetRedeemer } from '../src/claude-resets.js';
-import { refreshFailureText, refreshBodySummary, keepBody, ERROR_BODY_MAX, REFRESH_BODY_MAX_BYTES, KNOWN_CODES } from '../src/safe-text.js';
+import { refreshFailureText, refreshBodySummary, keepBody, maskedLine, ERROR_BODY_MAX, REFRESH_BODY_MAX_BYTES, KNOWN_CODES } from '../src/safe-text.js';
+import { unavailableLine } from '../src/status-renderer.js';
 import { setUpstreamProxy, resolveUpstreamProxy, resetUpstreamProxy } from '../src/upstream-proxy.js';
 
 // Flow 81ec0088: every reader of a refused refresh shows the token endpoint's
@@ -604,4 +605,109 @@ test('r4: a cap that cuts a known host short masks what is left; the list is exa
   assert.ok(text.endsWith('…'), text.slice(-40));
   // claude.ai / chatgpt.com are under 16 characters: shown anyway, not because of the list
   assert.equal(refreshFailureText(new Error('ENOTFOUND claude.ai chatgpt.com'), []), 'ENOTFOUND claude.ai chatgpt.com');
+});
+
+// r4 #7: a known code is shown only when it shares no text with a held token.
+// A held token that IS a known code (or holds one, or is held in one) makes
+// the code `other`, at the helpers and at every reader.
+test('r4 #7: a known code that holds a held token, or is held in one, is "other"; the review\'s own case first', async () => {
+  assert.equal(refreshBodySummary('{"error":"invalid_grant"}', ['invalid_grant']), 'error other');
+  assert.equal(oauthErrorSummary('{"error":"invalid_grant"}', ['invalid_grant']), 'other');
+  const body = '{"error":"invalid_grant","error_description":"x"}';
+  for (const held of ['invalid_grant', 'grant', 'd_g', 'xx_invalid_grant_yy']) {
+    assert.equal(refreshBodySummary(body, [held]), 'error other: x', held);
+    assert.equal(oauthErrorSummary(body, [null, '', held]), 'other: x', held);
+  }
+  // the nested shape's `type` too
+  assert.equal(refreshBodySummary('{"error":{"type":"authentication_error","message":"m"}}', ['authentication_error']), 'error other: m');
+  // a held token that shares nothing with the code leaves it shown; empty and missing ones are ignored
+  assert.equal(refreshBodySummary(body, [RT, AT, '', null, undefined]), 'error invalid_grant: x');
+  assert.equal(oauthErrorSummary(body, []), 'invalid_grant: x');
+  for (const code of KNOWN_CODES) {
+    assert.equal(refreshBodySummary(JSON.stringify({ error: code }), [code]), 'error other', code);
+    assert.equal(refreshBodySummary(JSON.stringify({ error: code }), [RT]), `error ${code}`, code);
+  }
+  // Every reader, with the account's refresh token being `invalid_grant` and
+  // the endpoint answering that very word: none shows it (status, the state
+  // file, the console, the warmer, the redeemer, the profile, codex).
+  await everySink(body, (t, where) => assert.equal(String(t).includes('invalid_grant'), false, `${where}: ${String(t).slice(0, 200)}`), { rt: 'invalid_grant' });
+  // and the refusal is still judged by the RAW code: the account needs a re-login
+  const { a } = await amAfterRefusal(body, { rt: 'invalid_grant' });
+  assert.equal(a.errorReason?.code, 'refresh_rejected');
+  assert.equal(a.errorReason?.detail, 'upstream rejected its refresh token (400 other: x)');
+});
+
+// r4 #6: a reader's own, shorter cap over masked text is masked again after
+// it (maskedLine), so a known host cut short is never left as a fragment.
+const HOST = 'console.anthropic.com';
+/** An AccountManager whose refresh is refused by a Codex-shaped endpoint answering `body`. */
+async function amAfterCodexRefusal(/** @type {string} */ body) {
+  const ep = await endpoint(400, body);
+  try {
+    return await amAfterRefusal(null, { refreshFn: (/** @type {string} */ r) => refreshCodexToken(r, ep.url) });
+  } finally { ep.close(); }
+}
+
+test('r4 #6: maskedLine masks what its cap cuts of a known host; masked runs and whole known hosts stay, a 16+ known code is masked', () => {
+  assert.equal(maskedLine(`${'q '.repeat(31)}${HOST}`, 80), `${'q '.repeat(31)}…`);
+  assert.equal(maskedLine(`${'q '.repeat(29)}${HOST}`, 80), `${'q '.repeat(29)}${HOST}`);
+  assert.equal(maskedLine('error invalid_grant: [redacted] … x', 80), 'error invalid_grant: [redacted] … x');
+  assert.equal(maskedLine(`ENOTFOUND ${HOST} …`, 80), `ENOTFOUND ${HOST} …`);
+  // the known gap in the header: a known code of 16+ is a run, masked by any mask after the summary
+  const long = JSON.stringify({ error: 'unsupported_grant_type', error_description: 'x' });
+  assert.equal(oauthErrorSummary(long, []), 'unsupported_grant_type: x');
+  assert.equal(maskedLine(oauthErrorSummary(long, []), 140), '…: x');
+  assert.equal(refreshFailureText(keepBody(new Error('Token refresh failed (400): x'), long), []), 'Token refresh failed (400): error …: x');
+});
+
+test('r4 #6: the redeemer\'s 80 cap: the review\'s input leaves no piece of the host', async () => {
+  const tokens = { accessToken: AT, refreshToken: RT, credential: AT };
+  const cut = await readersOver(new Error(`${'q '.repeat(31)}${HOST}`), tokens).redeem();
+  assert.equal(cut, `token refresh failed (${'q '.repeat(31)}…)`);
+  assert.equal(cut.includes('console.anthro'), false, cut);
+  // a host the cap does not reach is shown whole
+  assert.equal(await readersOver(new Error(`${'q '.repeat(29)}${HOST}`), tokens).redeem(), `token refresh failed (${'q '.repeat(29)}${HOST})`);
+});
+
+test('r4 #6: the re-login detail\'s 140 cap and status\' 120 cap leave no piece of the host', async () => {
+  const nested = (/** @type {string} */ m) => JSON.stringify({ error: { message: m } });
+  // The review's input does not reach 140 here (it ends at 90 of the summary): the host is shown whole.
+  const whole = await amAfterCodexRefusal(nested(`${'q '.repeat(31)}${HOST}`));
+  assert.equal(whole.a.errorReason?.detail, `upstream rejected its refresh token (400 error: ${'q '.repeat(31)}${HOST})`);
+  // The same shape padded so the host straddles 140 of the summary.
+  const { a } = await amAfterCodexRefusal(nested(`${'q '.repeat(57)}${HOST}`));
+  assert.equal(a.errorReason?.detail, `upstream rejected its refresh token (400 error: ${'q '.repeat(57)}…)`);
+  // status' line caps the detail at 120: padded so the host straddles 120 of it.
+  const paint = new Proxy({}, { get: () => (/** @type {any} */ v) => String(v) });
+  const s = await amAfterCodexRefusal(nested(`${'q '.repeat(27)}${HOST}`));
+  assert.equal(s.a.errorReason?.detail, `upstream rejected its refresh token (400 error: ${'q '.repeat(27)}${HOST})`);
+  const line = String(unavailableLine(s.am.getStatus().accounts[0], paint));
+  assert.ok(line.includes(`needs a re-login: upstream rejected its refresh token (400 error: ${'q '.repeat(27)}…`), line);
+  assert.equal(line.includes('console.anthro'), false, line);
+  // another code's detail is not masked by it
+  const other = { unavailable: 'error', errorReason: { code: 'credential_rejected', detail: `api key rejected for ${'z'.repeat(20)}`, remedy: 'teamclaude login' } };
+  assert.ok(String(unavailableLine(other, paint)).includes('z'.repeat(20)));
+});
+
+// r4 #4: a refused refresh's body is read from its stream only. A response
+// without one is said as unreadable after 0 bytes, and its text() is never
+// called, so nothing here can wait on an unbounded read.
+test('r4 #4: a response with no stream is unreadable after 0 bytes; its text() is never called', async () => {
+  let called = 0;
+  const text = async () => { called++; return '{"error":"invalid_grant"}'; };
+  const hang = () => { called++; return new Promise(() => {}); };
+  for (const res of [{ text }, { body: null, text }, { body: {}, text }, { text: hang }, {}]) {
+    assert.deepEqual(await readRefreshErrorBody(res, { timeoutMs: 60_000 }), { text: null, line: '(body unreadable after 0 bytes, not shown)' });
+  }
+  assert.equal(called, 0, 'text() was called');
+  // through the refresh: the message says so, and nothing is kept or parsed
+  const real = globalThis.fetch;
+  globalThis.fetch = /** @type {any} */ (async () => ({ ok: false, status: 400, headers: new globalThis.Headers(), text: hang, json: hang }));
+  try {
+    const started = Date.now();
+    const err = /** @type {any} */ (await refreshAccessToken(RT, 'http://127.0.0.1:9/v1/oauth/token').then(() => assert.fail('must fail'), (e) => e));
+    assert.equal(err.message, 'Token refresh failed (400): (body unreadable after 0 bytes, not shown)');
+    assert.equal(called, 0, 'text() was called');
+    assert.ok(Date.now() - started < 5000, 'a stream-less body does not wait');
+  } finally { globalThis.fetch = real; }
 });

@@ -383,7 +383,7 @@ test('forge-models: playableWav accepts a real PCM WAV and refuses broken ones (
 });
 
 // ---------- forge-models collect(): fake binaries and a local HTTP server (r1.7)
-async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = true, regions = { tts: 'eastus', stt: 'westus' }, gatewayError = null, foundryStatus = 200, audio = null, image = null, wyomingPort = null, tts = null, ca = true, extraEnv = {}, vendors = null, vaultList = null, probe = null, liveSeats = 1, anthRow = false, credits = null } = {}) {
+async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = true, regions = { tts: 'eastus', stt: 'westus' }, gatewayError = null, foundryStatus = 200, audio = null, image = null, wyomingPort = null, tts = null, ca = true, extraEnv = {}, vendors = null, vaultList = null, probe = null, liveSeats = 1, anthRow = false, credits = null, scan = null } = {}) {
   const d = fresh(); const bin = join(d, 'bin'); const log = join(d, 'calls.log'); const counter = join(d, 'counter');
   chmodSync(d, 0o700); mkdirSync(bin); writeFileSync(log, ''); writeFileSync(counter, '0');
   mkdirSync(join(d, 'forge', 'hosts'), { recursive: true, mode: 0o700 }); chmodSync(join(d, 'forge'), 0o700);
@@ -457,7 +457,7 @@ for a; do case "$prev" in --model) m=$a;; esac; prev=$a; done; echo "{\\"is_erro
   const cfg = { ...FM_CFG, speechRegions: regions, local: [{ ...FM_CFG.local[0], health: `${base}/health` }, { ...FM_CFG.local[1], wyoming: wyomingPort ?? FM_CFG.local[1].wyoming }],
     foundryDirect: [...FM_CFG.foundryDirect, ...(deployments.some((x) => x.id === 'gpt-audio-mini') ? [{ deployment: 'gpt-audio-mini', label: 'audio', kind: 'audio' }] : [])],
     foundryExpect: { ...FM_CFG.foundryExpect, 'gpt-audio-mini': 'gpt-audio-mini' },
-    ...(vendors ? { vendors: vendors(base), vendorScan: { patterns: ['assemblyai', 'deepgram'], accountedPatterns: {}, accountedNames: {} } } : {}) };
+    ...(vendors ? { vendors: vendors(base), vendorScan: scan ?? { patterns: ['assemblyai', 'deepgram'], accountedPatterns: {}, accountedNames: {} } } : {}) };
   writeFileSync(join(d, 'cfg.json'), JSON.stringify(cfg));
   const urls = { foundryApi: `${base}/foundry/list`, foundryBase: `${base}/foundry`, nebius: `${base}/nebius`, tts: `${base}/tts`, stt: `${base}/stt`, katana: `${base}/katana`, status: 'http://127.0.0.1:3456/teamclaude/status' };
   const env = { PATH: `${bin}:${process.env.PATH}`, HOME: d, CHECK_FM_HOME: d, CHECK_FM_PLAN: join(d, 'forge'), CHECK_FM_CONFIG: join(d, 'cfg.json'),
@@ -948,6 +948,88 @@ test('forge-models: the real config tags the gateway credentials gateway-only: l
     { name: 'forge-gateway litellm master key', hosts: [] }];
   const v = judge(real, fmIn({ vaultItems: vault }), FM_NOW);
   assert.ok(!v.unlisted.some((u) => /forge-gateway/.test(u)), `named as unlisted: ${v.unlisted.join(', ')}`);
+});
+
+// ---------- Sen 2026-12-17 04:5x: the 04:55 run failed on the four palace federation ids (forge-gateway
+// deploy/palace-ids.sh): Anthropic Console identifiers kept in a password field, matched by their host. An item is
+// accounted as an identifier only when the config lists it under vendorScan.identifiers AND the value it holds has
+// that declared shape; the shape is read inside collect and only its name leaves it. A shape alone exempts nothing.
+const PALACE = {
+  'forge-gateway palace federation rule id': 'anthropic-federation-rule',
+  'forge-gateway palace organization id': 'uuid',
+  'forge-gateway palace service account id': 'anthropic-service-account',
+  'forge-gateway palace federation workspace id': 'anthropic-workspace',
+};
+const PALACE_VAULT = (shape = (n) => PALACE[n]) => Object.keys(PALACE).map((name) => ({ name, hosts: ['console.anthropic.com'], idShape: shape(name) }));
+const ID_CFG = { ...FM_VCFG, vendorScan: { ...FM_VCFG.vendorScan, patterns: [...FM_VCFG.vendorScan.patterns, 'anthropic'], identifiers: PALACE } };
+
+test('forge-models identifiers: listed ids holding their declared shape are accounted, not unlisted', () => {
+  const r = fm(fmV({ vaultItems: [...FM_VAULT, ...PALACE_VAULT()] }), {}, ID_CFG);
+  assert.match(r.line, /^CHECK forge-models ok · /);
+  assert.doesNotMatch(r.line, /vault:forge-gateway palace/);
+  assert.deepEqual(r.direct.vaultAccounted.find((a) => /^identifiers, not credentials/.test(a.why))?.count, 4);
+});
+
+test('forge-models identifiers: a listed id whose value is not its declared shape still fails (a key filed under an id name)', () => {
+  for (const shape of [() => null, () => 'uuid']) {
+    const r = fm(fmV({ vaultItems: [...FM_VAULT, ...PALACE_VAULT(shape)] }), {}, ID_CFG);
+    assert.match(r.line, /^CHECK forge-models fail · .*reachable but unlisted: vault:forge-gateway palace federation rule id \(not its declared id shape\)/);
+    assert.match(r.line, /vault:forge-gateway palace service account id \(not its declared id shape\)/);
+  }
+});
+
+test('forge-models identifiers: an id shape on an item the config does not list exempts nothing', () => {
+  const r = fm(fmV({ vaultItems: [...FM_VAULT, { name: 'anthropic org thing', hosts: [], idShape: 'uuid' }] }), {}, ID_CFG);
+  assert.match(r.line, /^CHECK forge-models fail · .*reachable but unlisted: vault:anthropic org thing/);
+  // and a name listed twice, once with the shape and once without, fails
+  const two = [...FM_VAULT, ...PALACE_VAULT(), { name: 'forge-gateway palace organization id', hosts: [], idShape: null }];
+  assert.match(fm(fmV({ vaultItems: two }), {}, ID_CFG).line, /vault:forge-gateway palace organization id \(not its declared id shape\)/);
+});
+
+test('forge-models identifiers: an unknown shape name in the config is a config error, never an exemption', () => {
+  const cfg = { ...ID_CFG, vendorScan: { ...ID_CFG.vendorScan, identifiers: { ...PALACE, 'forge-gateway palace organization id': 'anything' } } };
+  const r = fm(fmV({ vaultItems: [...FM_VAULT, ...PALACE_VAULT()] }), {}, cfg);
+  assert.match(r.line, /^CHECK forge-models fail · .*config: a vendorScan identifier names an unknown shape/);
+  for (const bad of [[], 'x', null]) {
+    const c = { ...ID_CFG, vendorScan: { ...ID_CFG.vendorScan, identifiers: bad } };
+    assert.match(fm(fmV({ vaultItems: [...FM_VAULT, ...PALACE_VAULT()] }), {}, c).line, /config: a vendorScan identifier names an unknown shape/, JSON.stringify(bad));
+  }
+});
+
+test('forge-models identifiers: idShapeOf takes exactly the Console shapes forge-gateway check-env.sh checks', async () => {
+  const { idShapeOf } = await import(join(C, 'forge-models.mjs'));
+  assert.equal(idShapeOf('fdrl_01PushRuleId0000'), 'anthropic-federation-rule');
+  assert.equal(idShapeOf('00000000-0000-4000-8000-000000000000'), 'uuid');
+  assert.equal(idShapeOf('svac_01PushAccount000'), 'anthropic-service-account');
+  assert.equal(idShapeOf('wrkspc_01PushSpace000'), 'anthropic-workspace');
+  for (const v of ['sk-ant-api03-' + 'a'.repeat(40), 'fdrl_short', 'fdrl_' + 'a'.repeat(65), 'fdrl_abc defgh', ' fdrl_01PushRuleId0000', 'fdrl_01PushRuleId0000\n',
+    '00000000-0000-4000-8000-00000000000G', '00000000-0000-4000-8000-000000000000x', 'ABCDEF00-0000-4000-8000-000000000000', '', null, undefined, 42, {}])
+    assert.equal(idShapeOf(v), null, JSON.stringify(v));
+});
+
+test('forge-models identifiers: the real config lists the four palace ids with their documented shapes', async () => {
+  const { judge } = await import(join(C, 'forge-models.mjs'));
+  const real = JSON.parse(readFileSync(join(C, 'forge-direct.json'), 'utf8'));
+  assert.deepEqual(real.vendorScan.identifiers, PALACE);
+  const ok = judge(real, fmIn({ vaultItems: PALACE_VAULT() }), FM_NOW);
+  assert.ok(!ok.unlisted.some((u) => /palace/.test(u)), `named as unlisted: ${ok.unlisted.join(', ')}`);
+  const keys = judge(real, fmIn({ vaultItems: PALACE_VAULT(() => null) }), FM_NOW);
+  assert.equal(keys.unlisted.filter((u) => /palace .* \(not its declared id shape\)$/.test(u)).length, 4);
+});
+
+test('forge-models identifiers collect: the shape is read from the password and only its name leaves; the value is never printed', async () => {
+  const vaultList = [
+    { type: 1, name: 'forge-gateway palace organization id', login: { password: '00000000-0000-4000-8000-0000000000ab', uris: [{ uri: 'https://console.anthropic.com/settings' }] } },
+    { type: 1, name: 'forge-gateway palace service account id', login: { password: 'PW-SECRET-9-not-an-id', uris: [{ uri: 'https://console.anthropic.com/settings' }] } },
+  ];
+  const vendors = (base) => [{ id: 'assemblyai', label: 'AssemblyAI', provider: 'AssemblyAI', modality: ['stt'], policy: 'vendor-direct', vault: 'assemblyai-api-key', instrument: 'x',
+    probe: { url: `${base}/vendor/transcript`, header: 'authorization', scheme: '', expect: 'transcripts', allowEmpty: true } }];
+  const scan = { patterns: ['anthropic'], accountedPatterns: {}, accountedNames: {},
+    identifiers: { 'forge-gateway palace organization id': 'uuid', 'forge-gateway palace service account id': 'anthropic-service-account' } };
+  const r = await fmCollect({ deployments: DEPLOYS, vendors, vaultList, scan });
+  assert.doesNotMatch(r.out, /palace organization id/);
+  assert.match(r.out, /vault:forge-gateway palace service account id \(not its declared id shape\)/);
+  for (const s of [r.out, r.calls, JSON.stringify(r.direct)]) assert.doesNotMatch(s, /0000000000ab|PW-SECRET-9/);
 });
 
 // ---------- Row 93b5a22b (Sen 2026-12-01): Claude rows on the gateway (provider anthropic, palace #50) are not

@@ -456,6 +456,13 @@
       "^(DEAD|RETIRED|BACKUP)\\b": "retired key",
       "\\(DEAD key": "retired key"
     },
+    "_identifiers": "Items that hold an identifier, not a credential, by exact name, each with the shape its value must have (ID_SHAPES in forge-models.mjs). A listed item holding anything else still fails. Source: forge-gateway deploy/palace-ids.sh and check-env.sh (Sen 2026-12-17).",
+    "identifiers": {
+      "forge-gateway palace federation rule id": "anthropic-federation-rule",
+      "forge-gateway palace organization id": "uuid",
+      "forge-gateway palace service account id": "anthropic-service-account",
+      "forge-gateway palace federation workspace id": "anthropic-workspace"
+    },
     "accountedNames": {
       "a teamclaude client key, not an AI vendor (matches the \"claude\" pattern; ubox0-93 2026-11-24)": [
         "needle-teamclaude-katana-client-2026-11-17"

@@ -976,6 +976,17 @@ test('forge-models identifiers: a listed id whose value is not its declared shap
     assert.match(r.line, /^CHECK forge-models fail · .*reachable but unlisted: vault:forge-gateway palace federation rule id \(not its declared id shape\)/);
     assert.match(r.line, /vault:forge-gateway palace service account id \(not its declared id shape\)/);
   }
+  // (xreview r1 #4) a value of no id shape under the org-id name (a non-UUID key) fails
+  assert.match(fm(fmV({ vaultItems: [...FM_VAULT, ...PALACE_VAULT(() => null)] }), {}, ID_CFG).line, /vault:forge-gateway palace organization id \(not its declared id shape\)/);
+});
+
+test('forge-models identifiers: the accepted residual of a uuid declaration is pinned, and confined to the listed name (xreview r1 #1, Sen 05:2x choice B)', () => {
+  // measured 2026-12-17 05:26 (shape names only): the org-id item holds a UUID that is no seat's organization id, so it is
+  // declared a plain uuid. A UUID-format key stored under that exact name would pass: written in docs/CHECKS.md.
+  assert.match(fm(fmV({ vaultItems: [...FM_VAULT, ...PALACE_VAULT()] }), {}, ID_CFG).line, /^CHECK forge-models ok · /);
+  // under any other name the same UUID-shaped value is an unlisted key
+  const r = fm(fmV({ vaultItems: [...FM_VAULT, ...PALACE_VAULT(), { name: 'anthropic uuid key', hosts: [], idShape: 'uuid' }] }), {}, ID_CFG);
+  assert.match(r.line, /^CHECK forge-models fail · .*vault:anthropic uuid key/);
 });
 
 test('forge-models identifiers: an id shape on an item the config does not list exempts nothing', () => {
@@ -994,6 +1005,32 @@ test('forge-models identifiers: an unknown shape name in the config is a config 
     const c = { ...ID_CFG, vendorScan: { ...ID_CFG.vendorScan, identifiers: bad } };
     assert.match(fm(fmV({ vaultItems: [...FM_VAULT, ...PALACE_VAULT()] }), {}, c).line, /config: a vendorScan identifier names an unknown shape/, JSON.stringify(bad));
   }
+  // (xreview r1 #3) a shape value that is not a string: an array, an object (even one that coerces to a shape), a number
+  for (const s of [['uuid'], { toString: 'uuid' }, { toString: () => 'uuid' }, 1, true]) {
+    const c = { ...ID_CFG, vendorScan: { ...ID_CFG.vendorScan, identifiers: { ...PALACE, 'forge-gateway palace organization id': s } } };
+    assert.match(fm(fmV({ vaultItems: [...FM_VAULT] }), {}, c).line, /config: a vendorScan identifier names an unknown shape/, String(JSON.stringify(s)));
+  }
+});
+
+test('forge-models identifiers: JSON-parsed __proto__ and constructor names exempt only an item of that exact name and shape (xreview r1 #4)', () => {
+  const ids = JSON.parse('{"__proto__":"uuid","constructor":"anthropic-workspace"}');
+  const cfg = { ...ID_CFG, vendorScan: { ...ID_CFG.vendorScan, identifiers: ids } };
+  const keyItems = [{ name: 'anthropic key one', hosts: [], idShape: null }, { name: 'anthropic key two', hosts: [], idShape: 'uuid' }];
+  const r = fm(fmV({ vaultItems: [...FM_VAULT, ...keyItems] }), {}, cfg);
+  assert.match(r.line, /vault:anthropic key one/);
+  assert.match(r.line, /vault:anthropic key two/);
+  assert.doesNotMatch(r.line, /config: a vendorScan identifier/);
+  // the inherited Object.prototype names are never identifiers when the config does not list them
+  const r2 = fm(fmV({ vaultItems: [...FM_VAULT, { name: 'constructor anthropic', hosts: [], idShape: 'uuid' }, { name: 'toString', hosts: ['console.anthropic.com'], idShape: 'uuid' }] }), {}, ID_CFG);
+  assert.match(r2.line, /vault:constructor anthropic/);
+  assert.match(r2.line, /vault:toString/);
+});
+
+test('forge-models identifiers: duplicates of a listed name are accounted only when every one holds the shape (xreview r1 #4)', () => {
+  const dup = [...FM_VAULT, ...PALACE_VAULT(), { name: 'forge-gateway palace federation rule id', hosts: [], idShape: 'anthropic-federation-rule' }];
+  assert.doesNotMatch(fm(fmV({ vaultItems: dup }), {}, ID_CFG).line, /vault:forge-gateway palace/);
+  const bad = [...FM_VAULT, ...PALACE_VAULT(), { name: 'forge-gateway palace federation rule id', hosts: [], idShape: 'anthropic-workspace' }];
+  assert.match(fm(fmV({ vaultItems: bad }), {}, ID_CFG).line, /vault:forge-gateway palace federation rule id \(not its declared id shape\)/);
 });
 
 test('forge-models identifiers: idShapeOf takes exactly the Console shapes forge-gateway check-env.sh checks', async () => {
@@ -1021,6 +1058,7 @@ test('forge-models identifiers collect: the shape is read from the password and 
   const vaultList = [
     { type: 1, name: 'forge-gateway palace organization id', login: { password: '00000000-0000-4000-8000-0000000000ab', uris: [{ uri: 'https://console.anthropic.com/settings' }] } },
     { type: 1, name: 'forge-gateway palace service account id', login: { password: 'PW-SECRET-9-not-an-id', uris: [{ uri: 'https://console.anthropic.com/settings' }] } },
+    { type: 1, name: 'anthropic uuid key', login: { password: '11111111-2222-4333-8444-5555555555cd', uris: [] } },
   ];
   const vendors = (base) => [{ id: 'assemblyai', label: 'AssemblyAI', provider: 'AssemblyAI', modality: ['stt'], policy: 'vendor-direct', vault: 'assemblyai-api-key', instrument: 'x',
     probe: { url: `${base}/vendor/transcript`, header: 'authorization', scheme: '', expect: 'transcripts', allowEmpty: true } }];
@@ -1029,7 +1067,9 @@ test('forge-models identifiers collect: the shape is read from the password and 
   const r = await fmCollect({ deployments: DEPLOYS, vendors, vaultList, scan });
   assert.doesNotMatch(r.out, /palace organization id/);
   assert.match(r.out, /vault:forge-gateway palace service account id \(not its declared id shape\)/);
-  for (const s of [r.out, r.calls, JSON.stringify(r.direct)]) assert.doesNotMatch(s, /0000000000ab|PW-SECRET-9/);
+  // (xreview r1 #4) a UUID-shaped value under an unlisted name is still a key, through collect too
+  assert.match(r.out, /vault:anthropic uuid key/);
+  for (const s of [r.out, r.calls, JSON.stringify(r.direct)]) assert.doesNotMatch(s, /0000000000ab|PW-SECRET-9|5555555555cd/);
 });
 
 // ---------- Row 93b5a22b (Sen 2026-12-01): Claude rows on the gateway (provider anthropic, palace #50) are not

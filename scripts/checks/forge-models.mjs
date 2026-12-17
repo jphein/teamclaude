@@ -121,6 +121,7 @@ export const ID_SHAPES = Object.freeze({
   'anthropic-federation-rule': /^fdrl_[A-Za-z0-9]{8,64}$/,
   'anthropic-service-account': /^svac_[A-Za-z0-9]{8,64}$/,
   'anthropic-workspace': /^wrkspc_[A-Za-z0-9]{8,64}$/,
+  // a UUID cannot be told from a UUID-format key by its shape: the residual is in docs/CHECKS.md (xreview r1 #1)
   uuid: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
 });
 export function idShapeOf(v) {
@@ -681,7 +682,8 @@ export function judge(cfg, inp, nowMs) {
   const badScan = !aiList || !accountedRx;
   if (badScan) unlisted.push('config: a vendorScan pattern is not allowed (no quantifier, at most 40 characters)');
   const ids = scan.identifiers === undefined ? {} : scan.identifiers;
-  const badIds = !ids || typeof ids !== 'object' || Array.isArray(ids) || Object.values(ids).some((s) => !Object.hasOwn(ID_SHAPES, s));
+  // (xreview r1 #3) a shape name must be a string: hasOwn coerces, so ['uuid'] or {toString} would pass as 'uuid'
+  const badIds = !ids || typeof ids !== 'object' || Array.isArray(ids) || Object.values(ids).some((s) => typeof s !== 'string' || !Object.hasOwn(ID_SHAPES, s));
   if (badIds) unlisted.push('config: a vendorScan identifier names an unknown shape');
   const idWhy = 'identifiers, not credentials (each listed, holding its declared id shape)';
   const aiRx = !badScan && aiList.length ? { test: (t) => aiList.some((r) => r.test(String(t).slice(0, 200))) } : null;

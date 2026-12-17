@@ -125,9 +125,12 @@ export class Prober {
    * `forceProfile` (an on-demand probe: the web probe button, POST
    * /teamclaude/probe, the MCP probe_quota tool) also re-reads each Anthropic
    * account's OAuth profile whatever the hourly recheck says. One that arrives
-   * while a cycle is running is not dropped: a single forced cycle runs after
-   * it, and the caller waits for that one, so "refresh complete" means the
-   * profile was read. (Upstream acadf43, #827.)
+   * while a cycle is running queues a forced cycle after it, and the caller
+   * waits for the whole drain, so "refresh complete" means the profile was read
+   * (upstream acadf43, #827). Forced asks share one queued cycle, and every
+   * caller shares one promise: with forced asks arriving faster than a cycle
+   * takes, that promise stays pending for as many cycles as they keep coming.
+   * A cycle that rejects ends the drain and rejects every caller waiting on it.
    * @param {{ forceProfile?: boolean }} [opts]
    * @returns {Promise<void>}
    */
@@ -137,17 +140,40 @@ export class Prober {
       this._forceQueued = true;
       return this._run;
     }
-    const run = this._cycles(forceProfile).finally(() => { this._run = null; });
+    // `_cycles` awaits a cycle before it can finish, so `_run` is set here
+    // before the drain's `finally` can clear it.
+    const run = this._cycles(forceProfile);
     this._run = run;
     return run;
   }
 
-  /** @param {boolean} forceProfile */
+  /**
+   * The drain: the cycle asked for, then one forced cycle while a forced ask
+   * came in during the last one.
+   *
+   * The last look at the queue and the move to idle are one synchronous step:
+   * the `finally` clears `_run` in the same turn as the `while` test that ended
+   * the loop. A forced ask therefore either lands before that test and gets its
+   * cycle, or sees no `_run` and starts a drain of its own. Upstream clears
+   * `_run` in a `.finally` on the returned promise, a microtask later, and a
+   * forced ask in that gap is answered with no forced cycle (xreview W3m r1 #2;
+   * a deliberate deviation from upstream).
+   *
+   * A cycle that rejects ends the drain: no cycle runs for a forced ask queued
+   * behind it, its caller gets the rejection, and the queue is emptied so the
+   * next call starts clean (r1 #3).
+   * @param {boolean} forceProfile
+   */
   async _cycles(forceProfile) {
-    await this._cycle(forceProfile);
-    while (this._forceQueued) {
+    try {
+      await this._cycle(forceProfile);
+      while (this._forceQueued) {
+        this._forceQueued = false;
+        await this._cycle(true);
+      }
+    } finally {
       this._forceQueued = false;
-      await this._cycle(true);
+      this._run = null;
     }
   }
 
@@ -159,7 +185,11 @@ export class Prober {
     try {
       const accounts = this.am.accounts.filter(account =>
         this._probeable(account) && (this._isProbeTarget(account) || this._isCodexProbeTarget(account) || this._isBackendTarget(account)));
-      await Promise.all(accounts.map(account => this.probeAccount(account, { forceProfile, cycleStartedAt })));
+      // Every account's task settles before the cycle ends, so a task that
+      // rejects does not end the cycle (and the drain, and `running`) while its
+      // siblings are still out. The first rejection is then passed on (r1 #3).
+      const results = await Promise.allSettled(accounts.map(account => this.probeAccount(account, { forceProfile, cycleStartedAt })));
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
     } finally {
       this.lastRunFinishedAt = Date.now();
     }
@@ -303,12 +333,16 @@ export class Prober {
    * The read is stamped with the cycle's start, not with when it finished, so
    * the time the usage read took does not push the hourly recheck a whole
    * probe interval late. Only a successful read is stamped: a failed or
-   * timed-out one is tried again on the next cycle (upstream acadf43).
+   * timed-out one leaves the stamp as it was, so with no successful read
+   * inside the interval it is tried again on the next cycle (upstream acadf43).
+   * A timed-out read is not cancelled: `_withTimeout` only stops waiting.
    *
    * The reason goes into the probe's status row, which the dashboard and
-   * GET /teamclaude/status show: an upstream error body is not ours, so it is
-   * sanitised, the token it was sent with is cut, and it is capped at
-   * PROFILE_ERROR_MAX (fork).
+   * GET /teamclaude/status show: an upstream error body is not ours, so control
+   * characters and escapes become spaces, the token the read was sent with is
+   * cut, and it is capped at PROFILE_ERROR_MAX (fork). Nothing else is removed:
+   * an email, another credential or the token in another encoding in the
+   * upstream's text stays (xreview W3m r1 #4).
    * @param {Record<string, any>} account
    * @param {{ force?: boolean, cycleStartedAt?: number }} [opts]
    * @returns {Promise<string|null>}
@@ -329,9 +363,14 @@ export class Prober {
     // An answer about a token the account no longer holds, or an account no
     // longer at its index, is not applied, a 401 included: a lapsed plan would
     // be noted against the new tokens, or land on the account that took the
-    // index (xreview PR 179 r3). Left unstamped, the profile is read again on
-    // the next probe (r4).
-    if (!this._stillHolds(account, sent)) return null;
+    // index (xreview PR 179 r3). The stamp is cleared too, so the profile is
+    // read again on the next probe (r4): a stamp from an earlier successful
+    // read was about the old token, and kept it would let the next ordinary
+    // cycle skip the new token's profile for up to an hour (W3m r1 #1).
+    if (!this._stillHolds(account, sent)) {
+      this.profileReadAt.delete(account);
+      return null;
+    }
     /** @param {unknown} why */
     const reason = (why) => safeLine(withoutSecrets(why, [sent]), PROFILE_ERROR_MAX);
     if (this._checkRejected(account, profile, sent)) return reason(profile.error || 'HTTP 401');
@@ -408,6 +447,11 @@ export class Prober {
     });
   }
 
+  // Stops waiting after timeoutMs and answers null; it does not cancel the
+  // read. The request runs on in the background, bounded only by proxyFetch's
+  // wait for the response head (DEFAULT_HEADERS_TIMEOUT_MS, 120 s, unless
+  // overridden); a body read after the head has no deadline of its own. Its
+  // answer is dropped, and the next cycle's read can overlap it (W3m r1 #5).
   _withTimeout(promise) {
     return Promise.race([
       promise,

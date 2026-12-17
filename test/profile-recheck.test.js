@@ -533,3 +533,132 @@ test('the dashboard / MCP probe hook forces the profile read (index.js wiring)',
   const src = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
   assert.match(src, /hooks\.probeQuota = \(\) => prober\?\.probeAll\(\{ forceProfile: true \}\);/);
 });
+
+// ── xreview W3m r1 ──────────────────────────────────────────────────────────
+
+/** A promise the test settles either way. */
+function settleable() {
+  /** @type {(v?: any) => void} */
+  let resolve = () => {};
+  /** @type {(e: any) => void} */
+  let reject = () => {};
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+test('r1 #1: a stamp from an earlier successful read does not survive a forced read whose token was replaced mid-read', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: START });
+  const am = new AccountManager([oauth('a', MAX)], 0.98);
+  /** @type {string[]} */
+  const reads = [];
+  let replaceOnRead = false;
+  const profileFn = async (/** @type {string} */ token) => {
+    reads.push(token);
+    if (replaceOnRead) {
+      replaceOnRead = false;
+      am.updateAccountTokens(0, { accessToken: 't-new', expiresAt: Date.now() + 3600_000 });
+    }
+    return MAX;
+  };
+  const prober = new Prober(am, { intervalMs: 0, probeFn: usage, profileFn, log: () => {} });
+  await prober.probeAll();
+  assert.deepEqual(reads, ['t-a'], 'a successful read, stamped at START');
+  t.mock.timers.setTime(START + 60_000);
+  replaceOnRead = true;
+  await prober.probeAll({ forceProfile: true });
+  assert.deepEqual(reads, ['t-a', 't-a'], 'the forced read went out on the old token and its answer was dropped');
+  t.mock.timers.setTime(START + 120_000);
+  await prober.probeAll();
+  assert.deepEqual(reads, ['t-a', 't-a', 't-new'], "the next ordinary cycle reads the new token's profile inside the hour");
+});
+
+test('r1 #2: a forced ask made as the last cycle completes still gets a forced cycle', async () => {
+  const am = new AccountManager([oauth('a', MAX)], 0.98);
+  const prober = new Prober(am, { intervalMs: 0, probeFn: usage, profileFn: async () => MAX, log: () => {} });
+  const first = deferred();
+  /** @type {boolean[]} */
+  const cycles = [];
+  prober._cycle = (/** @type {boolean} */ force) => { cycles.push(force); return cycles.length === 1 ? first.promise : Promise.resolve(); };
+  const run = prober.probeAll();
+  /** @type {Promise<void>|undefined} */
+  let forced;
+  // Registered after the drain's own continuation on the same promise: it runs
+  // after the drain's last look at the queue.
+  first.promise.then(() => { forced = prober.probeAll({ forceProfile: true }); });
+  first.resolve();
+  await run;
+  await forced;
+  assert.deepEqual(cycles, [false, true], 'the forced ask ran its own forced cycle');
+  assert.equal(prober.getStatus().running, false);
+});
+
+test('r1 #3: a rejected cycle ends the drain, its queued forced caller rejects, and nothing is left queued', async () => {
+  const am = new AccountManager([oauth('a', MAX)], 0.98);
+  const prober = new Prober(am, { intervalMs: 0, probeFn: usage, profileFn: async () => MAX, log: () => {} });
+  const first = settleable();
+  /** @type {boolean[]} */
+  const cycles = [];
+  prober._cycle = (/** @type {boolean} */ force) => { cycles.push(force); return cycles.length === 1 ? first.promise : Promise.resolve(); };
+  const run = prober.probeAll();
+  const queued = prober.probeAll({ forceProfile: true });
+  first.reject(new Error('cycle failed'));
+  await assert.rejects(run, /cycle failed/);
+  await assert.rejects(queued, /cycle failed/, 'the queued forced caller is told, not answered as if its cycle ran');
+  assert.deepEqual(cycles, [false], 'no forced cycle ran after the rejection');
+  assert.equal(prober.getStatus().running, false);
+  assert.equal(prober._forceQueued, false);
+  await prober.probeAll();
+  assert.deepEqual(cycles, [false, false], 'the next plain call runs one plain cycle, no leftover forced one');
+});
+
+test('r1 #3: an account task that rejects does not end the cycle while a sibling is still out', async () => {
+  const am = new AccountManager([oauth('a', MAX), oauth('b', MAX)], 0.98);
+  const prober = new Prober(am, { intervalMs: 0, probeFn: usage, profileFn: async () => MAX, log: () => {} });
+  const sibling = deferred();
+  let siblingDone = false;
+  prober.probeAccount = async (/** @type {any} */ account) => {
+    if (account.name === 'a') throw new Error('task escaped');
+    await sibling.promise;
+    siblingDone = true;
+  };
+  const run = prober.probeAll();
+  let settled = false;
+  run.catch(() => {}).finally(() => { settled = true; });
+  await new Promise(r => setImmediate(r));
+  assert.equal(settled, false, 'the cycle waits for the sibling');
+  assert.equal(prober.getStatus().running, true);
+  sibling.resolve();
+  await assert.rejects(run, /task escaped/, 'the rejection is still passed on');
+  assert.equal(siblingDone, true);
+  assert.equal(prober.getStatus().running, false);
+});
+
+test('r1 #5: forced asks that keep arriving keep one drain, and its callers, pending across cycles', async () => {
+  const am = new AccountManager([oauth('a', MAX)], 0.98);
+  const prober = new Prober(am, { intervalMs: 0, probeFn: usage, profileFn: async () => MAX, log: () => {} });
+  /** @type {boolean[]} */
+  const cycles = [];
+  let firstDone = false;
+  prober._cycle = async (/** @type {boolean} */ force) => {
+    cycles.push(force);
+    await new Promise(r => setImmediate(r));
+    // A new forced ask during each of the first three cycles.
+    if (cycles.length <= 3) prober.probeAll({ forceProfile: true });
+    assert.equal(firstDone, false, 'the first caller is still waiting');
+  };
+  await prober.probeAll().then(() => { firstDone = true; });
+  assert.deepEqual(cycles, [false, true, true, true]);
+  assert.equal(prober.getStatus().running, false);
+});
+
+test('r1 #4: a thrown read\'s message has the sent token cut and is capped; an email in it is not removed', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: START });
+  const am = new AccountManager([oauth('a', MAX)], 0.98);
+  const message = 'connect failed for t-a (user@example.com)\u0007 ' + 'y '.repeat(300);
+  const prober = new Prober(am, { intervalMs: 0, probeFn: usage, profileFn: async () => { throw new Error(message); }, log: () => {} });
+  await prober.probeAll();
+  const error = String(prober.getStatus().accounts[0].error);
+  assert.ok(error.startsWith('profile: connect failed for [redacted] (user@example.com) y y'), error.slice(0, 70));
+  assert.equal(error.includes('t-a'), false);
+  assert.equal(error.length, 'profile: '.length + PROFILE_ERROR_MAX);
+});

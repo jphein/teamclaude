@@ -468,6 +468,61 @@ export async function readResponseBytes(res, limit = MAX_RESPONSE_BYTES, { metho
   return Buffer.concat(chunks, total);
 }
 
+/**
+ * Read the start of a body to look at it, without losing any of it (W3x r1;
+ * upstream a10aab7 holds an inspected error body the same way).
+ *
+ * Reads until the body ends or passes `limit` bytes, each read within `idleMs`
+ * (0: untimed). `bytes` is the whole body when it ended within `limit`, else
+ * null. `body` gives the bytes read and then the rest of the same stream, so a
+ * body the inspection did not finish reaches its next reader whole, under that
+ * reader's own deadline. A read that goes idle cancels the body (which drops
+ * the connection) and rejects with the transient TEAMCLAUDE_BODY_TIMEOUT a
+ * quiet stream raises; a read that fails rejects with its error. A body that
+ * cannot be read is a transport failure, never an empty answer.
+ * @param {ReadableStream<Uint8Array>|null|undefined} body
+ * @param {number} limit
+ * @param {number} [idleMs]
+ * @returns {Promise<{ bytes: Buffer|null, body: ReadableStream<Uint8Array>|null }>}
+ */
+export async function inspectBody(body, limit, idleMs = 0) {
+  if (!body) return { bytes: Buffer.alloc(0), body: null };
+  const reader = body.getReader();
+  const idle = Number.isFinite(idleMs) && idleMs > 0 ? Math.min(idleMs, MAX_TIMER_MS) : 0;
+  /** @type {Buffer[]} */
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    /** @type {ReadableStreamReadResult<Uint8Array>} */
+    let step;
+    try {
+      step = idle ? await readWithin(reader, idle) : await reader.read();
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
+    }
+    if (step.done) {
+      const bytes = Buffer.concat(chunks, total);
+      return { bytes, body: new ReadableStream({ start(c) { if (bytes.length) c.enqueue(bytes); c.close(); } }) };
+    }
+    chunks.push(Buffer.from(step.value));
+    total += step.value.byteLength;
+    if (total > limit) {
+      return {
+        bytes: null,
+        body: new ReadableStream({
+          start(c) { for (const chunk of chunks) c.enqueue(chunk); },
+          async pull(c) {
+            const { done, value } = await reader.read();
+            if (done) c.close(); else c.enqueue(value);
+          },
+          cancel(reason) { return reader.cancel(reason); },
+        }),
+      };
+    }
+  }
+}
+
 // Wrap a Node IncomingMessage as the subset of a fetch Response that server.js uses.
 /** @param {any} res @param {string} [method] */
 function makeResponse(res, method) {

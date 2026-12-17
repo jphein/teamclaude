@@ -131,13 +131,22 @@ const MODEL_DENIAL_COOLDOWN_SECONDS = 6 * 60 * 60;
 export const FAMILY_REFUSAL_HOLD_SECONDS = Object.freeze({ 'not-in-plan': 24 * 60 * 60, 'allowance-spent': 60 * 60 });
 // Holds kept per account: the named families, plus exact ids outside them.
 const MAX_FAMILY_HOLDS = 16;
+// The longest id outside the named families a hold is kept for, and the
+// characters it may use. The id can come from the client's request, so one
+// that is not a plausible model id holds nothing: the refusal still fails the
+// request over, it just arms no hold (W3x r1 #5).
+const MAX_HELD_MODEL_ID = 128;
+const HELD_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:@/+-]*$/;
 /** The key a usage-credits hold is kept under: the model's family, or for a
- * model outside the named families its exact id (bounded), so one unknown id
- * never bars another (W3x).
- * @param {string} model */
+ * model outside the named families its exact, whole id, so one unknown id never
+ * bars another (W3x r1 #5: the id was cut at 64, and two ids sharing those
+ * characters shared a hold). Null for an id that holds nothing.
+ * @param {string} model
+ * @returns {string|null} */
 function familyHoldKey(model) {
   const family = modelFamily(model);
-  return family === 'other' ? `model:${String(model).slice(0, 64)}` : family;
+  if (family !== 'other') return family;
+  return model.length <= MAX_HELD_MODEL_ID && HELD_MODEL_ID.test(model) ? `model:${model}` : null;
 }
 // An account whose OWN routing proxy cannot be reached is no use until the
 // proxy answers again, and asking costs up to the 30s connect budget per
@@ -1589,18 +1598,22 @@ export class AccountManager {
    * other families, so only this one is barred, on the same terms as a spent
    * family weekly bucket (unavailableReason `credits-required`, every selection
    * path and capBars). Keyed by modelFamily; a model outside the named families
-   * is held by its exact id, so one unknown id never bars another. Extends a
+   * is held by its exact id (familyHoldKey), so one unknown id never bars
+   * another; an id that is not a plausible model id holds nothing. Extends a
    * hold, never shortens it. In memory only: after a restart the first request
    * for the family pays one refusal, which fails over, and arms it again.
+   * The hold keeps no upstream text (W3x r1 #6): the reason word, the times
+   * and the count only.
    * Returns the expiry (ms), or null when there is nothing to hold.
    * @param {number} index
    * @param {string|null|undefined} model  the refused model
-   * @param {{ reason?: 'not-in-plan'|'allowance-spent', detail?: string|null }} [refusal] */
-  markFamilyRefused(index, model, { reason = 'not-in-plan', detail = null } = {}) {
+   * @param {{ reason?: 'not-in-plan'|'allowance-spent' }} [refusal] */
+  markFamilyRefused(index, model, { reason = 'not-in-plan' } = {}) {
     // The hold fields are added on first use, not in makeAccount's shape.
     const account = /** @type {Record<string, any>|undefined} */ (this.accounts[index]);
     if (!account || typeof model !== 'string' || !model) return null;
     const key = familyHoldKey(model);
+    if (key == null) return null;
     const seconds = FAMILY_REFUSAL_HOLD_SECONDS[reason] ?? FAMILY_REFUSAL_HOLD_SECONDS['not-in-plan'];
     /** @type {Record<string, any>} */
     const holds = (account.familyHolds ||= Object.create(null));
@@ -1618,7 +1631,6 @@ export class AccountManager {
       family: modelFamily(model),
       model: safeLine(model, 64),
       reason: reason === 'allowance-spent' ? 'allowance-spent' : 'not-in-plan',
-      detail: detail ? safeLine(detail, 200) : (prior?.detail ?? null),
       until: Math.max(prior?.until || 0, now + seconds * 1000),
       since: prior?.since ?? now,
       count: (prior?.count || 0) + 1,
@@ -1633,6 +1645,7 @@ export class AccountManager {
   familyHold(account, model, now = Date.now()) {
     if (!account?.familyHolds || typeof model !== 'string' || !model) return null;
     const key = familyHoldKey(model);
+    if (key == null) return null;
     const hold = account.familyHolds[key];
     if (!hold) return null;
     if (now < hold.until) return hold;
@@ -1656,6 +1669,7 @@ export class AccountManager {
   clearFamilyRefused(account, model, epoch) {
     if (this.accounts[account?.index] !== account || typeof model !== 'string' || !model) return;
     const key = familyHoldKey(model);
+    if (key == null) return;
     const hold = account.familyHolds?.[key];
     if (!hold || !(epoch >= hold.epoch)) return;
     delete account.familyHolds[key];

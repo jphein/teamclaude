@@ -28,7 +28,7 @@ import { TopLevelFieldFinder, modelFamily, modelGlobMatches, parseRequestEffort,
 import { creditsRequiredRefusal } from './credits-required.js';
 import { conversationDigest, pinKeyFor } from './conversation.js';
 import { BodyWriter, truncationNote } from './request-log.js';
-import { upstreamFetch, upstreamPoolStatus, readResponseBytes, resolveHeadersTimeout } from './upstream-fetch.js';
+import { upstreamFetch, upstreamPoolStatus, readResponseBytes, resolveHeadersTimeout, inspectBody } from './upstream-fetch.js';
 import { cachedLookup } from './dns-cache.js';
 import { applyAuthHeaders, upstreamFor, rewritesBody, defaultHeadersTimeoutFor, providerForPath, providerForHost, interceptHostsFor, providerOf, isSubscriptionAccount, canServeProvider, DEFAULT_PROVIDER, PROVIDERS } from './provider.js';
 import { tunnelTls } from './sx.js';
@@ -310,6 +310,20 @@ function respondCreditsRequired(res, ctx, answer) {
   if (res.headersSent || clientGone(res)) return;
   res.writeHead(answer.status, answer.headers);
   res.end(answer.body ?? '');
+}
+
+/**
+ * Whether `account` may take the one re-check a pool held for usage credits
+ * sends: its provider's, not paused, and with the holds set aside nothing else
+ * keeps it out. Asked when the re-check is chosen and again after admission,
+ * since another request can pause or throttle it while this one waits (W3x r1).
+ * @param {import('./account-manager.js').AccountManager} am
+ * @param {Record<string, any>} account
+ * @param {Record<string, any>} ctx
+ */
+function canRecheckFamily(am, account, ctx) {
+  if (!canServeProvider(account, ctx.provider || DEFAULT_PROVIDER) || am.isPaused(account.index)) return false;
+  return am.unavailableReason(account, ctx.model, ctx.advisorModel, { ignoreFamilyHold: true }) == null;
 }
 
 // Error payloads are normally tiny, but an alternate upstream is configurable.
@@ -5435,10 +5449,21 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // its own 429 pause, as at the hop sites below. With nowhere left the request
   // ends as one with no account does. Selecting normally would walk the fleet
   // cursor off the account the detour went around (#286). (Upstream 51eeb84.)
-  const hop = ctx.hopTo ?? null;
-  ctx.hopTo = null;
+  //
+  // The one re-check a pool held for usage credits sends (W3x) is carried the
+  // same way, as ctx.creditsRecheckTo, and is this attempt's `creditsRecheck`.
+  // It is terminal (upstream a10aab7's re-check mode, W3x r1 #4): exactly one
+  // upstream send. Every attempt after it selects no account, a hop's
+  // destination included, so the request ends in the no-account branch with
+  // the pool's answer, whatever the re-check drew and whichever account came
+  // free meanwhile. A re-check target removed meanwhile is not replaced.
+  const recheckTo = ctx.creditsRecheckTo ?? null;
+  const creditsRecheck = recheckTo != null;
+  const hop = recheckTo ?? ctx.hopTo ?? null;
+  ctx.creditsRecheckTo = ctx.hopTo = null;
   let hopTo = hop;
-  if (hop != null && hop.index < 0) {
+  if (creditsRecheck && hop.index < 0) hopTo = null;
+  else if (hop != null && hop.index < 0) {
     const again = accountManager.pickAlternate(indicesOf([...ctx.tried, ...(ctx.rolledOff || [])]), ctx.model, ctx.advisorModel, ctx.provider);
     hopTo = again && !accountManager.isPaused(again.index) ? again : null;
     console.log(hopTo
@@ -5487,7 +5512,8 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // The hop's destination was picked by pickAlternate against this request's
   // own exclusions, and is taken as-is: re-selecting here would walk the fleet
   // cursor onto it, which is exactly the move a detour must not make (#286).
-  const account = hop != null
+  const account = ctx.creditsRechecked && !creditsRecheck ? null
+    : hop != null
     ? hopTo
     : ctx.pinnedIndex != null
       ? (pinned && !pinnedWrongProvider && !accountManager.capBars(pinned, ctx.model, ctx.advisorModel, { pinned: true }) ? pinned : null)
@@ -5527,8 +5553,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // Every account this request reached held an expired token that could not be
     // renewed, and nothing else was tried: say that, not a refusal or a quota.
     // Matched by account (recordRefusal).
+    // After a usage-credits re-check (terminal) the answer is the pool's own
+    // 429 below: none of the verdicts between here and there, no reset, no
+    // hold and no inline wait (W3x r1 #4).
     const unrenewed = ctx.unrenewedAccounts;
-    if (unrenewed?.size && [...ctx.tried].every(a => unrenewed.has(a))
+    if (!ctx.creditsRechecked && unrenewed?.size && [...ctx.tried].every(a => unrenewed.has(a))
         && (ctx.pinnedIndex != null || (counted.size > 0 && [...counted].every(a => ctx.tried.has(a))))) {
       return respondUnrenewed(res, ctx);
     }
@@ -5548,7 +5577,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     const allRefused = refused?.size > 0 && (ctx.pinnedIndex != null
       ? refused.has(accountManager.accounts[ctx.pinnedIndex])
       : counted.size > 0 && [...counted].every(a => refused.has(a)));
-    if (allRefused) {
+    if (!ctx.creditsRechecked && allRefused) {
       const rejected = ctx.credentialRejected;
       const names = [...rejected].map(n => `"${n}"`).join(', ');
       // By account too: an entitlement denial and a plain refusal on two
@@ -5589,21 +5618,19 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // not this wall: the request takes the ordinary path below.
     const familyWall = ctx.pinnedIndex == null && counted.size > 0
       && [...counted].every(a => ctx.creditsRefused?.has(a) || accountManager._familyHeld(a, ctx.model, ctx.advisorModel));
-    if (familyWall && ctx.creditsRefusal) return respondCreditsRequired(res, ctx, ctx.creditsRefusal);
+    if (familyWall && !ctx.creditsRechecked && ctx.creditsRefusal) return respondCreditsRequired(res, ctx, ctx.creditsRefusal);
     if (familyWall && !ctx.creditsRechecked) {
       const now = Date.now();
       let recheck = null;
       let soonest = Infinity;
       for (const a of counted) {
-        if (ctx.tried.has(a) || ctx.rolledOff?.has(a) || accountManager.isPaused(a.index)) continue;
-        if (accountManager.unavailableReason(a, ctx.model, ctx.advisorModel, { ignoreFamilyHold: true }) != null) continue;
+        if (ctx.tried.has(a) || ctx.rolledOff?.has(a) || !canRecheckFamily(accountManager, a, ctx)) continue;
         const ends = Math.min(...[ctx.model, ctx.advisorModel].map(m => accountManager.familyHold(a, m, now)?.until ?? Infinity));
         if (ends < soonest) { soonest = ends; recheck = a; }
       }
       if (recheck) {
         ctx.creditsRechecked = true;
-        ctx.creditsRecheckAccount = recheck;
-        ctx.hopTo = recheck;
+        ctx.creditsRecheckTo = recheck;
         console.log(`[TeamClaude] Every account sits out ${creditsLabel(ctx.model || ctx.advisorModel || '')} for usage credits — asking "${safeLine(recheck.name, 64)}" again for this request`);
         return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
       }
@@ -5653,7 +5680,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // third-party backend), and one the request's model route allows (that also
     // covers the per-account `models` claim). `accountManager.accounts` holds no
     // removed account.
-    const offer = redeemHook && !ctx.resetRedeemTried
+    const offer = redeemHook && !ctx.creditsRechecked && !ctx.resetRedeemTried
       ? accountManager.accounts.filter((/** @type {Record<string, any>} */ a) =>
         providerOf(a) === resetProvider && !ctx.tried.has(a)
         // A third-party backend is an Anthropic-shaped account with no Anthropic
@@ -5711,7 +5738,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // recovers or the budget (holdSeconds) runs out. Claude Code waits for
     // the first response byte, so this is transparent to the client as long
     // as API_TIMEOUT_MS on the Claude Code side is large enough.
-    if (!familyWall && ctx.holdBudgetMs > 0) {
+    if (!familyWall && !ctx.creditsRechecked && ctx.holdBudgetMs > 0) {
       // Cap the per-poll sleep to 60s so a newly-available account (e.g. one
       // manually enabled or whose quota reset early) is picked up within a
       // minute instead of sleeping the full retryAfter (often 3600s).
@@ -5728,7 +5755,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     }
 
     const exhaustedRetries = ctx.exhaustedRetries || 0;
-    if (!familyWall && exhaustedRetries < 1 && retryAfter <= INLINE_RETRY_AFTER_MAX_SECONDS) {
+    if (!familyWall && !ctx.creditsRechecked && exhaustedRetries < 1 && retryAfter <= INLINE_RETRY_AFTER_MAX_SECONDS) {
       ctx.exhaustedRetries = exhaustedRetries + 1;
       console.log(`[TeamClaude] All accounts exhausted — waiting ${retryAfter}s before retry`);
       await waitForRetry(retryAfter * 1000, ctx.signal);
@@ -5973,14 +6000,17 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // its own check and is refused there.
     // A family held for usage credits (W3x) bars here too, a hold another
     // request armed while this one waited included; a pin and the one re-check
-    // a fully held pool sends are let through, once.
+    // a fully held pool sends are let through. The re-check is held to the
+    // health it was chosen for again, here after admission (W3x r1 #4): one
+    // that went unhealthy meanwhile is not sent, and the request ends with the
+    // pool's answer.
     if (accountManager.capBars(account, ctx.model, ctx.advisorModel,
-      { pinned: ctx.pinnedIndex != null, ignoreFamilyHold: ctx.creditsRecheckAccount === account })) {
+      { pinned: ctx.pinnedIndex != null, ignoreFamilyHold: creditsRecheck })
+        || (creditsRecheck && !canRecheckFamily(accountManager, account, ctx))) {
       accountManager.release(account.index, { successful: false });
       ctx.tried.add(account);
       return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
     }
-    ctx.creditsRecheckAccount = null;
     // One attempt per upstream send, counted here: after admission, so a queued
     // wait is not an attempt, and past every refusal above that sends nothing. A
     // failover, a 429 retry and a stream-failure hop each pass through here again.
@@ -6072,27 +6102,51 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // skips it for that family and only that family) and the request fails
     // over: the client never sees the 429 while another account can serve it.
     // With no account left that is not sitting the family out, the no-account
-    // branch relays this refusal as upstream gave it. A pin never fails over:
-    // its client gets the answer at once. A credits refusal that is about an
-    // option the request asked for ('request') is relayed as before. Only the
-    // no-retry 429 is read: a throttle or a spent window keeps its own path.
-    if (nonRetryable429 && !res.headersSent && isJsonContentType(upstreamRes.headers.get('content-type'))) {
-      const responseBody = await readErrorBody(upstreamRes.body).catch(() => null);
+    // branch relays this refusal as upstream gave it. A pin never fails over,
+    // and the one re-check is terminal: their clients get the answer at once.
+    //
+    // Every JSON 429 is read, whatever x-should-retry says (W3x r1 #3, as
+    // upstream): the code and the "required for this model" wording are what
+    // make the verdict, and upstream sends it with no retry header, with
+    // rate-limit headers that reject nothing, or with a bare unified
+    // rejection. A 429 that names a spent window (quotaWindowRejected) keeps
+    // the quota path, whatever its body says. A credits refusal about an option
+    // the request asked for ('request') is relayed as it came.
+    //
+    // The read is bounded and timed (W3x r1 #1, #2; inspectBody): it stops at
+    // ERROR_BODY_INSPECTION_LIMIT and hands every byte on, the read ones and
+    // the rest of the stream, to the paths below; a body silent for the
+    // body-idle deadline is cancelled, and a read that fails or times out
+    // throws into the transport-failure handling below (catch), never an empty
+    // answer with upstream's status.
+    // Only a body that is a stream is read: a response with none (or a
+    // stand-in without a reader) keeps the paths below as it came.
+    if (upstreamRes.status === 429 && !quotaWindowRejected && !res.headersSent
+        && typeof upstreamRes.body?.getReader === 'function'
+        && isJsonContentType(upstreamRes.headers.get('content-type'))) {
+      const inspected = await inspectBody(upstreamRes.body, ERROR_BODY_INSPECTION_LIMIT, resolveBodyIdleTimeout());
+      const responseBody = inspected.bytes;
       const credits = creditsRequiredRefusal(upstreamRes.status, responseBody);
+      const answerOf = () => ({
+        status: upstreamRes.status,
+        headers: relayableHeaders(upstreamRes.headers, ctx),
+        body: responseBody,
+        contentType: upstreamRes.headers.get('content-type'),
+      });
+      if (credits === 'request' && (!nonRetryable429 || creditsRecheck)) {
+        ctx.account = account.name;
+        logRequestHead();
+        return respondCreditsRequired(res, ctx, answerOf());
+      }
       if (credits && credits !== 'request') {
         const refused = credits.model ?? ctx.model ?? null;
-        const until = refused ? accountManager.markFamilyRefused(account.index, refused, { reason: credits.reason, detail: credits.detail }) : null;
+        const until = refused ? accountManager.markFamilyRefused(account.index, refused, { reason: credits.reason }) : null;
         const label = creditsLabel(refused || '');
         console.log(`[TeamClaude] 429 on "${safeLine(account.name, 64)}" — ${label} needs usage credits (${credits.reason})`
           + (until ? `; out of rotation for ${label} until ${new Date(until).toISOString()}` : ''));
-        const answer = {
-          status: upstreamRes.status,
-          headers: relayableHeaders(upstreamRes.headers, ctx),
-          body: responseBody,
-          contentType: upstreamRes.headers.get('content-type'),
-        };
+        const answer = answerOf();
         ctx.account = account.name;
-        if (ctx.pinnedIndex != null || retryCount >= maxRetries) {
+        if (ctx.pinnedIndex != null || creditsRecheck || retryCount >= maxRetries) {
           logRequestHead();
           return respondCreditsRequired(res, ctx, answer);
         }
@@ -6102,8 +6156,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         if (clientGone(res)) { ctx.abandoned = true; return; }
         return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
       }
-      // Not a family verdict: the body read here goes on to the relay below.
-      upstreamRes = new globalThis.Response(responseBody, { status: upstreamRes.status, headers: upstreamRes.headers });
+      // Not a family verdict: every byte, the inspected ones and the rest of
+      // the stream, goes on to the paths below.
+      // (A web ReadableStream is a BodyInit; the DOM and Node stream types differ.)
+      upstreamRes = new globalThis.Response(/** @type {BodyInit|null} */ (/** @type {unknown} */ (inspected.body)), { status: upstreamRes.status, headers: upstreamRes.headers });
     }
 
     // Other 429s retain their established classification: quota rejection
@@ -6162,7 +6218,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         || codexAccountSpent;
       const fableRejected = rl['anthropic-ratelimit-unified-7d_oi-status'] === 'rejected' && !generalRejected;
       const codexFamilyRejected = spentCodexWindows.length > 0 && !generalRejected;
-      if ((generalRejected || fableRejected || codexFamilyRejected) && retryCount < maxRetries) {
+      if ((generalRejected || fableRejected || codexFamilyRejected) && (creditsRecheck || retryCount < maxRetries)) {
         // A Fable-only rejection leaves the account fine for other models, so we
         // do NOT throttle it globally — the recorded Fable utilization makes
         // selection skip it for Fable requests only. A general rejection spends a
@@ -6238,6 +6294,14 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       if (!requestScoped) {
         accountManager.pauseAccount(account.index,
           Math.min(retryAfter, RATE_LIMIT_ABSORB_MAX_SECONDS), admittedLoad);
+      }
+
+      // A re-check keeps the pause but neither waits nor sends again: the
+      // request ends with the pool's answer (W3x r1 #4, upstream a10aab7).
+      if (creditsRecheck) {
+        ctx.tried.add(account);
+        if (clientGone(res)) { ctx.abandoned = true; return; }
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
       }
 
       // ONE bounded failover hop to an idle sibling (#137, #165, #156).
@@ -6454,9 +6518,16 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // fallback model instead of the error, once per request (JP: "and ii for
     // sure"). Ahead of the generic 5xx hop, which would only try the same
     // model again on another account.
-    if (upstreamRes.status === 529 && !res.headersSent) {
+    if (upstreamRes.status === 529 && !res.headersSent && !creditsRecheck) {
       const fell = await familyFallback(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route, account, upstreamRes, 'capacity');
       if (fell) return;
+    }
+    // A re-check's 5xx ends the request with the pool's answer, no hop (W3x r1 #4).
+    if (creditsRecheck && upstreamRes.status >= 500 && !res.headersSent) {
+      await upstreamRes.body?.cancel();
+      ctx.tried.add(account);
+      if (clientGone(res)) { ctx.abandoned = true; return; }
+      return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
     // Never for a pinned request, as for the 429 hop above.
     if (ctx.pinnedIndex == null && upstreamRes.status >= 500 && !res.headersSent && !ctx.serverErrorHopped && retryCount < maxRetries) {
@@ -6576,11 +6647,13 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
 
+    // On a re-check the token is refreshed for later requests and not sent
+    // again: the attempt after it is terminal (W3x r1 #4).
     if (upstreamRes.status === 401 && account.type === 'oauth' && account.refreshToken
-        && retryCount < maxRetries && !ctx.reauthed.has(account)) {
+        && (creditsRecheck || retryCount < maxRetries) && !ctx.reauthed.has(account)) {
       ctx.reauthed.add(account);
       await upstreamRes.body?.cancel();
-      console.log(`[TeamClaude] 401 on "${account.name}" — token rejected; forcing refresh and retrying`);
+      console.log(`[TeamClaude] 401 on "${account.name}" — token rejected; forcing refresh${creditsRecheck ? '' : ' and retrying'}`);
       await accountManager.ensureTokenFresh(account.index, true);
       if (clientGone(res)) { ctx.abandoned = true; return; }
       return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
@@ -6674,7 +6747,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // decisive event instead of the status. The sibling is picked first so a
     // request with nowhere to hop to is never held for nothing. Never for a
     // pinned request, as for the 429 hop above.
-    if (ctx.pinnedIndex == null && isStreaming && upstreamRes.status < 400 && upstreamBody && !res.headersSent
+    if (!creditsRecheck && ctx.pinnedIndex == null && isStreaming && upstreamRes.status < 400 && upstreamBody && !res.headersSent
         && !ctx.streamFailureHopped && retryCount < maxRetries) {
       const alt = accountManager.pickAlternate(
         indicesOf([...ctx.tried, ...(ctx.rolledOff || []), account]),
@@ -6868,6 +6941,13 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // The scan is deliberately blind to the probe fallback (a soft-exhausted
     // other-host account it rejects could still be probed) — conservative, and
     // self-healing: probes from other requests refresh the stale quota.
+    // A re-check that failed in transport ends with the pool's answer, as any
+    // other failed re-check does (W3x r1 #4).
+    if (creditsRecheck && !res.headersSent) {
+      ctx.tried.add(account);
+      return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+    }
+
     const hostOf = (u) => { try { return new URL(u).hostname; } catch { return u; } };
     const thisHost = hostOf(account.upstream || upstream);
     const otherHostAvailable = ctx.pinnedIndex != null || accountManager.accounts.some(a =>

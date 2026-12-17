@@ -28,7 +28,8 @@ function creditsBody({ model = FABLE, allowance = false, message = CREDITS_REQUI
 /**
  * A proxy over `names` and an upstream whose answer per seat token and model
  * is `behave(token, model)`: 'ok', 'credits', 'allowance', 'credits-window'
- * (a credits body on a rejected 5h window), or a [status, body, headers] triple.
+ * (a credits body on a rejected 5h window), a [status, body, headers] triple,
+ * or a function given the raw response.
  */
 async function withProxy(names, behave, fn, config = {}) {
   /** @type {Array<{ token: string|undefined, model: string, advisor: string|null }>} */
@@ -42,7 +43,9 @@ async function withProxy(names, behave, fn, config = {}) {
       const token = String(req.headers.authorization || '').replace(/^Bearer /, '');
       seen.push({ token, model, advisor: null });
       const verdict = behave(token, model);
-      if (verdict === 'ok') {
+      if (typeof verdict === 'function') {
+        verdict(res);   // a raw answer: a held-open or broken body, a dropped socket
+      } else if (verdict === 'ok') {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true, served: token }));
       } else if (verdict === 'credits' || verdict === 'allowance') {
@@ -376,6 +379,227 @@ test('a no-retry 429 that is not about credits still reaches the client with its
       assert.equal(await r.text(), other);
       assert.equal(r.headers.get('request-id'), 'req_x');
       assert.equal(seen.length, 1);
+    });
+  });
+});
+
+// ── xreview W3x r1 ──────────────────────────────────────────────────────────
+
+/** Run `fn` with env vars set, restoring them after. */
+async function withEnv(vars, fn) {
+  /** @type {Record<string, string|undefined>} */
+  const saved = {};
+  for (const [k, v] of Object.entries(vars)) { saved[k] = process.env[k]; process.env[k] = String(v); }
+  try { return await fn(); } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+}
+
+/** Settles with 'hung' when `p` has not settled within `ms`. */
+function within(p, ms) {
+  /** @type {ReturnType<typeof setTimeout>|undefined} */
+  let timer;
+  const hung = new Promise(resolve => { timer = setTimeout(() => resolve('hung'), ms); });
+  return Promise.race([p.then(v => ({ value: v }), e => ({ error: e })), hung]).finally(() => clearTimeout(timer));
+}
+
+test('r1 #1: a 429 body held open after its head is cancelled at the body-idle deadline, not waited on', async () => {
+  await quiet(async () => {
+    /** @type {Promise<boolean>|null} */
+    let closed = null;
+    await withEnv({ TEAMCLAUDE_UPSTREAM_BODY_TIMEOUT_MS: 200 }, () => withProxy(['a'], () => (res) => {
+      res.writeHead(429, { 'content-type': 'application/json', 'x-should-retry': 'false' });
+      res.write(creditsBody().slice(0, 20));   // part of a body, then nothing
+      closed = new Promise(resolve => res.once('close', () => resolve(!res.writableEnded)));
+    }, async ({ am, post }) => {
+      const outcome = await within(post(FABLE).then(r => r.text()), 5000);
+      assert.notEqual(outcome, 'hung', 'the request was not held on the open body');
+      assert.equal(await closed, true, 'the proxy cancelled the upstream body');
+      assert.equal(am.familyHold(am.accounts[0], FABLE), null, 'an unread body arms no hold');
+    }));
+  });
+});
+
+test('r1 #2: an oversized non-credits 429 body reaches the client whole', async () => {
+  await quiet(async () => {
+    const big = JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'x'.repeat(100 * 1024) } });
+    await withProxy(['a', 'b'], () => [429, big, { 'x-should-retry': 'false' }], async ({ seen, post }) => {
+      const r = await post(OPUS);
+      assert.equal(r.status, 429);
+      const text = await r.text();
+      assert.equal(text.length, big.length, 'every byte past the inspection limit is relayed');
+      assert.equal(text, big);
+      assert.equal(seen.length, 1);
+    });
+  });
+});
+
+test('r1 #2: a 429 body that breaks off mid-read is not relayed as an empty answer', async () => {
+  await quiet(async () => {
+    await withProxy(['a'], () => (res) => {
+      res.writeHead(429, { 'content-type': 'application/json', 'x-should-retry': 'false' });
+      res.write('{"type":"error","error":{"message":"so');
+      setTimeout(() => res.socket?.destroy(), 20);
+    }, async ({ post }) => {
+      const outcome = await within(post(OPUS).then(async r => ({ status: r.status, text: await r.text() })), 5000);
+      assert.notEqual(outcome, 'hung');
+      if ('value' in outcome) {
+        assert.ok(!(outcome.value.status === 429 && outcome.value.text === ''), 'not the upstream status with an empty body');
+      }
+    });
+  });
+});
+
+for (const [label, headers] of /** @type {Array<[string, Record<string, string>]>} */ ([
+  ['no retry or rate-limit headers', {}],
+  ['rate-limit headers that reject nothing', {
+    'anthropic-ratelimit-unified-status': 'allowed',
+    'anthropic-ratelimit-unified-5h-status': 'allowed', 'anthropic-ratelimit-unified-5h-utilization': '0.1',
+  }],
+  ['a bare unified rejection', { 'anthropic-ratelimit-unified-status': 'rejected' }],
+])) {
+  test(`r1 #3: a credits 429 with ${label} fails over and holds the family`, async () => {
+    await quiet(async () => {
+      await withProxy(['a', 'b'], (token) => (token === 't-a' ? [429, creditsBody(), headers] : 'ok'), async ({ am, seen, post }) => {
+        const r = await post(FABLE);
+        assert.equal(r.status, 200);
+        assert.deepEqual(seen.map(s => s.token), ['t-a', 't-b']);
+        assert.equal(am.familyHold(am.accounts[0], FABLE)?.reason, 'not-in-plan');
+        assert.equal(am.isPaused(0), false, 'a plan refusal does not pause the account');
+      });
+    });
+  });
+}
+
+test('r1 #3: a credits body on a rejected window still keeps the quota path without the no-retry header', async () => {
+  await quiet(async () => {
+    const headers = {
+      'retry-after': '30', 'anthropic-ratelimit-unified-5h-status': 'rejected',
+      'anthropic-ratelimit-unified-5h-reset': String(Math.floor(Date.now() / 1000) + 3600),
+    };
+    await withProxy(['a', 'b'], (token) => (token === 't-a' ? [429, creditsBody(), headers] : 'ok'), async ({ am, post }) => {
+      assert.equal((await post(FABLE)).status, 200);
+      assert.equal(am.familyHold(am.accounts[0], FABLE), null);
+    });
+  });
+});
+
+/** Hold both seats for Fable: a for an hour (re-checked first), b for a day. */
+function holdBoth(am) {
+  am.markFamilyRefused(0, FABLE, { reason: 'allowance-spent' });
+  am.markFamilyRefused(1, FABLE, { reason: 'not-in-plan' });
+}
+
+/** The pool's answer after a failed re-check: a 429 naming the hour hold. */
+async function assertPoolAnswer(r) {
+  assert.equal(r.status, 429);
+  const retryAfter = Number(r.headers.get('retry-after'));
+  assert.ok(retryAfter > 3000 && retryAfter <= 3600, `the hour hold's retry-after, got ${retryAfter}`);
+}
+
+for (const [label, verdict] of /** @type {Array<[string, any]>} */ ([
+  ['a retryable 429', [429, JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Rate limited.' } }),
+    { 'x-should-retry': 'true', 'retry-after': '4', 'anthropic-ratelimit-unified-5h-status': 'allowed' }]],
+  ['a 503', [503, JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'Service unavailable.' } })]],
+  ['a transport failure', (res) => { res.socket?.destroy(); }],
+])) {
+  test(`r1 #4: a re-check answered with ${label} sends nothing more and answers with the pool's hold`, async () => {
+    await quiet(async () => {
+      await withProxy(['a', 'b'], (token) => (token === 't-a' ? verdict : 'ok'), async ({ am, seen, post }) => {
+        holdBoth(am);
+        const t0 = Date.now();
+        const r = await post(FABLE);
+        assert.ok(Date.now() - t0 < 3000, 'no inline wait on a re-check (a throttle\'s 4 s retry-after is not absorbed)');
+        await assertPoolAnswer(r);
+        assert.deepEqual(seen.map(s => s.token), ['t-a'], 'one upstream send for the re-check');
+      });
+    });
+  });
+}
+
+test('r1 #4: a 401 on a re-check refreshes the token and sends nothing more', async () => {
+  await quiet(async () => {
+    await withProxy(['a', 'b'], (token) => (token === 't-a' ? [401, '{}'] : 'ok'), async ({ am, seen, post }) => {
+      am._refreshFn = async () => ({ accessToken: 't-a-fresh', refreshToken: 'r2', expiresAt: Date.now() + 3600_000 });
+      holdBoth(am);
+      const r = await post(FABLE);
+      await assertPoolAnswer(r);
+      assert.equal(am.accounts[0].credential, 't-a-fresh', 'refreshed for the next request');
+      assert.deepEqual(seen.map(s => s.token), ['t-a']);
+    });
+  });
+});
+
+test('r1 #4: a seat that recovers while the re-check is out is not walked to: the re-check is terminal', async () => {
+  await quiet(async () => {
+    /** @type {AccountManager|null} */
+    let manager = null;
+    const behave = (/** @type {string} */ token) => {
+      if (token !== 't-a') return 'ok';
+      // b's hold ends while a's re-check is out (a plan change, an expiry)
+      delete manager?.accounts[1].familyHolds?.fable;
+      return [503, JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'Service unavailable.' } })];
+    };
+    await withProxy(['a', 'b'], behave, async ({ am, seen, post }) => {
+      manager = am;
+      holdBoth(am);
+      const r = await post(FABLE);
+      assert.equal(r.status, 429);
+      assert.deepEqual(seen.map(s => s.token), ['t-a'], 'b is left for the next request');
+      seen.length = 0;
+      assert.equal((await post(FABLE)).status, 200);
+      assert.deepEqual(seen.map(s => s.token), ['t-b']);
+    });
+  });
+});
+
+test('r1 #4: a re-check target that turns unhealthy before it is sent is not sent', async () => {
+  await quiet(async () => {
+    await withProxy(['a', 'b'], () => 'ok', async ({ am, seen, post }) => {
+      holdBoth(am);
+      const fresh = am.ensureTokenFresh.bind(am);
+      am.ensureTokenFresh = async (/** @type {number} */ i, /** @type {any[]} */ ...rest) => {
+        if (i === 0) quietSync(() => am.markRateLimited(0, 600));   // another request's 429 lands meanwhile
+        return fresh(i, ...rest);
+      };
+      const r = await post(FABLE);
+      assert.equal(r.status, 429);
+      assert.deepEqual(seen, [], 'health is checked again after admission, not only capBars');
+    });
+  });
+});
+
+test('r1 #5: two unknown ids sharing their first 64 characters are held apart; an overlong or odd id is not held', () => {
+  const am = new AccountManager([account('a')], 0.98);
+  const stem = 'z'.repeat(64);
+  quietSync(() => {
+    assert.ok(am.markFamilyRefused(0, `${stem}-one`) > Date.now());
+    assert.equal(am.unavailableReason(am.accounts[0], `${stem}-one`), 'credits-required');
+    assert.equal(am.unavailableReason(am.accounts[0], `${stem}-two`), null, 'a shared 64-character prefix is not the same model');
+    assert.equal(am.unavailableReason(am.accounts[0], stem), null);
+    assert.equal(am.markFamilyRefused(0, 'q'.repeat(129)), null, 'an overlong id holds nothing');
+    assert.equal(am.markFamilyRefused(0, 'bad id\nwith spaces'), null, 'an id outside the model-id characters holds nothing');
+    assert.equal(am.unavailableReason(am.accounts[0], 'q'.repeat(129)), null);
+  });
+});
+
+test('r1 #6: a canary in upstream\'s refusal text or in a seat\'s token is in no hold and no log line', async () => {
+  // Token-shaped at run time only: no key-like literal in the source.
+  const CANARY = ['sk', 'ant', 'oat01', 'CANARY'.repeat(3)].join('-');
+  const SEAT_MARK = 'seat-canary-marker';
+  await quiet(async (lines) => {
+    const body = creditsBody({ message: `Usage credits are required for this model. ${CANARY}` });
+    await withProxy(['a', 'b'], (token) => (token === 't-a' ? [429, body] : 'ok'), async ({ am, post }) => {
+      am.accounts[1].accessToken = SEAT_MARK;
+      am.accounts[1].credential = SEAT_MARK;
+      assert.equal((await post(FABLE)).status, 200);
+      assert.ok(am.familyHold(am.accounts[0], FABLE));
+      const held = JSON.stringify(am.accounts[0].familyHolds);
+      assert.equal(held.includes('CANARY'), false, 'the hold keeps no upstream text');
+      const logged = lines.join('\n');
+      assert.ok(logged.includes('needs usage credits'), 'the hold line was logged');
+      assert.equal(logged.includes(CANARY), false);
+      assert.equal(logged.includes(SEAT_MARK), false);
     });
   });
 });

@@ -4,7 +4,7 @@ import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { refreshAccessToken } from '../src/oauth.js';
 import { refreshCodexToken } from '../src/codex-auth.js';
-import { boundedBody, withoutSecrets, keepBody, keptBody, ERROR_BODY_MAX } from '../src/safe-text.js';
+import { refreshBodySummary, withoutSecrets, keepBody, keptBody, ERROR_BODY_MAX } from '../src/safe-text.js';
 import util from 'node:util';
 
 // Flow 28aa7826: a refused refresh's error message carried the token endpoint's
@@ -40,15 +40,16 @@ function clean(text, what) {
   assert.equal(/[\r\n]/.test(text), false, `${what}: a line break`);
 }
 
-test('boundedBody cuts the secrets before the cap, then makes one bounded line', () => {
+// Flow 81ec0088 xreview r2: the body goes through an allowlist (refreshBodySummary):
+// a body that is not one JSON OAuth error is only counted; one that is shows its
+// code and its description with the secrets cut and long token-like runs masked.
+test('refreshBodySummary: a body that is not JSON is only counted; a JSON one shows its code and cut description', () => {
   assert.equal(ERROR_BODY_MAX, 300);
-  const out = boundedBody(BODY, [RT]);
-  assert.ok(out.length <= ERROR_BODY_MAX);
-  clean(out, 'boundedBody');
-  assert.match(out, /\[redacted\]/);
-  // A token that straddles the cap is cut whole, never left half shown.
-  const straddle = 'y'.repeat(ERROR_BODY_MAX - 10) + RT;
-  assert.equal(boundedBody(straddle, [RT]).includes('REFRESHsec'.slice(0, 5)), false);
+  const out = refreshBodySummary(BODY, [RT]);
+  assert.equal(out, `(${Buffer.byteLength(BODY)} bytes, not shown)`);
+  clean(out, 'refreshBodySummary');
+  const json = JSON.stringify({ error: 'invalid_request', error_description: `bad refresh_token ${RT}` });
+  assert.equal(refreshBodySummary(json, [RT]), 'error invalid_request: bad refresh_token [redacted]');
   assert.equal(withoutSecrets(`a ${RT} b ${AT}`, [RT, AT, '', null]), 'a [redacted] b [redacted]');
 });
 
@@ -59,7 +60,7 @@ test('the refusal message carries the endpoint\'s body bounded, with the sent re
     assert.equal(err.status, 400);
     clean(err.message, 'err.message');
     assert.ok(err.message.length <= PREFIX_MAX + ERROR_BODY_MAX, `err.message is ${err.message.length} long`);
-    assert.match(err.message, /^Token refresh failed \(400\): \{"error":"invalid_request","error_description":"bad refresh_token \[redacted\]"\}/);
+    assert.match(err.message, /^Token refresh failed \(400\): \(\d+ bytes, not shown\)$/);
     // The parsed fields still read the whole body (unchanged).
     assert.equal(err.grantRefused, false);
   } finally {
@@ -140,9 +141,9 @@ test('r1 #1: an access token the endpoint cap would halve is still cut whole: no
   const was = console.error;
   console.error = (/** @type {any[]} */ ...a) => { journal.push(a.join(' ')); };
   try {
-    // The endpoint's own message does hold the fragment (it never saw the access token) ...
+    // Not JSON: the endpoint's own message counts the body and shows none of it (r2) ...
     const err = await refreshAccessToken(RT, ep.url).catch((e) => e);
-    assert.ok(err.message.includes(AT.slice(0, 10)), 'the capped message halves the trailing AT (the hazard)');
+    assert.equal(err.message, `Token refresh failed (400): (${body.length} bytes, not shown)`);
     // ... but its raw body is kept beside the error (keptBody), not on it.
     assert.equal(keptBody(err), body);
     assert.equal(JSON.stringify({ ...err }).includes(AT.slice(0, 4)), false);
@@ -151,7 +152,7 @@ test('r1 #1: an access token the endpoint cap would halve is still cut whole: no
       { refreshFn: (/** @type {string} */ rt) => refreshAccessToken(rt, ep.url) });
     await am.ensureTokenFresh(0);
     const reason = am.accounts[0]._lastRefreshFailure?.reason ?? '';
-    assert.match(reason, /^Token refresh failed \(400\): \[redacted\]\[redacted\]\[redacted\]x+\[redacted\]$/);
+    assert.equal(reason, `Token refresh failed (400): (${body.length} bytes, not shown)`);
     const fragment = AT.slice(0, 4); // 'sk-a': any piece of the AT's head
     assert.equal(reason.includes(fragment), false, 'reason');
     const lines = journal.filter((l) => l.includes('Token refresh failed for "a"'));
@@ -222,10 +223,12 @@ const AT_OV = SHARED + 'ACCESStail9876543210abcdef';
 // The body holds RT_OV followed by the rest of AT_OV, then padding, then a
 // marker only the raw body (past every cap) holds.
 const BODY_OV = '{"error":"invalid_request","error_description":"echo ' + RT_OV + 'ACCESStail9876543210abcdef end"}' + ' pad'.repeat(200) + ' TAILMARKERrawOnly';
+// The same echo as a body that is only JSON: the allowlist reads its description (r2).
+const BODY_OV_JSON = '{"error":"invalid_request","error_description":"echo ' + RT_OV + 'ACCESStail9876543210abcdef end"}';
 
 test('r2 #1: a refresh token and an access token that overlap in the body are cut as one span, endpoint to manager', async () => {
-  assert.ok(BODY_OV.includes(RT_OV) && BODY_OV.includes(AT_OV) && BODY_OV.indexOf(AT_OV) < BODY_OV.indexOf(RT_OV) + RT_OV.length, 'the two overlap');
-  const ep = await endpoint(400, BODY_OV);
+  assert.ok(BODY_OV_JSON.includes(RT_OV) && BODY_OV_JSON.includes(AT_OV) && BODY_OV_JSON.indexOf(AT_OV) < BODY_OV_JSON.indexOf(RT_OV) + RT_OV.length, 'the two overlap');
+  const ep = await endpoint(400, BODY_OV_JSON);
   /** @type {string[]} */
   const journal = [];
   const was = console.error;
@@ -235,7 +238,7 @@ test('r2 #1: a refresh token and an access token that overlap in the body are cu
       { refreshFn: (/** @type {string} */ rt) => refreshAccessToken(rt, ep.url) });
     await am.ensureTokenFresh(0);
     const reason = am.accounts[0]._lastRefreshFailure?.reason ?? '';
-    assert.match(reason, /^Token refresh failed \(400\): \{"error":"invalid_request","error_description":"echo \[redacted\] end"\}/);
+    assert.equal(reason, 'Token refresh failed (400): error invalid_request: echo [redacted] end');
     const lines = journal.filter((l) => l.includes('Token refresh failed for "a"'));
     assert.equal(lines.length, 1);
     for (const piece of ['sk-ant', 'REFRESHhead', 'SHAREDoverlap', 'ACCESStail']) {

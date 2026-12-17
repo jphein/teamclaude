@@ -107,19 +107,225 @@ export function keptBody(err) {
   return err && typeof err === 'object' ? keptBodies.get(err) : undefined;
 }
 
-/** How much of a token endpoint's error body an error message carries. */
+/** How much of a refresh failure a reader's line carries. */
 export const ERROR_BODY_MAX = 300;
 
+// ── What a refresh failure may show (Flow 81ec0088; xreview r2, r3, r4, r5) ──
+//
+// A token endpoint's error body is never shown as it came, and neither is any
+// refresh error's message. A list of what to cut cannot be finished (a token
+// can come back percent-encoded any number of times, base64'd, split across
+// JSON strings, or as all but one of its characters), so what is shown is
+// ALLOWED, not cleaned:
+//
+// SHOWN
+//   - the error's own prefix, e.g. `Token refresh failed (400):` (the status);
+//   - from a body of at most REFRESH_BODY_MAX_BYTES that is one JSON object,
+//     read from fixed places only (top-level `error` / `error_description`, or
+//     the one nested `error` object: `type`, then `error_description`, else
+//     the top-level one, else `message`), never walked, never decoded beyond
+//     the one JSON.parse:
+//       * the code, only as one of KNOWN_CODES, and only when it shares no
+//         text with a held token (neither holds the other); any other string
+//         is `other`;
+//       * the description, MASKED (below), at most DESCRIPTION_MAX;
+//   - otherwise only the body's size: `(<n> bytes, not shown)`,
+//     `(over <max> bytes, not shown)`, `(body unreadable after <n> bytes, not
+//     shown)`, or `(no body)`. A response with no stream to read is the
+//     unreadable shape, after 0 bytes: its text() is never called
+//     (oauth.js readRefreshErrorBody);
+//   - an error whose message holds no `): ` (a network or spawn error, or a
+//     refresh function's own words): its whole message, MASKED, at most
+//     ERROR_BODY_MAX. One that does is split there: the part before, MASKED
+//     at most 80, and the summary above of the body kept for it, or else of
+//     the rest of the message. Either way the joined line is masked again
+//     after its cap, so no branch trusts punctuation.
+//
+// MASKED means, in this order: control characters and escape sequences become
+// one space (sanitizeText); every literal occurrence of each token the reader
+// holds is cut (withoutSecrets, union of spans: `[redacted]`); every run of 16
+// or more characters from [A-Za-z0-9%+/=_\-.~\\] becomes `…`, unless the whole
+// run IS one of KNOWN_HOSTS; the line is capped; and the mask is applied once
+// more after the cap. A reader that caps such a line again, shorter, does it
+// with maskedLine, which applies the same mask after ITS cap (xreview r4 #6):
+// claude-resets.js (80), account-manager.js's re-login detail (140) and
+// status-renderer.js's re-login line (120).
+//
+// KNOWN_HOSTS is a fixed list, the hosts the fork's own code sends requests to
+// for a token, a profile or the API: api.anthropic.com, platform.claude.com,
+// console.anthropic.com (the token endpoint before platform.claude.com, still
+// the manual login's redirect host) and auth.openai.com (refreshCodexToken's
+// token endpoint). A run is kept only when it EQUALS one of them, character for
+// character: never by pattern, suffix or case-folding. A label before one
+// (`evil-api.anthropic.com`, `x.api.anthropic.com`), anything after one
+// (`api.anthropic.com.evil`, a token glued on), another TLD or a lookalike is
+// a different run and is masked whole. A held token is cut BEFORE this step,
+// so one beside a known host is `[redacted]` and the host stays readable. A
+// cap that cuts a known host short, these helpers' or a reader's (maskedLine),
+// leaves a run that equals none, and it is masked.
+//
+// So no run of 16+ token-like characters from the body or the message reaches
+// these lines other than those four public names and the KNOWN_CODES words,
+// and no known code is shown that shares text with a held token: neither a
+// whole token nor a piece of one of that length, literal or percent-,
+// base64-, base64url- or backslash-encoded.
+//
+// KNOWN GAPS
+//   - a piece of a token SHORTER than 16 characters that stands apart in prose
+//     (between spaces or punctuation outside the class) is shown;
+//   - a token the reader does not hold is cut only by the mask, so a piece of
+//     it under 16 characters can be shown, as above;
+//   - a URL, path or long identifier of 16+ such characters in a description
+//     is masked too (readability, not safety), a known host inside a URL
+//     (`https://api.anthropic.com/v1/...` is one run) included; only a known
+//     host standing alone is shown, e.g. `getaddrinfo ENOTFOUND
+//     platform.claude.com`;
+//   - the words the code writes itself (`Token refresh failed`, the hold
+//     line's `invalid_grant`, a status) are not checked against held tokens:
+//     only what comes from the body or an error message is;
+//   - a KNOWN_CODES word of 16 or more characters (`unsupported_grant_type`,
+//     `temporarily_unavailable`, `authentication_error`, ...) is itself such a
+//     run: refreshBodySummary and oauthErrorSummary show it, and any mask that
+//     runs after them (refreshFailureText's joined line, maskedLine) makes it
+//     `…` like any other run (readability, not safety). `invalid_grant`, the
+//     code a dead refresh token is refused with, is 13 and always shown.
+
+/** The largest body read at all; a larger one is only counted. */
+export const REFRESH_BODY_MAX_BYTES = 64 * 1024;
+/** How much of an error_description is shown. */
+export const DESCRIPTION_MAX = 200;
+// The error codes shown as they are: RFC 6749 §5.2's token-endpoint codes, the
+// other OAuth codes the token endpoints answer (RFC 6749 §4.1.2.1, RFC 6750
+// §3.1), and the Anthropic API error types its nested shape carries. Any other
+// string is `other` (xreview r3 #1: a [a-z_] pattern is not a credential
+// guarantee), and so is one of these that holds a held token or is held in one
+// (refreshBodyFields, xreview r4 #7: `invalid_grant` with `invalid_grant`
+// held is `other`).
+export const KNOWN_CODES = new Set([
+  'invalid_request', 'invalid_client', 'invalid_grant', 'unauthorized_client', 'unsupported_grant_type', 'invalid_scope',
+  'access_denied', 'server_error', 'temporarily_unavailable', 'invalid_token',
+  'invalid_request_error', 'authentication_error', 'permission_error', 'not_found_error', 'request_too_large',
+  'rate_limit_error', 'api_error', 'overloaded_error',
+]);
+// A refresh body as only its size, from refreshBodySummary or the bounded read:
+// passed through as it is, since nothing in this shape can hold a token.
+const NOT_SHOWN = /^\((?:no body|\d{1,12} bytes, not shown|over \d{1,12} bytes, not shown|body unreadable after \d{1,12} bytes, not shown)\)$/;
+// What a token, or an encoding of one (percent, base64, base64url, JSON or
+// backslash escapes), is made of.
+const OPAQUE_RUN = /[A-Za-z0-9%+/=_\-.~\\]{16,}/g;
+// The only runs shown as they are (header: exact equality, nothing else).
+const KNOWN_HOSTS = new Set(['api.anthropic.com', 'platform.claude.com', 'console.anthropic.com', 'auth.openai.com']);
+/** Every 16+ run masked, except a run that is a known host, whole. @param {string} text */
+function maskRuns(text) {
+  return text.replace(OPAQUE_RUN, (run) => (KNOWN_HOSTS.has(run) ? run : '…'));
+}
+
 /**
- * A response body as it may appear in an error message, a log line or status:
- * the given secrets cut out FIRST (so a cap cannot leave half a token), then
- * one line, at most `max` characters (Flow 28aa7826). The token endpoints
- * answer whatever they answer; an echo of the refresh token that was sent, a
- * multi-line page or ten kilobytes of it must not reach the journal as is.
+ * A reader's own, shorter cap over text these helpers already MASKED: safeLine,
+ * then the same mask once more, so a known host the cap cuts short is masked
+ * like any other run, never left as a fragment (xreview r4 #6). A run already
+ * masked or a known host is unchanged by it; a KNOWN_CODES word of 16+
+ * characters becomes `…` (header, KNOWN GAPS).
+ * @param {unknown} value
+ * @param {number} max
+ */
+export function maskedLine(value, max) {
+  return maskRuns(safeLine(value, max));
+}
+
+/**
+ * Whether a known code shares text with a held token: it holds one, or one
+ * holds it (xreview r4 #7). Either way it is not shown.
+ * @param {string} code
+ * @param {Array<string|null|undefined>} secrets
+ */
+function sharesHeldText(code, secrets) {
+  return secrets.some((s) => typeof s === 'string' && s !== '' && (code.includes(s) || s.includes(code)));
+}
+
+/**
+ * The OAuth error fields of a token endpoint's body, from fixed places only.
+ * Null when the body is over REFRESH_BODY_MAX_BYTES, not JSON, or neither shape.
+ * @param {unknown} raw
+ * @returns {{ code: unknown, description: unknown }|null}
+ */
+function oauthFields(raw) {
+  if (typeof raw !== 'string' || Buffer.byteLength(raw, 'utf8') > REFRESH_BODY_MAX_BYTES) return null;
+  let body;
+  try { body = JSON.parse(raw); } catch { return null; }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const e = body.error;
+  if (typeof e === 'string') return { code: e, description: body.error_description };
+  if (e && typeof e === 'object' && !Array.isArray(e)) {
+    const description = typeof e.error_description === 'string' ? e.error_description
+      : typeof body.error_description === 'string' ? body.error_description : e.message;
+    return { code: e.type, description };
+  }
+  return null;
+}
+
+/**
+ * Text as it may be shown (MASKED, see the header): normalised FIRST, then the
+ * held secrets cut, then 16+ runs masked (a known host, whole, is kept), then
+ * capped, then masked again.
  * @param {unknown} text
  * @param {Array<string|null|undefined>} secrets
  * @param {number} [max]
  */
-export function boundedBody(text, secrets, max = ERROR_BODY_MAX) {
-  return safeLine(withoutSecrets(text, secrets), max);
+export function maskedDescription(text, secrets, max = DESCRIPTION_MAX) {
+  const masked = maskRuns(withoutSecrets(sanitizeText(text), secrets));
+  return maskRuns(safeLine(masked, max));
+}
+
+/**
+ * The code (one of KNOWN_CODES that shares no text with a held token, or
+ * `other`) and masked description a token endpoint's body allows, or null.
+ * @param {unknown} raw
+ * @param {Array<string|null|undefined>} secrets
+ * @param {number} [max]
+ * @returns {{ code: string|null, description: string }|null}
+ */
+export function refreshBodyFields(raw, secrets, max = DESCRIPTION_MAX) {
+  const fields = oauthFields(raw);
+  if (!fields) return null;
+  const code = typeof fields.code !== 'string' || fields.code === '' ? null
+    : KNOWN_CODES.has(fields.code) && !sharesHeldText(fields.code, secrets) ? fields.code : 'other';
+  const description = typeof fields.description === 'string' ? maskedDescription(fields.description, secrets, max) : '';
+  return code || description ? { code, description } : null;
+}
+
+/**
+ * A token endpoint's error body as any reader may show it:
+ * `error invalid_grant: Refresh token expired`, or its size only (header).
+ * @param {unknown} raw
+ * @param {Array<string|null|undefined>} secrets
+ */
+export function refreshBodySummary(raw, secrets) {
+  if (typeof raw !== 'string') return '(no body)';
+  if (NOT_SHOWN.test(raw)) return raw;
+  const fields = refreshBodyFields(raw, secrets);
+  if (!fields) return `(${Buffer.byteLength(raw, 'utf8')} bytes, not shown)`;
+  const head = fields.code ? `error ${fields.code}` : 'error';
+  return fields.description ? `${head}: ${fields.description}` : head;
+}
+
+/**
+ * A failed refresh as any reader may log or keep it. A message holding `): `
+ * is split at the first one: the part before (`Token refresh failed (400):`),
+ * masked at most 80, then refreshBodySummary of the token endpoint's RAW body
+ * kept for it (keepBody) - or, without one, of the rest of the message - with
+ * the given secrets, the joined line capped at `max` and masked again. Any
+ * other message is MASKED whole, at most `max`: no branch trusts the
+ * message's punctuation (xreview r3 #3).
+ * @param {unknown} err
+ * @param {Array<string|null|undefined>} secrets
+ * @param {number} [max]
+ */
+export function refreshFailureText(err, secrets, max = ERROR_BODY_MAX) {
+  const message = String(/** @type {any} */ (err)?.message || err);
+  const cut = message.indexOf('): ');
+  if (cut === -1) return maskedDescription(message, secrets, max);
+  const raw = keptBody(err);
+  const head = maskedDescription(message.slice(0, cut + 2), secrets, 80);
+  return maskRuns(safeLine(`${head} ${refreshBodySummary(typeof raw === 'string' ? raw : message.slice(cut + 3), secrets)}`, max));
 }

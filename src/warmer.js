@@ -52,6 +52,7 @@ export function directModelId(model) {
   return DIRECT_MODEL_IDS[model] || model;
 }
 import { providerOf } from './provider.js';
+import { refreshFailureText } from './safe-text.js';
 import {
   ROLLING_NEAR_RESET_TOLERANCE_MS,
   ROLLING_POST_RESET_BUFFER_MS,
@@ -647,12 +648,19 @@ export class Warmer {
       return error ? `error: ${error}` : 'ok';
     } catch (err) {
       const finishedAt = Date.now();
+      // Kept in status and logged by the caller: one bounded line with this
+      // account's tokens cut, from a refresh's kept raw body when the error is
+      // a refresh's (Flow 81ec0088). ensureTokenFresh does not throw its own
+      // failures today; this holds if anything on this path ever does.
+      // Every token on the account object: the credential, and an accessToken
+      // that differs from it (xreview r1 #3).
+      const failed = refreshFailureText(err, [account.refreshToken, account.credential, account.accessToken]);
       this._record(account, {
         status: 'error',
-        error: err?.message || String(err),
+        error: failed,
         startedAt, finishedAt, durationMs: finishedAt - startedAt,
       });
-      return `error: ${err?.message || String(err)}`;
+      return `error: ${failed}`;
     }
   }
 

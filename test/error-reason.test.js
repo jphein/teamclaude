@@ -4,6 +4,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { unavailableLine } from '../src/status-renderer.js';
 import http from 'node:http';
 import { oauthErrorSummary, refreshAccessToken } from '../src/oauth.js';
+import { keepBody } from '../src/safe-text.js';
 
 // A bare `error` told a status reader nothing it could act on: the reason went
 // to the server log only. Each way into 'error' now leaves its reason on the
@@ -28,7 +29,8 @@ test('a rejected refresh token reports its code, status, time and remedy', async
   const row = am.getStatus().accounts[0];
   assert.equal(row.status, 'error');
   assert.equal(row.errorReason.code, 'refresh_rejected');
-  assert.match(row.errorReason.detail, /\(400\)/);
+  // Its message's body part, read through the allowlist (Flow 81ec0088 xreview r2).
+  assert.match(row.errorReason.detail, /\(400 invalid_grant\)/);
   assert.ok(row.errorReason.since >= before);
   assert.equal(row.errorReason.remedy, 'teamclaude login');
   assert.doesNotMatch(row.errorReason.detail, /[{}"]/, 'no upstream body in status');
@@ -68,7 +70,7 @@ test('status prints the reason and the command instead of "see logs"', async () 
   const am = new AccountManager([expiring()], 0.98, { refreshFn: async () => { throw rejected(400); } });
   await am.ensureTokenFresh(0);
   const line = unavailableLine(am.getStatus().accounts[0], paint);
-  assert.match(line ?? '', /needs a re-login: upstream rejected its refresh token \(400\) — run: teamclaude login/);
+  assert.match(line ?? '', /needs a re-login: upstream rejected its refresh token \(400 invalid_grant\) — run: teamclaude login/);
   assert.doesNotMatch(line ?? '', /see logs/);
 });
 
@@ -78,11 +80,13 @@ test('the token endpoint reason is kept beside a rejected refresh token, bounded
   assert.equal(oauthErrorSummary('{"error":"invalid_grant","error_description":"Refresh token expired"}'), 'invalid_grant: Refresh token expired');
   assert.equal(oauthErrorSummary('{"error":"invalid_grant"}'), 'invalid_grant');
   assert.equal(oauthErrorSummary('not json'), undefined);
-  assert.equal(oauthErrorSummary('{"error":"<script>"}'), undefined, 'only an OAuth error code shape');
+  assert.equal(oauthErrorSummary('{"error":"<script>"}'), 'other', 'a code that is not a known one is "other" (Flow 81ec0088 r3)');
   assert.ok(oauthErrorSummary(`{"error":"invalid_grant","error_description":"${'x'.repeat(500)}"}`).length < 130);
 
-  const err = rejected(400);
-  /** @type {any} */ (err).oauthError = oauthErrorSummary('{"error":"invalid_grant","error_description":"Refresh token expired"}');
+  // The body kept for the error, as refreshAccessToken keeps it; an oauthError
+  // on the error (another producer's text) is never shown (Flow 81ec0088 r2).
+  const err = keepBody(rejected(400), '{"error":"invalid_grant","error_description":"Refresh token expired"}');
+  /** @type {any} */ (err).oauthError = 'invalid_grant: SHOULD-NOT-BE-SHOWN';
   const am = new AccountManager([expiring()], 0.98, { refreshFn: async () => { throw err; } });
   await am.ensureTokenFresh(0);
   const row = am.getStatus().accounts[0];
@@ -100,7 +104,7 @@ test('the token endpoint reason nested as an Anthropic API error is kept too', (
   assert.equal(oauthErrorSummary('{"type":"error","error":{"type":"invalid_grant"},"error_description":"Refresh token expired"}'), 'invalid_grant: Refresh token expired');
   assert.equal(oauthErrorSummary('{"type":"error","error":{"type":"invalid_grant","error_description":"inside"},"error_description":"beside"}'), 'invalid_grant: inside', 'inside wins');
   assert.equal(oauthErrorSummary('{"type":"error","error":{"type":"invalid_grant"}}'), 'invalid_grant');
-  assert.equal(oauthErrorSummary('{"type":"error","error":{"type":"<script>"}}'), undefined, 'only an OAuth error code shape');
+  assert.equal(oauthErrorSummary('{"type":"error","error":{"type":"<script>"}}'), 'other', 'a code that is not a known one is "other"');
   assert.equal(oauthErrorSummary('{"type":"error","error":{"message":"no type"}}'), undefined);
   assert.ok(oauthErrorSummary(`{"type":"error","error":{"type":"invalid_grant","message":"${'x'.repeat(500)}"}}`).length < 130);
 });
@@ -120,7 +124,7 @@ test('status names the last good refresh beside a rejected refresh token', async
   const row = am.getStatus().accounts[0];
   assert.equal(row.status, 'error');
   assert.equal(row.lastRefreshAt, okAt, 'the rejection does not move it');
-  assert.match(unavailableLine(row, paint) ?? '', /needs a re-login: upstream rejected its refresh token \(400\); last good refresh \S+ ago — run: teamclaude login/);
+  assert.match(unavailableLine(row, paint) ?? '', /needs a re-login: upstream rejected its refresh token \(400 invalid_grant\); last good refresh \S+ ago — run: teamclaude login/);
 });
 
 // Fork addition to the e5f9eb5 port: the token endpoint's refusal reaches the
@@ -206,7 +210,8 @@ test('a refusal description that echoes the sent tokens is redacted in status an
   const entry = expiring();
   const refresh = entry.refreshToken;
   const access = entry.accessToken;
-  const echo = Object.assign(rejected(400), { oauthError: `invalid_grant: token ${refresh} (access ${access}) is not valid`, grantRefused: true });
+  const echo = keepBody(Object.assign(rejected(400), { grantRefused: true }),
+    JSON.stringify({ error: 'invalid_grant', error_description: `token ${refresh} (access ${access}) is not valid` }));
   const am = new AccountManager([{ ...entry }], 0.98, { refreshFn: async () => { throw echo; } });
   await am.ensureTokenFresh(0).catch(() => {});
   const shown = JSON.stringify(am.getStatus().accounts[0].errorReason);
@@ -244,7 +249,8 @@ for (const [label, refresh, access] of [
 ]) {
   test(`a refusal description is redacted when ${label}`, async () => {
     const entry = expiring({ refreshToken: refresh, accessToken: access });
-    const echo = Object.assign(rejected(400), { oauthError: `invalid_grant: ${refresh} / ${access}`, grantRefused: true });
+    const echo = keepBody(Object.assign(rejected(400), { grantRefused: true }),
+      JSON.stringify({ error: 'invalid_grant', error_description: `${refresh} / ${access}` }));
     const am = new AccountManager([{ ...entry }], 0.98, { refreshFn: async () => { throw echo; } });
     await am.ensureTokenFresh(0).catch(() => {});
     const detail = am.getStatus().accounts[0].errorReason.detail;

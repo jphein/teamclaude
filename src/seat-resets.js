@@ -23,6 +23,8 @@ const HOUR_MS = 3600_000;
 const SAME_WEEK_MS = HOUR_MS;
 /** A probe of every seat costs one usage request each; asking again within this window reuses it. */
 export const PROBE_MIN_INTERVAL_MS = 10 * 60_000;
+/** How often the server probes every seat (index.js); the 'expiring' rule's window is sized against it. */
+export const RESETS_PROBE_EVERY_MS = 30 * 60_000;
 // A seat's subscription tier is re-read from its OAuth profile at most this often (a seat upgraded after
 // it was added otherwise keeps its import-time tier: 2026-11-16, claude5/claude6 read team_standard for
 // weeks after becoming premium, so the pool's capacity weight was 27 instead of 35).

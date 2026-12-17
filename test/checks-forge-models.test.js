@@ -1024,6 +1024,21 @@ test('forge-models identifiers: JSON-parsed __proto__ and constructor names exem
   const r2 = fm(fmV({ vaultItems: [...FM_VAULT, { name: 'constructor anthropic', hosts: [], idShape: 'uuid' }, { name: 'toString', hosts: ['console.anthropic.com'], idShape: 'uuid' }] }), {}, ID_CFG);
   assert.match(r2.line, /vault:constructor anthropic/);
   assert.match(r2.line, /vault:toString/);
+  // (xreview r2 #4) items named exactly __proto__ / constructor: listed, they pass only with their declared shape
+  const h = ['console.anthropic.com'];
+  const listed = (pShape, cShape) => fm(fmV({ vaultItems: [...FM_VAULT, { name: '__proto__', hosts: h, idShape: pShape }, { name: 'constructor', hosts: h, idShape: cShape }] }), {}, cfg).line;
+  assert.doesNotMatch(listed('uuid', 'anthropic-workspace'), /vault:__proto__|vault:constructor/);
+  assert.match(listed(null, 'anthropic-workspace'), /vault:__proto__ \(not its declared id shape\)/);
+  assert.match(listed('uuid', 'uuid'), /vault:constructor \(not its declared id shape\)/);
+  // not listed, the same exact names are unlisted keys whatever their shape
+  const r3 = fm(fmV({ vaultItems: [...FM_VAULT, { name: '__proto__', hosts: h, idShape: 'uuid' }, { name: 'constructor', hosts: h, idShape: 'anthropic-workspace' }] }), {}, ID_CFG).line;
+  assert.match(r3, /vault:__proto__/);
+  assert.match(r3, /vault:constructor/);
+  // inherited names as shape VALUES are config errors
+  for (const s of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+    const c = { ...ID_CFG, vendorScan: { ...ID_CFG.vendorScan, identifiers: { ...PALACE, 'forge-gateway palace organization id': s } } };
+    assert.match(fm(fmV({ vaultItems: [...FM_VAULT] }), {}, c).line, /config: a vendorScan identifier names an unknown shape/, s);
+  }
 });
 
 test('forge-models identifiers: duplicates of a listed name are accounted only when every one holds the shape (xreview r1 #4)', () => {
@@ -1059,16 +1074,20 @@ test('forge-models identifiers collect: the shape is read from the password and 
     { type: 1, name: 'forge-gateway palace organization id', login: { password: '00000000-0000-4000-8000-0000000000ab', uris: [{ uri: 'https://console.anthropic.com/settings' }] } },
     { type: 1, name: 'forge-gateway palace service account id', login: { password: 'PW-SECRET-9-not-an-id', uris: [{ uri: 'https://console.anthropic.com/settings' }] } },
     { type: 1, name: 'anthropic uuid key', login: { password: '11111111-2222-4333-8444-5555555555cd', uris: [] } },
+    // (xreview r2 #1) collect trims names: surrounding whitespace is the same name; inner spacing is another name
+    { type: 1, name: '  forge-gateway palace organization id \t', login: { password: '00000000-0000-4000-8000-0000000000ab', uris: [{ uri: 'https://console.anthropic.com/' }] } },
+    { type: 1, name: 'forge-gateway  palace organization id', login: { password: '00000000-0000-4000-8000-0000000000ab', uris: [{ uri: 'https://console.anthropic.com/' }] } },
   ];
   const vendors = (base) => [{ id: 'assemblyai', label: 'AssemblyAI', provider: 'AssemblyAI', modality: ['stt'], policy: 'vendor-direct', vault: 'assemblyai-api-key', instrument: 'x',
     probe: { url: `${base}/vendor/transcript`, header: 'authorization', scheme: '', expect: 'transcripts', allowEmpty: true } }];
   const scan = { patterns: ['anthropic'], accountedPatterns: {}, accountedNames: {},
     identifiers: { 'forge-gateway palace organization id': 'uuid', 'forge-gateway palace service account id': 'anthropic-service-account' } };
   const r = await fmCollect({ deployments: DEPLOYS, vendors, vaultList, scan });
-  assert.doesNotMatch(r.out, /palace organization id/);
+  assert.doesNotMatch(r.out, /vault:forge-gateway palace organization id/);
   assert.match(r.out, /vault:forge-gateway palace service account id \(not its declared id shape\)/);
   // (xreview r1 #4) a UUID-shaped value under an unlisted name is still a key, through collect too
   assert.match(r.out, /vault:anthropic uuid key/);
+  assert.match(r.out, /vault:forge-gateway {2}palace organization id/);
   for (const s of [r.out, r.calls, JSON.stringify(r.direct)]) assert.doesNotMatch(s, /0000000000ab|PW-SECRET-9|5555555555cd/);
 });
 

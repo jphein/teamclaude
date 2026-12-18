@@ -1282,10 +1282,13 @@ async function serverCommand() {
     profileFn: fetchProfile,
     config,
   });
-  // The web dashboard's one-shot probe button uses the same zero-spend action
-  // as the TUI's `p` key. Assigned after construction because the hook object
-  // is already shared with the server created above.
-  hooks.probeQuota = () => prober?.probeAll();
+  // The web dashboard's one-shot probe button (POST /teamclaude/probe) and the
+  // MCP probe_quota tool: the same zero-spend probe as a cycle, and each
+  // Anthropic account's OAuth profile read at once whatever the hourly recheck
+  // says (upstream acadf43; the TUI's `p` key is not ported, it stays a plain
+  // cycle). Assigned after construction because the hook object is already
+  // shared with the server created above.
+  hooks.probeQuota = () => prober?.probeAll({ forceProfile: true });
   prober.start();
   // A money cap (accounts[].maxSpend) is judged against the month-to-date
   // figure only the probe refreshes — a response carries none — so with the

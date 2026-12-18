@@ -54,7 +54,7 @@ import { RemoteControl, createAttachSession } from './tui-remote.js';
 import { SxManager } from './sx.js';
 import { autoUpdate, checkForUpdate, currentVersion, resolveVersionLabel, runUpdate, installKind, updateAvailableFromCache, updateCommandFor, PKG_NAME } from './updater.js';
 import { renderStatus, formatPercent } from './status-renderer.js';
-import { sanitizeText, safeLine } from './safe-text.js';
+import { sanitizeText, safeLine, terminalLine } from './safe-text.js';
 import { statusLabel } from './error-type.js';
 import { modelLabel } from './model.js';
 import { ClientUsageTracker, UsageDimensionTracker } from './client-usage.js';
@@ -1538,7 +1538,7 @@ async function requireWorkingRouting(routing, upstreamUrl) {
     console.log(`Routing proxy OK: reached ${check.host} through ${describeRouting(routing)} in ${check.ms}ms`);
     return;
   }
-  console.error(`Routing proxy check failed: ${check.error}`);
+  console.error(`Routing proxy check failed: ${terminalLine(check.error, { replacement: ' ' })}`);
   console.error('Nothing was changed. Fix the proxy or the URL, or pass --no-check to skip this test.');
   process.exit(1);
 }
@@ -2117,7 +2117,7 @@ async function resetsCommand() {
     data = await res.json();
     if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
   } catch (/** @type {any} */ err) {
-    console.error(`Cannot read seat resets from the proxy at ${(await selfBaseUrl(config))}: ${err?.message || err}`);
+    console.error(`Cannot read seat resets from the proxy at ${(await selfBaseUrl(config))}: ${terminalLine(err?.message || err, { replacement: ' ' })}`);
     process.exit(1);
   }
   if (args.includes('--json')) { await writeStdout(`${JSON.stringify(data, null, 2)}\n`); return; }
@@ -2133,7 +2133,9 @@ async function resetsCommand() {
     const now = r.inWindow ? `in window to ${t(r.windowEndsAt)}` : `next ${t(r.nextWindowAt)} (${r.nextWindowBasis})`;
     lines.push(`  ${String(r.name).split('@')[0].padEnd(9)} resets: ${resets} · ${win} · ${now}${r.redeem ? ` · dry run: ${r.redeem.would ? 'WOULD redeem' : 'no'} (${r.redeem.reason})` : ''}`);
   }
-  await writeStdout(`${lines.join('\n')}\n`);
+  // Every string here is the proxy's answer (Flow a25c397e F40): each line
+  // through the line rule, so none drives the terminal or forges a line.
+  await writeStdout(`${lines.map(l => terminalLine(l, { replacement: ' ' })).join('\n')}\n`);
 }
 
 // `teamclaude resets redeem <seat> [--five-hour] [--break-hold] [--dry-run | --yes] [--json]`: spend ONE
@@ -2165,7 +2167,7 @@ async function resetsRedeemCommand(config) {
     data = await res.json();
     if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
   } catch (/** @type {any} */ err) {
-    console.error(`Cannot reach the proxy at ${(await selfBaseUrl(config))}: ${err?.message || err}. If a spend was sent, it may still have gone through: read \`teamclaude resets --probe\` before trying again.`);
+    console.error(`Cannot reach the proxy at ${(await selfBaseUrl(config))}: ${terminalLine(err?.message || err, { replacement: ' ' })}. If a spend was sent, it may still have gone through: read \`teamclaude resets --probe\` before trying again.`);
     process.exit(1);
   }
   if (args.includes('--json')) { await writeStdout(`${JSON.stringify(data, null, 2)}\n`); }
@@ -2174,7 +2176,9 @@ async function resetsRedeemCommand(config) {
     const head = data.redeemed ? `REDEEMED on ${data.account}: ${data.result}, ${data.resetsLeft ?? '?'} left, cleared ${(data.cleared || []).join(', ') || '?'}`
       : data.maybeSpent ? `UNKNOWN on ${data.account}: the reset MAY have been spent. Read \`teamclaude resets --probe\` before trying again (the fleet holds off 30 min)`
       : data.wouldRedeem ? `Dry run on ${data.account}: WOULD redeem (nothing spent)` : `Not redeemed${data.account ? ` on ${data.account}` : ''} (nothing spent)`;
-    await writeStdout(`${head}\n  ${data.reason}${data.holdBroken ? ' (hold broken by operator)' : ''}\n  weekly use ${pct(data.weeklyBefore)} → ${pct(data.weeklyAfter)}, 5h use ${pct(data.fiveHourBefore)} → ${pct(data.fiveHourAfter)}${data.grantId ? `, grant ${data.grantId}` : ''}\n`);
+    const out = [head, `  ${data.reason}${data.holdBroken ? ' (hold broken by operator)' : ''}`,
+      `  weekly use ${pct(data.weeklyBefore)} → ${pct(data.weeklyAfter)}, 5h use ${pct(data.fiveHourBefore)} → ${pct(data.fiveHourAfter)}${data.grantId ? `, grant ${data.grantId}` : ''}`];
+    await writeStdout(`${out.map(l => terminalLine(l, { replacement: ' ' })).join('\n')}\n`);
   }
   if (data.maybeSpent) process.exit(5);
   if (!data.redeemed && !data.wouldRedeem) process.exit(3);
@@ -3428,7 +3432,7 @@ async function routingCommand() {
       if (check.ok) {
         console.log(`Routing proxy OK: reached ${check.host} in ${check.ms}ms`);
       } else {
-        console.error(`Routing proxy check failed: ${check.error}`);
+        console.error(`Routing proxy check failed: ${terminalLine(check.error, { replacement: ' ' })}`);
         process.exit(1);
       }
     }

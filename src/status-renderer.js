@@ -1,6 +1,6 @@
 import { formatMoney } from './oauth.js';
 import { findFamilyBlock, modelGlobOverlaps, gatingUtilization, resolveMaxUsage, resolveSwitchThreshold, resolveFleetThreshold, switchThresholdDiffs, resolveMaxSpendMinor, spendCapReached } from './model.js';
-import { safeLine, maskedLine } from './safe-text.js';
+import { safeLine, maskedLine, terminalLine } from './safe-text.js';
 import { holdText } from './account-refusal.js';
 import { ROUTE_COLORS } from './config-ops.js';
 import { describeRouting } from './account-routing.js';
@@ -125,7 +125,11 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
     lines.push('');
   }
 
-  return lines.join('\n').trimEnd();
+  // Each line through the line rule, the renderer's own colour kept (Flow
+  // a25c397e F39): the payload may come off the wire, and a field this file
+  // does not bound (a count, a priority, a routing string, a currency) must
+  // neither drive the terminal nor start a line of its own.
+  return lines.map(l => terminalLine(l, { sgr: true })).join('\n').trimEnd();
 }
 
 // A name-sized field, fit to print: an account or route name, a glob, a pin.

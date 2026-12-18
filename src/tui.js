@@ -16,7 +16,7 @@ import { formatPercent, heldResetCredits, showSessionRow, showWeeklyRow } from '
 import { resolveMaxUsage, resolveMaxSpendMinor, switchThresholdDiffs, modelLabel, EFFORT_SEP } from './model.js';
 import { parseProxyUrl, proxyToUrl, describeProxy, describeSelfProxy, resolveUpstreamProxy, setUpstreamProxy, getUpstreamProxy, localListener, isSelfProxy } from './upstream-proxy.js';
 import { describeRouting, parseRoutingUrl, routingToUrl, checkRouting } from './account-routing.js';
-import { sanitizeText, safeLine } from './safe-text.js';
+import { sanitizeText, safeLine, terminalLine } from './safe-text.js';
 // The setting rules live in one module; the CLI, the MCP tools and this screen
 // all read them from there, so they cannot drift apart (#426).
 import { MAX_PROBE_SECONDS, ROUTE_COLORS } from './config-ops.js';
@@ -122,11 +122,9 @@ const strip = s => s.replace(ANSI_RE, '');
 // colour this file adds, and nothing else that a terminal would act on. Every
 // other escape form (an OSC 52 clipboard write, a CSI erase, a bare C0/C1
 // control) came from a value that was not ours, and unlike sanitizeText this
-// keeps the colour, so it can run on a line after it has been painted.
-// Alternatives, in order: SGR (kept), OSC through its BEL/ST terminator, any
-// other CSI, any remaining control or format character.
-const NON_SGR_CONTROL = /(\x1b\[[0-9;]*m)|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\p{C}/gu;
-export const scrubLine = s => String(s).replace(NON_SGR_CONTROL, (m, sgr) => sgr || '');
+// keeps the colour, so it can run on a line after it has been painted. The
+// rule is safe-text.js's terminalLine, the one every terminal sink shares.
+export const scrubLine = (/** @type {unknown} */ s) => terminalLine(s, { sgr: true });
 const SGR_AT = /\x1b\[[0-9;]*m/y;   // sticky: "an SGR starting exactly here"
 
 // Terminal display width of one code point: 0 for combining and zero-width
@@ -2672,8 +2670,12 @@ export class TUI {
       // measure nor truncate knows OSC 8, and truncate must not learn it: it is
       // the last guard against an escape in a foreign value reaching the
       // terminal. A link line whose text was cut to fit simply stays plain.
+      // Every line is scrubbed before it is fitted (Flow a25c397e: F24, F25,
+      // F35): truncate only runs on a line too wide for the terminal, and a
+      // foreign value (a remote status field, an upstream currency, an sx.org
+      // host) can leave its line narrow and its escapes intact.
       const link = links.get(lines[i]);
-      const row = fitLine(lines[i] || '', W);
+      const row = fitLine(scrubLine(lines[i] || ''), W);
       buf += link ? row.replace(link.text, () => hyperlink(link.url, link.text, { id: link.id })) : row;
       if (i < H - 1) buf += '\r\n';
     }

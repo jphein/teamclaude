@@ -669,7 +669,8 @@ test('r2 #1 (pin): a bare unified rejection with no credits body still lands on 
 async function withStandIn(fn, extra = {}) {
   const hits = [];
   const local = http.createServer((req, res) => {
-    let raw = ''; req.on('data', (c) => { raw += c; }); req.on('end', () => {
+    req.resume();   // the body is drained, not asserted on: `hits` records only that the stand-in was asked
+    req.on('end', () => {
       res.writeHead(200, { 'content-type': 'application/json' });
       if (req.url === '/tokenize') { res.end(JSON.stringify({ tokens: [1, 2, 3] })); return; }
       hits.push(req.url);

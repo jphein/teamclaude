@@ -498,7 +498,9 @@ export async function inspectBody(body, limit, idleMs = 0) {
     try {
       step = idle ? await readWithin(reader, idle) : await reader.read();
     } catch (err) {
-      await reader.cancel().catch(() => {});
+      // Started, never awaited (as readWithin): a cancel that never settles
+      // must not keep the rejection from the caller (W3x r2 #3).
+      reader.cancel().catch(() => {});
       throw err;
     }
     if (step.done) {

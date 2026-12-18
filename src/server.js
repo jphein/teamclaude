@@ -5725,7 +5725,12 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // re-dispatched when it lands. 2026-11-16 12:26: the stand-in answered
     // Squire in the same second a reset brought claude6 back, because the
     // failover was tried first. Guards and reasons live in failover.js.
-    if (await maybeFailover(req, res, body, ctx, accountManager, { immediate: !!ctx.failoverImmediate })) return;
+    //
+    // Not on a usage-credits wall, and not after the terminal re-check (W3x r2
+    // #2): every seat that could serve sits the family out, so the answer is
+    // the pool's 429 below at once, as promised above, never a stand-in turn.
+    if (!familyWall && !ctx.creditsRechecked
+        && await maybeFailover(req, res, body, ctx, accountManager, { immediate: !!ctx.failoverImmediate })) return;
 
     // Measured once and used twice: the accounts the message counts and the
     // windows the retry-after is read from have to be the same accounts, or the
@@ -6075,9 +6080,20 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       || codexSpentWindows(rateLimitHeaders).length > 0;
     const nonRetryable429 = upstreamRes.status === 429 && !quotaWindowRejected
       && upstreamRes.headers.get('x-should-retry')?.trim().toLowerCase() === 'false';
+    // A JSON 429 that names no spent window is read below before anything is
+    // decided (W3x r1 #3). Its quota is stored only once the body is known not
+    // to be a usage-credits verdict (W3x r2 #1): that verdict is about one
+    // family or one request, and a bare `unified-status: rejected` stored with
+    // it would bar the account for every other family too.
+    const inspect429 = upstreamRes.status === 429 && !quotaWindowRejected && !res.headersSent
+      && typeof upstreamRes.body?.getReader === 'function'
+      && isJsonContentType(upstreamRes.headers.get('content-type'));
     // This refusal is about the request, even if it carries incidental quota
     // headers. Do not store those headers as an account-wide quota verdict.
-    if (!nonRetryable429) accountManager.updateQuota(account.index, rateLimitHeaders, ctx.model, { requestId: reqId, httpStatus: upstreamRes.status });
+    const storeQuota = () => {
+      if (!nonRetryable429) accountManager.updateQuota(account.index, rateLimitHeaders, ctx.model, { requestId: reqId, httpStatus: upstreamRes.status });
+    };
+    if (!inspect429) storeQuota();
 
     // Any response at all came back through the account's routing proxy.
     accountManager.clearRoutingFailed(account.index);
@@ -6121,12 +6137,20 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // answer with upstream's status.
     // Only a body that is a stream is read: a response with none (or a
     // stand-in without a reader) keeps the paths below as it came.
-    if (upstreamRes.status === 429 && !quotaWindowRejected && !res.headersSent
-        && typeof upstreamRes.body?.getReader === 'function'
-        && isJsonContentType(upstreamRes.headers.get('content-type'))) {
-      const inspected = await inspectBody(upstreamRes.body, ERROR_BODY_INSPECTION_LIMIT, resolveBodyIdleTimeout());
+    if (inspect429) {
+      /** @type {Awaited<ReturnType<typeof inspectBody>>} */
+      let inspected;
+      try {
+        inspected = await inspectBody(upstreamRes.body, ERROR_BODY_INSPECTION_LIMIT, resolveBodyIdleTimeout());
+      } catch (err) {
+        storeQuota();   // no verdict was read: the headers stand as they always did
+        throw err;
+      }
       const responseBody = inspected.bytes;
       const credits = creditsRequiredRefusal(upstreamRes.status, responseBody);
+      // Any usage-credits verdict, the family's or the request's, keeps the
+      // headers off the account (W3x r2 #1); anything else stores them now.
+      if (!credits) storeQuota();
       const answerOf = () => ({
         status: upstreamRes.status,
         headers: relayableHeaders(upstreamRes.headers, ctx),

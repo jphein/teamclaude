@@ -9,6 +9,7 @@ import http from 'node:http';
 import { AccountManager, FAMILY_REFUSAL_HOLD_SECONDS } from '../src/account-manager.js';
 import { createProxyServer, retryWait } from '../src/server.js';
 import { creditsRequiredRefusal, CREDITS_REQUIRED_MESSAGE } from '../src/credits-required.js';
+import { inspectBody } from '../src/upstream-fetch.js';
 
 const FABLE = 'claude-fable-5-2';
 const OPUS = 'claude-opus-4-8';
@@ -602,4 +603,172 @@ test('r1 #6: a canary in upstream\'s refusal text or in a seat\'s token is in no
       assert.equal(logged.includes(SEAT_MARK), false);
     });
   });
+});
+
+// ── xreview r2 ──────────────────────────────────────────────────────────────
+
+const BARE_REJECTION = { 'anthropic-ratelimit-unified-status': 'rejected' };
+
+test('r2 #1: a family credits refusal with a bare unified rejection leaves no account-wide rejection: the seat still serves Opus', async () => {
+  await quiet(async () => {
+    const behave = (/** @type {string} */ token, /** @type {string} */ model) => (model === FABLE ? [429, creditsBody(), BARE_REJECTION] : 'ok');
+    await withProxy(['a'], behave, async ({ am, seen, post }) => {
+      const r = await post(FABLE);
+      assert.equal(r.status, 429, 'the one seat\'s refusal is relayed');
+      assert.equal(am.familyHold(am.accounts[0], FABLE)?.reason, 'not-in-plan');
+      assert.notEqual(am.accounts[0].quota.unifiedStatus, 'rejected', 'no account-wide rejection stored');
+      assert.equal(am.unavailableReason(am.accounts[0], OPUS), null, 'Opus is still served by this seat');
+      seen.length = 0;
+      assert.equal((await post(OPUS)).status, 200);
+      assert.deepEqual(seen.map(s => s.token), ['t-a']);
+    });
+  });
+});
+
+test('r2 #1: a request credits refusal with a bare unified rejection is relayed and leaves no account-wide rejection', async () => {
+  await quiet(async () => {
+    const fast = creditsBody({ message: 'Usage credits are required for fast mode.' });
+    const behave = (/** @type {string} */ token, /** @type {string} */ model) => (model === FABLE ? [429, fast, BARE_REJECTION] : 'ok');
+    await withProxy(['a'], behave, async ({ am, seen, post }) => {
+      const r = await post(FABLE);
+      assert.equal(r.status, 429);
+      assert.match(await r.text(), /fast mode/);
+      assert.equal(am.familyHold(am.accounts[0], FABLE), null, 'a request refusal holds no family');
+      assert.notEqual(am.accounts[0].quota.unifiedStatus, 'rejected');
+      seen.length = 0;
+      assert.equal((await post(OPUS)).status, 200);
+      assert.deepEqual(seen.map(s => s.token), ['t-a']);
+    });
+  });
+});
+
+test('r2 #1 (pin): a 429 whose body times out before a verdict is read still stores its rejection, as before', async () => {
+  await quiet(async () => {
+    await withEnv({ TEAMCLAUDE_UPSTREAM_BODY_TIMEOUT_MS: 200 }, () => withProxy(['a'], () => (res) => {
+      res.writeHead(429, { 'content-type': 'application/json', ...BARE_REJECTION });
+      res.write('{"type":"error"');   // part of a body, then nothing
+    }, async ({ am, post }) => {
+      const outcome = await within(post(OPUS).then(r => r.text()), 5000);
+      assert.notEqual(outcome, 'hung');
+      assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected', 'no verdict was read: the headers stand');
+    }));
+  });
+});
+
+test('r2 #1 (pin): a bare unified rejection with no credits body still lands on the account as before', async () => {
+  await quiet(async () => {
+    const throttle = JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'out' } });
+    await withProxy(['a'], () => [429, throttle, { ...BARE_REJECTION, 'retry-after': '3600' }], async ({ am, post }) => {
+      assert.equal((await post(OPUS)).status, 429);
+      assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected', 'not a credits verdict: the quota update still runs');
+    });
+  });
+});
+
+/** A local stand-in model on loopback; `hits` counts the requests it answered. */
+async function withStandIn(fn, extra = {}) {
+  const hits = [];
+  const local = http.createServer((req, res) => {
+    let raw = ''; req.on('data', (c) => { raw += c; }); req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.url === '/tokenize') { res.end(JSON.stringify({ tokens: [1, 2, 3] })); return; }
+      hits.push(req.url);
+      res.end(JSON.stringify({ id: 'l1', type: 'message', role: 'assistant', model: 'local', content: [{ type: 'text', text: 'stand-in' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+  });
+  const port = await listen(local);
+  try {
+    await fn({ hits, failover: { enabled: true, url: `http://127.0.0.1:${port}`, afterSeconds: 20, standInClients: ['(shared key)'], ...extra } });
+  } finally { local.closeAllConnections(); local.close(); }
+}
+
+test('r2 #2: with failover.standInClients set, a failed terminal re-check answers with the pool\'s 429, never the stand-in', async () => {
+  await quiet(async () => {
+    await withStandIn(async ({ hits, failover }) => {
+      const down = [503, JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'Service unavailable.' } })];
+      await withProxy(['a', 'b'], (token) => (token === 't-a' ? down : 'ok'), async ({ am, seen, post }) => {
+        holdBoth(am);
+        const r = await post(FABLE);
+        await assertPoolAnswer(r);
+        assert.deepEqual(seen.map(s => s.token), ['t-a'], 'the one re-check');
+        assert.deepEqual(hits, [], 'no stand-in answer, no stand-in request');
+      }, { failover });
+    }, { afterSeconds: 0 });   // eligible at once: only the terminal guard keeps the stand-in out
+  });
+});
+
+test('r2 #2: with failover.standInClients set, a terminal re-check is still terminal when the wall breaks meanwhile: no stand-in', async () => {
+  await quiet(async () => {
+    await withStandIn(async ({ hits, failover }) => {
+      /** @type {AccountManager|null} */
+      let manager = null;
+      const behave = (/** @type {string} */ token) => {
+        if (token !== 't-a') return 'ok';
+        // b's hold ends while a's re-check is out, but b is out of quota: no wall, still nothing to serve
+        if (manager) { delete manager.accounts[1].familyHolds?.fable; manager.accounts[1].quota.unifiedStatus = 'rejected'; }
+        return [503, JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'Service unavailable.' } })];
+      };
+      await withProxy(['a', 'b'], behave, async ({ am, seen, post }) => {
+        manager = am;
+        holdBoth(am);
+        const r = await post(FABLE);
+        assert.equal(r.status, 429);
+        assert.deepEqual(seen.map(s => s.token), ['t-a']);
+        assert.deepEqual(hits, [], 'no stand-in answer after the terminal re-check');
+      }, { failover });
+    }, { afterSeconds: 0 });
+  });
+});
+
+test('r2 #2: with failover.standInClients set, a family wall with no seat to re-check answers 429 at once, never the stand-in', async () => {
+  await quiet(async () => {
+    await withStandIn(async ({ hits, failover }) => {
+      await withProxy(['a'], () => 'ok', async ({ am, seen, post }) => {
+        am.markFamilyRefused(0, FABLE, { reason: 'not-in-plan' });
+        am.accounts[0].credentialRejectedUntil = Date.now() + 600_000;   // held AND not re-checkable
+        const r = await post(FABLE);
+        assert.equal(r.status, 429);
+        assert.deepEqual(seen, []);
+        assert.deepEqual(hits, [], 'no stand-in answer, no stand-in request');
+      }, { failover });
+    });
+  });
+});
+
+test('r2 #2 (control): the same stand-in config still answers a dry pool that is not a family wall', async () => {
+  await quiet(async () => {
+    await withStandIn(async ({ hits, failover }) => {
+      await withProxy(['a'], () => 'ok', async ({ am, seen, post }) => {
+        am.accounts[0].credentialRejectedUntil = Date.now() + 600_000;   // no hold: an ordinary dry pool
+        am.accounts[0].quota.unifiedStatus = 'rejected';
+        const r = await post(OPUS);
+        assert.equal(r.status, 200, 'the stand-in answered');
+        assert.equal(hits.length, 1);
+        assert.deepEqual(seen, []);
+      }, { failover });
+    });
+  });
+});
+
+test('r2 #3: inspectBody rejects at the idle deadline even when the stream\'s cancel never settles', async () => {
+  let cancelled = 0;
+  // A body whose reader never yields a byte and whose cancel never settles (a
+  // stand-in or adapter body: server.js inspects anything with a getReader).
+  const stuck = /** @type {any} */ ({
+    getReader: () => ({
+      read: () => new Promise(() => {}),
+      cancel: () => { cancelled += 1; return new Promise(() => {}); },
+      releaseLock() {},
+    }),
+  });
+  const t0 = Date.now();
+  const outcome = await Promise.race([
+    inspectBody(stuck, 1024, 150).then(() => 'resolved', (/** @type {any} */ e) => e),
+    new Promise(resolve => setTimeout(() => resolve('hung'), 3000)),
+  ]);
+  assert.notEqual(outcome, 'hung', 'the rejection reached the caller');
+  assert.notEqual(outcome, 'resolved');
+  assert.equal(/** @type {any} */ (outcome).code, 'TEAMCLAUDE_BODY_TIMEOUT');
+  assert.ok(Date.now() - t0 < 1500, `within the idle deadline, took ${Date.now() - t0} ms`);
+  assert.ok(cancelled >= 1, 'the stream was told to cancel');
 });

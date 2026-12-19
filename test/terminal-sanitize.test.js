@@ -235,3 +235,115 @@ test('F42: the title sequence carries no C1 control inside the OSC', () => {
   assert.doesNotMatch(seq.slice(4, -1), CONTROL);
   assert.match(seq, /teamclaude 1\/2 me/);
 });
+
+// ── xreview r1 (PR 201) ─────────────────────────────────────────────────────
+
+// #1: SGR from DATA never reaches the terminal, whatever the renderer paints itself: conceal (8) and black on
+// black (30;40) at the real sinks, with colour on and off.
+const CONCEAL = '\x1b[8m123';
+const BLACK = '\x1b[30;40m123';
+
+function statusWith(/** @type {any} */ active) {
+  return {
+    server: { startedAt: new Date().toISOString(), uptimeSeconds: 1, port: 3456 },
+    probe: { enabled: false, intervalSeconds: 0, running: false, accounts: [] },
+    warm: { enabled: false, intervalSeconds: 0, running: false, accounts: [] },
+    currentAccount: 'a@example.com', switchThreshold: 0.98,
+    sessions: { active, known: 1, draining: 0, distribute: false, perAccount: {} },
+    routes: [], clients: [],
+    accounts: [{ name: 'a@example.com', type: 'oauth', priority: 0, disabled: false, status: 'active', sessions: 0,
+      quota: { unified5h: 0.4, unified5hReset: Date.now() + 3_600_000, spend: { usedMinor: 100, limitMinor: 1000, exponent: 2, currency: BLACK } },
+      usage: { totalRequests: 1 }, rateLimitedUntil: null, pausedUntil: null }],
+  };
+}
+
+test('r1 #1: status draws no SGR from data (conceal, black on black), colour on', () => {
+  for (const v of [CONCEAL, BLACK]) {
+    const text = renderStatus(statusWith(v), { color: true });
+    assert.match(text, /123/, 'the value is drawn');
+    assert.doesNotMatch(text, /\x1b\[8m|\x1b\[30;40m/, JSON.stringify(v));
+  }
+});
+
+test('r1 #1: status with colour OFF draws no escape at all, not even one from data', () => {
+  for (const v of [CONCEAL, BLACK]) {
+    const text = renderStatus(statusWith(v), { color: false });
+    assert.match(text, /123/);
+    assert.doesNotMatch(text, /\x1b/, JSON.stringify(v));
+  }
+});
+
+test('r1 #1: the TUI frame draws no SGR from data (header sessions, settings proxy host)', () => {
+  for (const v of [CONCEAL, BLACK]) {
+    const frame = frameOf(tuiWith({ sessions: { active: v, known: 1 } }));
+    assert.doesNotMatch(frame, /\x1b\[8m|\x1b\[30;40m/, `header ${JSON.stringify(v)}`);
+    const sx = { getMode: () => 'always', getProxy: () => ({ host: v, port: 8080 }), isProvisioned: () => true };
+    const tui = tuiWith({ sx });
+    tui.mode = 'settings';
+    tui.setIdx = 0;
+    assert.doesNotMatch(frameOf(tui), /\x1b\[8m|\x1b\[30;40m/, `settings ${JSON.stringify(v)}`);
+  }
+});
+
+test('r1 #1: scrubLine keeps the TUI\'s own colours and drops any other SGR', async () => {
+  const { scrubLine } = await import('../src/tui.js');
+  assert.equal(scrubLine('\x1b[1mA\x1b[0m \x1b[32mB\x1b[0m \x1b[42;30mC\x1b[0m'), '\x1b[1mA\x1b[0m \x1b[32mB\x1b[0m \x1b[42;30mC\x1b[0m');
+  assert.equal(scrubLine('x\x1b[8my\x1b[30;40mz\x1b[5mw'), 'xyzw');
+});
+
+// #2: every escape family goes WHOLE, payload included: exact output
+test('r1 #2: C1 CSI/OSC, DCS/SOS/PM/APC, two-character ESC commands and a cut-short CSI go whole', () => {
+  const cases = /** @type {Array<[string, string]>} */ ([
+    ['a\x9d0;title\x9cb', 'ab'],           // C1 OSC through C1 ST
+    ['a\x9d0;title\x07b', 'ab'],           // C1 OSC through BEL
+    ['a\x1b]0;title', 'a'],                // OSC cut short: its payload too
+    ['a\x9b2Jb', 'ab'],                    // C1 CSI
+    ['a\x9b31', 'a'],                      // C1 CSI cut short
+    ['a\x1b[31', 'a'],                     // CSI cut short at the end
+    ['a\x1b[31éb', 'aéb'],       // CSI cut short by a non-ASCII character
+    ['a\x1bPpayload\x1b\\b', 'ab'],        // DCS
+    ['a\x90payload\x9cb', 'ab'],           // C1 DCS
+    ['a\x1bXsos\x1b\\b', 'ab'],            // SOS
+    ['a\x98sos\x9cb', 'ab'],
+    ['a\x1b^pm\x1b\\b', 'ab'],             // PM
+    ['a\x9epm\x9cb', 'ab'],
+    ['a\x1b_apc\x1b\\b', 'ab'],            // APC
+    ['a\x9fapc\x9cb', 'ab'],
+    ['a\x1bPcut short', 'a'],              // DCS cut short
+    ['a\x1b(0b', 'ab'],                    // designate G0 (line drawing)
+    ['a\x1b)Bb', 'ab'],
+    ['a\x1b#8b', 'ab'],                    // DECALN (fill the screen with E)
+    ['a\x1b7b\x1b8c', 'abc'],              // save / restore cursor
+    ['a\x1bcb', 'ab'],                     // RIS (reset the terminal)
+    ['a\x1b=b\x1b>c', 'abc'],
+    ['\x9b2J\x9d0;title\x9c', ''],         // the C1 payload the old test only checked for controls
+  ]);
+  for (const [input, want] of cases) assert.equal(terminalLine(input), want, JSON.stringify(input));
+});
+
+// #3: controls go by explicit ranges; private-use glyphs stay
+test('r1 #3: C0, DEL, C1, bidi and format controls go; a private-use glyph (Powerline U+E0B0) stays', () => {
+  assert.equal(terminalLine('route  main'), 'route  main');
+  assert.equal(terminalLine('ab'), 'ab', 'U+F8FF, private use');
+  for (let c = 0; c <= 0x1f; c++) if (c !== 0x1b) assert.equal(terminalLine(`a${String.fromCharCode(c)}b`), 'ab', `C0 ${c.toString(16)}`);
+  assert.equal(terminalLine('a\x7fb'), 'ab', 'DEL');
+  for (let c = 0x80; c <= 0x9f; c++) {
+    if ([0x90, 0x98, 0x9b, 0x9d, 0x9e, 0x9f].includes(c)) continue;   // introducers: their payload goes too (#2)
+    assert.equal(terminalLine(`a${String.fromCharCode(c)}b`), 'ab', `C1 ${c.toString(16)}`);
+  }
+  for (const f of ['؜', '​', '‎', '‏', '‪', '‫', '‬', '‭', '‮', '⁦', '⁧', '⁨', '⁩', '⁠', '﻿', '­']) {
+    assert.equal(terminalLine(`a${f}b`), 'ab', `format U+${f.codePointAt(0)?.toString(16)}`);
+  }
+});
+
+// #4: what is stored and served is not changed by drawing it
+test('r1 #4: rendering changes no value it was given (the status payload, a spend object)', () => {
+  const status = statusWith(CONCEAL);
+  const before = structuredClone(status);
+  renderStatus(status, { color: true });
+  renderStatus(status, { color: false });
+  assert.deepEqual(status, before, 'renderStatus leaves the payload as it came');
+  const spend = { usedMinor: 100, exponent: 2, currency: PAY };
+  formatMoney(spend);
+  assert.equal(spend.currency, PAY, 'formatMoney leaves the stored currency as it came');
+});

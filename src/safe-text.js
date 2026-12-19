@@ -30,6 +30,29 @@ export function sanitizeText(value) {
   return String(value).replace(CONTROL, ' ').replace(/\s+/g, ' ').trim();
 }
 
+// The one rule for a line drawn on an operator's terminal (Flow a25c397e, scan
+// F24 F25 F35 F38 F39 F40 F42): an escape sequence goes whole (an OSC with its
+// payload through BEL or ST, any CSI), and so does every control and format
+// character left over: C0 (ESC, BEL, CR, LF, TAB ...), DEL, C1 (0x80-0x9f,
+// which a UTF-8 terminal may honour as 8-bit CSI, OSC and ST) and the rest of
+// \p{C}. Only an SGR colour may stay, and only for a caller that composed the
+// colour itself (`sgr: true`); a newline never stays, so a value cannot start a
+// line of its own. Unlike sanitizeText the spacing is left alone (`replacement`
+// is what each removed piece becomes, '' by default), so a line whose columns
+// were measured keeps them.
+// Alternatives, in order: SGR (kept on request), OSC through its terminator,
+// any other CSI, any remaining control or format character.
+const TERMINAL_CONTROL = /(\x1b\[[0-9;]*m)|\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?|\x1b\[[0-?]*[ -/]*[@-~]|\p{C}/gu;
+
+/**
+ * A value as one line an operator's terminal may draw (see TERMINAL_CONTROL).
+ * @param {unknown} value
+ * @param {{ sgr?: boolean, replacement?: string }} [opts]
+ */
+export function terminalLine(value, { sgr = false, replacement = '' } = {}) {
+  return String(value).replace(TERMINAL_CONTROL, (_m, colour) => (sgr && colour ? colour : replacement));
+}
+
 /**
  * sanitizeText, bounded — for a value rendered into a fixed-width column.
  *

@@ -47,8 +47,10 @@ export const DECLINED_COOLDOWN_MS = 30 * 60 * 1000;
 // The verdicts the endpoint is known to give. Anything else (no `result`, a new word) over a 2xx is no
 // verdict we can read, so it is handled like a lost answer: the grant may be spent.
 const KNOWN_RESULTS = new Set(['reset', 'already_used', 'not_limited', 'cooldown', 'ineligible', 'unavailable']);
-// After an account turned out to hold nothing usable.
-const NOTHING_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+// After an account turned out to hold nothing usable. Longer than the 'expiring' rule's window
+// (reset-rules.js NEAR_EXPIRY_MS): a grant that turns usable inside it can expire unspent, an exception
+// written down there and pinned by test/reset-expiring.test.js; kept as approved.
+export const NOTHING_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 export const CLAUDE_REDEEM_BUDGET_MS = 15_000;
 // The operator's single-seat spend is not racing a waiting request: room for a token refresh, a
 // status read, the claim and the re-read.

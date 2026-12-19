@@ -42,7 +42,7 @@ import { WindowLedger, ResetsProbe, seatRows, RESETS_PROBE_EVERY_MS } from './se
 import { requestLedgerFrom } from './request-ledger.js';
 import { reportResetRuleAttempt, reportResetRuleFailure, quietRefusalCounts, quietRefusalsLine } from './reset-rule-audit.js';
 import { drain, drainMsFrom, DRAIN_MARKER } from './drain.js';
-import { ruleFor, atWall, outOfRotation } from './reset-rules.js';
+import { ruleFor, atWall, outOfRotation, byEarliestExpiry } from './reset-rules.js';
 import { Warmer, warmApplicable } from './warmer.js';
 import { StaggerAnchors } from './warm-stagger.js';
 import { RoutingEvents } from './routing-events.js';
@@ -1067,8 +1067,9 @@ async function serverCommand() {
   };
   accountManager.onSeatRequest(({ account, idleMs }) => tryResetRule(account, idleMs));
   // After each probe: the 5-hour rule, and the 'expiring' rule for a seat out of rotation (idle 0 is never a
-  // work-block start, so the expiry rule waits for a real request).
-  resetRulesAfterProbe = () => { for (const a of accountManager.accounts) tryResetRule(a, 0); };
+  // work-block start, so the expiry rule waits for a real request). One attempt runs at a time, so the
+  // seats are tried earliest next-grant expiry first (xreview PR 200 r1 #2).
+  resetRulesAfterProbe = () => { for (const a of byEarliestExpiry(accountManager.accounts, (a) => resetsProbe.byName.get(a.name)?.kept)) tryResetRule(a, 0); };
   hooks.getQuotaExtra = () => ({ warmup: resolveWarmupConfig(config), stagger: stagger?.status() || { enabled: false }, seats: seatView() });
   /** @type {any} */ (hooks).getSeatResets = async (/** @type {{ probe?: boolean, dryRun?: boolean }} */ { probe = false, dryRun = false } = {}) => {
     if (probe) await resetsProbe.probe();

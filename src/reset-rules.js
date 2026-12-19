@@ -26,16 +26,45 @@ export const EXPIRY_MIN_WEEKLY = 0.6;
 export const FIVE_HOUR_MAX_WEEKLY = 0.7;
 export const FIVE_HOUR_POOL_BELOW = 0.2;
 const AT_WALL = 0.98;
-// How long before its next grant expires a parked seat spends it. Wide enough that the slowest path to a
-// claim still lands inside it: the fleet hold after a spend elsewhere (1 h), a seat cooldown after a
-// decline or an unread answer (30 min), and two probe ticks (30 min each: the one that sees it and one
-// after a failed read). Narrow enough that the pool walk keeps the grant for a dry pool until then.
-// Pinned by test/reset-expiring.test.js against the redeemer's and the probe's own constants.
+// How long before its next grant expires a parked seat spends it. Wide enough that the slowest ordinary
+// path to a claim still lands inside it: ONE fleet hold after a spend elsewhere (1 h), a seat cooldown
+// after a decline or an unread answer (30 min), and two probe ticks (30 min each: the one that sees it
+// and one after a failed read), 2.5 h. Narrow enough that the pool walk keeps the grant for a dry pool
+// until then. Pinned by test/reset-expiring.test.js against the redeemer's and the probe's own constants.
+// Not covered by that bound, each written down here and shown by a test there (xreview PR 200 r1):
+//  - a seat whose last live read held nothing usable sits out NOTHING_COOLDOWN_MS (6 h,
+//    claude-resets.js); a grant that turns usable inside that cooldown can expire. The cooldown is kept.
+//  - the 1 h fleet hold renews with every spend, on any seat: parked seats entering the window together
+//    are spent one per hold, earliest expiry first (byEarliestExpiry), so of four the third to expire
+//    can be lost. The bound is per seat, not per fleet.
+//  - a probe pass waits on each seat for at most PROBE_SEAT_BUDGET_MS (seat-resets.js): a stalled seat
+//    delays the rules by that much, never for good.
 export const NEAR_EXPIRY_MS = 3 * 3600_000;
 // The verdicts (AccountManager.unavailableReason) that mean "out of rotation" here: a switch threshold
 // or a stored upstream rejection. Both are verdicts a reset clears (claude-resets.js RESET_CLEARS_VERDICTS),
 // so the redeemer's own check agrees; a disabled, capped, errored or routed-away seat is not one.
 const OUT_OF_ROTATION = new Set(['quota', 'upstream-rejected']);
+
+/**
+ * The seats in the order a rule pass should try them: the one whose next grant expires first, first
+ * (xreview PR 200 r1 #2). Only one attempt runs at a time (the redeemer's lock), so the pass's first
+ * pick is the one spent; list order would let a later expiry take the slot. A seat with no reading or
+ * no stated expiry goes last; ties keep list order. Spend eligibility is not touched: ruleFor still
+ * decides each seat.
+ * @template {Record<string, any>} A
+ * @param {A[]} accounts
+ * @param {(account: A) => { grants?: Array<{ next?: boolean, endsAt?: number|null }> }|null|undefined} keptOf
+ * @returns {A[]}
+ */
+export function byEarliestExpiry(accounts, keptOf) {
+  const endsOf = (/** @type {A} */ a) => {
+    const t = (keptOf(a)?.grants || []).find(g => g.next === true)?.endsAt;
+    return typeof t === 'number' && Number.isFinite(t) ? t : Infinity;
+  };
+  return accounts.map((a, i) => ({ a, i, t: endsOf(a) }))
+    .sort((x, y) => (x.t === y.t ? x.i - y.i : x.t - y.t))
+    .map(x => x.a);
+}
 
 /**
  * Whether a seat's verdict takes it out of rotation in the sense of the 'expiring' rule.

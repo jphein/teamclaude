@@ -83,15 +83,15 @@ const block = (over = {}, grants) => ({
   grants: grants ?? [grantAt('gr-week', WEEKLY, 2 * H)],
   ...over,
 });
-function rig({ status = () => block(), claim = () => ({ result: 'reset', resetsLeft: 0, cleared: WEEKLY, cooldownUntil: null }), quota = { unified7d: 0.99 }, usage = {} } = {}) {
+function rig({ status = () => block(), claim = () => ({ result: 'reset', resetsLeft: 0, cleared: WEEKLY, cooldownUntil: null }), quota = { unified7d: 0.99 }, usage = {}, threshold = 0.98, now = undefined } = {}) {
   const u = { week: 0.99, five: 0.2, weekReset: Date.now() + 3 * DAY, ...usage };
-  const am = new AccountManager([oauth('a@x.org'), oauth('b@x.org')], 0.98);
+  const am = new AccountManager([oauth('a@x.org'), oauth('b@x.org')], threshold);
   for (const a of am.accounts) Object.assign(a.quota, { unified7d: 0.5, unified7dReset: Date.now() + 3 * DAY });
   Object.assign(am.accounts[0].quota, quota);
   am.ensureTokenFresh = async () => {};
   const calls = { status: 0, claim: [], logs: [], persisted: 0 };
   const redeemer = new ClaudeResetRedeemer(am, {
-    config: { autoRedeemResets: true }, log: (l) => calls.logs.push(l),
+    config: { autoRedeemResets: true }, log: (l) => calls.logs.push(l), ...(now ? { now } : {}),
     persist: async () => { calls.persisted++; calls.ruleAtOnDisk = am.accounts[0].quota.claudeResetRuleAt; },
     statusFn: async () => { calls.status++; return { reset: parseResetStatus(status(calls)), usage: { fiveHour: { utilization: u.five }, sevenDay: { utilization: calls.claim.length ? 0 : u.week, resetAt: u.weekReset } } }; },
     claimFn: async (acct, c) => { calls.claim.push([acct.name, c.grantId, c.requestId]); calls.ruleAtAtClaim = acct.quota.claudeResetRuleAt; return claim(); },
@@ -202,5 +202,173 @@ test('index.js hands each seat its rotation state and probes on the exported int
   const src = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
   assert.match(src, /outOfRotation: outOfRotation\(accountManager\.unavailableReason\(account, null\)\)/);
   assert.match(src, /setInterval\(probeResetsQuietly, RESETS_PROBE_EVERY_MS\)/);
-  assert.match(src, /resetRulesAfterProbe = \(\) => \{ for \(const a of accountManager\.accounts\) tryResetRule\(a, 0\); \};/);
+  assert.match(src, /resetRulesAfterProbe = \(\) => \{ for \(const a of byEarliestExpiry\(accountManager\.accounts, \(a\) => resetsProbe\.byName\.get\(a\.name\)\?\.kept\)\) tryResetRule\(a, 0\); \};/);
+});
+
+// ---------- xreview r1 (PR 200)
+const grantUntil = (id, clears, endsAt) => ({ id, resets_left: 1, clears, usable_now: true, paused: false, ends_at: new Date(endsAt).toISOString() });
+
+test('r1 #1: a seat whose live read found nothing usable sits out NOTHING_COOLDOWN_MS (6 h), longer than the window: a documented exception, the cooldown is kept', async () => {
+  let T = Date.parse('2026-12-04T12:00:00Z');
+  let grants = [];
+  const h = rig({ now: () => T, status: () => block({ next_grant_id: grants.length ? 'gr-week' : null, grants }) });
+  const acct = h.am.accounts[0];
+  assert.equal((await h.redeemer.redeemByRule(acct, 'expiring')).reason, 'holds no usable reset');
+  assert.equal(typeof resets.NOTHING_COOLDOWN_MS, 'number', 'the cooldown is exported, so the window test can name it');
+  assert.ok(resets.NOTHING_COOLDOWN_MS > rules.NEAR_EXPIRY_MS, 'it outlasts the window: the exception the note writes down');
+  // a grant turns usable with 1 h left: the cooldown refuses it, with no status read, until it ends
+  grants = [grantUntil('gr-week', WEEKLY, T + 2 * H)];
+  T += H;
+  assert.match((await h.redeemer.redeemByRule(acct, 'expiring')).reason, /cooling down/);
+  assert.equal(h.calls.status, 1, 'no live read while cooling down');
+  // the grant expires inside the cooldown: lost, as the note says
+  T += H;
+  assert.match((await h.redeemer.redeemByRule(acct, 'expiring')).reason, /cooling down/);
+  assert.equal(h.calls.claim.length, 0);
+  // once the cooldown is over, a usable grant inside the window is spent
+  T = Date.parse('2026-12-04T12:00:00Z') + resets.NOTHING_COOLDOWN_MS;
+  grants = [grantUntil('gr-week', WEEKLY, T + H)];
+  assert.equal((await h.redeemer.redeemByRule(acct, 'expiring')).redeemed, true);
+});
+
+// Four parked seats, listed in the order that expires LAST first. The probe pass, as index.js runs it:
+// every seat in byEarliestExpiry order, each attempt started without waiting for the one before.
+function fourParked() {
+  const T0 = Date.parse('2026-12-04T12:00:00Z');
+  const clock = { T: T0 };
+  const ends = { d: T0 + 2.5 * H, c: T0 + 2 * H, b: T0 + 1.5 * H, a: T0 + H };
+  const names = ['d', 'c', 'b', 'a'];
+  const am = new AccountManager(names.map(n => oauth(`${n}@x.org`)), 0.98);
+  for (const a of am.accounts) Object.assign(a.quota, { unified7d: 0.99, unified7dReset: Date.now() + 3 * DAY });
+  am.ensureTokenFresh = async () => {};
+  const claims = [];
+  const blockOf = (n) => block({ next_grant_id: `gr-${n}`, grants: [grantUntil(`gr-${n}`, WEEKLY, ends[n])] });
+  const redeemer = new ClaudeResetRedeemer(am, {
+    config: { autoRedeemResets: true }, log: () => {}, persist: async () => {}, now: () => clock.T,
+    statusFn: async (acct) => ({ reset: parseResetStatus(blockOf(acct.name[0])), usage: { fiveHour: { utilization: 0.2 }, sevenDay: { utilization: 0.99, resetAt: Date.now() + 3 * DAY } } }),
+    claimFn: async (acct, c) => { claims.push(c.grantId); return { result: 'reset', resetsLeft: 0, cleared: WEEKLY, cooldownUntil: null }; },
+  });
+  const kept = new Map(names.map(n => [`${n}@x.org`, seatResets.keepStatus(parseResetStatus(blockOf(n)))]));
+  const pass = async () => {
+    const order = rules.byEarliestExpiry(am.accounts, (a) => kept.get(a.name));
+    const runs = [];
+    for (const a of order) {
+      const pick = ruleFor(a, { now: clock.T, kept: kept.get(a.name), idleMs: 0, pool5hRemaining: null, fiveHourWall: 0.98, outOfRotation: rules.outOfRotation(am.unavailableReason(a, null)) });
+      if (pick) runs.push(redeemer.redeemByRule(a, pick.rule, pick.reason));
+    }
+    return Promise.all(runs);
+  };
+  return { clock, T0, am, claims, pass, kept };
+}
+
+test('r1 #2: four parked seats: the pass spends the EARLIEST expiry first, not the first in the list', async () => {
+  assert.equal(typeof rules.byEarliestExpiry, 'function');
+  const f = fourParked();
+  assert.deepEqual(rules.byEarliestExpiry(f.am.accounts, (a) => f.kept.get(a.name)).map(a => a.name[0]), ['a', 'b', 'c', 'd']);
+  // a seat with no stated expiry (or no reading) goes last, in list order
+  const none = [{ name: 'x' }, { name: 'y' }, f.am.accounts[3]];
+  assert.deepEqual(rules.byEarliestExpiry(none, (a) => (a.name.length > 1 ? f.kept.get(a.name) : null)).map(a => a.name), ['a@x.org', 'x', 'y']);
+  const r = await f.pass();
+  assert.deepEqual(f.claims, ['gr-a'], 'one spend per pass (the lock), the seat whose grant expires first');
+  assert.equal(r.filter(x => /in flight/.test(x.reason || '')).length, 3, 'the other three are refused by the lock, not spent');
+});
+
+test('r1 #2 + r1 #4: repeated passes every 30 min: one spend per fleet hold, earliest first, never a seat twice; the hold renews per spend, so the third seat to expire is lost', async () => {
+  const f = fourParked();
+  for (let t = 0; t <= 3 * H; t += seatResets.RESETS_PROBE_EVERY_MS) {
+    f.clock.T = f.T0 + t;
+    await f.pass();
+  }
+  // T0: a (expires +1 h). T0+1 h, after the hold: b (+1.5 h). T0+2 h: c has just expired; d (+2.5 h).
+  assert.deepEqual(f.claims, ['gr-a', 'gr-b', 'gr-d'],
+    'four seats entering the window together need three holds (3 h) after the first spend: the claim is per seat, not per fleet');
+});
+
+test('r1 #3: a seat whose read stalls cannot hold the probe pass: it times out at the seat budget, the others are read', async () => {
+  assert.equal(typeof seatResets.PROBE_SEAT_BUDGET_MS, 'number');
+  assert.ok(seatResets.PROBE_SEAT_BUDGET_MS * 10 <= seatResets.RESETS_PROBE_EVERY_MS, 'ten stalled seats still end inside one probe interval');
+  for (const stall of ['fetchStatus', 'refresh', 'fetchProfile']) {
+    const never = () => new Promise(() => {});
+    const seats = [oauth('stuck@x.org'), oauth('fine@x.org')];
+    const ok = async () => ({ reset: parseResetStatus(block()), usage: null });
+    const probe = new seatResets.ResetsProbe({
+      accounts: () => seats,
+      seatBudgetMs: 100,
+      fetchStatus: (a) => (stall === 'fetchStatus' && a.name === 'stuck@x.org' ? never() : ok()),
+      refresh: (a) => (stall === 'refresh' && a.name === 'stuck@x.org' ? never() : Promise.resolve()),
+      fetchProfile: (a) => (stall === 'fetchProfile' && a.name === 'stuck@x.org' ? never() : Promise.resolve(null)),
+    });
+    const first = await within(probe.probe({ force: true }), 5000);
+    assert.notEqual(first, 'hung', `${stall}: the pass ended`);
+    assert.ok(Number.isFinite(probe.byName.get('fine@x.org')?.okAt), `${stall}: the other seat was read`);
+    if (stall !== 'fetchProfile') assert.equal(probe.byName.get('stuck@x.org')?.error, 'timeout', `${stall}: the stalled seat is a timed-out read`);
+    else assert.ok(Number.isFinite(probe.byName.get('stuck@x.org')?.okAt), 'a stalled profile read leaves the reset reading standing');
+    assert.equal(probe.inFlight, null, `${stall}: nothing is left in flight`);
+    assert.notEqual(await within(probe.probe({ force: true }), 5000), 'hung', `${stall}: the next pass is not joined to a stuck one`);
+  }
+});
+
+/** Settles with 'hung' when `p` has not settled within `ms`. */
+function within(p, ms) {
+  let timer;
+  const hung = new Promise(resolve => { timer = setTimeout(() => resolve('hung'), ms); });
+  return Promise.race([p.then(v => ({ value: v }), e => ({ error: e })), hung]).finally(() => clearTimeout(timer));
+}
+
+test('r1 #4: a parked seat at a work-block start (idle >= 30 min) still takes expiring when the existing rules do not apply', () => {
+  for (const idleMs of [WORK_BLOCK_IDLE_MS, 2 * WORK_BLOCK_IDLE_MS]) {
+    assert.equal(ruleFor(seat({ unified7d: 0.4 }), { ...probePass({ idleMs }), kept: kept(wk()) })?.rule, 'expiring', `idle ${idleMs}`);
+  }
+  assert.equal(ruleFor(seat({ unified7d: 0.4 }), { ...probePass({ idleMs: null }), kept: kept(wk()) })?.rule, 'expiring', 'no idle figure');
+});
+
+test('r1 #4: the live check reads the seat\'s own switch threshold, not a fixed 98%', async () => {
+  // fleet threshold 90%: a live weekly of 92% holds the seat, though it is under 98%
+  const h = rig({ threshold: 0.9, quota: { unified7d: 0.92 }, usage: { week: 0.92 } });
+  assert.equal(h.am.unavailableReason(h.am.accounts[0], null), 'quota');
+  const r = await h.redeemer.redeemByRule(h.am.accounts[0], 'expiring');
+  assert.equal(r.redeemed, true, r.reason);
+  // control: the same reading under that threshold clears nothing it is held on (5h at 20%, nothing exhausted)
+  const c = rig({ threshold: 0.95, quota: { unified7d: 0.96 }, usage: { week: 0.92 } });
+  assert.match((await c.redeemer.redeemByRule(c.am.accounts[0], 'expiring')).reason, /clears nothing it is held on/);
+});
+
+test('r1 #4: the live window edge is inclusive: a grant ending exactly NEAR_EXPIRY_MS away is spent, 1 ms later is not', async () => {
+  const T = Date.parse('2026-12-04T12:00:00Z');
+  const at = rig({ now: () => T, status: () => block({ grants: [grantUntil('gr-week', WEEKLY, T + rules.NEAR_EXPIRY_MS)] }) });
+  assert.equal((await at.redeemer.redeemByRule(at.am.accounts[0], 'expiring')).redeemed, true, 'exactly at the edge');
+  const past = rig({ now: () => T, status: () => block({ grants: [grantUntil('gr-week', WEEKLY, T + rules.NEAR_EXPIRY_MS + 1)] }) });
+  assert.match((await past.redeemer.redeemByRule(past.am.accounts[0], 'expiring')).reason, /does not expire within/);
+});
+
+test('r1 #4: a probe-pass attempt and a request-path attempt racing: one live read, one claim, the other refused by the lock', async () => {
+  for (const first of ['expiring', 'expiry']) {
+    let release = () => {};
+    const gate = new Promise(resolve => { release = resolve; });
+    const h = rig({ quota: { unified7d: 0.99 } });
+    const statusFn = h.redeemer.statusFn;
+    const readFor = [];
+    h.redeemer.statusFn = async (...a) => { readFor.push(a[0].name); await gate; return statusFn(...a); };
+    // b serves at 65% with a week reset past the grant's expiry: the request path's expiry rule fits it
+    Object.assign(h.am.accounts[1].quota, { unified7d: 0.65, unified7dReset: Date.now() + 7 * DAY });
+    const [x, y] = first === 'expiring'
+      ? [h.redeemer.redeemByRule(h.am.accounts[0], 'expiring'), h.redeemer.redeemByRule(h.am.accounts[1], 'expiry')]
+      : [h.redeemer.redeemByRule(h.am.accounts[1], 'expiry'), h.redeemer.redeemByRule(h.am.accounts[0], 'expiring')];
+    release();
+    const [rx, ry] = await Promise.all([x, y]);
+    assert.match(ry.reason || '', /in flight/, `${first} first: the second is refused by the lock`);
+    assert.deepEqual([...new Set(readFor)], [first === 'expiring' ? 'a@x.org' : 'b@x.org'],
+      `${first} first: only the first attempt read live (its read and its re-read after the claim)`);
+    assert.ok(h.calls.claim.length <= 1, `${first} first: at most one claim`);
+    assert.notEqual(rx.reason, 'another reset attempt is in flight');
+  }
+});
+
+test('r1 #4: a seat parked at its threshold AND rejected upstream is out of rotation and spent', async () => {
+  const h = rig({ quota: { unified7d: 0.99, unifiedStatus: 'rejected', unifiedStatusSeenAt: Date.now() } });
+  const verdict = h.am.unavailableReason(h.am.accounts[0], null);
+  assert.ok(rules.outOfRotation(verdict), String(verdict));
+  const pick = ruleFor(h.am.accounts[0], { now: Date.now(), kept: seatResets.keepStatus(parseResetStatus(block())), idleMs: 0, pool5hRemaining: null, fiveHourWall: 0.98, outOfRotation: rules.outOfRotation(verdict) });
+  assert.equal(pick?.rule, 'expiring');
+  assert.equal((await h.redeemer.redeemByRule(h.am.accounts[0], pick.rule, pick.reason)).redeemed, true);
 });

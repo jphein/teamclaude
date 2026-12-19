@@ -773,3 +773,82 @@ test('r2 #3: inspectBody rejects at the idle deadline even when the stream\'s ca
   assert.ok(Date.now() - t0 < 1500, `within the idle deadline, took ${Date.now() - t0} ms`);
   assert.ok(cancelled >= 1, 'the stream was told to cancel');
 });
+
+// ── r3 #1: a deferred quota store never overwrites a verdict from a response observed LATER on the account ──────
+// A JSON 429 (bare unified rejection, not a credits body) is inspected before its quota is stored. While its body
+// is still out, a 200 that says `allowed` comes back on the same seat and stores at once. A's store, when its body
+// ends (or its read times out), must not put the older rejection over the newer allowed verdict. The moment A's
+// headers came back is am.release's first call (forwardRequest's finally, right after the fetch), so the order is
+// exact, not timed.
+const ALLOWED = { 'anthropic-ratelimit-unified-status': 'allowed' };
+const THROTTLE = JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'out' } });
+
+/** Upstream: the first request (A) is a held-open 429; every later one answers `later`. `finishA()` ends A's body. */
+function heldThenLater(/** @type {any} */ later) {
+  /** @type {import('node:http').ServerResponse|null} */
+  let a = null;
+  let n = 0;
+  return {
+    behave: () => (n++ === 0
+      ? (/** @type {import('node:http').ServerResponse} */ res) => {
+        a = res;
+        res.writeHead(429, { 'content-type': 'application/json', ...BARE_REJECTION });
+        res.write(THROTTLE.slice(0, 15));
+      }
+      : later),
+    finishA: () => { a?.end(THROTTLE.slice(15)); },
+  };
+}
+
+/** Resolves when am.release has been called `count` times (a response's headers are back). */
+function releases(/** @type {any} */ am, count) {
+  const orig = am.release.bind(am);
+  let calls = 0;
+  /** @type {() => void} */
+  let done = () => {};
+  const reached = new Promise(resolve => { done = () => resolve(undefined); });
+  am.release = (/** @type {any[]} */ ...args) => { const r = orig(...args); if (++calls === count) done(); return r; };
+  return reached;
+}
+
+test('r3 #1: an inspected 429 whose body ends after a later 200 stored `allowed` does not overwrite it', async () => {
+  await quiet(async () => {
+    const up = heldThenLater([200, '{}', ALLOWED]);
+    await withProxy(['a'], up.behave, async ({ am, post }) => {
+      const headersBack = releases(am, 1);
+      const aDone = post(OPUS).then(r => r.text());
+      await headersBack;                                   // A's headers observed; its body is held open
+      assert.equal((await post(OPUS)).status, 200);        // B: observed later, stores `allowed` at once
+      assert.equal(am.accounts[0].quota.unifiedStatus, 'allowed');
+      up.finishA();
+      assert.notEqual(await within(aDone, 5000), 'hung');
+      assert.equal(am.accounts[0].quota.unifiedStatus, 'allowed', 'the older rejection did not overwrite the newer verdict');
+    });
+  });
+});
+
+test('r3 #1: an inspected 429 whose read times out after a later 200 stored `allowed` does not overwrite it', async () => {
+  await quiet(async () => {
+    const up = heldThenLater([200, '{}', ALLOWED]);
+    await withEnv({ TEAMCLAUDE_UPSTREAM_BODY_TIMEOUT_MS: 1500 }, () => withProxy(['a'], up.behave, async ({ am, post }) => {
+      const headersBack = releases(am, 1);
+      const aDone = post(OPUS).then(r => r.text(), e => e);
+      await headersBack;
+      assert.equal((await post(OPUS)).status, 200);
+      assert.notEqual(await within(aDone, 6000), 'hung', 'A ended at its read deadline');
+      assert.equal(am.accounts[0].quota.unifiedStatus, 'allowed', 'the timed-out read stored nothing over the newer verdict');
+    }));
+  });
+});
+
+test('r3 #1 (control): a 200 observed BEFORE the inspected 429 does not stop the 429 storing its rejection', async () => {
+  await quiet(async () => {
+    let n = 0;
+    await withProxy(['a'], () => (n++ === 0 ? [200, '{}', ALLOWED] : [429, THROTTLE, { ...BARE_REJECTION }]), async ({ am, post }) => {
+      assert.equal((await post(OPUS)).status, 200);
+      assert.equal(am.accounts[0].quota.unifiedStatus, 'allowed');
+      await post(OPUS).then(r => r.text());
+      assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected', 'the newer 429 stores its verdict, as before');
+    });
+  });
+});

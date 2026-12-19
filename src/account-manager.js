@@ -123,6 +123,31 @@ const ENTITLEMENT_DENIAL_COOLDOWNS_SECONDS = [5 * 60, 15 * 60, 60 * 60];
 // one account for this long: long enough not to re-ask on every request,
 // short enough that a grant upstream is picked up the same working session.
 const MODEL_DENIAL_COOLDOWN_SECONDS = 6 * 60 * 60;
+// How long an account sits out a model family its plan answered with "usage
+// credits are required" (credits-required.js, markFamilyRefused). A plan that
+// does not include the family will not start to soon, so it is asked again once
+// a day; a spent included allowance is closer to a quota window, so hourly
+// (upstream a10aab7's lengths). A served request for the family ends a hold.
+export const FAMILY_REFUSAL_HOLD_SECONDS = Object.freeze({ 'not-in-plan': 24 * 60 * 60, 'allowance-spent': 60 * 60 });
+// Holds kept per account: the named families, plus exact ids outside them.
+const MAX_FAMILY_HOLDS = 16;
+// The longest id outside the named families a hold is kept for, and the
+// characters it may use. The id can come from the client's request, so one
+// that is not a plausible model id holds nothing: the refusal still fails the
+// request over, it just arms no hold (W3x r1 #5).
+const MAX_HELD_MODEL_ID = 128;
+const HELD_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:@/+-]*$/;
+/** The key a usage-credits hold is kept under: the model's family, or for a
+ * model outside the named families its exact, whole id, so one unknown id never
+ * bars another (W3x r1 #5: the id was cut at 64, and two ids sharing those
+ * characters shared a hold). Null for an id that holds nothing.
+ * @param {string} model
+ * @returns {string|null} */
+function familyHoldKey(model) {
+  const family = modelFamily(model);
+  if (family !== 'other') return family;
+  return model.length <= MAX_HELD_MODEL_ID && HELD_MODEL_ID.test(model) ? `model:${model}` : null;
+}
 // An account whose OWN routing proxy cannot be reached is no use until the
 // proxy answers again, and asking costs up to the 30s connect budget per
 // request when the proxy is black-holed rather than refusing. Short, because
@@ -1354,9 +1379,18 @@ export class AccountManager {
    * @param {string|null} [model]
    * @param {string|null} [advisorModel]
    */
-  capBars(account, model = null, advisorModel = null) {
+  capBars(account, model = null, advisorModel = null, { pinned = false, ignoreFamilyHold = false } = {}) {
     return this.capExceeded(account, model)
-      || (advisorModel && this.advisorEligibility !== 'prefer' ? this._familyCapExceeded(account, advisorModel) : null);
+      || (advisorModel && this.advisorEligibility !== 'prefer' ? this._familyCapExceeded(account, advisorModel) : null)
+      // Not a cap, but the same kind of bar on the same paths, the ones that
+      // skip unavailableReason (W3x): the request model's family held for usage
+      // credits. Not for a pin (the operator named the account; upstream gives
+      // its own answer, and a served one ends the hold), nor for the one
+      // re-check a fully held pool sends (server.js). The advisor's hold is
+      // left to unavailableReason: selection already degrades to the request
+      // model when no account can serve the advisor, and barring that account
+      // here too would leave the request nowhere.
+      || (!pinned && !ignoreFamilyHold && this.familyHold(account, model) ? 'credits-required' : null);
   }
 
   /** Start (or restart) the ramp window for an account that just became current,
@@ -1557,6 +1591,89 @@ export class AccountManager {
       }
     }
     return false;
+  }
+
+  /** Sit an account out of one model family its plan answered with "usage
+   * credits are required" (credits-required.js): the plan still serves the
+   * other families, so only this one is barred, on the same terms as a spent
+   * family weekly bucket (unavailableReason `credits-required`, every selection
+   * path and capBars). Keyed by modelFamily; a model outside the named families
+   * is held by its exact id (familyHoldKey), so one unknown id never bars
+   * another; an id that is not a plausible model id holds nothing. Extends a
+   * hold, never shortens it. In memory only: after a restart the first request
+   * for the family pays one refusal, which fails over, and arms it again.
+   * The hold keeps no upstream text (W3x r1 #6): the reason word, the times
+   * and the count only.
+   * Returns the expiry (ms), or null when there is nothing to hold.
+   * @param {number} index
+   * @param {string|null|undefined} model  the refused model
+   * @param {{ reason?: 'not-in-plan'|'allowance-spent' }} [refusal] */
+  markFamilyRefused(index, model, { reason = 'not-in-plan' } = {}) {
+    // The hold fields are added on first use, not in makeAccount's shape.
+    const account = /** @type {Record<string, any>|undefined} */ (this.accounts[index]);
+    if (!account || typeof model !== 'string' || !model) return null;
+    const key = familyHoldKey(model);
+    if (key == null) return null;
+    const seconds = FAMILY_REFUSAL_HOLD_SECONDS[reason] ?? FAMILY_REFUSAL_HOLD_SECONDS['not-in-plan'];
+    /** @type {Record<string, any>} */
+    const holds = (account.familyHolds ||= Object.create(null));
+    const prior = holds[key];
+    if (!prior && Object.keys(holds).length >= MAX_FAMILY_HOLDS) {
+      // Make room by the hold that ends first: never a named family's own.
+      const drop = Object.keys(holds).filter((k) => k.startsWith('model:'))
+        .sort((a, b) => holds[a].until - holds[b].until)[0];
+      if (drop == null) return null;
+      delete holds[drop];
+    }
+    const now = Date.now();
+    account.familyHoldEpoch = (account.familyHoldEpoch || 0) + 1;
+    holds[key] = {
+      family: modelFamily(model),
+      model: safeLine(model, 64),
+      reason: reason === 'allowance-spent' ? 'allowance-spent' : 'not-in-plan',
+      until: Math.max(prior?.until || 0, now + seconds * 1000),
+      since: prior?.since ?? now,
+      count: (prior?.count || 0) + 1,
+      epoch: account.familyHoldEpoch,
+    };
+    return holds[key].until;
+  }
+
+  /** The live hold on `model`'s family for this account, or null. Expiry is
+   * consumed lazily, like the model bench.
+   * @param {Record<string, any>|undefined|null} account @param {string|null|undefined} model @param {number} [now] */
+  familyHold(account, model, now = Date.now()) {
+    if (!account?.familyHolds || typeof model !== 'string' || !model) return null;
+    const key = familyHoldKey(model);
+    if (key == null) return null;
+    const hold = account.familyHolds[key];
+    if (!hold) return null;
+    if (now < hold.until) return hold;
+    delete account.familyHolds[key];
+    console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" may serve ${hold.family === 'other' ? hold.model : hold.family} again (usage-credits hold expired)`);
+    return null;
+  }
+
+  /** True while `account` sits out `model`'s family or `advisorModel`'s.
+   * @param {Record<string, any>|undefined|null} account @param {string|null|undefined} model @param {string|null|undefined} [advisorModel] */
+  _familyHeld(account, model, advisorModel = null) {
+    return !!(this.familyHold(account, model) || this.familyHold(account, advisorModel));
+  }
+
+  /** A request for the family served by this account, sent after the hold was
+   * armed, proves the plan serves it again: the hold ends at once. Takes the
+   * account the request went to (a removal renumbers the rest) and the
+   * familyHoldEpoch it was sent under, so an answer to a request sent BEFORE
+   * the refusal never lifts it.
+   * @param {Record<string, any>} account @param {string|null|undefined} model @param {number} epoch */
+  clearFamilyRefused(account, model, epoch) {
+    if (this.accounts[account?.index] !== account || typeof model !== 'string' || !model) return;
+    const key = familyHoldKey(model);
+    if (key == null) return;
+    const hold = account.familyHolds?.[key];
+    if (!hold || !(epoch >= hold.epoch)) return;
+    delete account.familyHolds[key];
+    console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" served ${hold.family === 'other' ? hold.model : hold.family}; back in rotation for it`);
   }
 
   /** A completion served for a request sent after the last denial is proof the
@@ -1983,9 +2100,22 @@ export class AccountManager {
     // this one request and not the fleet.
     const reach = advisorModel && this.advisorEligibility === 'prefer'
       ? this._advisorReach(excluded, model, advisorModel) : null;
-    const normal = this._pickBestAvailable(excluded, model, reach && reach.eligible < reach.of ? null : advisorModel);
+    // Under 'strict' the advisor is set aside, as selection's degrade does,
+    // only when no account of the provider can serve it, TRIED ONES INCLUDED,
+    // while some can serve the request (upstream cb5ee71, its `unserved` half;
+    // the cap-filter half is not taken: the fork's pickAlternate has no
+    // _withoutAdvisorCapped, and per-seat caps are off). A hop off the only
+    // account that can serve the advisor keeps it; a fleet that cannot serve
+    // the request at all keeps it too.
+    let unserved = false;
+    if (advisorModel && this.advisorEligibility !== 'prefer') {
+      const fleet = this._advisorReach(this._excludeOtherProviders(null, provider), model, advisorModel);
+      unserved = fleet.of > 0 && fleet.eligible === 0;
+    }
+    const hopAdvisor = (reach && reach.eligible < reach.of) || unserved ? null : advisorModel;
+    const normal = this._pickBestAvailable(excluded, model, hopAdvisor);
     if (normal) return normal;
-    const pick = this._pickFallback(excluded, model, provider, reach && reach.eligible < reach.of ? null : advisorModel);
+    const pick = this._pickFallback(excluded, model, provider, hopAdvisor);
     if (!pick) return null;
     // A paid hop must not bill silently, yet it is still a detour: no cursor,
     // no ramp. So it only records the scope's episode — bookkeeping that feeds
@@ -3334,14 +3464,18 @@ export class AccountManager {
    * the refusal was the proxy's own doing (issue #166).
    *
    * Returns one of: 'disabled', 'spend-capped', 'capped', 'throttled', 'error',
-   * 'entitlement', 'exhausted', 'upstream-rejected', 'quota', 'route', 'routing',
-   * 'credential', 'advisor-capped', 'advisor-quota', 'advisor-route'.
+   * 'entitlement', 'model-denied', 'credits-required', 'exhausted',
+   * 'upstream-rejected', 'quota', 'route', 'routing', 'credential',
+   * 'advisor-capped', 'advisor-quota', 'advisor-route'.
+   * `ignoreFamilyHold` asks the same question with the usage-credits holds set
+   * aside: whether a held account is otherwise healthy (server.js, re-check).
    * @param {any} account
    * @param {string|null} [model]
    * @param {string|null} [advisorModel]
+   * @param {{ ignoreFamilyHold?: boolean }} [opts]
    * @returns {string|null}
    */
-  unavailableReason(account, model = null, advisorModel = null) {
+  unavailableReason(account, model = null, advisorModel = null, { ignoreFamilyHold = false } = {}) {
     if (!account) return 'error';
 
     // Manually disabled accounts are skipped entirely until re-enabled.
@@ -3370,6 +3504,10 @@ export class AccountManager {
 
     // A model upstream refused on this account: that exact model only.
     if (this._modelDenied(account, model, advisorModel)) return 'model-denied';
+    // This account's plan wants usage credits for the model's (or the
+    // advisor's) family: that family only, like a spent family weekly bucket,
+    // and ahead of the quota reasons so no reset is spent on it (W3x).
+    if (!ignoreFamilyHold && this._familyHeld(account, model, advisorModel)) return 'credits-required';
     // The account's own routing proxy could not be reached a moment ago.
     if (this._routingDown(account)) return 'routing';
 

@@ -792,7 +792,7 @@ function heldThenLater(/** @type {any} */ later) {
     behave: () => (n++ === 0
       ? (/** @type {import('node:http').ServerResponse} */ res) => {
         a = res;
-        res.writeHead(429, { 'content-type': 'application/json', ...BARE_REJECTION });
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '3600', ...BARE_REJECTION });   // relayed at once, not waited out
         res.write(THROTTLE.slice(0, 15));
       }
       : later),

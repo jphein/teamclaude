@@ -5412,6 +5412,47 @@ async function relayOnClientCredential(req, res, upstream, sx, route, ctx) {
   }
 }
 
+// The order in which responses' headers came back, per account (W3x xreview r3
+// #1). An inspected 429 stores its quota only after its body is read, so a
+// response whose headers came back LATER on the same account can store first;
+// the inspected one must not then put its older verdict over that newer one.
+// Each response takes a number when its headers arrive (observeQuotaHeaders);
+// a store commits only when no response observed after it has stored
+// (commitQuota). Per account manager (a WeakMap: a manager that is gone takes
+// its counters with it), per account index, as updateQuota is keyed.
+/** @type {WeakMap<object, Map<number, { seen: number, stored: number }>>} */
+const quotaOrder = new WeakMap();
+
+/**
+ * This response's place in its account's header-observation order.
+ * @param {object} am
+ * @param {number} index
+ */
+function observeQuotaHeaders(am, index) {
+  let byIndex = quotaOrder.get(am);
+  if (!byIndex) quotaOrder.set(am, byIndex = new Map());
+  const entry = byIndex.get(index) || { seen: 0, stored: 0 };
+  entry.seen += 1;
+  byIndex.set(index, entry);
+  return entry.seen;
+}
+
+/**
+ * Run `store` unless a response observed after `seq` on this account has
+ * already stored its quota; then `seq` is the newest stored. False when skipped.
+ * @param {object} am
+ * @param {number} index
+ * @param {number} seq
+ * @param {() => void} store
+ */
+function commitQuota(am, index, seq, store) {
+  const entry = quotaOrder.get(am)?.get(index);
+  if (entry && entry.stored > seq) return false;
+  store();
+  if (entry) entry.stored = Math.max(entry.stored, seq);
+  return true;
+}
+
 export async function forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, useSx) {
   const maxRetries = accountManager.accounts.length;
   // Draining for a restart (src/drain.js): open streams finish, a NEW request is turned away with a
@@ -6064,6 +6105,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // `anthropic-ratelimit-*` and Codex under `x-codex-*`; `updateQuota` picks
     // the parser by provider, so keeping only Anthropic's prefix handed a Codex
     // account an empty object and its quota never landed.
+    // Its place in the account's header-observation order, taken now that its
+    // headers are here (W3x xreview r3 #1; commitQuota).
+    const quotaSeq = observeQuotaHeaders(accountManager, account.index);
     /** @type {Record<string, string>} */
     const rateLimitHeaders = {};
     for (const [key, value] of upstreamRes.headers.entries()) {
@@ -6090,8 +6134,14 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       && isJsonContentType(upstreamRes.headers.get('content-type'));
     // This refusal is about the request, even if it carries incidental quota
     // headers. Do not store those headers as an account-wide quota verdict.
+    // A store, immediate or deferred by the inspection below, never overwrites
+    // a verdict stored from a response whose headers came back later on this
+    // account (W3x xreview r3 #1): it is skipped, and the newer one stands.
     const storeQuota = () => {
-      if (!nonRetryable429) accountManager.updateQuota(account.index, rateLimitHeaders, ctx.model, { requestId: reqId, httpStatus: upstreamRes.status });
+      if (!nonRetryable429) {
+        commitQuota(accountManager, account.index, quotaSeq,
+          () => accountManager.updateQuota(account.index, rateLimitHeaders, ctx.model, { requestId: reqId, httpStatus: upstreamRes.status }));
+      }
     };
     if (!inspect429) storeQuota();
 

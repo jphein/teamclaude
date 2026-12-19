@@ -16,7 +16,7 @@ import { formatPercent, heldResetCredits, showSessionRow, showWeeklyRow } from '
 import { resolveMaxUsage, resolveMaxSpendMinor, switchThresholdDiffs, modelLabel, EFFORT_SEP } from './model.js';
 import { parseProxyUrl, proxyToUrl, describeProxy, describeSelfProxy, resolveUpstreamProxy, setUpstreamProxy, getUpstreamProxy, localListener, isSelfProxy } from './upstream-proxy.js';
 import { describeRouting, parseRoutingUrl, routingToUrl, checkRouting } from './account-routing.js';
-import { sanitizeText, safeLine, terminalLine } from './safe-text.js';
+import { sanitizeText, safeLine, terminalLine, sgrPalette } from './safe-text.js';
 // The setting rules live in one module; the CLI, the MCP tools and this screen
 // all read them from there, so they cannot drift apart (#426).
 import { MAX_PROBE_SECONDS, ROUTE_COLORS } from './config-ops.js';
@@ -124,7 +124,18 @@ const strip = s => s.replace(ANSI_RE, '');
 // control) came from a value that was not ours, and unlike sanitizeText this
 // keeps the colour, so it can run on a line after it has been painted. The
 // rule is safe-text.js's terminalLine, the one every terminal sink shares.
-export const scrubLine = (/** @type {unknown} */ s) => terminalLine(s, { sgr: true });
+// Only TUI_SGR, the exact SGRs this file paints, may stay (xreview PR 201 r1
+// #1): a value's conceal (8), blink or black on black is dropped. A value can
+// still carry one of these colours into its line (KNOWN GAP: the frame cannot
+// tell whose a palette SGR is); none of them hides or blanks text. A colour
+// added to this file is added here, or it is dropped from the frame.
+const TUI_SGR = sgrPalette([
+  '0', '1', '2', '4', '7',                                          // RESET BOLD DIM UNDERLINE REV
+  '31', '32', '33', '34', '35', '36', '37', '90',                   // fg(), NAMED_FG, gray
+  '91', '92', '93', '94', '95', '96', '38;5;244',                   // NAMED_FG bright, effortGrey
+  '100', '100;37', '42;30', '43;30', '48;5;208;30', '41;97',        // the quota bar (BAR_*, its empty part)
+]);
+export const scrubLine = (/** @type {unknown} */ s) => terminalLine(s, { sgr: TUI_SGR });
 const SGR_AT = /\x1b\[[0-9;]*m/y;   // sticky: "an SGR starting exactly here"
 
 // Terminal display width of one code point: 0 for combining and zero-width

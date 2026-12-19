@@ -92,7 +92,8 @@ test('_addLog keeps its own colour and drops every other escape', () => {
 });
 
 test('scrubLine and truncate refuse non-SGR escapes', () => {
-  assert.equal(scrubLine(`a${CLIP}b${CLEAR}c\x9bd\x07e`), 'abcde');
+  // 0x9b d is one whole C1 CSI (VPA, final byte d): it goes with its final byte (xreview PR 201 r1 #2)
+  assert.equal(scrubLine(`a${CLIP}b${CLEAR}c\x9bd\x07e`), 'abce');
   assert.equal(scrubLine('\x1b]0;title\x1b\\x'), 'x');   // OSC with an ST terminator
   const cut = truncate(`\x1b[31m${CLIP}red${CLEAR}\x07`, 20);
   assert.doesNotMatch(stripSgr(cut), /[\x1b\x07]/);

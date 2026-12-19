@@ -1,6 +1,6 @@
 import { formatMoney } from './oauth.js';
 import { findFamilyBlock, modelGlobOverlaps, gatingUtilization, resolveMaxUsage, resolveSwitchThreshold, resolveFleetThreshold, switchThresholdDiffs, resolveMaxSpendMinor, spendCapReached } from './model.js';
-import { safeLine, maskedLine, terminalLine } from './safe-text.js';
+import { safeLine, maskedLine, terminalLine, terminalPayload, sgrPalette } from './safe-text.js';
 import { holdText } from './account-refusal.js';
 import { ROUTE_COLORS } from './config-ops.js';
 import { describeRouting } from './account-routing.js';
@@ -8,8 +8,15 @@ import { accountRefreshTokenExpiry, loginCommandFor } from './refresh-token-expi
 
 const ESC = '\x1b[';
 const RESET = `${ESC}0m`;
+// Every SGR colors() below paints, and nothing else: the last pass keeps only
+// these (xreview PR 201 r1 #1). A colour added there is added here.
+const STATUS_SGR = sgrPalette(['0', '1', '2', '90', '31', '32', '33', '34', '35', '36'], /^38;2;\d{1,3};\d{1,3};\d{1,3}$/);
 
 export function renderStatus(status, { color = process.stdout.isTTY, now = Date.now() } = {}) {
+  // The payload can come off the wire: every string in it is cleaned, with no
+  // SGR, BEFORE anything is painted (xreview PR 201 r1 #1). A copy: the caller's
+  // object is not changed.
+  status = terminalPayload(status);
   const paint = colors(color);
   const lines = [];
   const probe = status.probe || { enabled: false, intervalSeconds: 0, accounts: [] };
@@ -125,11 +132,10 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
     lines.push('');
   }
 
-  // Each line through the line rule, the renderer's own colour kept (Flow
-  // a25c397e F39): the payload may come off the wire, and a field this file
-  // does not bound (a count, a priority, a routing string, a currency) must
-  // neither drive the terminal nor start a line of its own.
-  return lines.map(l => terminalLine(l, { sgr: true })).join('\n').trimEnd();
+  // Each line through the line rule once more (Flow a25c397e F39): only the
+  // renderer's own palette stays, and with colour off no SGR at all (xreview
+  // PR 201 r1 #1); nothing starts a line of its own.
+  return lines.map(l => terminalLine(l, { sgr: color ? STATUS_SGR : null })).join('\n').trimEnd();
 }
 
 // A name-sized field, fit to print: an account or route name, a glob, a pin.

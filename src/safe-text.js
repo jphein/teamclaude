@@ -31,26 +31,78 @@ export function sanitizeText(value) {
 }
 
 // The one rule for a line drawn on an operator's terminal (Flow a25c397e, scan
-// F24 F25 F35 F38 F39 F40 F42): an escape sequence goes whole (an OSC with its
-// payload through BEL or ST, any CSI), and so does every control and format
-// character left over: C0 (ESC, BEL, CR, LF, TAB ...), DEL, C1 (0x80-0x9f,
-// which a UTF-8 terminal may honour as 8-bit CSI, OSC and ST) and the rest of
-// \p{C}. Only an SGR colour may stay, and only for a caller that composed the
-// colour itself (`sgr: true`); a newline never stays, so a value cannot start a
-// line of its own. Unlike sanitizeText the spacing is left alone (`replacement`
-// is what each removed piece becomes, '' by default), so a line whose columns
-// were measured keeps them.
-// Alternatives, in order: SGR (kept on request), OSC through its terminator,
-// any other CSI, any remaining control or format character.
-const TERMINAL_CONTROL = /(\x1b\[[0-9;]*m)|\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?|\x1b\[[0-?]*[ -/]*[@-~]|\p{C}/gu;
+// F24 F25 F35 F38 F39 F40 F42; xreview PR 201 r1): every escape sequence goes
+// WHOLE, its payload with it, so none of it is left as misleading text:
+//   - OSC, 7- or 8-bit (ESC ] or 0x9d), through BEL or ST (ESC \ or 0x9c), or
+//     to the end of the value when it is cut short;
+//   - DCS, SOS, PM and APC (ESC P X ^ _, or 0x90 0x98 0x9e 0x9f), through ST or
+//     to the end;
+//   - CSI, 7- or 8-bit (ESC [ or 0x9b), with its parameters, also when it is cut
+//     short (no final byte: the end of the value or a character outside CSI);
+//   - a two-character ESC command (ESC ( 0, ESC 7, ESC c, ESC # 8 ...);
+// and then every control or format character left over, named, not \p{C}:
+// C0 (ESC, BEL, CR, LF, TAB ...), DEL, C1 (0x80-0x9f), the format characters
+// \p{Cf} (bidi embeddings, overrides and isolates, zero-width characters, the
+// BOM, the soft hyphen) and a lone surrogate. A private-use character (a
+// Powerline glyph, U+E000-U+F8FF and the planes beyond) is printable and stays.
+// A newline never stays, so a value cannot start a line of its own.
+// An SGR may stay only for a caller that painted the line itself, and then only
+// an SGR in that caller's PALETTE (`sgr`, see sgrPalette): a final pass over a
+// composed line cannot tell the renderer's colour from a value's, so the value
+// must go through this rule with no SGR at all BEFORE it is painted
+// (terminalPayload), and the palette keeps a conceal (8), a blink or a black on
+// black that a value carried from reaching the terminal even so (xreview r1 #1).
+// Unlike sanitizeText the spacing is left alone (`replacement` is what each
+// removed piece becomes, '' by default), so a line whose columns were measured
+// keeps them.
+const TERMINAL_CONTROL = /(\x1b\[[0-9;]*m)|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?|\x1b[ -/]*[0-~]|[\x00-\x1f\x7f-\x9f]|\p{Cf}|\p{Cs}/gu;
+
+/**
+ * The SGRs a renderer paints itself, for terminalLine's `sgr`: an SGR is kept
+ * only when its parameters (`1`, `42;30`) are one of `codes`, exactly, or match
+ * `pattern` (anchored, not global).
+ * @param {string[]} codes
+ * @param {RegExp|null} [pattern]
+ * @returns {(params: string) => boolean}
+ */
+export function sgrPalette(codes, pattern = null) {
+  const set = new Set(codes);
+  return (params) => set.has(params) || (pattern !== null && pattern.test(params));
+}
 
 /**
  * A value as one line an operator's terminal may draw (see TERMINAL_CONTROL).
  * @param {unknown} value
- * @param {{ sgr?: boolean, replacement?: string }} [opts]
+ * @param {{ sgr?: ((params: string) => boolean) | null, replacement?: string }} [opts]
  */
-export function terminalLine(value, { sgr = false, replacement = '' } = {}) {
-  return String(value).replace(TERMINAL_CONTROL, (_m, colour) => (sgr && colour ? colour : replacement));
+export function terminalLine(value, { sgr = null, replacement = '' } = {}) {
+  // anything but a palette function (an old `sgr: true`) keeps no SGR at all
+  return String(value).replace(TERMINAL_CONTROL, (_m, colour) => (colour && typeof sgr === 'function' && sgr(colour.slice(2, -1)) ? colour : replacement));
+}
+
+/**
+ * A COPY of a payload a renderer is about to draw, every string in it (keys
+ * included) a terminalLine with no SGR, each removed piece one space (the
+ * renderer's own field rules collapse and trim it): what came off the wire carries no
+ * escape into the lines the renderer then paints (xreview PR 201 r1 #1).
+ * Numbers, booleans and null stay; anything that is not a plain object or an
+ * array is passed as it is; the input is not changed. A cycle, or nesting past
+ * 32, is cut (null).
+ * @param {unknown} value
+ * @returns {any}
+ */
+export function terminalPayload(value, depth = 0, seen = new WeakSet()) {
+  if (typeof value === 'string') return terminalLine(value, { replacement: ' ' });
+  if (value === null || typeof value !== 'object') return value;
+  const proto = Object.getPrototypeOf(value);
+  if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return value;
+  if (depth > 32 || seen.has(value)) return null;
+  seen.add(value);
+  const out = Array.isArray(value)
+    ? value.map((v) => terminalPayload(v, depth + 1, seen))
+    : Object.fromEntries(Object.entries(value).map(([k, v]) => [terminalLine(k, { replacement: ' ' }), terminalPayload(v, depth + 1, seen)]));
+  seen.delete(value);
+  return out;
 }
 
 /**

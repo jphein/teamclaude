@@ -38,7 +38,9 @@ test('terminalLine: C0, DEL, C1 and every escape form go; SGR only when asked fo
   assert.equal(terminalLine(`a${CLIP}b`), 'ab', 'an OSC goes with its payload');
   assert.doesNotMatch(terminalLine(PAY), CONTROL);
   assert.doesNotMatch(terminalLine(`a\x1b[31mred\x1b[0m`), CONTROL, 'SGR is dropped by default');
-  assert.equal(terminalLine(`a\x1b[31mred\x1b[0m${CLEAR}`, { sgr: true }), 'a\x1b[31mred\x1b[0m');
+  assert.equal(terminalLine(`a\x1b[31mred\x1b[0m${CLEAR}`, { sgr: safeText.sgrPalette(['31', '0']) }), 'a\x1b[31mred\x1b[0m');
+  assert.equal(terminalLine(`a\x1b[8mred\x1b[0m`, { sgr: safeText.sgrPalette(['31', '0']) }), 'ared\x1b[0m', 'an SGR outside the palette goes');
+  assert.equal(terminalLine(`a\x1b[31mred`, { sgr: true }), 'ared', 'an old `sgr: true` keeps no SGR (xreview r1 #1)');
   assert.equal(terminalLine('one\r\nforged'), 'oneforged');
   assert.equal(terminalLine('one\nforged', { replacement: ' ' }), 'one forged');
   assert.equal(terminalLine('café ü 日本'), 'café ü 日本', 'printable text is untouched');
@@ -346,4 +348,16 @@ test('r1 #4: rendering changes no value it was given (the status payload, a spen
   const spend = { usedMinor: 100, exponent: 2, currency: PAY };
   formatMoney(spend);
   assert.equal(spend.currency, PAY, 'formatMoney leaves the stored currency as it came');
+});
+
+test('r1 #1: a palette colour that came in a value is not drawn either: status cleans the payload BEFORE painting', () => {
+  const text = renderStatus(statusWith('\x1b[31m123'), { color: true });
+  assert.match(text, /123/);
+  assert.doesNotMatch(text, /\x1b\[31m123/, 'the red came from the value, not from the renderer');
+});
+
+test('r1 #1: colour off keeps no SGR even from a value the payload copy passes as it is (not a plain object)', () => {
+  const text = renderStatus(statusWith(new String('\x1b[31m123')), { color: false });
+  assert.match(text, /123/);
+  assert.doesNotMatch(text, /\x1b/);
 });

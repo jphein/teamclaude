@@ -2,6 +2,7 @@
 // upstream and proxy strings reached the operator's terminal with their escape
 // and control characters intact. Each case feeds an OSC 52 clipboard write, a
 // CSI erase and 8-bit C1 controls into one sink and checks what is drawn.
+/* global structuredClone */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';

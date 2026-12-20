@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # CHECK local-model-share: local-first on the forge gateway (LiteLLM), weekly (docs/CHECKS.md; Flow 208a8b03).
-#   For every alias the gateway's routing marks `mechanical: true` (its chain must start on a local model), the share
-#   of the last 7 days' successful calls AND tokens that a local model served; paid work is named per key.
+#   Over the last 7 days' successful calls on every alias the gateway's routing marks `mechanical: true` (its chain
+#   must start on a local model): per key (its key alias; "(unknown)" when a call has none) the calls and tokens a
+#   local model served and those a paid provider served, and the local share of each; then the fleet total.
 #   ok:   no mechanical call was served by a paid provider. A fallback to a credit provider (nebius, bedrock) lowers
-#         the local shares, but is not paid.
+#         the local shares; it is neither local nor paid.
 #   warn: a call was served by a deployment the routing cannot place (no provider/ prefix, not an alias it knows).
 #   fail: a mechanical call was served by a paid provider (anthropic, foundry), directly or through an alias whose
 #         chain starts on one; the line names each key (its key alias) as "key→alias ×n calls, t tokens paid". Also
@@ -17,8 +18,9 @@
 # a count. Read-only: one SELECT batch through psql inside forge-db-1, over ssh to the gateway's docker host. No key,
 # key hash or token value is selected (no join to the key table); names are reduced to [A-Za-z0-9._:/-] in SQL, so a
 # | or a newline in one cannot break the protocol.
-# The line is held to 300 bytes (lib.sh check_flow_row's limit): the paid keys first, then unknown deployments, then
-# the shares; a list that does not fit names what fits and counts the rest ("+N more").
+# The line is held to 300 bytes (lib.sh check_flow_row's limit): the paid key→alias pairs first, then unknown
+# deployments, then the keys and the fleet total, which always shows; keys that pay come first, by paid tokens. A
+# list that does not fit names what fits and counts the rest ("+N more").
 # The host is not in this public repo: FORGE_DB_HOST, else the one line of ~/.config/teamclaude-checks/forge-db-host.
 # Only a host name is read from that file (letters, digits, . and -, not starting with -), never shell or environment,
 # so it cannot set a test seam (the units take no variables from outside; test/checks-install.test.js).
@@ -88,24 +90,27 @@ provider_of() { # served name -> its provider, or "" when the routing cannot pla
   case $s in */*) printf '%s' "${s%%/*}"; return ;; esac
   [ -n "${first[$s]:-}" ] && case ${first[$s]} in */*) printf '%s' "${first[$s]%%/*}" ;; esac
 }
-declare -A calls=() toks=() lcalls=() ltoks=() pcalls=() ptoks=() ucalls=()
-paidkeys=(); unknownkeys=()   # first-seen order
+declare -A kc=() kt=() klc=() klt=() kpc=() kpt=() pcalls=() ptoks=() ucalls=()
+keys=(); paidpairs=(); unknownpairs=()   # first-seen; sorted below
+fc=0; ft=0; flc=0; flt=0; fpc=0; fpt=0
 while IFS='|' read -r tag asked served key n t; do
   [ "$tag" = CALL ] && [ -n "${mech[$asked]:-}" ] || continue
-  n=$((10#$n)); t=$((10#$t))
-  calls[$asked]=$(( ${calls[$asked]:-0} + n )); toks[$asked]=$(( ${toks[$asked]:-0} + t ))
+  n=$((10#$n)); t=$((10#$t)); key=${key:-(unknown)}
+  if [ -z "${kc[$key]+x}" ]; then keys+=("$key"); kc[$key]=0; kt[$key]=0; klc[$key]=0; klt[$key]=0; kpc[$key]=0; kpt[$key]=0; fi
+  kc[$key]=$(( ${kc[$key]} + n )); kt[$key]=$(( ${kt[$key]} + t )); fc=$(( fc + n )); ft=$(( ft + t ))
   p=$(provider_of "$served")
   if [ -z "$p" ]; then
-    k="$asked→$served"; [ -n "${ucalls[$k]:-}" ] || unknownkeys+=("$k"); ucalls[$k]=$(( ${ucalls[$k]:-0} + n ))
+    k="$asked→$served"; [ -n "${ucalls[$k]:-}" ] || unknownpairs+=("$k"); ucalls[$k]=$(( ${ucalls[$k]:-0} + n ))
   elif [[ "$LOCAL_PROVIDERS" == *" $p "* ]]; then
-    lcalls[$asked]=$(( ${lcalls[$asked]:-0} + n )); ltoks[$asked]=$(( ${ltoks[$asked]:-0} + t ))
+    klc[$key]=$(( ${klc[$key]} + n )); klt[$key]=$(( ${klt[$key]} + t )); flc=$(( flc + n )); flt=$(( flt + t ))
   elif [[ "$PAID_PROVIDERS" == *" $p "* ]]; then
-    k="${key:-(no alias)}→$asked"; [ -n "${pcalls[$k]:-}" ] || paidkeys+=("$k")
+    kpc[$key]=$(( ${kpc[$key]} + n )); kpt[$key]=$(( ${kpt[$key]} + t )); fpc=$(( fpc + n )); fpt=$(( fpt + t ))
+    k="$key→$asked"; [ -n "${pcalls[$k]:-}" ] || paidpairs+=("$k")
     pcalls[$k]=$(( ${pcalls[$k]:-0} + n )); ptoks[$k]=$(( ${ptoks[$k]:-0} + t ))
   fi
 done <<<"$out"
 
-short() { # a total, shortened for the shares: exact below 100000, then k, then M (rounded down)
+short() { # a number, shortened: exact below 100000, then k, then M (rounded down)
   local v=$1
   if [ "$v" -lt 100000 ]; then printf '%s' "$v"
   elif [ "$v" -lt 10000000 ]; then printf '%sk' $(( v / 1000 ))
@@ -113,39 +118,48 @@ short() { # a total, shortened for the shares: exact below 100000, then k, then 
 }
 pct() { [ "$2" -gt 0 ] && printf '%s%%' $(( $1 * 100 / $2 )) || printf -- '-'; }
 
-paid=(); unknown=(); shares=()
-for k in "${paidkeys[@]}"; do paid+=("$k ×${pcalls[$k]} calls, ${ptoks[$k]} tokens paid"); done
-for k in "${unknownkeys[@]}"; do unknown+=("$k ×${ucalls[$k]}"); done
-for a in $aliases; do
-  c=${calls[$a]:-0}; t=${toks[$a]:-0}
-  if [ "$c" -eq 0 ]; then shares+=("$a no calls"); continue; fi
-  shares+=("$a $(pct "${lcalls[$a]:-0}" "$c")/$(pct "${ltoks[$a]:-0}" "$t") of $(short "$c")/$(short "$t")")
-done
+# order: most paid tokens first, then most tokens, then the name (names hold no tab: they are reduced in SQL)
+paid=(); unknown=(); kitems=()
+while IFS=$'\t' read -r _ k; do [ -n "$k" ] && paid+=("$k ×${pcalls[$k]} calls, ${ptoks[$k]} tokens paid")
+done < <(for k in "${paidpairs[@]}"; do printf '%s\t%s\n' "${ptoks[$k]}" "$k"; done | sort -t $'\t' -k1,1nr -k2,2)
+for k in "${unknownpairs[@]}"; do unknown+=("$k ×${ucalls[$k]}"); done
+while IFS=$'\t' read -r _ _ k; do
+  [ -n "$k" ] || continue
+  kitems+=("$k $(short "${klc[$k]}")/$(short "${kpc[$k]}") $(short "${klt[$k]}")/$(short "${kpt[$k]}") $(pct "${klc[$k]}" "${kc[$k]}")/$(pct "${klt[$k]}" "${kt[$k]}")")
+done < <(for k in "${keys[@]}"; do printf '%s\t%s\t%s\n' "${kpt[$k]}" "${kt[$k]}" "$k"; done | sort -t $'\t' -k1,1nr -k2,2nr -k3,3)
+FLEET="fleet total $(short "$flc")/$(short "$fpc") $(short "$flt")/$(short "$fpt") $(pct "$flc" "$fc")/$(pct "$flt" "$ft")"
+KHEAD="by key, local/paid calls tokens, local %: "
 status=ok
 [ ${#unknown[@]} -gt 0 ] && status=warn
 [ ${#paid[@]} -gt 0 ] && status=fail
 
-# the fact, within the line's byte budget: each section is "<head><item><sep><item>..."; a section that runs out of
-# room ends in " +N more" (N = the items not named), and a section with no room at all is left out
+# the fact, within the line's byte budget. Each section is "<head><item><sep><item>..."; one that runs out of room
+# ends in " +N more" (N = the items not named), and one with no room at all is left out. The by-key section and its
+# fleet total always show, with at least its first key: the sections before it keep room for them.
 nbytes() { local LC_ALL=C s=$1; printf '%s' "${#s}"; }
 at=", at $(check_now)"
 room=$(( LINE_MAX - $(nbytes "CHECK $NAME $status · ") - $(nbytes "$at · $NEXT") ))
-fact=""
-section() { # head sep items...
-  local head=$1 sep=$2 cur try more i n; shift 2; n=$#
+fact=""; ADDED=0
+section() { # head sep reserve items...
+  local head=$1 sep=$2 lim=$(( room - $3 )) cur try tail it i=0 n; shift 3; n=$#; ADDED=0
   [ "$n" -gt 0 ] || return 0
-  cur="${fact:+$fact; }$head"; i=0
+  cur="${fact:+$fact; }$head"
   for it in "$@"; do
     try=$cur; [ "$i" -gt 0 ] && try+=$sep; try+=$it
-    more=$(( n - i - 1 )); local tail=""; [ "$more" -gt 0 ] && tail=" +$more more"
-    if [ "$(nbytes "$try$tail")" -gt "$room" ]; then break; fi
+    tail=""; [ $(( n - i - 1 )) -gt 0 ] && tail=" +$(( n - i - 1 )) more"
+    [ "$(nbytes "$try$tail")" -le "$lim" ] || break
     cur=$try; i=$(( i + 1 ))
   done
-  [ "$i" -eq 0 ] && { [ "$(nbytes "$cur +$n more")" -le "$room" ] && fact="$cur +$n more"; return 0; }
-  [ "$i" -lt "$n" ] && cur+=" +$(( n - i )) more"
-  fact=$cur
+  if [ "$i" -eq 0 ]; then
+    try="$cur+$n more"; [ "$(nbytes "$try")" -le "$lim" ] || return 0; cur=$try
+  elif [ "$i" -lt "$n" ]; then cur+=" +$(( n - i )) more"; fi
+  fact=$cur; ADDED=1
 }
-section "paid calls on a mechanical alias: " "; " "${paid[@]}"
-section "served by a deployment of unknown provider: " ", " "${unknown[@]}"
-section "local calls/tokens, 7 days: " ", " "${shares[@]}"
+keep="; $KHEAD"   # room kept for the by-key section: its first (most paid) key, a count of the rest, the total
+if [ ${#kitems[@]} -gt 0 ]; then keep+=${kitems[0]}; [ ${#kitems[@]} -gt 1 ] && keep+=" +$(( ${#kitems[@]} - 1 )) more"; keep+="; "; fi
+keep=$(nbytes "$keep$FLEET")
+section "paid calls on a mechanical alias: " "; " "$keep" "${paid[@]}"
+section "served by a deployment of unknown provider: " ", " "$keep" "${unknown[@]}"
+section "$KHEAD" "; " "$(nbytes "; $FLEET")" "${kitems[@]}"
+if [ "$ADDED" = 1 ]; then fact+="; $FLEET"; else fact="${fact:+$fact; }$KHEAD$FLEET"; fi
 check_emit "$NAME" "$status" "$fact$at" "$NEXT"

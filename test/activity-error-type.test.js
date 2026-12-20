@@ -2,13 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, forwardRequest } from '../src/server.js';
 import { providerForPath } from '../src/provider.js';
 import { createRequestLedger } from '../src/request-ledger.js';
 import { upstreamErrorType, statusLabel, plainErrorType, isJsonContentType, ERROR_TYPE_MAX } from '../src/error-type.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // W3e (upstream ec8c975, #672): a request line that ends in a bare 404 does not
 // say why. For a non-2xx JSON answer the line now names the upstream's
@@ -77,7 +77,7 @@ const PER_REQUEST = 'x-teamclaude-request-id';
 async function through(status, headers, raw) {
   const upstream = http.createServer((req, res) => { req.resume(); req.on('end', () => { res.writeHead(status, headers); res.end(raw); }); });
   const upstreamPort = await listen(upstream);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-w3e-'));
+  const dir = tmpDirSync('tc-w3e-');
   const ledger = createRequestLedger({ dir });
   const am = new AccountManager([{ name: 'a', type: 'apikey', apiKey: 'k-a' }], 0.98);
   /** @type {any[]} */
@@ -179,7 +179,7 @@ test('the conversation text in an error body reaches neither the hook nor the le
 });
 
 test('the ledger checks the type again: a caller cannot write body text through errorType', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-w3e-l-'));
+  const dir = tmpDirSync('tc-w3e-l-');
   try {
     const l = createRequestLedger({ dir, now: () => new Date('2026-12-16T18:00:00.000Z') });
     l.record({ seat: 's', method: 'POST', path: '/v1/messages', status: 404, ms: 1, errorType: 'not_found_error' });

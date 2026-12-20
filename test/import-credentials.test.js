@@ -1,14 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { importCredentials, readKeychainCredentials } from '../src/oauth.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 const CREDS = { accessToken: 'at', refreshToken: 'rt', expiresAt: 1754500000000 };
 
 async function tmpHome() {
-  return mkdtemp(join(tmpdir(), 'tc-import-'));
+  return tmpDir('tc-import-');
 }
 
 test('reads nested claudeAiOauth credentials from file', async () => {

@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { envVar, legacyControlUrl } from '../src/brand.js';
 import { getConfigPath, getStatePath } from '../src/config.js';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // Phase 1 of the rename to TeamRouter (issue #72): the new name is accepted
 // everywhere the old one is read, while the old one stays what the proxy
@@ -50,7 +50,7 @@ test('legacyControlUrl maps the new route prefix onto the old one and nothing el
 });
 
 test('the config path prefers TEAMROUTER_CONFIG, then a teamrouter.json that exists, then teamclaude.json', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-brand-'));
+  const dir = await tmpDir('teamclaude-brand-');
   const saved = { ...process.env };
   const restore = () => {
     for (const k of ['TEAMROUTER_CONFIG', 'TEAMCLAUDE_CONFIG', 'XDG_CONFIG_HOME']) {

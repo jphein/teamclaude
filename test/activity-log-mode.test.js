@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, stat, writeFile, chmod } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { rm, stat, writeFile, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
 import { TUI } from '../src/tui.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // The activity log names which client made each call, so on a shared host it is
 // the record that says who was working on what and when. Every sibling file —
@@ -23,7 +23,7 @@ async function withUmask(mask, fn) {
 }
 
 test('a new activity log is created 0600 even under a permissive umask', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-act-'));
+  const dir = await tmpDir('tc-act-');
   try {
     const path = join(dir, 'activity.log');
     await withUmask(0o000, async () => {
@@ -40,7 +40,7 @@ test('a new activity log is created 0600 even under a permissive umask', async (
 });
 
 test('the TUI opens its activity log 0600', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-act-'));
+  const dir = await tmpDir('tc-act-');
   try {
     const path = join(dir, 'tui-activity.log');
     const am = {
@@ -69,7 +69,7 @@ test('the TUI opens its activity log 0600', async () => {
 // Mode applies on creation only. A file the operator already placed keeps the
 // permissions they chose, rather than being silently chmod'ed underneath them.
 test('an existing log file is not re-chmoded', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-act-'));
+  const dir = await tmpDir('tc-act-');
   try {
     const path = join(dir, 'existing.log');
     await writeFile(path, 'old\n');

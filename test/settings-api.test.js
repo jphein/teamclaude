@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { mkdtemp, writeFile, readFile, readdir, stat, rm } from 'node:fs/promises';
+import { writeFile, readFile, readdir, stat, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, isLoopbackAddr } from '../src/server.js';
 import { publicSettings, saveSettings, SettingsError, MASK } from '../src/settings.js';
 import { loopbackSocket } from './helpers/loopback-socket.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // /teamclaude/settings: GET for any authenticated caller (secrets masked),
 // POST only for the admin — the shared key, or key-less loopback. A client
@@ -145,7 +145,7 @@ test('POST: a body that is not JSON is a 400', async () => {
 
 // The real save path against a real file: lock → validate → backup → write → reload.
 test('saveSettings: backs up the replaced version, writes, reloads; a refused save writes nothing', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-settings-api-'));
+  const dir = await tmpDir('tc-settings-api-');
   const prev = process.env.TEAMCLAUDE_CONFIG;
   const cfg = join(dir, 'teamclaude.json');
   process.env.TEAMCLAUDE_CONFIG = cfg;

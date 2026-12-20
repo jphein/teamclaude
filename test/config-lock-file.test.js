@@ -1,10 +1,10 @@
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, readdir, writeFile, utimes } from 'node:fs/promises';
+import { readFile, readdir, writeFile, utimes } from 'node:fs/promises';
 import { mkdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // The server (token refresh), the CLI (login/import/priority/...) and a GUI
 // client all rewrite the config with a temp+rename. Two of them racing keep only
@@ -20,7 +20,7 @@ import { join } from 'node:path';
 // budget no scheduler stall can exhaust; a test of the budget itself gets a
 // short one, so it is fast and its lower bound is the only timing it asserts.
 async function withConfigDir(fn, { lockWaitMs = null } = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-lock-'));
+  const dir = await tmpDir('tc-lock-');
   const prev = process.env.TEAMCLAUDE_CONFIG;
   const prevWait = process.env.TEAMCLAUDE_CONFIG_LOCK_WAIT_MS;
   const path = join(dir, 'teamclaude.json');

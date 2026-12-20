@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadConfig, atomicConfigUpdate, loadConfigPersistingIds, loadConfigEnsuringIds } from '../src/config.js';
 import { spawnServer, closedPort } from '../test-helpers/spawn-server.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // A running account finds its config row by entry id when it saves a refreshed
 // token. A row written without an id is given a fresh one by every read, so an
@@ -13,7 +13,7 @@ import { spawnServer, closedPort } from '../test-helpers/spawn-server.js';
 // written, and a reader that builds accounts writes back any id it had to mint.
 
 async function withConfig(raw, fn) {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-config-'));
+  const dir = await tmpDir('tc-config-');
   const path = join(dir, 'config.json');
   await writeFile(path, JSON.stringify(raw));
   const prev = process.env.TEAMCLAUDE_CONFIG;
@@ -77,7 +77,7 @@ test('loadConfigEnsuringIds reads a file with no accounts key as an empty list',
 });
 
 test('loadConfigPersistingIds answers null when there is no file', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-config-'));
+  const dir = await tmpDir('tc-config-');
   const prev = process.env.TEAMCLAUDE_CONFIG;
   process.env.TEAMCLAUDE_CONFIG = join(dir, 'absent.json');
   try {

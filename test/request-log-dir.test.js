@@ -4,17 +4,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, createWriteStream, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, createWriteStream, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { ancestorProblem, ensurePrivateDir, NEW_LOG_FILE_FLAGS, pathProblem, walkPath } from '../src/private-dir.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 const posix = process.platform !== 'win32';
 
 test('F14: ensurePrivateDir makes or keeps a private directory and refuses one another user could swap', { skip: !posix }, () => {
-  const base = mkdtempSync(join(tmpdir(), 'tc-f14-'));
+  const base = tmpDirSync('tc-f14-');
   try {
     // Created 0700; an existing one of ours is set to 0700.
     const fresh = join(base, 'fresh', 'logs');
@@ -145,7 +145,7 @@ test('F14: a directory above is fine only if this user or root owns it and other
 });
 
 test('F14: a log file is always new: an existing file, a symlink or a FIFO at its name is refused, not written', { skip: !posix }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-f14-open-'));
+  const dir = tmpDirSync('tc-f14-open-');
   const open = (name) => new Promise((resolve) => {
     const ws = createWriteStream(join(dir, name), { flags: NEW_LOG_FILE_FLAGS, mode: 0o600 });
     ws.on('error', (err) => resolve(err.code));
@@ -184,7 +184,7 @@ const pad = (n, w = 2) => String(n).padStart(w, '0');
 const stamp = (d) => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
 
 test('F14: symlinks planted at the names the logger will pick are never followed (the scan\'s exploit)', { skip: !posix, timeout: 30_000 }, async () => {
-  const base = mkdtempSync(join(tmpdir(), 'tc-f14-e2e-'));
+  const base = tmpDirSync('tc-f14-e2e-');
   const dir = join(base, 'logs');
   mkdirSync(dir, { mode: 0o700 });
   const victim = join(base, 'bashrc');
@@ -220,7 +220,7 @@ test('F14: symlinks planted at the names the logger will pick are never followed
 });
 
 test('F14: a logDir another user could swap is refused at startup, with the reason, and requests still flow', { skip: !posix, timeout: 20_000 }, async () => {
-  const base = mkdtempSync(join(tmpdir(), 'tc-f14-open-parent-'));
+  const base = tmpDirSync('tc-f14-open-parent-');
   const open = join(base, 'shared');
   mkdirSync(open);
   chmodSync(open, 0o777);
@@ -253,7 +253,7 @@ test('F14: a logDir another user could swap is refused at startup, with the reas
 
 // Last: it takes a log sequence number, and the exploit test above plants for the first one.
 test('F14 r2: the logger writes where the walk went (a link then `..`), never where the path reads lexically', { skip: !posix, timeout: 20_000 }, async () => {
-  const base = realpathSync(mkdtempSync(join(tmpdir(), 'tc-f14-dotdot-')));
+  const base = realpathSync(tmpDirSync('tc-f14-dotdot-'));
   mkdirSync(join(base, 'a'), { mode: 0o700 });
   mkdirSync(join(base, 'x', 'y'), { recursive: true, mode: 0o700 });
   symlinkSync(join(base, 'x', 'y'), join(base, 'a', 'via'));

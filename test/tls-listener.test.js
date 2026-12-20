@@ -1,8 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { X509Certificate } from 'node:crypto';
-import { mkdtemp, writeFile, readFile, stat, rm, readdir } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile, stat, rm, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import tls from 'node:tls';
 import https from 'node:https';
@@ -18,10 +17,11 @@ import {
 // Every certificate this file causes to exist lands in a throwaway config dir,
 // never the operator's ~/.config (the CONNECT test reaches MITM code that
 // mints certificates on demand).
-import { mkdtempSync, rmSync } from 'node:fs';
+import { rmSync } from 'node:fs';
 import { after } from 'node:test';
 import { dirname } from 'node:path';
-process.env.TEAMCLAUDE_CONFIG = join(mkdtempSync(join(tmpdir(), 'tc-tls-home-')), 'teamclaude.json');
+import { tmpDir, tmpDirSync } from '../test-helpers/tmp.js';
+process.env.TEAMCLAUDE_CONFIG = join(tmpDirSync('tc-tls-home-'), 'teamclaude.json');
 after(() => rmSync(dirname(/** @type {string} */ (process.env.TEAMCLAUDE_CONFIG)), { recursive: true, force: true }));
 
 // ── config ───────────────────────────────────────────────────────────────────
@@ -75,7 +75,7 @@ test('a leaf issued for an IP carries an iPAddress SAN a client can verify, and 
 // ── the listener's own chain ─────────────────────────────────────────────────
 
 test('ensureListenerCerts: own chain, key 0600, bundle holds both CAs, MITM CA untouched, reused until hosts change', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-tls-'));
+  const dir = await tmpDir('tc-tls-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   const mitm = generateCertChain(['api.anthropic.com']);
   await writeFile(join(dir, 'teamclaude-ca.pem'), mitm.caCertPem);
@@ -99,7 +99,7 @@ test('ensureListenerCerts: own chain, key 0600, bundle holds both CAs, MITM CA u
 });
 
 test('loadListenerCredentials reads operator files when given', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-tls-'));
+  const dir = await tmpDir('tc-tls-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   const chain = generateCertChain(['proxy.example']);
   await writeFile(join(dir, 'c.pem'), chain.leafCertPem);
@@ -112,7 +112,7 @@ test('loadListenerCredentials reads operator files when given', async (t) => {
 // ── end to end: the same handlers over TLS ───────────────────────────────────
 
 async function withTlsProxy(fn) {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-tls-'));
+  const dir = await tmpDir('tc-tls-');
   const am = new AccountManager([{ name: 'a', type: 'apikey', apiKey: 'k1' }], 0.98);
   const config = { proxy: { apiKey: 'tc-secret' }, upstream: 'http://127.0.0.1:9' };
   const server = createProxyServer(am, config, {});
@@ -167,7 +167,7 @@ test('a client that does not trust the listener CA is refused at the handshake',
 // ── review findings (Oracle, PR #14) ─────────────────────────────────────────
 
 test('M1: a torn cert/key pair is never served: the listener regenerates; the MITM copy is healed, a torn generation refused', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-tls-'));
+  const dir = await tmpDir('tc-tls-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   const a = await ensureListenerCerts(['localhost'], dir);
   const other = generateCertChain(['localhost']);
@@ -212,7 +212,7 @@ test('M2: the CA bundle follows the MITM chain when it is minted after the liste
 });
 
 test('N1: concurrent bundle refreshes in one process never fail on a shared temp file', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-tls-'));
+  const dir = await tmpDir('tc-tls-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   await ensureListenerCerts(['localhost'], dir);
   await writeFile(join(dir, 'teamclaude-ca.pem'), generateCertChain(['api.anthropic.com']).caCertPem);
@@ -225,7 +225,7 @@ test('N1: concurrent bundle refreshes in one process never fail on a shared temp
 // ── the CA-name collision (2026-10-02, found in the live deploy) ─────────────
 
 test('a client trusting the BUNDLE (both CAs) completes the handshake — the listener CA has its own name', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-tls-'));
+  const dir = await tmpDir('tc-tls-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   // A real MITM CA in the dir, as on any host that has intercepted once.
   await writeFile(join(dir, 'teamclaude-ca.pem'), generateCertChain(['api.anthropic.com']).caCertPem);
@@ -249,7 +249,7 @@ test('a client trusting the BUNDLE (both CAs) completes the handshake — the li
 });
 
 test('the MITM leaf also verifies through the bundle, in either CA order (the other half of a shared name)', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-tls-'));
+  const dir = await tmpDir('tc-tls-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   const mitm = generateCertChain(['api.anthropic.com']); // MITM chain, default CA name
   await writeFile(join(dir, 'teamclaude-ca.pem'), mitm.caCertPem);
@@ -269,7 +269,7 @@ test('the MITM leaf also verifies through the bundle, in either CA order (the ot
 });
 
 test('a listener chain from before the rename (MITM CA name) is regenerated', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-tls-'));
+  const dir = await tmpDir('tc-tls-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   const old = generateCertChain(['localhost', '127.0.0.1']); // default name, as shipped in #14
   await writeFile(join(dir, 'teamclaude-listener-ca.pem'), old.caCertPem);

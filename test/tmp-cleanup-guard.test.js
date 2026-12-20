@@ -30,9 +30,11 @@ function files(dir) {
 export function directCalls(paths) {
   const hits = [];
   for (const p of paths) {
-    if (relative(root, p) === join('test-helpers', 'tmp.js')) continue;
+    const rel = relative(root, p);
+    // the helper itself, and this file (its control test's fixtures are the call shapes)
+    if (rel === join('test-helpers', 'tmp.js') || rel === join('test', 'tmp-cleanup-guard.test.js')) continue;
     readFileSync(p, 'utf8').split('\n').forEach((line, i) => {
-      if (CALL.test(line) && !/tmp-cleanup: inside \S/.test(line)) hits.push(`${relative(root, p)}:${i + 1}`);
+      if (CALL.test(line) && !/tmp-cleanup: inside \S/.test(line)) hits.push(`${rel}:${i + 1}`);
     });
   }
   return hits;

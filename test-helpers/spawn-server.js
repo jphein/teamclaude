@@ -1,9 +1,9 @@
 import net from 'node:net';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpDir } from './tmp.js';
 
 // The real server as a subprocess, on a port that is verifiably its own.
 //
@@ -164,7 +164,7 @@ export async function waitForStatus(port, predicate = () => true, { stopWhen } =
  * @returns {Promise<{ port: number, pid: number, configPath: string, dir: string, config: object, child: import('node:child_process').ChildProcess, output: () => string, stop: () => Promise<void> }>}
  */
 export async function spawnServer({ config: buildConfig, dir, env = {}, args = [] }) {
-  dir ??= await mkdtemp(join(tmpdir(), 'teamclaude-spawn-'));
+  dir ??= await tmpDir('teamclaude-spawn-');
   const configPath = join(dir, 'config.json');
   const failures = [];
 

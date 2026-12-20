@@ -1,6 +1,6 @@
 // CHECK local-model-share (scripts/checks/local-model-share.sh; docs/CHECKS.md): for every mechanical alias in the
-// gateway's routing, the share of last-7-day calls AND tokens a local model served; red when any was served by a paid
-// provider, naming the key (key alias) that spent them.
+// gateway's routing, last 7 days: per key (the key alias, one per caller) local and paid calls and tokens and the local
+// share, then the fleet total; red when any was served by a paid provider, naming key→alias.
 // Fixtures: a routing.yaml in the gateway's flow style and canned psql output (the CHECK_LMS_PSQL test input), rows
 //   CALL|<alias asked>|<served>|<key alias>|<calls>|<tokens>
 import { test } from 'node:test';
@@ -29,74 +29,87 @@ function lms(out, { rc = 0, routing = ROUTING, env = {} } = {}) {
   return { ...r, sql: q };
 }
 
-test('local-model-share: all-local mechanical work is ok; per alias the local share of calls AND tokens', () => {
+// The line, per key (its key alias): "<key> <local>/<paid> calls <local>/<paid> tokens <calls %>/<tokens %>"
+// in a section "by key (local/paid calls, tokens, local %): ", ending in the fleet total; a row with no key alias
+// counts under "(unknown)". Only calls on a mechanical alias count. Paid work is also named key→alias first.
+const HEAD = 'by key \\(local\\/paid calls, tokens, local %\\): ';
+
+test('local-model-share: all-local mechanical work is ok; per key local/paid calls and tokens, local share, then the fleet total', () => {
   const r = lms('CALL|sort-a|sort-a|job-a|90|9000\nCALL|sort-a|local/box-coder|job-b|10|1000\nCALL|sum-b|sum-b|job-a|40|4000\nCALL|vec-c|vec-c|job-c|7|0\nEND\n');
   assert.equal(r.status, 0);
   assert.match(r.line, LINE);
-  assert.match(r.line, /^CHECK local-model-share ok · local calls\/tokens, 7 days: sort-a 100%\/100% of 100\/10000, sum-b 100%\/100% of 40\/4000, vec-c 100%\/- of 7\/0, at \d\d:\d\d · /);
+  assert.match(r.line, new RegExp(`^CHECK local-model-share ok · ${HEAD}job-a 130/0 13000/0 100%/100%; job-b 10/0 1000/0 100%/100%; job-c 7/0 0/0 100%/-; fleet total 147/0 14000/0 100%/100%, at \\d\\d:\\d\\d · `));
 });
 
-test('local-model-share: a fallback to a credit provider lowers both shares but is not paid', () => {
+test('local-model-share: a fallback to a credit provider lowers the local share but is neither local nor paid', () => {
   const r = lms('CALL|sort-a|sort-a|job-a|75|3000\nCALL|sort-a|nebius/tier-fast|job-a|20|6000\nCALL|sort-a|bedrock/tier-micro|job-b|5|1000\nEND\n');
-  assert.match(r.line, /^CHECK local-model-share ok · .*sort-a 75%\/30% of 100\/10000/);
+  assert.match(r.line, /^CHECK local-model-share ok · .*job-a 75\/0 3000\/0 78%\/33%; job-b 0\/0 0\/0 0%\/0%; fleet total 75\/0 3000\/0 75%\/30%/);
 });
 
-test('local-model-share: paid work on a mechanical alias is red, naming key→alias with calls and tokens', () => {
+test('local-model-share: paid work on a mechanical alias is red: key→alias named first, and the key\'s paid calls and tokens', () => {
   let r = lms('CALL|sort-a|sort-a|job-a|9|900\nCALL|sort-a|anthropic/claude-model|job-b|1|1800\nCALL|sum-b|sum-b|job-a|4|400\nEND\n');
   assert.equal(r.status, 0);
   assert.match(r.line, LINE);
-  assert.match(r.line, /^CHECK local-model-share fail · paid calls on a mechanical alias: job-b→sort-a ×1 calls, 1800 tokens paid; /);
-  assert.match(r.line, /sort-a 90%\/33% of 10\/2700/);
-  // one key on two aliases, two keys on one, and a paid alias reached through another alias: each pair summed once
+  assert.match(r.line, new RegExp(`^CHECK local-model-share fail · paid calls on a mechanical alias: job-b→sort-a ×1 calls, 1800 tokens paid; ${HEAD}job-b 0/1 0/1800 0%/0%; job-a 13/0 1300/0 100%/100%; fleet total 13/1 1300/1800 92%/41%, at `));
+  // one key on two aliases, two keys on one, a paid alias reached through another: each pair summed once, most paid tokens first
   r = lms('CALL|sum-b|foundry/big-model|job-a|2|50\nCALL|sum-b|review-d|job-a|3|70\nCALL|sort-a|claude-x|job-a|1|5\nCALL|sum-b|foundry/big-model|job-b|1|9\nEND\n');
-  assert.match(r.line, /^CHECK local-model-share fail · paid calls on a mechanical alias: job-a→sum-b ×5 calls, 120 tokens paid; job-a→sort-a ×1 calls, 5 tokens paid; job-b→sum-b ×1 calls, 9 tokens paid; /);
+  assert.match(r.line, /^CHECK local-model-share fail · paid calls on a mechanical alias: job-a→sum-b ×5 calls, 120 tokens paid; job-b→sum-b ×1 calls, 9 tokens paid; job-a→sort-a ×1 calls, 5 tokens paid; /);
+  assert.match(r.line, /fleet total 0\/7 0\/134 0%\/0%/);
   r = lms('CALL|sum-b|review-d|job-a|3|70\nCALL|sum-b|sum-b|job-a|1|30\nEND\n');   // through review-d: counted, paid
-  assert.match(r.line, /^CHECK local-model-share fail · paid calls on a mechanical alias: job-a→sum-b ×3 calls, 70 tokens paid; .*sum-b 25%\/30% of 4\/100/);
+  assert.match(r.line, /job-a 1\/3 30\/70 25%\/30%; fleet total 1\/3 30\/70 25%\/30%/);
 });
 
-test('local-model-share: a call with no key alias is named "(no alias)", not dropped', () => {
-  const r = lms('CALL|sum-b|foundry/big-model||2|50\nEND\n');
-  assert.match(r.line, /^CHECK local-model-share fail · paid calls on a mechanical alias: \(no alias\)→sum-b ×2 calls, 50 tokens paid; /);
+test('local-model-share: a call with no key alias counts under "(unknown)", not dropped', () => {
+  const r = lms('CALL|sum-b|foundry/big-model||2|50\nCALL|sum-b|sum-b||1|10\nEND\n');
+  assert.match(r.line, /^CHECK local-model-share fail · paid calls on a mechanical alias: \(unknown\)→sum-b ×2 calls, 50 tokens paid; /);
+  assert.match(r.line, /\(unknown\) 1\/2 10\/50 33%\/16%; fleet total 1\/2 10\/50 33%\/16%/);
 });
 
-test('local-model-share: a mechanical alias with no calls says so; non-mechanical aliases are not listed', () => {
-  const r = lms('CALL|sort-a|sort-a|job-a|3|30\nCALL|review-d|review-d|job-a|50|500\nCALL|claude-x|claude-x|job-b|9|90\nEND\n');
-  assert.match(r.line, /^CHECK local-model-share ok · .*sort-a 100%\/100% of 3\/30, sum-b no calls, vec-c no calls/);
-  assert.doesNotMatch(r.line, /review-d|claude-x/);
+test('local-model-share: only mechanical calls count; a key with none is not listed; no calls at all is a zero total', () => {
+  let r = lms('CALL|sort-a|sort-a|job-a|3|30\nCALL|review-d|review-d|job-a|50|500\nCALL|claude-x|claude-x|job-b|9|90\nEND\n');
+  assert.match(r.line, new RegExp(`^CHECK local-model-share ok · ${HEAD}job-a 3/0 30/0 100%/100%; fleet total 3/0 30/0 100%/100%, at `));
+  assert.doesNotMatch(r.line, /job-b|review-d|claude-x/);
+  r = lms('END\n');
+  assert.match(r.line, new RegExp(`^CHECK local-model-share ok · ${HEAD}fleet total 0/0 0/0 -/-, at `));
 });
 
-test('local-model-share: a deployment the routing cannot place warns, named', () => {
+test('local-model-share: a deployment the routing cannot place warns, named; its calls are neither local nor paid', () => {
   const r = lms('CALL|sort-a|mystery-model|job-a|4|40\nCALL|sort-a|sort-a|job-a|4|60\nEND\n');
-  assert.match(r.line, /^CHECK local-model-share warn · served by a deployment of unknown provider: sort-a→mystery-model ×4; /);
-  assert.match(r.line, /sort-a 50%\/60% of 8\/100/);
+  assert.match(r.line, new RegExp(`^CHECK local-model-share warn · served by a deployment of unknown provider: sort-a→mystery-model ×4; ${HEAD}job-a 4/0 60/0 50%/60%; fleet total`));
 });
 
-test('local-model-share: large totals are shortened (k, M) in the shares; paid tokens stay exact', () => {
-  const r = lms('CALL|sort-a|sort-a|job-a|99999|12345678\nCALL|sort-a|anthropic/claude-model|job-b|1|23456\nEND\n');
-  assert.match(r.line, /job-b→sort-a ×1 calls, 23456 tokens paid/);
-  assert.match(r.line, /sort-a 99%\/99% of 100k\/12M/);
+test('local-model-share: large numbers are shortened (k, M) per key and in the total; the paid list stays exact', () => {
+  const r = lms('CALL|sort-a|sort-a|job-a|99999|12345678\nCALL|sort-a|anthropic/claude-model|job-b|1|123456\nEND\n');
+  assert.match(r.line, /job-b→sort-a ×1 calls, 123456 tokens paid/);
+  assert.match(r.line, /job-b 0\/1 0\/123k 0%\/0%; job-a 99999\/0 12M\/0 100%\/100%; fleet total 99999\/1 12M\/123k 99%\/99%/);
 });
 
-test('local-model-share: the line stays within 300 bytes; the paid keys come first and the rest is counted, not cut mid-word', () => {
+test('local-model-share: keys that pay come first, by paid tokens', () => {
+  const r = lms('CALL|sort-a|sort-a|job-a|50|50000\nCALL|sort-a|anthropic/claude-model|job-b|1|10\nCALL|sort-a|foundry/big-model|job-c|1|900\nEND\n');
+  assert.match(r.line, /\): job-c 0\/1 0\/900 0%\/0%; job-b 0\/1 0\/10 0%\/0%; job-a 50\/0 50000\/0 100%\/100%; fleet total/);
+});
+
+test('local-model-share: within 300 bytes with 40 paying keys: the paid list and the keys name what fits, the fleet total always shows', () => {
   const rows = []; for (let i = 0; i < 40; i++) rows.push(`CALL|sort-a|anthropic/claude-model|key-number-${String(i).padStart(2, '0')}|${i + 1}|${1000 * (i + 1)}`);
   const r = lms(rows.join('\n') + '\nEND\n');
   assert.ok(bytes(r.line) <= 300, `${bytes(r.line)} bytes: ${r.line}`);
   assert.match(r.line, LINE);
-  assert.match(r.line, /^CHECK local-model-share fail · paid calls on a mechanical alias: key-number-00→sort-a ×1 calls, 1000 tokens paid; /);
-  assert.match(r.line, / \+\d+ more/);
-  const named = (r.line.match(/key-number-\d\d→/g) || []).length; const more = Number(r.line.match(/ \+(\d+) more/)[1]);
+  assert.match(r.line, /^CHECK local-model-share fail · paid calls on a mechanical alias: key-number-39→sort-a ×40 calls, 40000 tokens paid; /);
+  const paidPart = r.line.split(' by key ')[0];
+  const named = (paidPart.match(/key-number-\d\d→/g) || []).length; const more = Number((paidPart.match(/ \+(\d+) more/) || [])[1]);
   assert.equal(named + more, 40, r.line);
+  assert.match(r.line, /fleet total 0\/820 0\/820k 0%\/0%, at /);
   assert.match(r.line, / · next /);
 });
 
-test('local-model-share: five mechanical aliases with long names and large totals all fit when nothing is paid', () => {
-  const names = ['alias-one-abc', 'alias-two-abc', 'alias-three-a', 'alias-four-ab', 'alias-five-ab'];
-  const routing = 'aliases:\n' + names.map((n) => `  ${n}: {mechanical: true, chain: [local/box-a, nebius/tier-x]}`).join('\n') + '\n';
-  const out = names.map((n) => `CALL|${n}|${n}|job-a|999999|987654321\nCALL|${n}|nebius/tier-x|job-a|1|1`).join('\n') + '\nEND\n';
-  const r = lms(out, { routing });
+test('local-model-share: within 300 bytes with 30 keys and nothing paid: the keys name what fits, "+N more", then the fleet total', () => {
+  const rows = []; for (let i = 0; i < 30; i++) rows.push(`CALL|sort-a|sort-a|key-number-${String(i).padStart(2, '0')}|1000|50000`);
+  const r = lms(rows.join('\n') + '\nEND\n');
   assert.ok(bytes(r.line) <= 300, `${bytes(r.line)} bytes: ${r.line}`);
-  for (const n of names) assert.match(r.line, new RegExp(`${n} 99%/99% of 1000k/987M`), r.line);
-  assert.doesNotMatch(r.line, /more/);
+  const named = (r.line.match(/key-number-\d\d /g) || []).length; const more = Number((r.line.match(/ \+(\d+) more/) || [])[1]);
+  assert.ok(named >= 2, r.line);
+  assert.equal(named + more, 30, r.line);
+  assert.match(r.line, /fleet total 30000\/0 1500k\/0 100%\/100%, at /);
 });
 
 test('local-model-share: an unreadable database, a cut-off or malformed answer, or no routing fails', () => {
@@ -134,7 +147,7 @@ function viaSsh({ hostFile, env = {} } = {}) {
 
 test('local-model-share: the gateway host is read from its one-line file, and passed after -- to ssh', () => {
   const r = viaSsh({ hostFile: 'gw-host.example\n' });
-  assert.match(r.line, /^CHECK local-model-share ok · .*sort-a 100%\/100% of 5\/50/);
+  assert.match(r.line, /^CHECK local-model-share ok · .*job-a 5\/0 50\/0 100%\/100%; fleet total/);
   const i = r.argv.indexOf('--');
   assert.ok(i > 0 && r.argv[i + 1] === 'gw-host.example', r.argv.join(' '));
   assert.ok(r.argv.includes('BatchMode=yes'));

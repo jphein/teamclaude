@@ -16,7 +16,10 @@ import { generateCertChain } from '../src/x509.js';
 // whichever org served it. `stripOverageHeaders: true` drops that family on
 // every path that parses upstream response headers while the plan-quota
 // headers still pass through and quota accounting sees the originals; the
-// default (off) forwards everything.
+// default (off) forwards everything. On the pooled path (/v1/messages) the plan
+// quota reaches the client as the pool's verdict while a seat is live (status
+// allowed, no per-seat window headers: test/pool-unified-status.test.js); the
+// relay paths carry the client's own credential and pass it unchanged.
 
 const HOUR = 3600_000;
 // Reset epochs in the future: a past reset makes _clearExpiredQuotas drop the
@@ -71,6 +74,15 @@ function assertOverageStripped(headers) {
   }
 }
 
+// The pooled path with a live seat: the pool's verdict, not the seat's (poolUnifiedHeaders).
+function assertPoolVerdict(headers) {
+  assert.equal(headers.get('anthropic-ratelimit-unified-status'), 'allowed', 'the overall status is the pool\'s: allowed');
+  for (const name of Object.keys(PLAN)) {
+    if (name === 'anthropic-ratelimit-unified-status') continue;
+    assert.equal(headers.get(name), null, `${name} is one seat's quota and must not reach the client while the pool is live`);
+  }
+}
+
 function assertPlanPassedThrough(headers) {
   for (const [name, value] of Object.entries(PLAN)) {
     assert.equal(headers.get(name), value, `${name} must pass through unchanged`);
@@ -118,7 +130,7 @@ test('isOverageHeader matches the overage family and upgrade-paths, nothing else
   assert.equal(isOverageHeader('anthropic-ratelimit-unified-overage'), false, 'needs the trailing dash');
 });
 
-test('forwarded /v1/messages: overage headers are stripped, plan-quota headers pass, updateQuota saw the originals', async () => {
+test('forwarded /v1/messages: overage headers are stripped, the plan quota is the pool\'s verdict, updateQuota saw the originals', async () => {
   const upstream = upstreamWithHeaders();
   const upstreamPort = await listen(upstream);
   const am = new AccountManager(
@@ -141,7 +153,7 @@ test('forwarded /v1/messages: overage headers are stripped, plan-quota headers p
     await res.text();
 
     assertOverageStripped(res.headers);
-    assertPlanPassedThrough(res.headers);
+    assertPoolVerdict(res.headers);
 
     // Quota accounting ran on the unstripped copy.
     assert.equal(seen.length, 1);
@@ -176,7 +188,7 @@ for (const [label, extra] of [['unset (the default)', {}], ['false', { stripOver
       assert.equal(res.status, 200);
       await res.text();
       for (const [name, value] of Object.entries(OVERAGE)) assert.equal(res.headers.get(name), value, name);
-      assertPlanPassedThrough(res.headers);
+      assertPoolVerdict(res.headers);
     } finally {
       proxy.close();
       upstream.close();
@@ -719,7 +731,7 @@ for (const dispatched of [false, true]) {
       for (const [name, value] of Object.entries(OVERAGE)) {
         assert.equal(headers.get(name), stripped ? null : value, `${label}: ${name}`);
       }
-      assertPlanPassedThrough(headers);
+      assertPoolVerdict(headers);
     };
 
     try {

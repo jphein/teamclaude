@@ -14,7 +14,9 @@ import { spawnServer } from '../test-helpers/spawn-server.js';
 // /v1/messages with one overage header and one plan-quota header.
 
 const OVERAGE = 'anthropic-ratelimit-unified-overage-disabled-reason';
-const PLAN = 'anthropic-ratelimit-unified-5h-status';
+// the overall status: allowed whether it is the seat's or the pool's verdict (a live pool drops the per-seat
+// window headers, test/pool-unified-status.test.js), so it is the control that the overage switch strips nothing else
+const PLAN = 'anthropic-ratelimit-unified-status';
 
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));

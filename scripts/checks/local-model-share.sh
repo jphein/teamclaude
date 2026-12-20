@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 # CHECK local-model-share: local-first on the forge gateway (LiteLLM), weekly (docs/CHECKS.md; Flow 208a8b03).
 #   For every alias the gateway's routing marks `mechanical: true` (its chain must start on a local model), the share
-#   of the last 7 days' successful calls that a local model served, and how many a paid provider served.
+#   of the last 7 days' successful calls AND tokens that a local model served; paid work is named per key.
 #   ok:   no mechanical call was served by a paid provider. A fallback to a credit provider (nebius, bedrock) lowers
-#         the local share and is named on the line, but is not paid.
+#         the local shares, but is not paid.
 #   warn: a call was served by a deployment the routing cannot place (no provider/ prefix, not an alias it knows).
 #   fail: a mechanical call was served by a paid provider (anthropic, foundry), directly or through an alias whose
-#         chain starts on one; or the database cannot be read, answers cut off or malformed; or the routing names no
-#         mechanical alias (an unreadable file reads the same); or no gateway host is configured.
+#         chain starts on one; the line names each key (its key alias) as "key→alias ×n calls, t tokens paid". Also
+#         fail: the database cannot be read, answers cut off or malformed; the routing names no mechanical alias (an
+#         unreadable file reads the same); or no gateway host is configured.
 # Which alias a call asked for: model_group, or, for a call the router moved on by fallback, original_model_group.
 # Both are router-owned (LiteLLM strips them from a client's request body; see forge-keys.sh), and the origin is
 # trusted only when attempted_fallbacks >= 1, as in forge-keys. What served it: model_group, a deployment named
 # <provider>/<model> (the gateway renders every deployment that way), or an alias, whose first chain entry serves.
-# Read-only: one SELECT batch through psql inside forge-db-1, over ssh to the gateway's docker host. No key, key hash
-# or token is selected; names are reduced to [A-Za-z0-9._:/-] in SQL, so a | or a newline in one cannot break the
-# protocol.
+# Which key: the key alias LiteLLM records in the call's metadata (user_api_key_alias), a name; tokens: total_tokens,
+# a count. Read-only: one SELECT batch through psql inside forge-db-1, over ssh to the gateway's docker host. No key,
+# key hash or token value is selected (no join to the key table); names are reduced to [A-Za-z0-9._:/-] in SQL, so a
+# | or a newline in one cannot break the protocol.
+# The line is held to 300 bytes (lib.sh check_flow_row's limit): the paid keys first, then unknown deployments, then
+# the shares; a list that does not fit names what fits and counts the rest ("+N more").
 # The host is not in this public repo: FORGE_DB_HOST, else the one line of ~/.config/teamclaude-checks/forge-db-host.
 # Only a host name is read from that file (letters, digits, . and -, not starting with -), never shell or environment,
 # so it cannot set a test seam (the units take no variables from outside; test/checks-install.test.js).
@@ -23,9 +27,10 @@
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 NAME=local-model-share
-NEXT="next run Monday 05:20, after forge-models · owner: the gateway checks (docs/CHECKS.md)"
+NEXT="next Mon 05:20 · owner: gateway checks"
 LOCAL_PROVIDERS=" local "
 PAID_PROVIDERS=" anthropic foundry "
+LINE_MAX=300
 routing=${CHECK_LMS_ROUTING:-${FORGE_GATEWAY_DIR:-$HOME/Projects/forge-gateway}/registry/routing.yaml}
 
 # routing.yaml is flow style, one alias a line:  <alias>: {mechanical: true|false, chain: [p/m, p/m, ...]}
@@ -61,18 +66,21 @@ SELECT 'CALL',
                             AND coalesce(s.metadata::jsonb ->> 'original_model_group', '') <> ''
                            THEN s.metadata::jsonb ->> 'original_model_group' ELSE s.model_group END,
                       '[^A-Za-z0-9._:/-]', '?', 'g'),
-       regexp_replace(s.model_group, '[^A-Za-z0-9._:/-]', '?', 'g'), count(*)
+       regexp_replace(s.model_group, '[^A-Za-z0-9._:/-]', '?', 'g'),
+       regexp_replace(coalesce(s.metadata::jsonb ->> 'user_api_key_alias', ''), '[^A-Za-z0-9._:/-]', '?', 'g'),
+       count(*), coalesce(sum(s.total_tokens), 0)
   FROM "LiteLLM_SpendLogs" s
  WHERE s."startTime" > now() - interval '7 days' AND s.status = 'success' AND coalesce(s.model_group, '') <> ''
- GROUP BY 2, 3;
+ GROUP BY 2, 3, 4;
 SELECT 'END';
 SQL
 ) || check_emit "$NAME" fail "cannot read the gateway database (forge-db-1) at $(check_now)" "$NEXT"
-# a cut-off answer must not read as "all local": END exactly once and last; every other row CALL|asked|served|n with
-# n at most 18 digits (bash compares it as a number; see forge-keys.sh)
-N='[0-9]{1,18}'
+# a cut-off answer must not read as "all local": END exactly once and last; every other row
+# CALL|asked|served|key alias (may be empty)|calls|tokens, each number at most 15 digits (bash multiplies a sum by 100
+# for a share, and that must stay inside 64 bits)
+N='[0-9]{1,15}'
 { [ "$(tail -n 1 <<<"$out")" = END ] && [ "$(grep -cx 'END' <<<"$out")" = 1 ] \
-  && ! grep -vqE "^(END|CALL\|[^|]+\|[^|]+\|$N)$" <<<"$out"; } \
+  && ! grep -vqE "^(END|CALL\|[^|]+\|[^|]+\|[^|]*\|$N\|$N)$" <<<"$out"; } \
   || check_emit "$NAME" fail "gateway database answered incompletely or malformed at $(check_now)" "$NEXT"
 
 provider_of() { # served name -> its provider, or "" when the routing cannot place it
@@ -80,27 +88,64 @@ provider_of() { # served name -> its provider, or "" when the routing cannot pla
   case $s in */*) printf '%s' "${s%%/*}"; return ;; esac
   [ -n "${first[$s]:-}" ] && case ${first[$s]} in */*) printf '%s' "${first[$s]%%/*}" ;; esac
 }
-declare -A total=() loc=() paid=()
-unknown=(); paidnames=()
-while IFS='|' read -r tag asked served n; do
+declare -A calls=() toks=() lcalls=() ltoks=() pcalls=() ptoks=() ucalls=()
+paidkeys=(); unknownkeys=()   # first-seen order
+while IFS='|' read -r tag asked served key n t; do
   [ "$tag" = CALL ] && [ -n "${mech[$asked]:-}" ] || continue
-  total[$asked]=$(( ${total[$asked]:-0} + n ))
+  n=$((10#$n)); t=$((10#$t))
+  calls[$asked]=$(( ${calls[$asked]:-0} + n )); toks[$asked]=$(( ${toks[$asked]:-0} + t ))
   p=$(provider_of "$served")
-  if [ -z "$p" ]; then unknown+=("$asked→$served ×$n")
-  elif [[ "$LOCAL_PROVIDERS" == *" $p "* ]]; then loc[$asked]=$(( ${loc[$asked]:-0} + n ))
-  elif [[ "$PAID_PROVIDERS" == *" $p "* ]]; then paid[$asked]=$(( ${paid[$asked]:-0} + n )); fi
+  if [ -z "$p" ]; then
+    k="$asked→$served"; [ -n "${ucalls[$k]:-}" ] || unknownkeys+=("$k"); ucalls[$k]=$(( ${ucalls[$k]:-0} + n ))
+  elif [[ "$LOCAL_PROVIDERS" == *" $p "* ]]; then
+    lcalls[$asked]=$(( ${lcalls[$asked]:-0} + n )); ltoks[$asked]=$(( ${ltoks[$asked]:-0} + t ))
+  elif [[ "$PAID_PROVIDERS" == *" $p "* ]]; then
+    k="${key:-(no alias)}→$asked"; [ -n "${pcalls[$k]:-}" ] || paidkeys+=("$k")
+    pcalls[$k]=$(( ${pcalls[$k]:-0} + n )); ptoks[$k]=$(( ${ptoks[$k]:-0} + t ))
+  fi
 done <<<"$out"
 
-parts=()
+short() { # a total, shortened for the shares: exact below 100000, then k, then M (rounded down)
+  local v=$1
+  if [ "$v" -lt 100000 ]; then printf '%s' "$v"
+  elif [ "$v" -lt 10000000 ]; then printf '%sk' $(( v / 1000 ))
+  else printf '%sM' $(( v / 1000000 )); fi
+}
+pct() { [ "$2" -gt 0 ] && printf '%s%%' $(( $1 * 100 / $2 )) || printf -- '-'; }
+
+paid=(); unknown=(); shares=()
+for k in "${paidkeys[@]}"; do paid+=("$k ×${pcalls[$k]} calls, ${ptoks[$k]} tokens paid"); done
+for k in "${unknownkeys[@]}"; do unknown+=("$k ×${ucalls[$k]}"); done
 for a in $aliases; do
-  t=${total[$a]:-0}
-  if [ "$t" -eq 0 ]; then parts+=("$a no calls"); continue; fi
-  parts+=("$a local $(( ${loc[$a]:-0} * 100 / t ))% of $t (paid ${paid[$a]:-0})")
-  [ "${paid[$a]:-0}" -gt 0 ] && paidnames+=("$a ×${paid[$a]}")
+  c=${calls[$a]:-0}; t=${toks[$a]:-0}
+  if [ "$c" -eq 0 ]; then shares+=("$a no calls"); continue; fi
+  shares+=("$a $(pct "${lcalls[$a]:-0}" "$c")/$(pct "${ltoks[$a]:-0}" "$t") of $(short "$c")/$(short "$t")")
 done
-status=ok; why=()
-[ ${#unknown[@]} -gt 0 ] && { status=warn; why+=("served by a deployment of unknown provider: $(IFS=,; echo "${unknown[*]}" | sed 's/,/, /g')"); }
-[ ${#paidnames[@]} -gt 0 ] && { status=fail; why+=("paid calls on a mechanical alias: $(IFS=,; echo "${paidnames[*]}" | sed 's/,/, /g')"); }
-fact="mechanical aliases, last 7 days: $(IFS=';'; echo "${parts[*]}" | sed 's/;/, /g')"
-[ ${#why[@]} -gt 0 ] && fact="$(IFS=';'; echo "${why[*]}" | sed 's/;/; /g'); $fact"
-check_emit "$NAME" "$status" "$fact, at $(check_now)" "$NEXT"
+status=ok
+[ ${#unknown[@]} -gt 0 ] && status=warn
+[ ${#paid[@]} -gt 0 ] && status=fail
+
+# the fact, within the line's byte budget: each section is "<head><item><sep><item>..."; a section that runs out of
+# room ends in " +N more" (N = the items not named), and a section with no room at all is left out
+nbytes() { local LC_ALL=C s=$1; printf '%s' "${#s}"; }
+at=", at $(check_now)"
+room=$(( LINE_MAX - $(nbytes "CHECK $NAME $status · ") - $(nbytes "$at · $NEXT") ))
+fact=""
+section() { # head sep items...
+  local head=$1 sep=$2 cur try more i n; shift 2; n=$#
+  [ "$n" -gt 0 ] || return 0
+  cur="${fact:+$fact; }$head"; i=0
+  for it in "$@"; do
+    try=$cur; [ "$i" -gt 0 ] && try+=$sep; try+=$it
+    more=$(( n - i - 1 )); local tail=""; [ "$more" -gt 0 ] && tail=" +$more more"
+    if [ "$(nbytes "$try$tail")" -gt "$room" ]; then break; fi
+    cur=$try; i=$(( i + 1 ))
+  done
+  [ "$i" -eq 0 ] && { [ "$(nbytes "$cur +$n more")" -le "$room" ] && fact="$cur +$n more"; return 0; }
+  [ "$i" -lt "$n" ] && cur+=" +$(( n - i )) more"
+  fact=$cur
+}
+section "paid calls on a mechanical alias: " "; " "${paid[@]}"
+section "served by a deployment of unknown provider: " ", " "${unknown[@]}"
+section "local calls/tokens, 7 days: " ", " "${shares[@]}"
+check_emit "$NAME" "$status" "$fact$at" "$NEXT"

@@ -33,7 +33,7 @@ test('local-model-share: all-local mechanical work is ok; per alias the local sh
   const r = lms('CALL|sort-a|sort-a|job-a|90|9000\nCALL|sort-a|local/box-coder|job-b|10|1000\nCALL|sum-b|sum-b|job-a|40|4000\nCALL|vec-c|vec-c|job-c|7|0\nEND\n');
   assert.equal(r.status, 0);
   assert.match(r.line, LINE);
-  assert.match(r.line, /^CHECK local-model-share ok · mechanical, 7 days, local share of calls\/tokens: sort-a 100%\/100% of 100\/10000, sum-b 100%\/100% of 40\/4000, vec-c 100%\/- of 7\/0, at \d\d:\d\d · /);
+  assert.match(r.line, /^CHECK local-model-share ok · local calls\/tokens, 7 days: sort-a 100%\/100% of 100\/10000, sum-b 100%\/100% of 40\/4000, vec-c 100%\/- of 7\/0, at \d\d:\d\d · /);
 });
 
 test('local-model-share: a fallback to a credit provider lowers both shares but is not paid', () => {
@@ -50,7 +50,8 @@ test('local-model-share: paid work on a mechanical alias is red, naming key→al
   // one key on two aliases, two keys on one, and a paid alias reached through another alias: each pair summed once
   r = lms('CALL|sum-b|foundry/big-model|job-a|2|50\nCALL|sum-b|review-d|job-a|3|70\nCALL|sort-a|claude-x|job-a|1|5\nCALL|sum-b|foundry/big-model|job-b|1|9\nEND\n');
   assert.match(r.line, /^CHECK local-model-share fail · paid calls on a mechanical alias: job-a→sum-b ×5 calls, 120 tokens paid; job-a→sort-a ×1 calls, 5 tokens paid; job-b→sum-b ×1 calls, 9 tokens paid; /);
-  assert.match(r.line, /sum-b 0%\/0% of 6\/129/);
+  r = lms('CALL|sum-b|review-d|job-a|3|70\nCALL|sum-b|sum-b|job-a|1|30\nEND\n');   // through review-d: counted, paid
+  assert.match(r.line, /^CHECK local-model-share fail · paid calls on a mechanical alias: job-a→sum-b ×3 calls, 70 tokens paid; .*sum-b 25%\/30% of 4\/100/);
 });
 
 test('local-model-share: a call with no key alias is named "(no alias)", not dropped', () => {

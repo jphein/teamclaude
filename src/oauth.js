@@ -221,13 +221,16 @@ export async function readRefreshErrorBody(res, { max = REFRESH_BODY_MAX_BYTES, 
   /** @type {Buffer[]} */
   const chunks = [];
   let bytes = 0;
-  const reader = body.getReader();
+  /** @type {ReadableStreamDefaultReader<Uint8Array>|undefined} */
+  let reader;
   /** @type {ReturnType<typeof setTimeout>|undefined} */
   let timer;
   /** @type {Promise<never>} */
   const expired = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('body read timed out')), wait); });
   expired.catch(() => {});
   try {
+    // A locked or otherwise unreadable stream throws here: unreadable, not thrown.
+    reader = body.getReader();
     for (;;) {
       const { done, value } = await Promise.race([reader.read(), expired]);
       if (done) break;
@@ -239,7 +242,7 @@ export async function readRefreshErrorBody(res, { max = REFRESH_BODY_MAX_BYTES, 
       chunks.push(Buffer.from(value));
     }
   } catch {
-    reader.cancel().catch(() => {});
+    reader?.cancel().catch(() => {});
     return unreadable(bytes);
   } finally {
     clearTimeout(timer);

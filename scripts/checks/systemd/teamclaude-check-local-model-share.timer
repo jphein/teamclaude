@@ -1,0 +1,10 @@
+[Unit]
+Description=CHECK local-model-share timer (Mon 05:20, after forge-models at 04:50)
+
+[Timer]
+OnCalendar=Mon *-*-* 05:20
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

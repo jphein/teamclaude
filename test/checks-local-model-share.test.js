@@ -3,7 +3,7 @@
 // Fixtures: a routing.yaml in the gateway's flow style and canned psql output (the CHECK_LMS_PSQL test input).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, chmodSync } from 'node:fs';
+import { writeFileSync, readFileSync, chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fresh, run, LINE } from '../test-helpers/checks-harness.js';
 
@@ -79,6 +79,40 @@ test('local-model-share: with no test psql and no gateway host configured it fai
   const r = run('local-model-share.sh', { CHECK_LMS_ROUTING: rt, FORGE_DB_HOST: '' });
   assert.equal(r.status, 0);
   assert.match(r.line, /^CHECK local-model-share fail · no gateway host configured \(FORGE_DB_HOST\)/);
+});
+
+// the host lives outside the repo: FORGE_DB_HOST, else ~/.config/teamclaude-checks/forge-db-host (a host name only)
+function viaSsh({ hostFile, env = {} } = {}) {
+  const d = fresh(); const home = join(d, 'home'); const bin = join(d, 'bin'); const rt = join(d, 'routing.yaml');
+  mkdirSync(join(home, '.config/teamclaude-checks'), { recursive: true }); mkdirSync(bin);
+  writeFileSync(rt, ROUTING);
+  if (hostFile !== undefined) writeFileSync(join(home, '.config/teamclaude-checks/forge-db-host'), hostFile);
+  writeFileSync(join(bin, 'ssh'), `#!/bin/sh\nprintf '%s\\n' "$@" > '${join(d, 'argv')}'\ncat >/dev/null\nprintf 'CALL|sort-a|sort-a|5\\nEND\\n'\n`);
+  chmodSync(join(bin, 'ssh'), 0o755);
+  const r = run('local-model-share.sh', { CHECK_LMS_ROUTING: rt, HOME: home, PATH: `${bin}:${process.env.PATH}`, ...env });
+  let argv = []; try { argv = readFileSync(join(d, 'argv'), 'utf8').split('\n'); } catch { /* ssh never ran */ }
+  return { ...r, argv };
+}
+
+test('local-model-share: the gateway host is read from its one-line file, and passed after -- to ssh', () => {
+  const r = viaSsh({ hostFile: 'gw-host.example\n' });
+  assert.match(r.line, /^CHECK local-model-share ok · .*sort-a local 100% of 5/);
+  const i = r.argv.indexOf('--');
+  assert.ok(i > 0 && r.argv[i + 1] === 'gw-host.example', r.argv.join(' '));
+  assert.ok(r.argv.includes('BatchMode=yes'));
+});
+
+test('local-model-share: FORGE_DB_HOST wins over the file', () => {
+  const r = viaSsh({ hostFile: 'file-host\n', env: { FORGE_DB_HOST: 'env-host' } });
+  assert.equal(r.argv[r.argv.indexOf('--') + 1], 'env-host');
+});
+
+test('local-model-share: a host that is not a host name fails and never reaches ssh', () => {
+  for (const bad of ['-oProxyCommand=touch_x', 'a;b', 'host name', 'x$(id)', '.', '', '\n', ' gw-host']) {
+    const r = viaSsh({ hostFile: bad });
+    assert.match(r.line, /^CHECK local-model-share fail · the configured gateway host is not a host name/, bad);
+    assert.deepEqual(r.argv, [], bad);
+  }
 });
 
 test('local-model-share: the SQL is read-only, 7 days, success only, names pass regexp_replace, fallback origin trusted only with attempts', () => {

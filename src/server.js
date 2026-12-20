@@ -322,8 +322,9 @@ const CONNECTION_SPECIFIC_HEADERS = new Set([
 // anthropic-ratelimit-unified-upgrade-paths) is removed, and only from the
 // client-bound copy. The plan-quota headers (5h, 7d and 7d_oi status,
 // utilization and reset, the overall status, representative-claim, fallback)
-// always pass through: the client needs them for its usage readout, and they
-// describe the account that actually served the request. updateQuota receives
+// are not this switch's: on the pooled path they reach the client as the
+// pool's verdict while a seat is live (poolUnifiedHeaders below), and
+// unchanged otherwise and on the relay paths. updateQuota receives
 // the unfiltered headers either way and does not persist the overage family.
 // The default (false) passes everything through unchanged.
 // relayHttpForward (absolute-form relay) is filtered too, for consistency:
@@ -339,6 +340,72 @@ const OVERAGE_HEADER_NAMES = new Set(['anthropic-ratelimit-unified-upgrade-paths
 export function isOverageHeader(name) {
   const lk = String(name).toLowerCase();
   return lk.startsWith(OVERAGE_HEADER_PREFIX) || OVERAGE_HEADER_NAMES.has(lk);
+}
+
+// The POOL's verdict, not the serving seat's. Claude Code walls a session from
+// the anthropic-ratelimit-unified-* headers of whichever seat served it: one
+// seat near the end of its 5h window makes the client print "Usage limit
+// reached · resets <time>" (or its grace and cut-off notices) while other seats
+// can still serve. So whenever the request's model family has a live seat
+// (AccountManager.liveSeatsForModel), the client-bound copy of a successful
+// response says `anthropic-ratelimit-unified-status: allowed` and carries none
+// of the per-seat names below. At zero live seats it is a real wall and the
+// upstream headers pass unchanged; an error response (4xx/5xx) always passes
+// unchanged. No config: this is the fleet rule. updateQuota has already read
+// the unfiltered set by the time the client copy is built.
+//
+// The names upstream sends for one seat's plan quota. updateQuota reads the
+// overall status, and each window's (5h, 7d, 7d_oi) status, utilization and
+// reset. The rest are what the client reads for its own limit notices: the
+// overall reset, a window's surpassed-threshold, representative-claim,
+// fallback, fallback-percentage and a warning. Utilization is dropped too: the
+// client derives its own "approaching the limit" warning from it. Any other
+// name of the per-seat shape (a window this list does not name yet, such as a
+// new family's 7d bucket) is dropped by isPoolDroppedHeader's shape rule. The
+// overage family is not touched here; stripOverageHeaders governs it.
+export const POOL_DROPPED_UNIFIED_HEADERS = Object.freeze([
+  'anthropic-ratelimit-unified-reset',
+  ...['5h', '7d', '7d_oi'].flatMap((w) => ['status', 'utilization', 'reset', 'surpassed-threshold']
+    .map((f) => `anthropic-ratelimit-unified-${w}-${f}`)),
+  'anthropic-ratelimit-unified-representative-claim',
+  'anthropic-ratelimit-unified-fallback',
+  'anthropic-ratelimit-unified-fallback-percentage',
+  'anthropic-ratelimit-unified-warning',
+]);
+const POOL_STATUS_HEADER = 'anthropic-ratelimit-unified-status';
+const UNIFIED_PREFIX = 'anthropic-ratelimit-unified-';
+
+/**
+ * A per-seat plan-quota header: a listed name, or any unified header other than
+ * the overall status and the overage family.
+ * @param {string} name
+ * @returns {boolean}
+ */
+function isPoolDroppedHeader(name) {
+  const lk = String(name).toLowerCase();
+  return lk.startsWith(UNIFIED_PREFIX) && lk !== POOL_STATUS_HEADER && !isOverageHeader(lk);
+}
+
+/**
+ * The client-bound headers with the pool's verdict in place of the seat's: the
+ * overall status `allowed`, every per-seat quota header dropped, the rest kept.
+ * A response with no unified quota header is returned as it is. Never modifies
+ * its argument.
+ * @param {Record<string, string>} headers
+ * @returns {Record<string, string>}
+ */
+export function poolUnifiedHeaders(headers) {
+  const names = Object.keys(headers);
+  if (!names.some((k) => { const lk = k.toLowerCase(); return lk === POOL_STATUS_HEADER || isPoolDroppedHeader(lk); })) return { ...headers };
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.toLowerCase();
+    if (lk === POOL_STATUS_HEADER || isPoolDroppedHeader(lk)) continue;
+    out[k] = v;
+  }
+  out[POOL_STATUS_HEADER] = 'allowed';
+  return out;
 }
 
 // Read off the shared config object (like eventLogging) when a request is
@@ -6576,7 +6643,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // headers). Most connection-specific names would make writeHead throw,
     // behind the MITM's h2 server above all (see CONNECTION_SPECIFIC_HEADERS).
     /** @type {Record<string, string>} */
-    const responseHeaders = {};
+    let responseHeaders = {};
     for (const [key, value] of upstreamRes.headers.entries()) {
       if (CONNECTION_SPECIFIC_HEADERS.has(key)) continue;
       // Ours, set before this head (see the listener): an upstream copy would win the merge.
@@ -6587,6 +6654,15 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       // isOverageHeader); updateQuota above already saw the full header set.
       if (ctx.stripOverage === true && isOverageHeader(key)) continue;
       responseHeaders[key] = value;
+    }
+    // The pool's verdict, not this seat's (see poolUnifiedHeaders): while the
+    // request's family has a live seat, the client is told `allowed` with no
+    // per-seat reset or warning. Counted only when a unified header is present,
+    // and after updateQuota above, so this seat's own response is in the count.
+    if (upstreamRes.status < 400
+        && Object.keys(responseHeaders).some((k) => k === POOL_STATUS_HEADER || isPoolDroppedHeader(k))
+        && accountManager.liveSeatsForModel(ctx.model) > 0) {
+      responseHeaders = poolUnifiedHeaders(responseHeaders);
     }
 
     // A headerless stream is told it is one (see `streamAssumed` above).

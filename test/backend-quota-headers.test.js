@@ -103,14 +103,15 @@ for (const [label, extra] of [['unset (the default)', {}], ['false', { synthesiz
   });
 }
 
-test('an upstream that states its own unified quota is never overwritten', async () => {
+test('an upstream that states its own unified quota gets no synthesized windows mixed in', async () => {
   const own = {
     'anthropic-ratelimit-unified-status': 'allowed_warning',
     'anthropic-ratelimit-unified-5h-utilization': '0.9',
   };
   const { res } = await through({ synthesizeQuotaHeaders: true }, own);
-  assert.equal(res.headers.get('anthropic-ratelimit-unified-5h-utilization'), '0.9');
-  assert.equal(res.headers.get('anthropic-ratelimit-unified-status'), 'allowed_warning');
+  // a live pool states its own verdict in place of the seat's (test/pool-unified-status.test.js)
+  assert.equal(res.headers.get('anthropic-ratelimit-unified-status'), 'allowed');
+  assert.equal(res.headers.get('anthropic-ratelimit-unified-5h-utilization'), null);
   assert.equal(res.headers.get('anthropic-ratelimit-unified-7d-utilization'), null, 'and nothing is mixed in beside it');
 });
 

@@ -7223,35 +7223,63 @@ export class AccountManager {
    */
   liveByModel(defaultReason) {
     const now = Date.now();
-    const verdict = defaultReason ?? new Map(this.accounts.map((a) => [a, this.unavailableReason(a)]));
+    const verdict = defaultReason ?? this._defaultVerdicts();
     /** @type {Record<string, {model: string, live_seats: number, next_reset: string|null, barred: Record<string, number>}>} */
     const out = {};
-    for (const family of LIVE_BY_MODEL_FAMILIES) {
-      const model = this._familyProbeModel(family);
-      let live = 0;
-      let next = Infinity;
-      /** @type {Record<string, number>} */
-      const barred = {};
-      for (const account of this.accounts) {
-        const first = verdict.get(account) ?? null;
-        // Still marked throttled after the default ask: a cap answered before the throttle check (xreview r2), so
-        // a second ask could flip it. Every family's gate includes the shared caps, so the default verdict holds.
-        // Only a throttle the gate reads: status and an end (unavailableReason's own condition, xreview r9).
-        const keep = first != null && (MODEL_INDEPENDENT_REASONS.has(first) || (account.status === 'throttled' && !!account.rateLimitedUntil));
-        const reason = keep ? first : this.unavailableReason(account, model);
-        if (reason == null) { live++; continue; }
-        barred[reason] = (barred[reason] || 0) + 1;
-        if (!this._routeAllows(account, model)) continue;
-        const when = this._backWhen(account, now, model);
-        if (when.unknown) continue;
-        const ends = [when.end, this._modelDeniedUntil(account, model, now)].filter((t) => t != null);
-        const back = ends.length ? Math.max(.../** @type {number[]} */ (ends)) : null;
-        if (back == null || this._spendBarsAt(account, back)) continue;
-        if (back < next) next = back;
-      }
-      out[family] = { model, live_seats: live, next_reset: isoOrNull(next), barred };
-    }
+    for (const family of LIVE_BY_MODEL_FAMILIES) out[family] = this._familyLive(family, verdict, now);
     return { live_by_model: out };
+  }
+
+  /** Each seat's default verdict (unavailableReason with no model), asked once. */
+  _defaultVerdicts() {
+    return new Map(this.accounts.map((a) => [a, this.unavailableReason(a)]));
+  }
+
+  /**
+   * One family's entry of live_by_model (see liveByModel for the rules): its probe
+   * model, live seats, next return and the reasons the barred seats give.
+   * @param {string} family @param {Map<any, string|null>} verdict @param {number} now
+   * @returns {{model: string, live_seats: number, next_reset: string|null, barred: Record<string, number>}}
+   */
+  _familyLive(family, verdict, now) {
+    const model = this._familyProbeModel(family);
+    let live = 0;
+    let next = Infinity;
+    /** @type {Record<string, number>} */
+    const barred = {};
+    for (const account of this.accounts) {
+      const first = verdict.get(account) ?? null;
+      // Still marked throttled after the default ask: a cap answered before the throttle check (xreview r2), so
+      // a second ask could flip it. Every family's gate includes the shared caps, so the default verdict holds.
+      // Only a throttle the gate reads: status and an end (unavailableReason's own condition, xreview r9).
+      const keep = first != null && (MODEL_INDEPENDENT_REASONS.has(first) || (account.status === 'throttled' && !!account.rateLimitedUntil));
+      const reason = keep ? first : this.unavailableReason(account, model);
+      if (reason == null) { live++; continue; }
+      barred[reason] = (barred[reason] || 0) + 1;
+      if (!this._routeAllows(account, model)) continue;
+      const when = this._backWhen(account, now, model);
+      if (when.unknown) continue;
+      const ends = [when.end, this._modelDeniedUntil(account, model, now)].filter((t) => t != null);
+      const back = ends.length ? Math.max(.../** @type {number[]} */ (ends)) : null;
+      if (back == null || this._spendBarsAt(account, back)) continue;
+      if (back < next) next = back;
+    }
+    return { model, live_seats: live, next_reset: isoOrNull(next), barred };
+  }
+
+  /**
+   * How many seats can serve `model`'s family now: live_by_model's live_seats for
+   * that family (the same verdicts, through _familyLive), without building the
+   * other families' entries; a model outside LIVE_BY_MODEL_FAMILIES gets the
+   * default liveSeats(). The client-bound copy of a response says "allowed" while
+   * this is above 0 (server.js poolUnifiedHeaders).
+   * @param {string|null|undefined} model
+   * @returns {number}
+   */
+  liveSeatsForModel(model) {
+    const family = modelFamily(model);
+    if (!LIVE_BY_MODEL_FAMILIES.includes(family)) return this.liveSeats().live_seats;
+    return this._familyLive(family, this._defaultVerdicts(), Date.now()).live_seats;
   }
 
   /**

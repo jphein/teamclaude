@@ -5418,35 +5418,39 @@ async function relayOnClientCredential(req, res, upstream, sx, route, ctx) {
 // the inspected one must not then put its older verdict over that newer one.
 // Each response takes a number when its headers arrive (observeQuotaHeaders);
 // a store commits only when no response observed after it has stored
-// (commitQuota). Per account manager (a WeakMap: a manager that is gone takes
-// its counters with it), per account index, as updateQuota is keyed.
-/** @type {WeakMap<object, Map<number, { seen: number, stored: number }>>} */
+// (commitQuota). Keyed by the account object itself, not its index (W3x
+// xreview r4 #2): removing an account renumbers the rest, and a response in
+// flight across that must keep its own account's order, not meet the order of
+// whichever account held its index before. A WeakMap: an account that is gone
+// takes its counters with it. A response with no rate-limit headers states no
+// verdict and takes no part in the order (r4 #1; storeQuota).
+/** @type {WeakMap<object, { seen: number, stored: number }>} */
 const quotaOrder = new WeakMap();
 
 /**
  * This response's place in its account's header-observation order.
- * @param {object} am
- * @param {number} index
+ * @param {object} account
  */
-function observeQuotaHeaders(am, index) {
-  let byIndex = quotaOrder.get(am);
-  if (!byIndex) quotaOrder.set(am, byIndex = new Map());
-  const entry = byIndex.get(index) || { seen: 0, stored: 0 };
+function observeQuotaHeaders(account) {
+  const entry = quotaOrder.get(account) || { seen: 0, stored: 0 };
   entry.seen += 1;
-  byIndex.set(index, entry);
+  quotaOrder.set(account, entry);
   return entry.seen;
 }
 
 /**
  * Run `store` unless a response observed after `seq` on this account has
- * already stored its quota; then `seq` is the newest stored. False when skipped.
- * @param {object} am
- * @param {number} index
+ * already stored its quota, or the account is no longer registered (r4 #2:
+ * `store` stores at the account's CURRENT index); then `seq` is the newest
+ * stored. False when skipped.
+ * @param {{ accounts: object[] }} am
+ * @param {object} account
  * @param {number} seq
  * @param {() => void} store
  */
-function commitQuota(am, index, seq, store) {
-  const entry = quotaOrder.get(am)?.get(index);
+function commitQuota(am, account, seq, store) {
+  if (!am.accounts.includes(account)) return false;
+  const entry = quotaOrder.get(account);
   if (entry && entry.stored > seq) return false;
   store();
   if (entry) entry.stored = Math.max(entry.stored, seq);
@@ -6107,7 +6111,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // account an empty object and its quota never landed.
     // Its place in the account's header-observation order, taken now that its
     // headers are here (W3x xreview r3 #1; commitQuota).
-    const quotaSeq = observeQuotaHeaders(accountManager, account.index);
+    const quotaSeq = observeQuotaHeaders(account);
     /** @type {Record<string, string>} */
     const rateLimitHeaders = {};
     for (const [key, value] of upstreamRes.headers.entries()) {
@@ -6137,11 +6141,14 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // A store, immediate or deferred by the inspection below, never overwrites
     // a verdict stored from a response whose headers came back later on this
     // account (W3x xreview r3 #1): it is skipped, and the newer one stands.
+    // A response with no rate-limit headers states no verdict, so it stores
+    // what updateQuota keeps besides one (the model seen) and takes no part in
+    // that order: it never outranks a real verdict still being read (r4 #1).
     const storeQuota = () => {
-      if (!nonRetryable429) {
-        commitQuota(accountManager, account.index, quotaSeq,
-          () => accountManager.updateQuota(account.index, rateLimitHeaders, ctx.model, { requestId: reqId, httpStatus: upstreamRes.status }));
-      }
+      if (nonRetryable429) return;
+      const store = () => accountManager.updateQuota(account.index, rateLimitHeaders, ctx.model, { requestId: reqId, httpStatus: upstreamRes.status });
+      if (Object.keys(rateLimitHeaders).length === 0) store();
+      else commitQuota(accountManager, account, quotaSeq, store);
     };
     if (!inspect429) storeQuota();
 

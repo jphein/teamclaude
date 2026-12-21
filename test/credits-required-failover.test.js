@@ -852,3 +852,75 @@ test('r3 #1 (control): a 200 observed BEFORE the inspected 429 does not stop the
     });
   });
 });
+
+// ── r4 #1: a later response with NO rate-limit headers states no verdict, so it never outranks an inspected 429's ──
+// The seat says `allowed` first. Then a JSON 429 (bare unified rejection) is inspected, its body held open; while it
+// is out a 503 with no rate-limit headers comes back on the same seat. When A's body ends (or its read times out),
+// its rejection is the newest verdict there is and must be stored.
+const NO_QUOTA_503 = [503, JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'busy' } }), {}];
+
+/** Upstream: a 200 `allowed` first, then a held-open 429 (A, finishA ends it), then `later` for every request. */
+function allowedHeldThenLater(/** @type {any} */ later) {
+  const inner = heldThenLater(later);
+  let m = 0;
+  return { behave: () => (m++ === 0 ? [200, '{}', ALLOWED] : inner.behave()), finishA: inner.finishA };
+}
+
+test('r4 #1: an inspected 429 whose body ends after a later headerless 503 still stores its rejection', async () => {
+  await quiet(async () => {
+    const up = allowedHeldThenLater(NO_QUOTA_503);
+    await withProxy(['a'], up.behave, async ({ am, post }) => {
+      assert.equal((await post(OPUS)).status, 200);
+      assert.equal(am.accounts[0].quota.unifiedStatus, 'allowed');
+      const headersBack = releases(am, 1);
+      const aDone = post(OPUS).then(r => r.text());
+      await headersBack;                                   // A's headers observed; its body is held open
+      assert.notEqual(await within(post(OPUS).then(r => r.status), 5000), 'hung');   // B: a 503 with no quota headers
+      assert.equal(am.accounts[0].quota.unifiedStatus, 'allowed', 'the headerless 503 changed no verdict');
+      up.finishA();
+      assert.notEqual(await within(aDone, 5000), 'hung');
+      assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected', 'the 429 is the newest verdict and is stored');
+    });
+  });
+});
+
+test('r4 #1: an inspected 429 whose read times out after a later headerless 503 still stores its rejection', async () => {
+  await quiet(async () => {
+    const up = allowedHeldThenLater(NO_QUOTA_503);
+    await withEnv({ TEAMCLAUDE_UPSTREAM_BODY_TIMEOUT_MS: 1500 }, () => withProxy(['a'], up.behave, async ({ am, post }) => {
+      assert.equal((await post(OPUS)).status, 200);
+      const headersBack = releases(am, 1);
+      const aDone = post(OPUS).then(r => r.text(), e => e);
+      await headersBack;
+      assert.notEqual(await within(post(OPUS).then(r => r.status), 5000), 'hung');
+      assert.notEqual(await within(aDone, 6000), 'hung', 'A ended at its read deadline');
+      assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected', 'the timed-out read stores the rejection');
+    }));
+  });
+});
+
+// ── r4 #2: the order belongs to the account, not to its index ──────────────────────────────────────────────────
+// a stores twice at index 0; then b's JSON 429 is inspected at index 1, its body held open; a is removed, so b slides
+// to index 0 while its body is out. b's store must be judged against b's own order, not against what a stored at the
+// index b now holds. account.disabled steers which seat serves.
+test('r4 #2: a removal that renumbers the seat whose inspected 429 is in flight does not skip its store', async () => {
+  await quiet(async () => {
+    const held = heldThenLater(null);
+    await withProxy(['a', 'b'], (token) => (token === 't-a' ? [200, '{}', ALLOWED] : held.behave()), async ({ am, post }) => {
+      am.accounts[1].disabled = true;                      // a serves twice: two stores at index 0
+      assert.equal((await post(OPUS)).status, 200);
+      assert.equal((await post(OPUS)).status, 200);
+      am.accounts[1].disabled = false;
+      am.accounts[0].disabled = true;                      // b serves: its 429 is observed at index 1
+      const b = am.accounts[1];
+      const headersBack = releases(am, 1);
+      const bDone = post(OPUS).then(r => r.text());
+      await headersBack;
+      am.removeAccount(0);                                 // b slides to index 0 while its body is out
+      assert.equal(b.index, 0);
+      held.finishA();
+      assert.notEqual(await within(bDone, 5000), 'hung');
+      assert.equal(b.quota.unifiedStatus, 'rejected', "b's rejection is stored, not skipped against a's order");
+    });
+  });
+});

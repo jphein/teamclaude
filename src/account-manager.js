@@ -352,9 +352,6 @@ function restoredQuotaValue(field, value) {
 // saved with no reading at all is left alone (see _clearExpiredQuotas).
 /** @type {WeakMap<object, Set<string>>} */
 const unreadableWindows = new WeakMap();
-// What exportQuotaState saves for such a window's reading: not a number, so it
-// restores as absent and is marked again.
-const UNREADABLE_READING = 'n/a';
 
 /**
  * Returns the saved scopedWeekly map under the rules above. A bucket that is not
@@ -6902,14 +6899,13 @@ export class AccountManager {
       const quota = {};
       for (const f of PERSISTED_QUOTA_FIELDS) quota[f] = a.quota[f];
       // A window whose saved reading restored unreadable is still running to its
-      // reset, but holds no reading of its own to save. It is saved as the same
-      // unreadable reading, so the next restore marks it again and the expiry
-      // sweep still ends it, and a rejection saved with it, at that reset; saved
-      // as null, a second restart lost the mark and the rejection waited for
+      // reset. Its reading saves as null (upstream 838), so the mark is saved
+      // beside the quota and the next restore marks the window again: the expiry
+      // sweep then still ends it, and a rejection saved with it, at that reset.
+      // Without it a second restart lost the mark and the rejection waited for
       // staleness (fork, W3y xreview r1 #1).
-      for (const key of unreadableWindows.get(a) ?? []) {
-        if (quota[key] == null && quota[`${key}Reset`] != null) quota[key] = UNREADABLE_READING;
-      }
+      const aq = /** @type {Record<string, any>} */ (a.quota);
+      const unreadable = [...(unreadableWindows.get(a) ?? [])].filter(key => aq[key] == null && aq[`${key}Reset`] != null);
       const profile = {
         organizationType: a.organizationType,
         rateLimitTier: a.rateLimitTier,
@@ -6934,7 +6930,7 @@ export class AccountManager {
       const outsideSpend = this.outsideSpend.export(a.index);
       const rejected = a.status === 'error' && a.errorReason && PERSISTED_ERROR_CODES.has(a.errorReason.code)
         ? { ...a.errorReason, token: tokenFingerprint(a), ...(a.hold ? { hold: { ...a.hold } } : {}) } : null;
-      return { accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend, ...(rejected ? { rejected } : {}) };
+      return { accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend, ...(rejected ? { rejected } : {}), ...(unreadable.length ? { unreadableWindows: unreadable } : {}) };
     });
   }
 
@@ -7018,8 +7014,10 @@ export class AccountManager {
         }
         /** @type {any} */ (account.quota)[f] = value;
       }
+      // Marked again from the mark saved beside the quota as well (see exportQuotaState).
+      const savedMarks = Array.isArray(match.unreadableWindows) ? match.unreadableWindows : [];
       unreadableWindows.set(account, new Set(/** @type {const} */ (['unified5h', 'unified7d', 'unified7dSonnet', 'unified7dFable'])
-        .filter(key => match.quota[key] != null && account.quota[key] == null && account.quota[`${key}Reset`] != null)));
+        .filter(key => (match.quota[key] != null || savedMarks.includes(key)) && account.quota[key] == null && account.quota[`${key}Reset`] != null)));
       // A state file written before updateQuota refused a limit that is not a
       // positive number can still hold one, and restoring it would hand the
       // NaN back to every reader. Such a pair was one refused reading, so it

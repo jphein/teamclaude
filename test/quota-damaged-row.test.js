@@ -2,9 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
 import { normalizeUsagePayload } from '../src/oauth.js';
-import { resetCohort, shareCapVerdict } from '../src/codex-reset-policy.js';
 import { Warmer } from '../src/warmer.js';
-import { NOW } from '../test-helpers/quota-table.js';
+
+// Port note (fork): upstream's copy also imports src/codex-reset-policy.js and
+// test-helpers/quota-table.js, neither of which this fork has. The one test
+// that needs the Codex reset cohort is left out, and NOW is upstream's value.
+const NOW = Date.UTC(2026, 10, 2, 12);
 
 // Most tests here restore a saved row whose utilization is not a number but
 // whose reset is valid, and pin what routing, the expiry sweep, keep-warm and
@@ -220,23 +223,6 @@ for (const probed of [false, true]) {
     assert.equal(am.accounts[0].quota.unifiedStatus, null);
   });
 }
-
-test('a damaged Codex weekly row stays in the cohort of its saved reset', t => {
-  const start = clock(t);
-  const reset = start + 3 * DAY;
-  const am = new AccountManager([codex('a', { id: 'id-a' }), codex('b', { id: 'id-b' })], 0.98, STALE);
-  am.restoreQuotaState(roundTrip([
-    { id: 'id-a', provider: 'codex', accountId: 'w-a', userId: 'u-a', quota: { unified7d: 1, unified7dReset: reset } },
-    { id: 'id-b', provider: 'codex', accountId: 'w-b', userId: 'u-b', quota: { unified7d: 'n/a', unified7dReset: reset } },
-  ]));
-  const [a, b] = am.accounts;
-  assert.equal(resetCohort(b), Math.floor(reset / DAY));
-  am.updateQuota(1, { 'x-codex-primary-used-percent': '100', 'x-codex-primary-window-minutes': '10080' }, 'gpt-5.6-sol', 200);
-  assert.equal(resetCohort(b), resetCohort(a));
-  const ledger = [{ account: a, name: 'a', cohort: resetCohort(a), at: start, manual: false }];
-  const verdict = shareCapVerdict({ account: b, members: [a, b], ledger, maxShare: 0.5, now: start });
-  assert.equal(verdict.ok, false);
-});
 
 test('keep-warm skips an account whose damaged session row still has a future reset', async t => {
   const start = clock(t);

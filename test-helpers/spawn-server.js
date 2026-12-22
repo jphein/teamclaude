@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 // The real server as a subprocess, on a port that is verifiably its own.
 //
 // Tests that drive `src/index.js server --headless` used to each pick a port
-// with closedPort(), write it into a throwaway config and poll
+// by binding and releasing one, write it into a throwaway config and poll
 // /teamclaude/status until something answered. `node --test` runs files in
 // parallel, so between the probe closing and the child's listen() another test
 // (or anything else on the machine) could take the port. Two outcomes, both
@@ -31,14 +31,72 @@ const MAX_ATTEMPTS = 10;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// Below every OS's ephemeral range, so no listen(0) on the machine can hand one
+// out, and none is on fetch()'s blocked-port list: fetch rejects a blocked port
+// (port 1, say) as a "bad port" without dialing, which would let a test of a
+// down server pass without any connection being refused.
+const REFUSING_PORT_CANDIDATES = [2, 3, 4, 5, 6, 8];
+
 /**
- * A port nothing is listening on: bind one, learn its number, give it back.
+ * Resolves to 'refused' when a TCP connect to `host:port` is refused, and
+ * otherwise to the error code, 'accepted' or 'timed out'. An address family
+ * the host lacks counts as refused: nothing can answer there either.
+ * @param {string} host
+ * @param {number} port
+ * @returns {Promise<string>}
+ */
+function probe(host, port) {
+  return new Promise(resolve => {
+    const socket = net.connect({ host, port });
+    socket.setTimeout(2_000, () => { socket.destroy(); resolve('timed out'); });
+    socket.once('connect', () => { socket.destroy(); resolve('accepted'); });
+    socket.once('error', (/** @type {NodeJS.ErrnoException} */ err) => {
+      const code = err.code ?? String(err);
+      resolve(['ECONNREFUSED', 'EADDRNOTAVAIL', 'EAFNOSUPPORT', 'ENETUNREACH'].includes(code) ? 'refused' : code);
+    });
+  });
+}
+
+/**
+ * A loopback port that refuses connections, for a dead upstream or a server
+ * that is not running.
  *
- * Fine for a DEAD upstream (a stand-in for a backend that refuses). Not fine
- * on its own for the proxy's own port — see spawnServer for why.
+ * A port bound and given back is free for the next listen(0) on the machine,
+ * and under parallel files that is often another test's stub, which then gets
+ * the requests meant for nothing. The candidates above cannot be handed out
+ * that way; the first one that refuses on both loopback addresses is used, so
+ * calls return the same port while the exclusions and every probe's outcome
+ * stay the same. Since a probe that times out or fails another way skips its
+ * candidate, a caller that needs one port throughout looks it up once and
+ * keeps it. A test that needs a second refusing port, or has a config whose
+ * own listener port is a candidate, passes the ports it already uses as
+ * `exclude`: the server drops a routing or upstream proxy that names its own
+ * listener, and the request it was meant to stop then takes the fleet's
+ * egress, which is direct when no fleet proxy applies.
+ *
+ * It can throw, so call it before opening anything the test has to close.
+ * @param {{ exclude?: number[] }} [opts]
  * @returns {Promise<number>}
  */
-export function closedPort() {
+export async function closedPort({ exclude = [] } = {}) {
+  const outcomes = [];
+  for (const port of REFUSING_PORT_CANDIDATES) {
+    if (exclude.includes(port)) continue;
+    const v4 = await probe('127.0.0.1', port);
+    const v6 = v4 === 'refused' ? await probe('::1', port) : 'not probed';
+    if (v4 === 'refused' && v6 === 'refused') return port;
+    outcomes.push(`${port} (127.0.0.1 ${v4}, ::1 ${v6})`);
+  }
+  throw new Error(`no candidate port refuses connections on both loopback addresses: ${outcomes.join('; ') || 'all excluded'}`);
+}
+
+/**
+ * A free port for the proxy to listen on: bind one, learn its number, give it
+ * back. Someone else can take it before the child listens; spawnServer checks
+ * the pid that answers and retries.
+ * @returns {Promise<number>}
+ */
+function freePort() {
   return new Promise(resolve => {
     const probe = net.createServer();
     probe.listen(0, '127.0.0.1', () => {
@@ -111,7 +169,7 @@ export async function spawnServer({ config: buildConfig, dir, env = {}, args = [
   const failures = [];
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    const port = await closedPort();
+    const port = await freePort();
     const config = buildConfig(port);
     config.proxy = { ...(config.proxy || {}), port };
     await writeFile(configPath, JSON.stringify(config));
@@ -142,9 +200,14 @@ export async function spawnServer({ config: buildConfig, dir, env = {}, args = [
 }
 
 function spawnChild(configPath, extraEnv, args) {
-  // The child must not inherit a proxy from the shell: see test/README.md.
+  // The child must not inherit a proxy from the shell (see test/README.md),
+  // nor a bind address: status is polled on 127.0.0.1, and a child bound
+  // elsewhere leaves that port to a neighbor, which would get the polls. Any
+  // case, because Windows reads environment names case-insensitively.
   const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_DISABLE_AUTOUPDATE: '1', ...extraEnv };
-  for (const key of Object.keys(env)) if (/^(https?|all|no)_proxy$/i.test(key)) delete env[key];
+  for (const key of Object.keys(env)) {
+    if (/^(https?|all|no)_proxy$/i.test(key) || /^team(?:claude|router)_host$/i.test(key)) delete env[key];
+  }
   const child = spawn(process.execPath, [cliPath, 'server', '--headless', ...args], {
     env,
     stdio: ['ignore', 'pipe', 'pipe'],

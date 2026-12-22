@@ -7710,7 +7710,10 @@ function blockingResets(accountManager, account, model, advisorModel = null) {
     // A usage-credits hold on the model's or the advisor's family (W3x).
     accountManager.familyHold(account, model ?? null)?.until, accountManager.familyHold(account, advisorModel ?? null)?.until];
 
-  if (q.unified5h != null && q.unified5h >= accountManager.thresholdFor('unified5h')) {
+  // Each threshold is the one that applies to this account (its own
+  // `switchThreshold` where it sets one), as the gate reads it: an account held
+  // at a threshold below the fleet's is held to that window's reset too.
+  if (q.unified5h != null && q.unified5h >= accountManager.thresholdFor('unified5h', account)) {
     resets.push(q.unified5hReset);
   }
 
@@ -7724,7 +7727,7 @@ function blockingResets(accountManager, account, model, advisorModel = null) {
   // reason: naming the family reset beside a block the shared weekly produced
   // tells the operator a week-long wait clears tomorrow.
   const bucket = accountManager._weeklyBucketFor(model);
-  const weeklyThreshold = accountManager.thresholdFor(bucket);
+  const weeklyThreshold = accountManager.thresholdFor(bucket, account);
   const weekly = accountManager._governingWeekly(account, model);
   if (weekly != null && weekly >= weeklyThreshold) {
     if (q[bucket] != null && q[bucket] >= weeklyThreshold) resets.push(q[`${bucket}Reset`]);
@@ -7743,10 +7746,23 @@ function blockingResets(accountManager, account, model, advisorModel = null) {
     ? 1 - q.tokensRemaining / q.tokensLimit : null;
   const requests = q.requestsLimit != null && q.requestsRemaining != null
     ? 1 - q.requestsRemaining / q.requestsLimit : null;
-  if ((tokens != null && tokens >= accountManager.thresholdFor('tokens'))
-      || (requests != null && requests >= accountManager.thresholdFor('requests'))) {
+  if ((tokens != null && tokens >= accountManager.thresholdFor('tokens', account))
+      || (requests != null && requests >= accountManager.thresholdFor('requests', account))) {
     resets.push(q.resetsAt);
   }
+
+  // A usage cap (`accounts[].maxUsage`) holds the account out as a threshold
+  // does, and can bind below every threshold: each window at its cap names its
+  // reset, since the account frees only when the last of them rolls. A cap of
+  // 0 never lifts, so it names none.
+  /** @param {string} key @param {unknown} used */
+  const capped = (key, used) => {
+    const cap = accountManager.capFor(key, account);
+    return cap != null && cap > 0 && typeof used === 'number' && used >= cap;
+  };
+  if (capped('unified5h', q.unified5h)) resets.push(q.unified5hReset);
+  if (capped('unified7d', q.unified7d)) resets.push(q.unified7dReset);
+  if (bucket !== 'unified7d' && capped(bucket, q[bucket])) resets.push(q[`${bucket}Reset`]);
 
   return resets;
 }
@@ -7754,6 +7770,23 @@ function blockingResets(accountManager, account, model, advisorModel = null) {
 // What a block with no clock is worth: the interval the synthetic 429 always
 // fell back to, short enough that a transient fault is retried promptly.
 const UNTIMED_RETRY_AFTER_SECONDS = 60;
+
+/**
+ * Whether a cap of 0 holds `account` out of every request for `model`: one on
+ * a shared window (unified5h, unified7d) or on the family bucket the model is
+ * metered in. An advisor's family is not asked: an advisor the account cannot
+ * serve is set aside, and the request itself still goes.
+ * @param {any} accountManager
+ * @param {Record<string, any>} account
+ * @param {string|null|undefined} model
+ */
+function zeroCapHolds(accountManager, account, model) {
+  for (const key of new Set(['unified5h', 'unified7d', accountManager._weeklyBucketFor(model ?? null)])) {
+    const cap = accountManager.capFor(key, account);
+    if (cap != null && cap <= 0) return true;
+  }
+  return false;
+}
 
 /**
  * How long before this request is worth sending again: the seconds that become
@@ -7830,6 +7863,11 @@ export function retryWait(accountManager, candidates, model = null, advisorModel
   let soonestResetAt = null;
   for (const acct of candidates) {
     if (acct.disabled || acct.status === 'error') continue;
+    // A cap of 0 never lifts, so the account frees at no reset: it is left
+    // out as a disabled one is, or a reset it names (a threshold's), or the
+    // untimed minute it would otherwise fall back to, would be offered as the
+    // pool's wait (fork, W3y xreview r1 #3).
+    if (zeroCapHolds(accountManager, acct, model)) continue;
     let blockedFor = 0;
     for (const reset of blockingResets(accountManager, acct, model, advisorModel)) {
       const ms = new Date(reset).getTime() - now;

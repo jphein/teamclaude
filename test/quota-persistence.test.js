@@ -344,3 +344,67 @@ test('getStatePath sits beside the config as a .state.json sibling', () => {
     else process.env.TEAMCLAUDE_CONFIG = prev;
   }
 });
+
+// The synthetic retry-after (upstream #866) reads the account's own switch
+// threshold and its usage cap, as the gate does. Upstream's copies of these
+// tests sit among quota-table helpers this fork has not taken, so the few they
+// use are here.
+const RW_DAY = 24 * H;
+const RW_NOW = Date.UTC(2026, 10, 2, 12);
+const rwSecs = (/** @type {number} */ ms) => String(Math.floor(ms / 1000));
+const RW_MONTH_STALE = { familyStaleMs: 30 * RW_DAY, statusStaleMs: 30 * RW_DAY };
+
+test('the synthetic retry-after names the 5-hour reset an account threshold holds it to', async t => {
+  const { retryWait } = await import('../src/server.js');
+  t.mock.timers.enable({ apis: ['Date'], now: RW_NOW });
+  const am = new AccountManager([oauth('a', { id: 'id-a', accountUuid: 'p1', expiresAt: RW_NOW + 30 * RW_DAY, switchThreshold: { unified5h: 0.85 } })], 0.98, RW_MONTH_STALE);
+  const session = RW_NOW + 3 * H;
+  Object.assign(am.accounts[0].quota, { unified5h: 0.9, unified5hReset: session, unified5hSeenAt: RW_NOW });
+  am.updateQuota(0, { 'anthropic-ratelimit-unified-7d-reset': rwSecs(RW_NOW + 30_000) }, null, 200);
+  t.mock.timers.tick(60_000);
+  am._nextProbeAt = Date.now() + 60_000;
+  assert.equal(am.getActiveAccount()?.name, undefined);
+  assert.deepEqual(retryWait(am, am.accounts), { seconds: (session - Date.now()) / 1000, resetAt: session });
+});
+
+// 0.95 sits past the cap and under both the fleet and the account thresholds,
+// so only the cap can name the reset here.
+for (const [field, reset] of [['unified5h', RW_NOW + 3 * H], ['unified7d', RW_NOW + 72 * H]]) {
+  test(`the synthetic retry-after names the ${field} reset of a usage cap under both switch thresholds`, async t => {
+    const { retryWait } = await import('../src/server.js');
+    t.mock.timers.enable({ apis: ['Date'], now: RW_NOW });
+    const am = new AccountManager([oauth('a', {
+      id: 'id-a', accountUuid: 'p1', expiresAt: RW_NOW + 30 * RW_DAY, maxUsage: 0.9, switchThreshold: { unified5h: 1, unified7d: 1 },
+    })], 0.98, RW_MONTH_STALE);
+    Object.assign(am.accounts[0].quota, { [field]: 0.95, [`${field}Reset`]: reset, [`${field}SeenAt`]: RW_NOW });
+    am._nextProbeAt = RW_NOW + 60_000;
+    const picked = am.getActiveAccount()?.name;
+    assert.deepEqual({ picked, wait: retryWait(am, am.accounts) }, { picked: undefined, wait: { seconds: (reset - RW_NOW) / 1000, resetAt: reset } });
+  });
+}
+
+// W3y xreview r1 #3 (fork): a cap of 0 never lifts, so an account it holds
+// names no reset: not its own, and not one a threshold would have named.
+test('the synthetic retry-after names no reset for an account a zero cap holds', async t => {
+  const { retryWait } = await import('../src/server.js');
+  t.mock.timers.enable({ apis: ['Date'], now: RW_NOW });
+  const am = new AccountManager([oauth('a', { id: 'id-a', accountUuid: 'p1', expiresAt: RW_NOW + 30 * RW_DAY, maxUsage: 0 })], 0.98, RW_MONTH_STALE);
+  Object.assign(am.accounts[0].quota, { unified5h: 0.99, unified5hReset: RW_NOW + 3 * H, unified5hSeenAt: RW_NOW });
+  am._nextProbeAt = RW_NOW + 60_000;
+  assert.equal(am.getActiveAccount()?.name, undefined, 'the account is held');
+  assert.equal(retryWait(am, am.accounts).resetAt, null, 'no reset is named for a cap that never lifts');
+});
+
+test('a zero-capped account does not shorten the retry-after that another account names', async t => {
+  const { retryWait } = await import('../src/server.js');
+  t.mock.timers.enable({ apis: ['Date'], now: RW_NOW });
+  const am = new AccountManager([
+    oauth('a', { id: 'id-a', accountUuid: 'p1', expiresAt: RW_NOW + 30 * RW_DAY, maxUsage: 0 }),
+    oauth('b', { id: 'id-b', accountUuid: 'p2', expiresAt: RW_NOW + 30 * RW_DAY }),
+  ], 0.98, RW_MONTH_STALE);
+  const reset = RW_NOW + 4 * H;
+  Object.assign(am.accounts[1].quota, { unified5h: 0.99, unified5hReset: reset, unified5hSeenAt: RW_NOW });
+  am._nextProbeAt = RW_NOW + 60_000;
+  assert.equal(am.getActiveAccount()?.name, undefined, 'both accounts are held');
+  assert.deepEqual(retryWait(am, am.accounts), { seconds: (reset - RW_NOW) / 1000, resetAt: reset });
+});

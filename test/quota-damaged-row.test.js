@@ -234,7 +234,9 @@ test('keep-warm skips an account whose damaged session row still has a future re
   // Startup selection sweeps before the warmer starts.
   am.selectActiveAccount();
   const calls = [];
-  const warmer = new Warmer(am, { intervalMs: 0, port: 3456, apiKey: 'tc-key', spawnFn: async spec => { calls.push(spec); return 0; }, log: () => {} });
+  // The fork's warmer defaults to its direct transport; spawnFn serves the
+  // `claude` transport, the only one upstream has.
+  const warmer = new Warmer(am, { intervalMs: 0, port: 3456, apiKey: 'tc-key', transport: 'claude', spawnFn: async spec => { calls.push(spec); return 0; }, log: () => {} });
   await warmer.warmAll();
   assert.equal(calls.length, 0);
   t.mock.timers.tick(2 * H);

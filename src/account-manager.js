@@ -352,6 +352,9 @@ function restoredQuotaValue(field, value) {
 // saved with no reading at all is left alone (see _clearExpiredQuotas).
 /** @type {WeakMap<object, Set<string>>} */
 const unreadableWindows = new WeakMap();
+// What exportQuotaState saves for such a window's reading: not a number, so it
+// restores as absent and is marked again.
+const UNREADABLE_READING = 'n/a';
 
 /**
  * Returns the saved scopedWeekly map under the rules above. A bucket that is not
@@ -6898,6 +6901,15 @@ export class AccountManager {
     return this.accounts.map(a => {
       const quota = {};
       for (const f of PERSISTED_QUOTA_FIELDS) quota[f] = a.quota[f];
+      // A window whose saved reading restored unreadable is still running to its
+      // reset, but holds no reading of its own to save. It is saved as the same
+      // unreadable reading, so the next restore marks it again and the expiry
+      // sweep still ends it, and a rejection saved with it, at that reset; saved
+      // as null, a second restart lost the mark and the rejection waited for
+      // staleness (fork, W3y xreview r1 #1).
+      for (const key of unreadableWindows.get(a) ?? []) {
+        if (quota[key] == null && quota[`${key}Reset`] != null) quota[key] = UNREADABLE_READING;
+      }
       const profile = {
         organizationType: a.organizationType,
         rateLimitTier: a.rateLimitTier,

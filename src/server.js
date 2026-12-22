@@ -7772,6 +7772,23 @@ function blockingResets(accountManager, account, model, advisorModel = null) {
 const UNTIMED_RETRY_AFTER_SECONDS = 60;
 
 /**
+ * Whether a cap of 0 holds `account` out of every request for `model`: one on
+ * a shared window (unified5h, unified7d) or on the family bucket the model is
+ * metered in. An advisor's family is not asked: an advisor the account cannot
+ * serve is set aside, and the request itself still goes.
+ * @param {any} accountManager
+ * @param {Record<string, any>} account
+ * @param {string|null|undefined} model
+ */
+function zeroCapHolds(accountManager, account, model) {
+  for (const key of new Set(['unified5h', 'unified7d', accountManager._weeklyBucketFor(model ?? null)])) {
+    const cap = accountManager.capFor(key, account);
+    if (cap != null && cap <= 0) return true;
+  }
+  return false;
+}
+
+/**
  * How long before this request is worth sending again: the seconds that become
  * the synthetic 429's `retry-after`, which Claude Code obeys to the letter.
  *
@@ -7846,6 +7863,11 @@ export function retryWait(accountManager, candidates, model = null, advisorModel
   let soonestResetAt = null;
   for (const acct of candidates) {
     if (acct.disabled || acct.status === 'error') continue;
+    // A cap of 0 never lifts, so the account frees at no reset: it is left
+    // out as a disabled one is, or a reset it names (a threshold's), or the
+    // untimed minute it would otherwise fall back to, would be offered as the
+    // pool's wait (fork, W3y xreview r1 #3).
+    if (zeroCapHolds(accountManager, acct, model)) continue;
     let blockedFor = 0;
     for (const reset of blockingResets(accountManager, acct, model, advisorModel)) {
       const ms = new Date(reset).getTime() - now;

@@ -820,6 +820,56 @@ test('forge-models collect: malformed Wyoming wake data is no answer, never a cr
 
 
 // ---------- Row 1d742c98 (Sen 2026-11-30 23:2x): each pre-existing red gets a fix or an accept line with an expiry.
+// Reds expected while a provider's key is stopped (Sen 11:2x 2026-12-22: money's Nebius STOP, the key paused until the
+// lifetime cap lands, Flow 6c693fa3, forge-gateway #94): `expectedWhileStop: [{provider, errors, until, row, ref}]`. A
+// probe of that provider's model failing with one of the named errors warns, every one listed with row/ref and the date;
+// not_found is never expected (an id gone from the catalog is not explained by a stopped key); past `until` they fail.
+const STOP = (over = {}) => ({ ...FM_CFG, expectedWhileStop: [{ provider: 'nebius', errors: ['auth'], until: '2026-11-30T00:00:00-08:00', row: '6c693fa3', ref: 'fg#94', ...over }] });
+const nebFail = (errs) => fmIn({
+  registry: [...fmIn().registry, { name: 'nebius/hermes-4-405b', provider: 'nebius', enabled: true, mode: 'chat', upstream: 'nebius/NousResearch/Hermes-4-405B' },
+    { name: 'nebius/minimax-m3', provider: 'nebius', enabled: true, mode: 'chat', upstream: 'nebius/MiniMaxAI/MiniMax-M3' }],
+  gatewayProbes: { ...fmIn().gatewayProbes, 'nebius/glm-5.3': { ok: false, error: errs[0] }, 'nebius/hermes-4-405b': { ok: false, error: errs[1] },
+    'nebius/minimax-m3': { ok: false, error: errs[2] } },
+  nebius: ['zai-org/GLM-5.3', 'NousResearch/Hermes-4-405B', 'MiniMaxAI/MiniMax-M3'],
+});
+test('forge-models: Nebius auth failures while its STOP is on warn, each listed with 6c693fa3/fg#94 and the date', () => {
+  const r = fm(nebFail(['auth', 'auth', 'auth']), {}, STOP());
+  assert.match(r.line, /^CHECK forge-models warn · /);
+  assert.match(r.line, /; expected while nebius STOP \(6c693fa3\/fg#94\) until 2026-11-30: nebius\/glm-5\.3 \(auth\), nebius\/hermes-4-405b \(auth\), nebius\/minimax-m3 \(auth\)/);
+  assert.doesNotMatch(r.line, /didn't answer/);
+});
+test('forge-models: under the STOP, a not_found Nebius model still fails (the id may have left the catalog)', () => {
+  const r = fm(nebFail(['auth', 'auth', 'not_found']), {}, STOP());
+  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/minimax-m3 \(not_found\)/);
+  assert.match(r.line, /; expected while nebius STOP \(6c693fa3\/fg#94\) until 2026-11-30: nebius\/glm-5\.3 \(auth\), nebius\/hermes-4-405b \(auth\)/);
+});
+test('forge-models: the STOP covers only its provider and its named errors: an upstream error, or another provider, still fails', () => {
+  const r = fm(fmIn({ gatewayProbes: { ...fmIn().gatewayProbes, 'nebius/glm-5.3': { ok: false, error: 'upstream' }, 'foundry/gpt-6.1-sol': { ok: false, error: 'auth' } } }), {}, STOP());
+  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: .*nebius\/glm-5\.3 \(upstream\)/);
+  assert.match(r.line, /didn't answer: .*foundry\/gpt-6\.1-sol \(auth\)/);
+  assert.doesNotMatch(r.line, /expected while/);
+});
+test('forge-models: past its date the STOP expects nothing: the reds fail again and the line says it lapsed', () => {
+  const r = fm(nebFail(['auth', 'auth', 'auth']), {}, STOP({ until: '2026-11-17T04:00:00-08:00' }));
+  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/glm-5\.3 \(auth\)/);
+  assert.match(r.line, /; STOP expectation lapsed: nebius \(6c693fa3\/fg#94, 2026-11-17\)/);
+});
+test('forge-models: a STOP row that is malformed, expects not_found, or runs past 31 days is a named config error (fail)', () => {
+  for (const [over, why] of [[{ errors: ['not_found'] }, 'not_found'], [{ errors: ['auth', 'not_found'] }, 'not_found too'],
+    [{ until: '2027-01-30T00:00:00Z' }, 'past 31 days'], [{ until: '2026-11-30' }, 'no zone'], [{ row: 'zz' }, 'bad row'],
+    [{ ref: 'see me' }, 'bad ref'], [{ provider: 'Neb ius' }, 'bad provider'], [{ errors: [] }, 'no errors'], [{ errors: ['made-up'] }, 'unknown error']]) {
+    const r = fm(nebFail(['auth', 'auth', 'auth']), {}, STOP(over));
+    assert.match(r.line, /^CHECK forge-models fail · .*config: a STOP expectation needs/, why);
+    assert.match(r.line, /expectedWhileStop\[0\] \(nebius|expectedWhileStop\[0\] \(provider/, why);
+  }
+});
+test('forge-models: the shipped config carries the Nebius STOP with 6c693fa3/fg#94, auth only', () => {
+  const cfg = JSON.parse(readFileSync(new URL('../scripts/checks/forge-direct.json', import.meta.url), 'utf8'));
+  const st = cfg.expectedWhileStop;
+  assert.ok(Array.isArray(st) && st.length === 1, 'one STOP row');
+  assert.deepEqual([st[0].provider, st[0].errors, st[0].row, st[0].ref], ['nebius', ['auth'], '6c693fa3', 'fg#94']);
+});
+
 // A red accepted until a date stays on the line (warn) with its code, the date and its Flow row; past the date it
 // fails again. No acceptance runs longer than 31 days, so none becomes a silent standing exception.
 const RED = () => fmIn({ gatewayProbes: { ...fmIn().gatewayProbes, 'foundry/gpt-5.4-pro': { ok: false, error: 'auth' } } });

@@ -361,6 +361,18 @@ test('security-scan: one character over takes the overflow path: the COMPLETE ro
   assert.ok(!readdirSync(state).some(isTemp), 'no temp file left behind');
 });
 
+// Flow d81fdd86: the overflow row ends with the list file's FULL path, so the bound must hold whatever the state dir's
+// length (heavy-run's private TMPDIR plus the runner's own temp dir made the four bound tests fail on gpu0).
+test('security-scan: one under the exact fit takes the overflow path within the bound under a LONG state dir (150 more characters)', () => {
+  const repo = scanRepo(); const state = join(fresh(), 'x'.repeat(150)); mkdirSync(state, { recursive: true });
+  scan(scanFixtures(), { repo, state });
+  const max = exact.length - 1;
+  const r = scan(burstFx(), { repo, state, env: { CHECK_SCAN_ROW_MAX: String(max) } });
+  const [row] = upRows(r);
+  assert.ok(row && row.length <= max, `${row?.length} > ${max}: ${row} · ${r.line}`);
+  assert.match(row, / \+\d+ more; all \d+ in \S+$/, row);
+});
+
 test('security-scan: an overflow burst whose order fails stays new, and the next run files its one row', () => {
   const { repo, state } = baselined();
   const env = { CHECK_SCAN_ROW_MAX: String(exact.length - 1) };

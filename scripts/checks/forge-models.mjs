@@ -612,11 +612,33 @@ export function judge(cfg, inp, nowMs) {
     : !['ok', 'warn', 'fail'].includes(cc.status) || ccAge === null ? `result is unreadable (${safeId(cc.error || 'malformed')})`
     : cc.status === 'fail' ? 'fails' : ccAge < -60_000 ? 'result is dated in the future'
       : ccAge > 26 * 3_600_000 ? `result is ${Math.floor(ccAge / 3_600_000)} h old` : null;
+  // Reds expected while a provider's key is stopped (Sen 11:2x 2026-12-22: money's Nebius STOP, the key paused until
+  // forge-gateway #94's lifetime cap lands, Flow 6c693fa3): `expectedWhileStop: [{provider, errors, until, row, ref}]`.
+  // A gateway probe of that provider's model failing with one of `errors` warns, each listed with row/ref and the date.
+  // not_found is never expected (an id gone from the catalog is not explained by a stopped key), and `until` is at most
+  // 31 days ahead, so an expectation cannot outlive the STOP unseen: past it the reds fail again and the line says so.
+  // Every field must be valid or the row expects nothing and is a named config error (fail), as an acceptance is.
+  const stops = [], badStops = [], lapsed = [], expectedStop = [];
+  for (const [i, x] of (Array.isArray(cfg.expectedWhileStop) ? cfg.expectedWhileStop : []).entries()) {
+    const t = strictInstant(x?.until);
+    const errs = Array.isArray(x?.errors) ? x.errors : null;
+    if (typeof x?.provider !== 'string' || !/^[a-z0-9][a-z0-9-]{0,19}$/.test(x.provider) || !errs || !errs.length
+      || !errs.every((e) => typeof e === 'string' && GATEWAY_ERRORS.has(e) && e !== 'not_found')
+      || t === null || t - nowMs > ACCEPT_MAX_MS || typeof x.row !== 'string' || !/^[0-9a-f]{8}$/.test(x.row)
+      || typeof x.ref !== 'string' || !/^[a-z]{1,8}#[0-9]{1,6}$/.test(x.ref)) {
+      badStops.push(`expectedWhileStop[${i}] (${typeof x?.provider === 'string' && /^[a-z0-9-]{1,20}$/.test(x.provider) ? x.provider : 'provider?'})`);
+      continue;
+    }
+    const s = { provider: x.provider, errors: new Set(errs), t, day: x.until.slice(0, 10), tag: `${x.row}/${x.ref}`, hits: [] };
+    if (nowMs >= t) lapsed.push(`${s.provider} (${s.tag}, ${s.day})`); else stops.push(s);
+  }
   const creditCovered = [];
   for (const m of enabled) {
     const p = inp.gatewayProbes?.[m.name];
     if (p?.ok) continue;
     if (asleepStems.has(m.name)) continue;   // a desktop asleep: warn above, not unreachable
+    const st = p && stops.find((s) => s.provider === m.provider && s.errors.has(p.error));
+    if (st) { st.hits.push(`${safeId(m.name)} (${p.error})`); continue; }
     if (m.provider === 'anthropic' && p?.error === 'not probed: claude') {
       if (ccWhy === null) creditCovered.push(safeId(m.name));
       else unreachable.push(`${safeId(m.name)} (not probed: claude; CHECK forge-claude-credits ${ccWhy})`);
@@ -738,15 +760,21 @@ export function judge(cfg, inp, nowMs) {
 
   const nGateway = enabled.length, nFeed = Object.values(cfg.feedStems).filter((g) => !g).length;
   const nDirect = cfg.claude.length + cfg.speech.length + cfg.foundryDirect.length + cfg.local.length;
-  const state = unlisted.length || unreachable.length || drift.length || badAccepts.length ? 'fail' : unread.length || asleep.length || accounted.length || acceptedReds.length ? 'warn' : 'ok';
+  for (const s of stops) if (s.hits.length) expectedStop.push(`${s.provider} STOP (${s.tag}) until ${s.day}: ${s.hits.join(', ')}`);
+  const state = unlisted.length || unreachable.length || drift.length || badAccepts.length || badStops.length ? 'fail'
+    : unread.length || asleep.length || accounted.length || acceptedReds.length || expectedStop.length || lapsed.length ? 'warn' : 'ok';
   const few = (a) => a.slice(0, 6).join(', ') + (a.length > 6 ? ` +${a.length - 6} more` : '');
   let fact = `${nGateway + nFeed + nDirect} listed (${nGateway} gateway, ${nFeed} host-feed voices, ${nDirect} direct)`;
   if (vendors.length) fact += `; ${vendors.length} vendor keys (${vendors.filter((v) => v.probe).length} probed)`;
-  fact += unreachable.length ? `; didn't answer: ${few(unreachable)}` : acceptedReds.length ? '; no other model failed'
+  fact += unreachable.length ? `; didn't answer: ${few(unreachable)}` : acceptedReds.length || expectedStop.length ? '; no other model failed'
     : unread.length || asleep.length ? '; none of the models probed failed' : '; every listed model answered';
   // every one, like "unlisted on purpose": each is a dated decision and must stay in sight
   if (acceptedReds.length) fact += `; accepted until a date: ${acceptedReds.join(', ')}`;
   if (expired.length) fact += `; acceptance expired: ${expired.join(', ')}`;
+  // every one, never "+N more": each is a standing decision tied to its row and PR
+  if (expectedStop.length) fact += `; expected while ${expectedStop.join('; expected while ')}`;
+  if (lapsed.length) fact += `; STOP expectation lapsed: ${lapsed.join(', ')}`;
+  if (badStops.length) fact += `; config: a STOP expectation needs a provider, gateway error words (never not_found), a real date with a time zone at most 31 days ahead, a Flow row and a ref like fg#94, in ${CFG_PATH}: ${badStops.join(', ')}`;
   if (badAccepts.length) fact += `; config: an acceptance needs an exact id, a real date with a time zone at most 31 days ahead, a reason code and a Flow row, in ${CFG_PATH}: ${badAccepts.join(', ')}`;
   if (unlisted.length) fact += `; reachable but unlisted: ${few(unlisted)}`;
   // Every one, never "+N more": each entry is a standing decision, and its id and reason must stay in

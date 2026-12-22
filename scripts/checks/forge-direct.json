@@ -532,6 +532,7 @@
     }
   },
   "accepted": [],
+  "expectedWhileStop": [{"provider": "nebius", "errors": ["auth"], "until": "2027-01-05T00:00:00-08:00", "row": "6c693fa3", "ref": "fg#94"}],
   "vendorsWithoutKey": [
     {
       "vendor": "Deepgram",

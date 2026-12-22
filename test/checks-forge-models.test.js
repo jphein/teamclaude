@@ -863,11 +863,55 @@ test('forge-models: a STOP row that is malformed, expects not_found, or runs pas
     assert.match(r.line, /expectedWhileStop\[0\] \(nebius|expectedWhileStop\[0\] \(provider/, why);
   }
 });
-test('forge-models: the shipped config carries the Nebius STOP with 6c693fa3/fg#94, auth only', () => {
+// The cap is live (forge-gateway #94, 2026-12-22 14:20): the STOP row comes out, so Nebius auth reds fail honestly again
+// (Sen 14:2x 2026-12-22).
+test('forge-models: the shipped config carries no STOP row now the Nebius cap is live', () => {
   const cfg = JSON.parse(readFileSync(new URL('../scripts/checks/forge-direct.json', import.meta.url), 'utf8'));
-  const st = cfg.expectedWhileStop;
-  assert.ok(Array.isArray(st) && st.length === 1, 'one STOP row');
-  assert.deepEqual([st[0].provider, st[0].errors, st[0].row, st[0].ref], ['nebius', ['auth'], '6c693fa3', 'fg#94']);
+  assert.deepEqual(cfg.expectedWhileStop ?? [], []);
+});
+
+// An id gone from its provider's catalog (Sen 14:2x 2026-12-22): accepted BY NAME, code `left-catalog`, with `left`
+// (the date it left: a real YYYY-MM-DD, not after now, not after the review) and `until` as its review date. It
+// covers that id's not_found red only: another error on the same id still fails, and so does a fifth id that leaves.
+const LEFT = (over = {}) => ({ ...FM_CFG, accepted: [{ id: 'nebius/minimax-m3', until: '2026-12-16T00:00:00-08:00', code: 'left-catalog',
+  left: '2026-11-16', row: '63aa095e', ...over }] });
+const m3 = (err) => fmIn({
+  registry: [...fmIn().registry, { name: 'nebius/minimax-m3', provider: 'nebius', enabled: true, mode: 'chat', upstream: 'nebius/MiniMaxAI/MiniMax-M3' }],
+  gatewayProbes: { ...fmIn().gatewayProbes, 'nebius/minimax-m3': { ok: false, error: err } },
+  nebius: [...fmIn().nebius, 'MiniMaxAI/MiniMax-M3'],
+});
+test('forge-models: an id that left the catalog is accepted by name, listed with the date it left and its review date', () => {
+  const r = fm(m3('not_found'), {}, LEFT());
+  assert.match(r.line, /^CHECK forge-models warn · /);
+  assert.match(r.line, /; accepted until a date: nebius\/minimax-m3 \(not_found; left the catalog 2026-11-16, review 2026-12-16, row 63aa095e\)/);
+  assert.doesNotMatch(r.line, /didn't answer/);
+});
+test('forge-models: a left-catalog acceptance covers only that id\'s not_found: another error on it, or a fifth id, still fails', () => {
+  let r = fm(m3('auth'), {}, LEFT());
+  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/minimax-m3 \(auth\)/);
+  assert.doesNotMatch(r.line, /accepted until a date/);
+  r = fm(nebFail(['not_found', 'not_found', 'not_found']), {}, LEFT());
+  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/glm-5\.3 \(not_found\), nebius\/hermes-4-405b \(not_found\)/);
+  assert.match(r.line, /; accepted until a date: nebius\/minimax-m3 \(not_found; left the catalog 2026-11-16, review 2026-12-16, row 63aa095e\)/);
+});
+test('forge-models: a left-catalog acceptance with no real leave date, one in the future or after its review, is a config error', () => {
+  for (const [over, why] of [[{ left: undefined }, 'no left'], [{ left: 'yesterday' }, 'not a date'], [{ left: '2026-02-30' }, 'not a calendar date'],
+    [{ left: '2026-11-18' }, 'after now'], [{ left: '2026-11-12', until: '2026-11-10T00:00:00-08:00' }, 'after the review (both before now, so only the review rule refuses it)'],
+    [{ left: '2026-11-16T00:00:00Z' }, 'a time, not a date']]) {
+    const r = fm(m3('not_found'), {}, LEFT(over));
+    assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/minimax-m3 \(not_found\)/, why);
+    assert.match(r.line, /config: an acceptance needs .* in [^ ;]*\/cfg\.json: accepted\[0\] \(id nebius\/minimax-m3\)/, why);
+  }
+});
+test('forge-models: the shipped config accepts exactly the four Nebius ids gone from the catalog, by name, row 63aa095e', () => {
+  const cfg = JSON.parse(readFileSync(new URL('../scripts/checks/forge-direct.json', import.meta.url), 'utf8'));
+  const left = (cfg.accepted ?? []).filter((a) => a.code === 'left-catalog');
+  assert.deepEqual(left.map((a) => a.id).sort(), ['nebius/glm-5.2', 'nebius/minimax-m3', 'nebius/nemotron-3-super-120b', 'nebius/nemotron-ultra']);
+  for (const a of left) {
+    assert.equal(a.left, '2026-12-22', a.id);
+    assert.equal(a.row, '63aa095e', a.id);
+    assert.match(a.until, /^2027-01-21T/, a.id);
+  }
 });
 
 // A red accepted until a date stays on the line (warn) with its code, the date and its Flow row; past the date it

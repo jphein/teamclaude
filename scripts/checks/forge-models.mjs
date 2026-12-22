@@ -69,6 +69,16 @@ export function safeId(s) {
 // awaiting-key (row 1d742c98): forge-gateway #47 ships a provider off until its vault item exists.
 export const REASON_CODES = Object.freeze(['no-published-price', 'upstream-deprecated', 'cost', 'quality', 'duplicate', 'policy', 'awaiting-key', 'other']);
 const REASON_CODE_SET = new Set(REASON_CODES);
+// An ACCEPTED red's code (config `accepted`) is from the registry vocabulary or `left-catalog` (Sen 14:2x 2026-12-22):
+// an id gone from its provider's catalog, accepted by name with the date it left (`left`) and `until` as its review.
+// The registry's own vocabulary above is unchanged (forge-gateway's registry mirrors it).
+const ACCEPT_CODE_SET = new Set([...REASON_CODES, 'left-catalog']);
+/** @param {unknown} s @returns {number|null} UTC midnight of a real calendar date written YYYY-MM-DD, else null */
+function calendarDay(s) {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  const t = Date.parse(`${s}T00:00:00Z`);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === s ? t : null;
+}
 /** @param {unknown} s @returns {string} the code itself, or "reason not shown" */
 export function reasonCode(s) {
   return typeof s === 'string' && REASON_CODE_SET.has(s) ? s : 'reason not shown';
@@ -743,19 +753,25 @@ export function judge(cfg, inp, nowMs) {
   const badAccepts = [];
   for (const [i, a] of (Array.isArray(cfg.accepted) ? cfg.accepted : []).entries()) {
     const t = strictInstant(a?.until);
+    // left-catalog: `left` is a real YYYY-MM-DD, not after now and not after the review day (`until`'s date)
+    const leftT = a?.code === 'left-catalog' ? calendarDay(a?.left) : 0;
     if (typeof a?.id !== 'string' || !a.id || t === null || t - nowMs > ACCEPT_MAX_MS
-      || typeof a.code !== 'string' || !REASON_CODE_SET.has(a.code) || typeof a.row !== 'string' || !/^[0-9a-f]{8}$/.test(a.row)) {
+      || typeof a.code !== 'string' || !ACCEPT_CODE_SET.has(a.code) || typeof a.row !== 'string' || !/^[0-9a-f]{8}$/.test(a.row)
+      || leftT === null || (a.code === 'left-catalog' && (leftT > nowMs || a.left > a.until.slice(0, 10)))) {
       badAccepts.push(`accepted[${i}] (${typeof a?.id === 'string' && a.id ? `id ${safeId(a.id)}` : 'no id'})`);
       continue;
     }
-    acc.set(a.id, { t, day: a.until.slice(0, 10), code: a.code, row: a.row });
+    acc.set(a.id, { t, day: a.until.slice(0, 10), code: a.code, row: a.row, left: a.code === 'left-catalog' ? a.left : null });
   }
   for (let k = unreachable.length - 1; k >= 0; k--) {
     const e = unreachable[k], id = e.slice(0, e.indexOf(' (') < 0 ? e.length : e.indexOf(' (')), a = acc.get(id);
     if (!a) continue;
+    // an id that left the catalog answers not_found; any other error on it is a different red and still fails
+    if (a.left && !e.endsWith(' (not_found)')) continue;
     if (nowMs >= a.t) { expired.unshift(`${safeId(id)} (${a.day})`); continue; }
     unreachable.splice(k, 1);
-    acceptedReds.unshift(`${e.slice(0, -1)}; ${a.code} until ${a.day}, row ${a.row})`);
+    acceptedReds.unshift(a.left ? `${e.slice(0, -1)}; left the catalog ${a.left}, review ${a.day}, row ${a.row})`
+      : `${e.slice(0, -1)}; ${a.code} until ${a.day}, row ${a.row})`);
   }
 
   const nGateway = enabled.length, nFeed = Object.values(cfg.feedStems).filter((g) => !g).length;

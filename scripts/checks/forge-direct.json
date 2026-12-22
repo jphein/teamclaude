@@ -531,8 +531,13 @@
       ]
     }
   },
-  "accepted": [],
-  "expectedWhileStop": [{"provider": "nebius", "errors": ["auth"], "until": "2027-01-05T00:00:00-08:00", "row": "6c693fa3", "ref": "fg#94"}],
+  "accepted": [
+    {"id": "nebius/nemotron-ultra", "code": "left-catalog", "left": "2026-12-22", "until": "2027-01-21T12:00:00-08:00", "row": "63aa095e"},
+    {"id": "nebius/nemotron-3-super-120b", "code": "left-catalog", "left": "2026-12-22", "until": "2027-01-21T12:00:00-08:00", "row": "63aa095e"},
+    {"id": "nebius/minimax-m3", "code": "left-catalog", "left": "2026-12-22", "until": "2027-01-21T12:00:00-08:00", "row": "63aa095e"},
+    {"id": "nebius/glm-5.2", "code": "left-catalog", "left": "2026-12-22", "until": "2027-01-21T12:00:00-08:00", "row": "63aa095e"}
+  ],
+  "expectedWhileStop": [],
   "vendorsWithoutKey": [
     {
       "vendor": "Deepgram",

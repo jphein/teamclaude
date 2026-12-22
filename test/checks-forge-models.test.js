@@ -1180,3 +1180,23 @@ for (const [name, setup, rx] of [
     }
   });
 }
+
+// ---------- Sen 2026-12-22 05:1x: the 04:55 run failed on two new seat-picker ids (claude-opus-5-6, claude-sonnet-5-6)
+// and on the per-consumer b60 keys the fg#89 switch (2026-12-21) put in the vault as "llama-server b60 key: <consumer>".
+// The real config lists both ids and accounts that name prefix; a vendor key that merely mentions llama still fails.
+test('forge-models: the real config lists the 5.6 seat ids and accounts the per-consumer b60 keys, nothing wider', async () => {
+  const { judge } = await import(join(C, 'forge-models.mjs'));
+  const real = JSON.parse(readFileSync(join(C, 'forge-direct.json'), 'utf8'));
+  const ids = real.claude.map((c) => c.id);
+  for (const id of ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5']) assert.ok(ids.includes(id), `${id} not listed`);
+  assert.equal(new Set(ids).size, ids.length, 'a claude id is listed twice');
+  const b60 = ['dreamteam-embed', 'familiar-sleep-now', 'forge-litellm', 'gnome-speaks'].map((c) => ({ name: `llama-server b60 key: ${c}`, hosts: [] }));
+  const other = [{ name: 'llama api key openrouter', hosts: [] }, { name: 'x llama-server b60 key: gnome-speaks', hosts: [] }];
+  const v = judge(real, fmIn({ vaultItems: [...b60, ...other] }), FM_NOW);
+  assert.ok(!v.unlisted.some((u) => /^vault:llama-server b60 key: /.test(u)), `named as unlisted: ${v.unlisted.join(', ')}`);
+  assert.ok(v.unlisted.includes('vault:llama api key openrouter'), v.unlisted.join(', '));
+  assert.ok(v.unlisted.includes('vault:x llama-server b60 key: gnome-speaks'), v.unlisted.join(', '));
+  assert.ok(!v.unread.some((u) => /vault/.test(u)), `the scan did not run: ${v.unread.join(', ')}`);
+  const cat = judge(real, fmIn({ claudeCatalog: ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5'] }), FM_NOW);
+  assert.ok(!cat.unlisted.some((u) => /^claude:/.test(u)), `named as unlisted: ${cat.unlisted.join(', ')}`);
+});

@@ -192,7 +192,10 @@ test('a 5-hour rejection outlives the end of a weekly window whose saved reading
 
 test('a rejection attributed to both windows holds until both have ended', t => {
   t.mock.timers.enable({ apis: ['Date'], now: NOW });
-  const am = pool();
+  // Staleness held past the whole test (fork, W3y xreview r1 #4), so only the
+  // weekly reset can end the verdict at the last step.
+  const long = { statusStaleMs: 30 * 24 * H, familyStaleMs: 30 * 24 * H };
+  const am = new AccountManager([pooled('a', 0), pooled('b', 1)], 0.98, long);
   am.restoreQuotaState([
     { id: 'a', accountUuid: 'a', quota: { unified5h: 1, unified5hReset: NOW + 60_000, unified7d: 1, unified7dReset: NOW + 72 * H } },
     healthyB,
@@ -201,9 +204,12 @@ test('a rejection attributed to both windows holds until both have ended', t => 
   t.mock.timers.tick(61_000);
   am.refreshExpiredQuotas();
   assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected', 'the weekly window still refuses');
-  t.mock.timers.tick(72 * H);
+  t.mock.timers.tick(72 * H - 61_000 - 1);
   am.refreshExpiredQuotas();
-  assert.equal(am.accounts[0].quota.unifiedStatus, null);
+  assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected', 'still refused a moment before the weekly reset');
+  t.mock.timers.tick(1);
+  am.refreshExpiredQuotas();
+  assert.equal(am.accounts[0].quota.unifiedStatus, null, 'ended at the weekly reset');
 });
 
 test('a saved weekly rejection keeps its window across a restart', t => {

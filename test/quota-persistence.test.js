@@ -382,3 +382,29 @@ for (const [field, reset] of [['unified5h', RW_NOW + 3 * H], ['unified7d', RW_NO
     assert.deepEqual({ picked, wait: retryWait(am, am.accounts) }, { picked: undefined, wait: { seconds: (reset - RW_NOW) / 1000, resetAt: reset } });
   });
 }
+
+// W3y xreview r1 #3 (fork): a cap of 0 never lifts, so an account it holds
+// names no reset: not its own, and not one a threshold would have named.
+test('the synthetic retry-after names no reset for an account a zero cap holds', async t => {
+  const { retryWait } = await import('../src/server.js');
+  t.mock.timers.enable({ apis: ['Date'], now: RW_NOW });
+  const am = new AccountManager([oauth('a', { id: 'id-a', accountUuid: 'p1', expiresAt: RW_NOW + 30 * RW_DAY, maxUsage: 0 })], 0.98, RW_MONTH_STALE);
+  Object.assign(am.accounts[0].quota, { unified5h: 0.99, unified5hReset: RW_NOW + 3 * H, unified5hSeenAt: RW_NOW });
+  am._nextProbeAt = RW_NOW + 60_000;
+  assert.equal(am.getActiveAccount()?.name, undefined, 'the account is held');
+  assert.equal(retryWait(am, am.accounts).resetAt, null, 'no reset is named for a cap that never lifts');
+});
+
+test('a zero-capped account does not shorten the retry-after that another account names', async t => {
+  const { retryWait } = await import('../src/server.js');
+  t.mock.timers.enable({ apis: ['Date'], now: RW_NOW });
+  const am = new AccountManager([
+    oauth('a', { id: 'id-a', accountUuid: 'p1', expiresAt: RW_NOW + 30 * RW_DAY, maxUsage: 0 }),
+    oauth('b', { id: 'id-b', accountUuid: 'p2', expiresAt: RW_NOW + 30 * RW_DAY }),
+  ], 0.98, RW_MONTH_STALE);
+  const reset = RW_NOW + 4 * H;
+  Object.assign(am.accounts[1].quota, { unified5h: 0.99, unified5hReset: reset, unified5hSeenAt: RW_NOW });
+  am._nextProbeAt = RW_NOW + 60_000;
+  assert.equal(am.getActiveAccount()?.name, undefined, 'both accounts are held');
+  assert.deepEqual(retryWait(am, am.accounts), { seconds: (reset - RW_NOW) / 1000, resetAt: reset });
+});

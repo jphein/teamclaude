@@ -338,3 +338,45 @@ test('a weekly rejection restating the session reset a probe cleared from a dama
   assert.equal(am.getActiveAccount()?.name, 'b');
   assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected');
 });
+
+// W3y xreview r1 #1 (fork): the damaged-reading marker survives an export and a
+// second restart, so the saved rejection still ends at the window's reset and
+// does not wait for staleness.
+test('a rejection saved with a damaged weekly row ends at its weekly reset after a second restart', t => {
+  const start = clock(t);
+  const accounts = () => [
+    oauth('a', { id: 'id-a', accountUuid: 'p1', priority: 1 }),
+    oauth('b', { id: 'id-b', accountUuid: 'p2', priority: 0, allowExtraUsage: true }),
+  ];
+  const am = new AccountManager(accounts(), 0.98, STALE);
+  am.restoreQuotaState(roundTrip([
+    { id: 'id-a', accountUuid: 'p1', quota: {
+      unified5h: 0.1, unified5hReset: start + 3 * H, unified7d: 'n/a', unified7dReset: start + 60_000,
+      unifiedStatus: 'rejected', unifiedStatusSeenAt: start,
+    } },
+    { id: 'id-b', accountUuid: 'p2', quota: { unified5h: 0.1, unified5hReset: start + 3 * H, unified7d: 1, unified7dReset: start + 100 * H } },
+  ]));
+  const restarted = new AccountManager(accounts(), 0.98, STALE);
+  restarted.restoreQuotaState(roundTrip(am.exportQuotaState()));
+  t.mock.timers.tick(60_000 - 1);
+  assert.equal(restarted.accounts[0].quota.unifiedStatus, 'rejected', 'held before the reset');
+  t.mock.timers.tick(1);
+  for (let i = 0; i < 2; i++) restarted.getActiveAccount(null, 'claude-opus-5');
+  assert.equal(restarted.accounts[0].quota.unifiedStatus, null, 'ended at the saved weekly reset');
+});
+
+// W3y xreview r1 #2 (fork): pinned, not changed. A weekly-only probe that clears
+// a damaged session window ends a rejection that named only that window: the
+// clear counts the saved reset as a held reading.
+test('a weekly-only probe clearing a damaged session window ends a rejection that named only that window', t => {
+  const start = clock(t);
+  const am = new AccountManager([oauth('a', { id: 'id-a', accountUuid: 'p1' })], 0.98, STALE);
+  am.restoreQuotaState(roundTrip([{ id: 'id-a', accountUuid: 'p1', quota: {
+    unified5h: 'n/a', unified5hReset: start + 2 * H, unified7d: 0.1, unified7dReset: start + 100 * H,
+    unifiedStatus: 'rejected', unifiedStatusSeenAt: start, unifiedStatusWindows: ['5h'],
+  } }]));
+  am.applyUsageData(0, normalizeUsagePayload({ seven_day: { utilization: 10, resets_at: new Date(start + 100 * H).toISOString() } }));
+  const q = am.accounts[0].quota;
+  assert.equal(q.unified5hReset, null, 'the probe cleared the session window');
+  assert.equal(q.unifiedStatus, null, 'the 5h-only rejection ended with it');
+});

@@ -896,7 +896,7 @@ test('forge-models: a left-catalog acceptance covers only that id\'s not_found: 
 });
 test('forge-models: a left-catalog acceptance with no real leave date, one in the future or after its review, is a config error', () => {
   for (const [over, why] of [[{ left: undefined }, 'no left'], [{ left: 'yesterday' }, 'not a date'], [{ left: '2026-02-30' }, 'not a calendar date'],
-    [{ left: '2026-11-18' }, 'after now'], [{ left: '2026-12-17', until: '2026-12-16T00:00:00-08:00' }, 'after the review'],
+    [{ left: '2026-11-18' }, 'after now'], [{ left: '2026-11-12', until: '2026-11-10T00:00:00-08:00' }, 'after the review (both before now, so only the review rule refuses it)'],
     [{ left: '2026-11-16T00:00:00Z' }, 'a time, not a date']]) {
     const r = fm(m3('not_found'), {}, LEFT(over));
     assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/minimax-m3 \(not_found\)/, why);

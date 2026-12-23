@@ -16,7 +16,8 @@ function exe(f, body) { writeFileSync(f, `#!/bin/bash\n${body}\n`); chmodSync(f,
 
 /**
  * A fleet of fake hosts. spec[host] = { free (KiB) | df (raw df body) | down, docker ([{ id, repo, size, proj }],
- * one entry per `image ls` row) | null, cache (build cache Size string), du: { dir: KiB } }.
+ * one entry per `image ls` row) | null, cache (build cache Size string), du: { dir: KiB, or a shell body that answers
+ * in du's place ($2 is the dir) } }.
  */
 const sha = (n) => `sha256:${String(n).repeat(64).slice(0, 64)}`;
 function fleet(spec) {
@@ -57,7 +58,7 @@ exit 1`);
     // du reports the configured size for a known dir and leaves a mark that it ran. A key starting ~/ is in the fake
     // host's home; an absolute key (a model dir) is placed under that home too, at the same tail
     const at = (k) => (k.startsWith('~/') ? join(home, k.slice(2)) : join(home, k));
-    const du = Object.entries(s.du ?? {}).map(([k, v]) => `  "${at(k)}") echo "${v}	$2"; exit ${s.duExit ?? 0} ;;`).join('\n');
+    const du = Object.entries(s.du ?? {}).map(([k, v]) => `  "${at(k)}") ${typeof v === 'string' ? v : `echo "${v}	$2"`}; exit ${s.duExit ?? 0} ;;`).join('\n');
     exe(join(bin, 'du'), `touch "${join(d, `du-ran-${h}`)}"\ncase "$2" in\n${du}\n  *) exit 1 ;;\nesac`);
     for (const k of Object.keys(s.du ?? {})) mkdirSync(at(k), { recursive: true });
   }
@@ -449,4 +450,34 @@ test('DISK: a du that fails or reads in part gives no size, and says a dir went 
   const f = fleet({ gpu0: { free: 5 * G, du: { '~/.cache': 2 * G }, duExit: 1 }, gpu1: { free: 56 * G } });
   assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
     /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: no consumer read \(dir unreadable\); gpu1 56\.0G free, at /);
+});
+
+// xreview #212 r8 (12-23): a du that exits 0 with more than one record, an unterminated record, a NUL in the size or
+// another path gave a size from its first field; now only one terminated "<KiB>\t<dir>" record is a size
+test('DISK: a du answer that is not exactly one record for the dir gives no size', () => {
+  for (const body of [
+    `printf '2097152\\t%s\\njunk\\n' "$2"`,           // a second line
+    `printf '2097152\\t%s' "$2"`,                     // unterminated
+    `printf '20\\00097152\\t%s\\n' "$2"`,             // a NUL in the size
+    `printf '2097152\\t/elsewhere\\n'`,               // another path
+    `printf '2097152 %s\\n' "$2"`,                    // a space, not a tab
+  ]) {
+    const f = fleet({ gpu1: { free: 14 * G, du: { '~/.cache': body } } });
+    const line = check(f, { CHECK_DISK_DIRS: '~/.cache' }).line;
+    assert.match(line, /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: no consumer read \(dir unreadable\), at /, `${body}: ${line}`);
+  }
+  // the control: one terminated record reads
+  const f = fleet({ gpu1: { free: 14 * G, du: { '~/.cache': `printf '2097152\\t%s\\n' "$2"` } } });
+  assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line, /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: ~\/\.cache 2\.0G, at /);
+});
+
+// xreview #212 r8: an unread host's notes were left set for the next host
+test('DISK: a note on a host read as UNREAD does not mark the next host', () => {
+  const f = fleet({
+    gpu0: { answer: `free_kb ${G} size_kb ${SIZE}\\nnote dir unreadable\\nnote no idle io priority\\ngarbage\\nend\\n` },
+    gpu1: { free: 14 * G, du: { '~/.cache': 2 * G } },
+  });
+  const line = check(f, { CHECK_DISK_DIRS: '~/.cache' }).line;
+  assert.match(line, /gpu1 14\.0G free, under 25G: ~\/\.cache 2\.0G[,;]/, line);
+  assert.match(line, /gpu0 UNREAD/, line);
 });

@@ -27,7 +27,8 @@ function makeAccounts() {
 // response (a streamed body is closed when the relay ends), so a fixed sleep
 // races a slow runner — CI node 20 read an empty file once (PR #22). Poll
 // until the response section is there and the file has stopped growing.
-async function settledLog(dir, timeoutMs = 5000) {
+// strict: past the deadline, fail naming what was missing, instead of handing back whatever is there.
+async function settledLog(dir, timeoutMs = 5000, { strict = false } = {}) {
   const deadline = Date.now() + timeoutMs;
   let last = -1;
   for (;;) {
@@ -35,7 +36,14 @@ async function settledLog(dir, timeoutMs = 5000) {
     const content = file ? readFileSync(join(dir, file), 'utf8') : '';
     if (content.includes('=== RESPONSE') && content.length === last) return content;
     last = content.length;
-    if (Date.now() > deadline) return readOnlyLog(dir);
+    if (Date.now() > deadline) {
+      if (strict) {
+        assert.fail(`the request log did not settle within ${timeoutMs} ms: ${file
+          ? `${content.length} bytes, ${content.includes('=== RESPONSE') ? 'still growing' : 'no RESPONSE section yet'}`
+          : 'no log file yet'}`);
+      }
+      return readOnlyLog(dir);
+    }
     await new Promise(r => setTimeout(r, 25));
   }
 }
@@ -343,10 +351,10 @@ test('logMaxBodyBytes truncates the request body and still forwards it whole', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: payload,
     });
     await res.text();
-    await new Promise(r => setTimeout(r, 150));
+    // poll until the log has settled (bounded: a log that never settles fails, named), never a fixed wait
+    const content = await settledLog(dir, 5000, { strict: true });
 
     assert.equal(received, payload, 'upstream still receives the whole request body');
-    const content = readOnlyLog(dir);
     assert.match(content, /=== REQUEST BODY ===/);
     assert.ok(content.includes(HEAD), 'head of the request body is kept');
     assert.ok(content.includes(TAIL), 'tail of the request body is kept');

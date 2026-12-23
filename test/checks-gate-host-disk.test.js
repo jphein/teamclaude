@@ -24,7 +24,9 @@ function fleet(spec) {
     const bin = join(d, 'bin', h); const home = join(d, 'home', h);
     mkdirSync(bin, { recursive: true }); mkdirSync(home, { recursive: true });
     const df = s.df ?? `Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 ${SIZE} ${SIZE - Math.round(s.free)} ${Math.round(s.free)} 90% /`;
-    exe(join(bin, 'df'), `[ "$*" = "-Pk /" ] || exit 9\ncat <<'EOF'\n${df}\nEOF\nexit ${s.dfExit ?? 0}`);
+    exe(join(bin, 'df'), s.dfRaw !== undefined
+      ? `[ "$*" = "-Pk /" ] || exit 9\nprintf '${s.dfRaw}'\nexit 0`
+      : `[ "$*" = "-Pk /" ] || exit 9\ncat <<'EOF'\n${df}\nEOF\nexit ${s.dfExit ?? 0}`);
     // ionice marks what it runs, so a test can see which remote reads ran at idle I/O priority
     exe(join(bin, 'ionice'), `[ "$1" = -c3 ] || exit 9\nshift\nexport UNDER_IONICE=1\nexec "$@"`);
     if (s.docker) {
@@ -35,11 +37,11 @@ case "$1" in
 ${s.docker.map((i) => `${sha(i.id)}|${i.repo}|${i.size}`).join('\n')}
 EOF
          exit 0; }
-         [ "$2" = inspect ] && { cat <<'EOF'
+         [ "$2" = inspect ] && { ${s.inspect === 'empty' ? ':' : `cat <<'EOF'
 ${[...new Map(s.docker.map((i) => [i.id, `${sha(i.id)}|${i.proj ?? ''}`])).values()].join('\n')}
-EOF
-         exit 0; } ;;
-  system) printf 'Images|1GB\\nBuild Cache|%s\\n' '${s.cache ?? '0B'}'; exit 0 ;;
+EOF`}
+         exit ${s.inspectExit ?? 0}; } ;;
+  system) ${s.sdf === 'nocache' ? "printf 'Images|1GB\\n'" : `printf 'Images|1GB\\nBuild Cache|%s\\n' '${s.cache ?? '0B'}'`}; exit ${s.sdfExit ?? 0} ;;
 esac
 exit 1`);
     } else if (s.docker === null) {
@@ -61,6 +63,9 @@ export PATH="${join(d, 'bin')}/$h:$PATH" HOME="${join(d, 'home')}/$h"
 [ -x "${join(d, 'bin')}/$h/docker" ] || export GATE_DISK_DOCKER=docker-not-on-this-fixture-host
 # like ssh, the remote command is the arguments joined into one line for the remote shell
 ${Object.entries(spec).map(([h, s]) => `[ "$h" = ${h} ] && export GATE_DISK_IONICE=${s.noIonice ? 'ionice-not-on-this-fixture-host' : 'ionice'}`).join('\n')}
+# a transport that answers with raw bytes of its own (a printf format) in place of the probe's
+${Object.entries(spec).filter(([, s]) => s.answer !== undefined).map(([h, s]) =>
+    `if [ "$h" = ${h} ]; then cat >/dev/null; printf '${s.answer}'; exit 0; fi`).join('\n')}
 # a transport that misbehaves after or during the answer: extra output, a cut-off answer, an ssh exit code
 ${Object.entries(spec).filter(([, s]) => s.after !== undefined || s.cut || s.exit !== undefined).map(([h, s]) =>
     `if [ "$h" = ${h} ]; then bash -c "$*" | ${s.cut ? `head -n ${s.cut === true ? 1 : s.cut}` : 'cat'}; ${s.after !== undefined ? `printf '%s\\n' '${s.after}';` : ''} exit ${s.exit ?? 0}; fi`).join('\n')}
@@ -227,4 +232,65 @@ test('DISK: every timeout escalates to KILL, and the probe has a deadline on the
   }
   const c = readFileSync(join(import.meta.dirname, '..', 'scripts', 'checks', 'gate-host-disk.sh'), 'utf8');
   assert.match(c, /remote="timeout -k [0-9]+ [0-9]+ bash -s --/);
+});
+
+// xreview #212 r2 (12-23): bytes are checked before bash reads them; df's whole record must be a possible one; a docker
+// read that fails after the listing is named, never a quiet partial report
+test('DISK: a NUL or a trailing blank line in the answer makes the host UNREAD, never a clean reading', () => {
+  for (const answer of [
+    `free_kb ${56 * G} size_kb ${SIZE}\\nend\\n\\000`,       // a NUL after end
+    `free_kb ${56 * G} size_kb ${SIZE}\\nend\\n\\n\\n`,       // blank lines after end
+    `free_kb 5\\000${56 * G} size_kb ${SIZE}\\nend\\n`,      // a NUL inside the reading
+  ]) {
+    const f = fleet({ gpu0: { answer }, gpu1: { free: 56 * G } });
+    assert.match(check(f).line, /^CHECK gate-host-disk warn · gpu0 UNREAD \((no free-space reading|answer not in the probe shape)\); gpu1 56\.0G free, at /, JSON.stringify(answer));
+  }
+});
+
+test('DISK: the probe refuses a df record holding a NUL or followed by a blank line', () => {
+  const head = 'Filesystem 1024-blocks Used Available Capacity Mounted on';
+  for (const s of [
+    { dfRaw: `${head}\\n/dev/sda1 ${SIZE} 0 5\\0008720256 54%% /\\n` },   // 5<NUL>8720256 must not read as 58720256
+    { df: `${head}\n/dev/sda1 ${SIZE} 0 ${56 * G} 54% /\n` },               // a blank line after the record
+  ]) {
+    const f = fleet({ gpu0: s });
+    assert.match(check(f).line, /^CHECK gate-host-disk fail · gpu0 UNREAD \(no free-space reading\), at /, JSON.stringify(s));
+  }
+});
+
+test('DISK: a df record that cannot be true is refused: Capacity not N%, Available or Used over the size', () => {
+  const head = 'Filesystem 1024-blocks Used Available Capacity Mounted on';
+  for (const df of [
+    `${head}\n/dev/sda1 1 0 58720256 garbage /`,               // r2's own example
+    `${head}\n/dev/sda1 ${SIZE} 0 ${56 * G} 5 /`,              // a partial Capacity
+    `${head}\n/dev/sda1 1 0 58720256 50% /`,                    // Available over the size
+    `${head}\n/dev/sda1 ${SIZE} ${SIZE + 1} 0 100% /`,         // Used over the size
+    `${head}\n/dev/sda1 0 0 0 0% /`,                            // no size at all
+  ]) {
+    const f = fleet({ gpu0: { df } });
+    assert.match(check(f).line, /^CHECK gate-host-disk fail · gpu0 UNREAD \(no free-space reading\), at /, JSON.stringify(df));
+  }
+  // and the check holds the same line: a reading with more free than size is not a reading
+  for (const answer of [`free_kb 58720256 size_kb 1\\nend\\n`, `free_kb 0 size_kb 0\\nend\\n`]) {
+    const f = fleet({ gpu0: { answer } });
+    assert.match(check(f).line, /^CHECK gate-host-disk fail · gpu0 UNREAD \(no free-space reading\), at /, answer);
+  }
+});
+
+test('DISK: a docker read that fails after the image list is named (docker unreadable), never a quiet partial report', () => {
+  const img = [{ id: 1, repo: 'app', size: '2GB', proj: 'stack' }];
+  for (const s of [
+    { inspectExit: 1 },          // inspect fails: images would fall back to their repository quietly
+    { inspect: 'empty' },        // inspect answers nothing for an image it was asked about
+    { sdfExit: 1 },              // system df fails: the build cache would vanish
+    { sdf: 'nocache' },          // system df answers without its Build Cache row
+  ]) {
+    const f = fleet({ gpu1: { free: 14 * G, docker: img, cache: '1GB', du: { '~/.cache': 1 * G }, ...s } });
+    assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
+      /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: .*\(docker unreadable\), at /, JSON.stringify(s));
+  }
+  // the healthy read of the same host names no such thing
+  const f = fleet({ gpu1: { free: 14 * G, docker: img, cache: '1GB', du: { '~/.cache': 1 * G } } });
+  assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
+    /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: docker compose:stack 1\.9G, ~\/\.cache 1\.0G, docker build cache 0\.9G, at /);
 });

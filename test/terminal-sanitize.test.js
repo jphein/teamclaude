@@ -334,7 +334,8 @@ test('r1 #3: C0, DEL, C1, bidi and format controls go; a private-use glyph (Powe
     if ([0x90, 0x98, 0x9b, 0x9d, 0x9e, 0x9f].includes(c)) continue;   // introducers: their payload goes too (#2)
     assert.equal(terminalLine(`a${String.fromCharCode(c)}b`), 'ab', `C1 ${c.toString(16)}`);
   }
-  for (const f of ['؜', '​', '‎', '‏', '‪', '‫', '‬', '‭', '‮', '⁦', '⁧', '⁨', '⁩', '⁠', '﻿', '­']) {
+  // ALM, LRM and RLM (U+061C, U+200E, U+200F) are marks and stay (xreview r2 #5)
+  for (const f of ['​', '‪', '‫', '‬', '‭', '‮', '⁦', '⁧', '⁨', '⁩', '⁠', '﻿', '­']) {
     assert.equal(terminalLine(`a${f}b`), 'ab', `format U+${f.codePointAt(0)?.toString(16)}`);
   }
 });
@@ -361,4 +362,114 @@ test('r1 #1: colour off keeps no SGR even from a value the payload copy passes a
   const text = renderStatus(statusWith(new String('\x1b[31m123')), { color: false });
   assert.match(text, /123/);
   assert.doesNotMatch(text, /\x1b/);
+});
+
+// ── xreview r2 (PR 201, comment 7910933235) ─────────────────────────────────
+
+// #1: a value's SGR never reaches the frame, not even a palette one: bright-black on bright-black (100 + 90) hides
+// the text it wraps. At the real sinks: an account name in the list, an sx.org proxy host on the settings screen, a
+// log line that names a value.
+const HIDDEN = '\x1b[100m\x1b[90mSECRET';
+const HIDES = /\x1b\[100m\x1b\[90m/;
+
+test('r2 #1: scrubLine drops a value\'s palette SGR (100 + 90 hides text): only the renderer\'s own colour is kept', async () => {
+  const { scrubLine } = await import('../src/tui.js');
+  assert.equal(scrubLine(HIDDEN), 'SECRET');
+  assert.equal(scrubLine('a\x1b[1mb\x1b[0m'), 'ab', 'an SGR the renderer did not paint is not kept, whatever its colour');
+});
+
+test('r2 #1: an account name cannot hide text in the list (100 + 90)', () => {
+  const frame = frameOf(tuiWith({ accounts: [{ name: HIDDEN, index: 0, type: 'oauth', quota: {}, status: 'active' }] }));
+  assert.match(stripSgr(frame), /SECRET/, 'the name is drawn');
+  assert.doesNotMatch(frame, HIDES);
+});
+
+test('r2 #1: an sx.org proxy host cannot hide text on the settings screen (100 + 90)', () => {
+  const sx = { getMode: () => 'always', getProxy: () => ({ host: HIDDEN, port: 8080 }), isProvisioned: () => true };
+  const tui = tuiWith({ sx });
+  tui.mode = 'settings';
+  tui.setIdx = 0;
+  const frame = frameOf(tui);
+  assert.match(stripSgr(frame), /SECRET/, 'the host is drawn');
+  assert.doesNotMatch(frame, HIDES);
+});
+
+test('r2 #1: a log line keeps the renderer\'s colour and drops a value\'s (100 + 90)', () => {
+  const tui = tuiWith();
+  tui._addLog(`sx.org error: ${HIDDEN}`);
+  assert.doesNotMatch(tui.log[0].msg, HIDES);
+  assert.match(tui.log[0].msg, /SECRET/);
+  tui.onRequestEnd('r1', { method: 'POST', path: '/v1/messages', account: 'a', status: 200, model: null, sessionId: 'abc123def' });
+  assert.match(frameOf(tui), /\x1b\[\d+m/, 'the renderer still paints its own colour');
+});
+
+// #2: a string control (OSC; DCS, SOS, PM, APC) runs to ITS terminator (BEL for OSC, ESC \ or C1 ST for both) or the
+// end of the value: an ESC inside it that is not ESC \ does not end it, so nothing after it is shown.
+test('r2 #2: an ESC inside an OSC or DCS-family string does not end it: exact outputs', () => {
+  const cases = /** @type {Array<[string, string]>} */ ([
+    ['a\x1b]0;hidden\x1b(0PAYLOAD\x07b', 'ab'],          // the review's OSC case
+    ['a\x1bP hidden\x1b(0PAYLOAD\x1b\\b', 'ab'],         // the review's DCS case
+    ['a\x1b]0;x\x1b[31mPAYLOAD\x1b\\b', 'ab'],           // OSC, an interior CSI, then ST
+    ['a\x9d0;x\x1b(0PAYLOAD\x9cb', 'ab'],                // C1 OSC, interior ESC, C1 ST
+    ['a\x1b]0;x\x1b(0PAYLOAD', 'a'],                     // OSC with an interior ESC and no terminator
+    ['a\x1b_x\x1b7PAYLOAD\x1b\\b', 'ab'],                // APC
+    ['a\x90x\x1b[2JPAYLOAD\x9cb', 'ab'],                 // C1 DCS
+    ['a\x1bXx\x1bPAYLOAD', 'a'],                         // SOS cut short after an interior ESC
+    ['a\x1bPx\x07PAYLOAD\x1b\\b', 'ab'],                 // BEL does not end a DCS
+    ['a\x1b]0;x\x1b', 'a'],                              // a lone ESC at the very end
+  ]);
+  for (const [input, want] of cases) assert.equal(terminalLine(input), want, JSON.stringify(input));
+});
+
+// #3: an outside value goes through the rule BEFORE it is cut to fit or through the old sanitizer, which would split
+// an introducer off its payload and leave `]0;FAKE` as text.
+const SPLIT = 'a\x1b]0;FAKE\x07b';
+
+test('r2 #3: an account name\'s OSC goes whole before the name is cut to its column', () => {
+  const frame = frameOf(tuiWith({ accounts: [{ name: SPLIT, index: 0, type: 'oauth', quota: {}, status: 'active' }] }));
+  assert.doesNotMatch(stripSgr(frame), /FAKE|\]0;/);
+  assert.match(stripSgr(frame), / ab /);
+});
+
+test('r2 #3: request fields lose a string control whole, not just its introducer (start, model, routed, end)', () => {
+  const tui = tuiWith();
+  tui.onRequestStart('r1', { method: 'POST', path: `/v1/${SPLIT}`, sessionId: null });
+  tui.onRequestModel('r1', { model: `claude-\x1bPFAKE\x1b\\x` });
+  tui.onRequestRouted('r1', { account: SPLIT });
+  const r = tui.active.get('r1');
+  assert.equal(r.path, '/v1/a b', 'each removed piece is one space, as sanitizeText leaves it');
+  assert.equal(r.model, 'claude- x');
+  assert.equal(r.account, 'a b');
+  assert.doesNotMatch(stripSgr(frameOf(tui)), /FAKE|\]0;/);
+  tui.onRequestEnd('r1', { method: 'POST', path: `/v1/${SPLIT}`, account: SPLIT, status: 200, model: `m${SPLIT}`, sessionId: null });
+  assert.doesNotMatch(tui.log[0].msg, /FAKE|\]0;/);
+});
+
+// #4: a value that is not a plain object or an array (a boxed String) is cleaned too, colour ON.
+test('r2 #4: colour on keeps no SGR from a boxed String in the payload', () => {
+  const text = renderStatus(statusWith(new String('\x1b[31m123')), { color: true });
+  assert.match(text, /123/);
+  assert.doesNotMatch(text, /\x1b\[31m123/, 'the red came from the value');
+});
+
+test('r2 #4: terminalPayload: every printable coercion is cleaned (boxed primitives, a Date, a class instance)', () => {
+  const at = new Date(0);
+  class Row { constructor() { this.name = '\x1b[31mx'; } }
+  const out = safeText.terminalPayload({ s: new String('\x1b[8ma'), n: new Number(2), b: new Boolean(true), at, row: new Row() });
+  assert.deepEqual(out, { s: ' a', n: 2, b: true, at: '1970-01-01T00:00:00.000Z', row: { name: ' x' } });
+});
+
+// #5: format characters that make text what it is stay; the bidi controls that reorder it go.
+test('r2 #5: ZWJ, ZWNJ and the bidi marks stay; embeddings, overrides and isolates go', () => {
+  assert.equal(terminalLine('👩‍💻'), '👩‍💻', 'a ZWJ emoji sequence (U+200D)');
+  assert.equal(terminalLine('می‌خواهم'), 'می‌خواهم', 'a ZWNJ inside a Persian word (U+200C)');
+  assert.equal(terminalLine('שלום עולם'), 'שלום עולם', 'Hebrew');
+  assert.equal(terminalLine('مرحبا'), 'مرحبا', 'Arabic');
+  assert.equal(terminalLine('a‎b‏c؜d'), 'a‎b‏c؜d', 'LRM, RLM, ALM: marks, not controls');
+  for (const f of ['‪', '‫', '‬', '‭', '‮', '⁦', '⁧', '⁨', '⁩']) {
+    assert.equal(terminalLine(`a${f}b`), 'ab', `bidi control U+${f.codePointAt(0)?.toString(16)}`);
+  }
+  for (const f of ['​', '⁠', '﻿', '­', '\u{E0041}']) {
+    assert.equal(terminalLine(`a${f}b`), 'ab', `invisible U+${f.codePointAt(0)?.toString(16)}`);
+  }
 });

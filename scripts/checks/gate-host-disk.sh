@@ -24,7 +24,7 @@ for h in "${hosts[@]}"; do
 done
 read -r -d '' -a dirs <<<"${CHECK_DISK_DIRS:-~/.cache ~/.claude/projects /var/lib/llama-dev/models ~/models}" || true
 for d in "${dirs[@]}"; do
-  [[ "$d" =~ ^(~/|/)[A-Za-z0-9._/-]*$ && "$d" != *..* ]] || check_emit "$NAME" fail "bad dir entry in CHECK_DISK_DIRS, at $(check_now)" "$NEXT"
+  [[ "$d" =~ ^(~/|/)[A-Za-z0-9._/-]*$ && "$d" != *..* ]] && [ ${#d} -le 100 ] || check_emit "$NAME" fail "bad dir entry in CHECK_DISK_DIRS, at $(check_now)" "$NEXT"
 done
 # the remote command, each argument quoted for the remote shell (ssh joins its arguments into one command line)
 # The probe has its own deadline on the host (240 s, KILL 10 s later), inside the local bound on ssh (300 s, KILL 10 s

@@ -25,7 +25,10 @@ shift || true
 [[ "$warn_kb" =~ ^[0-9]{1,15}$ ]] || exit 3
 dfo=$(LC_ALL=C timeout -k 5 30 df -Pk / 2>/dev/null | tr '\000' '\001'; r=$?; printf x; exit "$r") || exit 3
 dfo=${dfo%x}
-{ IFS= read -r hdr && IFS= read -r rec && ! IFS= read -r _; } < <(printf '%s' "$dfo") || exit 3
+# exactly two lines, each terminated, and no NUL anywhere (xreview #212 r3: a read's status alone let an unterminated
+# third line through, and a NUL in the device field was never looked at)
+{ IFS= read -r hdr && IFS= read -r rec; } < <(printf '%s' "$dfo") || exit 3
+[ "$dfo" = "$hdr"$'\n'"$rec"$'\n' ] && [[ "$dfo" != *$'\001'* ]] || exit 3
 [[ "$hdr" =~ ^Filesystem\ +1024-blocks\ +Used\ +Available\ +Capacity\ +Mounted\ on$ ]] || exit 3
 read -r -a f <<<"$rec"
 [ ${#f[@]} = 6 ] && [ "${f[5]}" = / ] && [[ "${f[1]}" =~ ^[0-9]{1,15}$ && "${f[2]}" =~ ^[0-9]{1,15}$ && "${f[3]}" =~ ^[0-9]{1,15}$ ]] \
@@ -49,36 +52,41 @@ if command -v "$dk" >/dev/null 2>&1; then
   # `image inspect`'s .Size is the compressed content (measured 2026-12-22: 222 MB against 885 MB). An image listed
   # under several tags counts once. `inspect` supplies only the compose project label.
   if low 30 "$dk" info >/dev/null 2>&1 \
-     && ls=$(low 30 "$dk" image ls --no-trunc --format '{{.ID}}|{{.Repository}}|{{.Size}}' 2>/dev/null | tr '\000' '\001'); then
+     && ls=$(low 30 "$dk" image ls --no-trunc --format '{{.ID}}|{{.Repository}}|{{.Size}}' 2>/dev/null | tr '\000' '\001'; r=$?; printf x; exit "$r"); then
+    ls=${ls%x}   # every docker capture keeps its tail (the x guard), so a blank record anywhere is seen
     ids=$(cut -d'|' -f1 <<<"$ls" | grep -E '^sha256:[0-9a-f]{64}$' | sort -u)
     labels="" bad=0
     # shellcheck disable=SC2086 # image ids are hex digests, one word each
     # Labels through index, never .Config.Labels: docker 29 reads .Config as a map with missingkey=error, so that
     # fails for every image without labels (measured 12-23: 21 of 27 images on one gate host, exit 1).
-    [ -z "$ids" ] || labels=$(low 60 "$dk" image inspect --format '{{.Id}}|{{with index .Config "Labels"}}{{index . "com.docker.compose.project"}}{{end}}' $ids 2>/dev/null | tr '\000' '\001') || bad=1
-    sdf=$(low 30 "$dk" system df --format '{{.Type}}|{{.Size}}' 2>/dev/null | tr '\000' '\001') || bad=1
+    [ -z "$ids" ] || labels=$(low 60 "$dk" image inspect --format '{{.Id}}|{{with index .Config "Labels"}}{{index . "com.docker.compose.project"}}{{end}}' $ids 2>/dev/null | tr '\000' '\001'; r=$?; printf x; exit "$r") || bad=1
+    labels=${labels%x}
+    sdf=$(low 30 "$dk" system df --format '{{.Type}}|{{.Size}}' 2>/dev/null | tr '\000' '\001'; r=$?; printf x; exit "$r") || bad=1
+    sdf=${sdf%x}
     sizes='function bytes(v,  n, u, m) {
       n = v; sub(/[A-Za-z]+$/, "", n); u = v; sub(/^[0-9.]+/, "", u)
       m = (u == "B") ? 1 : (u == "kB" || u == "KB") ? 1e3 : (u == "MB") ? 1e6 : (u == "GB") ? 1e9 : (u == "TB") ? 1e12 : 0
       return (n ~ /^[0-9]+(\.[0-9]+)?$/ && m > 0) ? n * m : -1
     }'
     # Every line of every answer must parse: an image inspect did not answer for, a size that is not one, a system df
-    # without its Build Cache row, or any other line makes the read partial ("note docker unreadable").
-    # shellcheck disable=SC2001 # a prefix on every line of a multi-line answer, not one substitution
-    { sed 's/^/L|/' <<<"$labels"; sed 's/^/I|/' <<<"$ls"; sed 's/^/S|/' <<<"$sdf"; } | awk -F'|' -v bad="$bad" "$sizes"'
+    # without its Build Cache row, a blank record, or any other line makes the read partial ("note docker unreadable").
+    # An empty answer (no images) is fed as nothing. Labels are made safe here: characters outside the line protocol's
+    # set become _, and a label is at most 100 characters, so docker metadata never unreads a valid free-space reading.
+    { printf '%s' "$labels" | sed 's/^/L|/'; printf '%s' "$ls" | sed 's/^/I|/'; printf '%s' "$sdf" | sed 's/^/S|/'; } \
+      | awk -F'|' -v bad="$bad" "$sizes"'
       function digest(s) { return s ~ /^sha256:[0-9a-f]+$/ && length(s) == 71 }
-      $0 == "L|" || $0 == "I|" || $0 == "S|" { next }   # an empty answer: no images
+      function safe(s) { gsub(/[^A-Za-z0-9 ._\/~:@+-]/, "_", s); return substr(s, 1, 100) }
       $1 == "L" { if (NF != 3 || !digest($2)) { bad = 1; next }
                   proj[$2] = ($3 == "<no value>") ? "" : $3; next }   # the template prints <no value> for no label
       $1 == "I" { if (NF != 4 || !digest($2)) { bad = 1; next }
                   if (!($2 in proj)) bad = 1   # inspect did not answer for it: its project is unknown
-                  if (seen[$2]++) next          # an image listed under several tags counts once
                   if ($4 == "N/A") next         # docker knows no size for it
-                  b = bytes($4); if (b < 0) { bad = 1; next }
+                  b = bytes($4); if (b < 0) { bad = 1; next }   # every row is checked, a repeated one too
+                  if (seen[$2]++) next          # an image listed under several tags counts once
                   if (proj[$2] != "") key = "docker compose:" proj[$2]
                   else if ($3 != "" && $3 != "<none>") key = "docker image:" $3
                   else key = "docker image:untagged"
-                  kb[key] += b / 1024; next }
+                  kb[safe(key)] += b / 1024; next }
       $1 == "S" && NF == 3 { if ($2 != "Build Cache") next
                   cache = 1; b = bytes($3); if (b < 0) bad = 1; else kb["docker build cache"] += b / 1024; next }
       { bad = 1 }

@@ -591,3 +591,24 @@ test('r3 #5: terminalControlAt walks exactly the spans TERMINAL_CONTROL removes 
     assert.equal(walk(s, true), terminalLine(s, { replacement: '|', sgr: () => true }), `sgr kept: ${JSON.stringify(s)}`);
   }
 });
+
+// r3 follow-up: a C0 control (or DEL) between ESC and the rest of its sequence is executed by a terminal and the
+// sequence goes on, as in a CSI (r3 #1): a two-character command goes through its final byte, and an ESC that a C0
+// separates from `[ ] P ^ _ X` still opens that CSI or string. CAN, SUB and ESC still end it.
+test('r3: a C0 or DEL inside a two-character ESC command, or before an introducer, does not split it: exact outputs', () => {
+  const cases = /** @type {Array<[string, string]>} */ ([
+    ['a\x1b(\x070b', 'ab'],                  // designate G0, BEL between the intermediate and the final
+    ['a\x1b\x07(0b', 'ab'],                  // BEL between ESC and the intermediate
+    ['a\x1b(\x7f0b', 'ab'],                  // DEL
+    ['a\x1b\x7f7b', 'ab'],                   // DEL before the final (save cursor)
+    ['a\x1b\t\r#8b', 'ab'],                  // TAB CR, then DECALN
+    ['a\x1b\x07]0;FAKE\x07b', 'ab'],         // ESC BEL ] is still an OSC: its payload goes too
+    ['a\x1b\x07[31mb', 'ab'],                // ... and ESC BEL [ a CSI
+    ['a\x1b\x07PFAKE\x1b\\b', 'ab'],         // ... and ESC BEL P a DCS
+    ['a\x1b\x18(0b', 'a(0b'],                // CAN cancels: what follows is text
+    ['a\x1b(\x1a0b', 'a0b'],                 // SUB too
+    ['a\x1b\x07', 'a'],                      // cut short
+  ]);
+  for (const [input, want] of cases) assert.equal(terminalLine(input), want, JSON.stringify(input));
+  assert.equal(terminalLine('a\x1b\x07[31mb', { sgr: safeText.sgrPalette(['31']) }), 'ab', 'not a palette SGR');
+});

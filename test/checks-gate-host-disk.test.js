@@ -48,7 +48,7 @@ EOF
          # a template asking for json gets what docker 29 prints (measured 12-23): nothing for an image without
          # Labels, null for one without the compose label, else the label as a one-line JSON string
          [ "$2" = inspect ] && { ${s.inspect === 'empty' ? ':' : `case "$*" in *json*) cat <<'EOF'
-${[...new Map(s.docker.map((i) => [i.id, `${sha(i.id)}|${i.proj === undefined ? '' : i.proj === '<no value>' ? 'null' : JSON.stringify(i.proj)}`])).values()].join('\n')}
+${[...new Map(s.docker.map((i) => [i.id, `${sha(i.id)}|${i.labelRaw ?? (i.proj === undefined ? '' : i.proj === '<no value>' ? 'null' : JSON.stringify(i.proj))}`])).values()].join('\n')}
 EOF
 ;; *) cat <<'EOF'
 ${[...new Map(s.docker.map((i) => [i.id, `${sha(i.id)}|${i.proj ?? ''}`])).values()].join('\n')}
@@ -65,7 +65,7 @@ exit 1`);
     // host's home; an absolute key (a model dir) is placed under that home too, at the same tail
     const at = (k) => (k.startsWith('~/') ? join(home, k.slice(2)) : join(home, k));
     const du = Object.entries(s.du ?? {}).map(([k, v]) => `  "${at(k)}") ${typeof v === 'string' ? v : `echo "${v}	$2"`}; exit ${s.duExit ?? 0} ;;`).join('\n');
-    exe(join(bin, 'du'), `touch "${join(d, `du-ran-${h}`)}"\ncase "$2" in\n${du}\n  *) exit 1 ;;\nesac`);
+    if (!s.realDu) exe(join(bin, 'du'), `touch "${join(d, `du-ran-${h}`)}"\ncase "$2" in\n${du}\n  *) exit 1 ;;\nesac`);
     for (const k of Object.keys(s.du ?? {})) mkdirSync(at(k), { recursive: true });
   }
   const down = Object.entries(spec).filter(([, s]) => s.down).map(([h]) => h);
@@ -531,4 +531,27 @@ test('DISK: a dir entry with a trailing slash that names a file is unread, not a
   const g = fleet({ gpu1: { free: 14 * G, du: { '~/.cache': 2 * G } } });
   assert.match(check(g, { CHECK_DISK_DIRS: `~/.cache ${join(g.d, 'home', 'gpu1', 'nothing')}/` }).line,
     /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: ~\/\.cache 2\.0G, at /);
+});
+
+// xreview #212 r11 (12-23): an inspect label that is not one valid JSON string ("a"junk", an escape JSON has not) was
+// cut and made safe as if read; now it makes the docker read partial
+test('DISK: a compose label that is not a valid JSON string is a partial docker read', () => {
+  for (const labelRaw of ['"a"junk"', '"a\\qb"', '"a', 'a']) {
+    const f = fleet({ gpu0: { free: 5 * G, cache: '0B', docker: [{ id: 1, repo: 'r', size: '2GB', labelRaw }] } });
+    const line = check(f, { CHECK_DISK_DIRS: '~/.cache' }).line;
+    assert.match(line, /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: .*\(docker unreadable\), at /, `${labelRaw}: ${line}`);
+  }
+});
+
+// xreview #212 r11: du without -H measured a configured symlink to a dir as the link (0 KiB), read as complete;
+// this host runs the real du
+test('DISK: a configured dir that is a symlink is measured at its target (real du)', () => {
+  const f = fleet({ gpu1: { free: 14 * G, realDu: true } });
+  const home = join(f.d, 'home', 'gpu1');
+  mkdirSync(join(home, 'target'), { recursive: true }); mkdirSync(join(home, '.cache'), { recursive: true });
+  writeFileSync(join(home, 'target', 'big'), Buffer.alloc(4 * 1024 * 1024, 1));
+  writeFileSync(join(home, '.cache', 'small'), Buffer.alloc(64 * 1024, 1));
+  symlinkSync(join(home, 'target'), join(home, 'models'));
+  const line = check(f, { CHECK_DISK_DIRS: '~/.cache ~/models' }).line;
+  assert.match(line, /under 25G: ~\/models [0-9.]+[MG], ~\/\.cache /, line);   // the target's 4 MiB first
 });

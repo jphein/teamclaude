@@ -31,31 +31,58 @@ export function sanitizeText(value) {
 }
 
 // The one rule for a line drawn on an operator's terminal (Flow a25c397e, scan
-// F24 F25 F35 F38 F39 F40 F42; xreview PR 201 r1): every escape sequence goes
-// WHOLE, its payload with it, so none of it is left as misleading text:
-//   - OSC, 7- or 8-bit (ESC ] or 0x9d), through BEL or ST (ESC \ or 0x9c), or
-//     to the end of the value when it is cut short;
-//   - DCS, SOS, PM and APC (ESC P X ^ _, or 0x90 0x98 0x9e 0x9f), through ST or
-//     to the end;
+// F24 F25 F35 F38 F39 F40 F42; xreview PR 201 r1, r2): every escape sequence
+// goes WHOLE, its payload with it, so none of it is left as misleading text:
+//   - a STRING control runs to ITS terminator or to the end of the value, and
+//     nothing inside it ends it early (xreview r2 #2): OSC, 7- or 8-bit (ESC ]
+//     or 0x9d), through BEL or ST (ESC \ or 0x9c); DCS, SOS, PM and APC (ESC P
+//     X ^ _, or 0x90 0x98 0x9e 0x9f), through ST. An ESC inside one that is not
+//     ESC \ (`ESC ( 0`, a CSI) is part of the string: a terminal would abort
+//     the string there and print what follows, and this removes it with the
+//     rest, which hides more than a terminal would and never less;
 //   - CSI, 7- or 8-bit (ESC [ or 0x9b), with its parameters, also when it is cut
 //     short (no final byte: the end of the value or a character outside CSI);
 //   - a two-character ESC command (ESC ( 0, ESC 7, ESC c, ESC # 8 ...);
 // and then every control or format character left over, named, not \p{C}:
-// C0 (ESC, BEL, CR, LF, TAB ...), DEL, C1 (0x80-0x9f), the format characters
-// \p{Cf} (bidi embeddings, overrides and isolates, zero-width characters, the
-// BOM, the soft hyphen) and a lone surrogate. A private-use character (a
-// Powerline glyph, U+E000-U+F8FF and the planes beyond) is printable and stays.
-// A newline never stays, so a value cannot start a line of its own.
+// C0 (ESC, BEL, CR, LF, TAB ...), DEL, C1 (0x80-0x9f), a lone surrogate, and
+// the format characters \p{Cf} that only hide or reorder text: the bidi
+// embeddings, overrides and isolates (U+202A-202E, U+2066-2069, the Trojan
+// Source set), the zero-width space and word joiner, the BOM, the soft hyphen,
+// the tag characters (U+E0001, U+E0020-E007F: invisible ASCII; the cost is a
+// subdivision flag such as Scotland's, drawn as a black flag). Kept, because
+// text is wrong without them (xreview r2 #5): ZWNJ and ZWJ (U+200C U+200D:
+// Persian and Indic shaping, emoji sequences such as 👩‍💻) and the bidi
+// MARKS LRM, RLM and ALM (U+200E U+200F U+061C), which set the direction of
+// the neutral characters beside them and cannot reorder a run the way an
+// override or isolate does. A private-use character (a Powerline glyph,
+// U+E000-U+F8FF and the planes beyond) is printable and stays. A newline never
+// stays, so a value cannot start a line of its own.
 // An SGR may stay only for a caller that painted the line itself, and then only
 // an SGR in that caller's PALETTE (`sgr`, see sgrPalette): a final pass over a
 // composed line cannot tell the renderer's colour from a value's, so the value
 // must go through this rule with no SGR at all BEFORE it is painted
-// (terminalPayload), and the palette keeps a conceal (8), a blink or a black on
-// black that a value carried from reaching the terminal even so (xreview r1 #1).
+// (terminalPayload; the TUI marks its own SGR instead, see tui.js PAINT_MARK).
 // Unlike sanitizeText the spacing is left alone (`replacement` is what each
 // removed piece becomes, '' by default), so a line whose columns were measured
 // keeps them.
-const TERMINAL_CONTROL = /(\x1b\[[0-9;]*m)|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?|\x1b[ -/]*[0-~]|[\x00-\x1f\x7f-\x9f]|\p{Cf}|\p{Cs}/gu;
+const TERMINAL_CONTROL_SOURCE = String.raw`(\x1b\[[0-9;]*m)|(?:\x1b\]|\x9d)(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c)?|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])(?:[^\x1b\x9c]|\x1b(?!\\))*(?:\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?|\x1b[ -/]*[0-~]|[\x00-\x1f\x7f-\x9f]|(?![\u200c-\u200f\u061c])\p{Cf}|\p{Cs}`;
+const TERMINAL_CONTROL = new RegExp(TERMINAL_CONTROL_SOURCE, 'gu');
+const TERMINAL_CONTROL_AT = new RegExp(TERMINAL_CONTROL_SOURCE, 'uy');
+
+/**
+ * The escape sequence or control that starts exactly at `at` in `s`, as the
+ * line rule (TERMINAL_CONTROL) would remove it whole, or null: for a walker
+ * that copies a line piece by piece (tui.js truncate) and must never split an
+ * introducer off its payload (xreview PR 201 r2 #3). `sgr` is true for an SGR.
+ * @param {string} s
+ * @param {number} at
+ * @returns {{ text: string, sgr: boolean } | null}
+ */
+export function terminalControlAt(s, at) {
+  TERMINAL_CONTROL_AT.lastIndex = at;
+  const m = TERMINAL_CONTROL_AT.exec(s);
+  return m ? { text: m[0], sgr: m[1] !== undefined } : null;
+}
 
 /**
  * The SGRs a renderer paints itself, for terminalLine's `sgr`: an SGR is kept
@@ -81,21 +108,26 @@ export function terminalLine(value, { sgr = null, replacement = '' } = {}) {
 }
 
 /**
- * A COPY of a payload a renderer is about to draw, every string in it (keys
- * included) a terminalLine with no SGR, each removed piece one space (the
- * renderer's own field rules collapse and trim it): what came off the wire carries no
- * escape into the lines the renderer then paints (xreview PR 201 r1 #1).
- * Numbers, booleans and null stay; anything that is not a plain object or an
- * array is passed as it is; the input is not changed. A cycle, or nesting past
- * 32, is cut (null).
+ * A COPY of a payload a renderer is about to draw, JSON-shaped, every string
+ * in it (keys included) a terminalLine with no SGR, each removed piece one
+ * space (the renderer's own field rules collapse and trim it): what came off
+ * the wire carries no escape into the lines the renderer then paints (xreview
+ * PR 201 r1 #1, r2 #4). Every value that can print is cleaned, not only the
+ * plain ones: a boxed String, Number or Boolean becomes its primitive (the
+ * string cleaned); any other object (a class instance, a Map) becomes a plain
+ * object of its own enumerable entries, as JSON.stringify would see it; an
+ * array stays an array. A Date stays as it is: the engine writes its text, so
+ * it holds no control. Numbers, booleans, null and undefined stay; a function,
+ * symbol or bigint cannot come out of JSON and is passed as it is. The input is
+ * not changed. A cycle, or nesting past 32, is cut (null).
  * @param {unknown} value
  * @returns {any}
  */
 export function terminalPayload(value, depth = 0, seen = new WeakSet()) {
   if (typeof value === 'string') return terminalLine(value, { replacement: ' ' });
   if (value === null || typeof value !== 'object') return value;
-  const proto = Object.getPrototypeOf(value);
-  if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return value;
+  if (value instanceof String || value instanceof Number || value instanceof Boolean) return terminalPayload(value.valueOf(), depth, seen);
+  if (value instanceof Date) return value;
   if (depth > 32 || seen.has(value)) return null;
   seen.add(value);
   const out = Array.isArray(value)

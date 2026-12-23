@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { TUI, truncate, scrubLine } from '../src/tui.js';
+import { TUI, truncate, scrubLine, paintSgr } from '../src/tui.js';
 
 // Values the dashboard draws that did not come from the operator: the model
 // string a client put in its request body, the request path, the session-id
@@ -84,11 +84,12 @@ test('the request path and method are cut down on ingress too', () => {
 });
 
 // _addLog is also fed lines the TUI composed itself, colour included. The
-// colour has to stay; only the foreign escapes go.
+// colour it painted (marked, paintSgr) has to stay; the foreign escapes go, and
+// so does an SGR it did not paint (xreview PR 201 r2 #1).
 test('_addLog keeps its own colour and drops every other escape', () => {
   const tui = makeTUI();
-  tui._addLog(`\x1b[36mtag\x1b[0m ${CLIP}${CLEAR}done`);
-  assert.equal(tui.log[0].msg, '\x1b[36mtag\x1b[0m done');
+  tui._addLog(`${paintSgr(36)}tag${paintSgr(0)} ${CLIP}${CLEAR}\x1b[36mdone`);
+  assert.equal(tui.log[0].msg, `${paintSgr(36)}tag${paintSgr(0)} done`);
 });
 
 test('scrubLine and truncate refuse non-SGR escapes', () => {
@@ -108,7 +109,11 @@ test('a session id outside the safe shape is not drawn raw', () => {
   tui.onRequestEnd('r1', { method: 'POST', path: '/v1/messages', account: 'a', status: 200, model: null, sessionId: '\x9b2Jab\x1b[2Jcdef' });
   const plain = stripSgr(tui.log[0].msg);
   assert.doesNotMatch(plain, /[\x1b\x9b]/);
-  assert.match(plain, /2Jab/);   // what is left of it, shortened, still identifies the row
+  // `\x9b2J` is one whole C1 CSI (erase): it goes with its parameters, not
+  // only its introducer (xreview PR 201 r2 #3). What is left of the id,
+  // shortened, still identifies the row.
+  assert.doesNotMatch(plain, /2J/);
+  assert.match(plain, /ab cde/);
   // The normal shape is untouched.
   tui.onRequestEnd('r2', { method: 'POST', path: '/v1/messages', account: 'a', status: 200, model: null, sessionId: 'f00dbeef-1234' });
   assert.match(stripSgr(tui.log[0].msg), /f00dbe /);

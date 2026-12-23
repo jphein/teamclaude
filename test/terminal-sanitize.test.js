@@ -289,8 +289,11 @@ test('r1 #1: the TUI frame draws no SGR from data (header sessions, settings pro
 });
 
 test('r1 #1: scrubLine keeps the TUI\'s own colours and drops any other SGR', async () => {
-  const { scrubLine } = await import('../src/tui.js');
-  assert.equal(scrubLine('\x1b[1mA\x1b[0m \x1b[32mB\x1b[0m \x1b[42;30mC\x1b[0m'), '\x1b[1mA\x1b[0m \x1b[32mB\x1b[0m \x1b[42;30mC\x1b[0m');
+  const { scrubLine, paintSgr } = await import('../src/tui.js');
+  // the TUI's own colour is the one it painted (marked: xreview r2 #1)
+  const own = `${paintSgr(1)}A${paintSgr(0)} ${paintSgr(32)}B${paintSgr(0)} ${paintSgr('42;30')}C${paintSgr(0)}`;
+  assert.equal(scrubLine(own), own);
+  assert.equal(scrubLine(scrubLine(own)), own, 'scrubbing twice changes nothing');
   assert.equal(scrubLine('x\x1b[8my\x1b[30;40mz\x1b[5mw'), 'xyzw');
 });
 
@@ -358,7 +361,7 @@ test('r1 #1: a palette colour that came in a value is not drawn either: status c
   assert.doesNotMatch(text, /\x1b\[31m123/, 'the red came from the value, not from the renderer');
 });
 
-test('r1 #1: colour off keeps no SGR even from a value the payload copy passes as it is (not a plain object)', () => {
+test('r1 #1: colour off keeps no SGR from a boxed String in the payload either (not a plain object; r2 #4 cleans it)', () => {
   const text = renderStatus(statusWith(new String('\x1b[31m123')), { color: false });
   assert.match(text, /123/);
   assert.doesNotMatch(text, /\x1b/);
@@ -456,7 +459,7 @@ test('r2 #4: terminalPayload: every printable coercion is cleaned (boxed primiti
   const at = new Date(0);
   class Row { constructor() { this.name = '\x1b[31mx'; } }
   const out = safeText.terminalPayload({ s: new String('\x1b[8ma'), n: new Number(2), b: new Boolean(true), at, row: new Row() });
-  assert.deepEqual(out, { s: ' a', n: 2, b: true, at: '1970-01-01T00:00:00.000Z', row: { name: ' x' } });
+  assert.deepEqual(out, { s: ' a', n: 2, b: true, at, row: { name: ' x' } }, 'a Date stays: the engine writes its text');
 });
 
 // #5: format characters that make text what it is stay; the bidi controls that reorder it go.

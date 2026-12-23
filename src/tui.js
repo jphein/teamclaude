@@ -1,4 +1,5 @@
 import { createWriteStream } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { gatingUtilization } from './model.js';
 import { importCredentials, fetchProfile, formatMoney } from './oauth.js';
 import {
@@ -16,7 +17,7 @@ import { formatPercent, heldResetCredits, showSessionRow, showWeeklyRow } from '
 import { resolveMaxUsage, resolveMaxSpendMinor, switchThresholdDiffs, modelLabel, EFFORT_SEP } from './model.js';
 import { parseProxyUrl, proxyToUrl, describeProxy, describeSelfProxy, resolveUpstreamProxy, setUpstreamProxy, getUpstreamProxy, localListener, isSelfProxy } from './upstream-proxy.js';
 import { describeRouting, parseRoutingUrl, routingToUrl, checkRouting } from './account-routing.js';
-import { sanitizeText, safeLine, terminalLine, sgrPalette } from './safe-text.js';
+import { sanitizeText, safeLine, terminalLine, terminalControlAt } from './safe-text.js';
 // The setting rules live in one module; the CLI, the MCP tools and this screen
 // all read them from there, so they cannot drift apart (#426).
 import { MAX_PROBE_SECONDS, ROUTE_COLORS } from './config-ops.js';
@@ -47,14 +48,30 @@ const FORCE_REPAINT_MS = 60_000;
 // every millisecond, which is a probe storm rather than a slow probe. A week
 // is far under that and already longer than any quota window.
 const ESC = '\x1b[';
-const RESET = `${ESC}0m`;
-const BOLD = `${ESC}1m`;
-const DIM = `${ESC}2m`;
-const REV = `${ESC}7m`;   // reverse video — used for the BIOS-style settings cursor
+// Every SGR this file paints is MARKED, and the frame draws an SGR only when it
+// carries the mark (xreview PR 201 r2 #1): a final pass over a composed line
+// cannot otherwise tell the renderer's colour from one a value carried in (an
+// account name, an sx.org host, a log line), and a palette of allowed colours
+// does not help: two allowed ones, 100 and 90, are bright-black text on a
+// bright-black ground. The mark is itself an SGR, `ESC [ n;n;n;n m` with four
+// random ten-digit numbers drawn at start, so every width measure, `strip` and
+// truncate already treat it as zero columns and copy it, and a terminal that
+// somehow got one would ignore it (no SGR code is ten digits). A value cannot
+// carry it: it would have to guess 128 random bits it is never shown.
+// scrubLine keeps a marked SGR, mark included, and removes everything else a
+// terminal would act on, every unmarked SGR with it; the frame takes the marks
+// off after the line is fitted (unmark).
+const PAINT_MARK = `${ESC}${[...new Uint32Array(randomBytes(16).buffer, 0, 4)].map(n => 1e9 + n).join(';')}m`;
+/** The SGR this file paints, `params` as in `1` or `42;30`, marked. @param {string|number} params */
+export const paintSgr = params => `${PAINT_MARK}${ESC}${params}m`;
+const RESET = paintSgr(0);
+const BOLD = paintSgr(1);
+const DIM = paintSgr(2);
+const REV = paintSgr(7);   // reverse video — used for the BIOS-style settings cursor
 
 const bold = s => `${BOLD}${s}${RESET}`;
 const dim = s => `${DIM}${s}${RESET}`;
-const fg = (c, s) => `${ESC}${c}m${s}${RESET}`;
+const fg = (c, s) => `${paintSgr(c)}${s}${RESET}`;
 const green = s => fg(32, s);
 const yellow = s => fg(33, s);
 const red = s => fg(31, s);
@@ -95,9 +112,9 @@ function sessionColorCode(sid) {
 // its own) through, so only an id of the shape Claude Code actually sends is
 // shown as-is; anything else is stripped down before it reaches the frame.
 const SAFE_SID = /^[A-Za-z0-9._-]+$/;
-const shortSid = sid => (SAFE_SID.test(sid) ? sid : safeLine(sid, 64) || '?').slice(0, SESSION_ID_LEN);
+const shortSid = sid => (SAFE_SID.test(sid) ? sid : fieldLine(sid, 64) || '?').slice(0, SESSION_ID_LEN);
 const sessionTag = (sid, title = null, width = SESSION_ID_LEN) =>
-  sid ? fg(sessionColorCode(sid), rpad(truncate(title || shortSid(sid), width), width)) : ' '.repeat(width);
+  sid ? fg(sessionColorCode(sid), rpad(truncate(title ? outside(title) : shortSid(sid), width), width)) : ' '.repeat(width);
 
 // Which quota-family bar (F7/S7) a route binds to, or null for a general route.
 // Auto routes are named 'fable'/'sonnet'; a configured route is classified by its
@@ -119,24 +136,28 @@ const ANSI_RE = /\x1b\[[0-9;]*m/g;
 const strip = s => s.replace(ANSI_RE, '');
 
 // What a composed line may still carry when it reaches the frame: the SGR
-// colour this file adds, and nothing else that a terminal would act on. Every
-// other escape form (an OSC 52 clipboard write, a CSI erase, a bare C0/C1
-// control) came from a value that was not ours, and unlike sanitizeText this
-// keeps the colour, so it can run on a line after it has been painted. The
-// rule is safe-text.js's terminalLine, the one every terminal sink shares.
-// Only TUI_SGR, the exact SGRs this file paints, may stay (xreview PR 201 r1
-// #1): a value's conceal (8), blink or black on black is dropped. A value can
-// still carry one of these colours into its line (KNOWN GAP: the frame cannot
-// tell whose a palette SGR is); none of them hides or blanks text. A colour
-// added to this file is added here, or it is dropped from the frame.
-const TUI_SGR = sgrPalette([
-  '0', '1', '2', '4', '7',                                          // RESET BOLD DIM UNDERLINE REV
-  '31', '32', '33', '34', '35', '36', '37', '90',                   // fg(), NAMED_FG, gray
-  '91', '92', '93', '94', '95', '96', '38;5;244',                   // NAMED_FG bright, effortGrey
-  '100', '100;37', '42;30', '43;30', '48;5;208;30', '41;97',        // the quota bar (BAR_*, its empty part)
-]);
-export const scrubLine = (/** @type {unknown} */ s) => terminalLine(s, { sgr: TUI_SGR });
-const SGR_AT = /\x1b\[[0-9;]*m/y;   // sticky: "an SGR starting exactly here"
+// colour this file painted (marked, see PAINT_MARK), and nothing else that a
+// terminal would act on. Every other escape form (an OSC 52 clipboard write, a
+// CSI erase, a bare C0/C1 control) and every unmarked SGR came from a value
+// that was not ours: each text piece between two marked SGRs goes through
+// safe-text.js's terminalLine, the one rule every terminal sink shares, with no
+// SGR kept (xreview PR 201 r1 #1, r2 #1). Unlike sanitizeText it keeps this
+// file's colour, so it can run on a line after it has been painted, and more
+// than once (_addLog stores a scrubbed line the frame scrubs again).
+const MARKED_SGR = new RegExp(String.raw`${PAINT_MARK.replace('[', '\\[')}(\x1b\[[0-9;]*m)`, 'g');
+export const scrubLine = (/** @type {unknown} */ s) => String(s).split(MARKED_SGR)
+  .map((piece, i) => (i % 2 ? PAINT_MARK + piece : terminalLine(piece))).join('');
+/** A scrubbed, fitted line as the terminal gets it: the marks taken off. @param {string} s */
+const unmark = s => s.split(PAINT_MARK).join('');
+/** A painted line or log entry with its marks taken off, as the terminal would get it (for a test that reads the SGR). */
+export const unmarkPaint = (/** @type {unknown} */ s) => unmark(String(s));
+// An outside value as one line of text, before it is measured, cut to fit or
+// painted: its string controls go whole (xreview PR 201 r2 #3; truncate or
+// sanitizeText alone would split an OSC's introducer off its payload and draw
+// `]0;FAKE`). fieldLine is the same for a field kept to `max` characters, each
+// removed piece one space, as sanitizeText leaves it.
+const outside = (/** @type {unknown} */ v) => terminalLine(v);
+const fieldLine = (/** @type {unknown} */ v, /** @type {number} */ max) => safeLine(terminalLine(v, { replacement: ' ' }), max);
 
 // Terminal display width of one code point: 0 for combining and zero-width
 // marks, 2 for East Asian wide/fullwidth characters and emoji, 1 otherwise.
@@ -193,17 +214,18 @@ export function truncate(s, w) {
   let out = '';
   let i = 0;
   while (i < s.length) {
-    if (s[i] === '\x1b') {
-      // Only a well-formed SGR is copied through. Copying "ESC up to the next
-      // m" carried an erase or a clipboard write into the frame whole.
-      SGR_AT.lastIndex = i;
-      const m = SGR_AT.exec(s);
-      if (m) { out += m[0]; i += m[0].length; continue; }
-      i++; continue;
+    // Only a well-formed SGR is copied through. Copying "ESC up to the next m"
+    // carried an erase or a clipboard write into the frame whole, and dropping
+    // an ESC alone left its OSC or DCS payload behind as text (xreview PR 201
+    // r2 #3): any other escape or control goes WHOLE, as the line rule removes
+    // it (safe-text.js terminalControlAt), a stray BEL or C1 byte with it.
+    const ctl = terminalControlAt(s, i);
+    if (ctl) {
+      if (ctl.sgr) out += ctl.text;
+      i += ctl.text.length;
+      continue;
     }
     const cp = s.codePointAt(i);
-    // A stray control (BEL, a C1 byte) is dropped, not drawn.
-    if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) { i++; continue; }
     const cw = charWidth(cp);
     // A wide glyph that would cross the limit is dropped whole rather than split;
     // the one leftover column is filled by the caller's padding.
@@ -570,7 +592,7 @@ export function bar(ratio, w = 10, resetTs, windowMs, threshold, showPct = true)
     const pad = w - text.length;
     const lp = Math.floor(pad / 2);
     const rp = pad - lp;
-    return `${ESC}100m${' '.repeat(lp)}${text}${' '.repeat(rp)}${RESET}`;
+    return `${paintSgr(100)}${' '.repeat(lp)}${text}${' '.repeat(rp)}${RESET}`;
   }
 
   ratio = Math.max(0, Math.min(1, ratio));
@@ -601,8 +623,8 @@ export function bar(ratio, w = 10, resetTs, windowMs, threshold, showPct = true)
   const empty = chars.slice(f);
 
   let out = '';
-  if (filled) out += `${ESC}${bg};${fg}m${filled}`;
-  if (empty) out += `${ESC}100;37m${empty}`;
+  if (filled) out += `${paintSgr(`${bg};${fg}`)}${filled}`;
+  if (empty) out += `${paintSgr('100;37')}${empty}`;
   out += RESET;
   return out;
 }
@@ -615,7 +637,7 @@ const REQ_FIELD_MAX = { method: 16, path: 256, model: 64, effort: 16, account: 6
 function cleanRequestInfo(info) {
   const out = { ...info };
   for (const [k, max] of Object.entries(REQ_FIELD_MAX)) {
-    if (out[k] != null) out[k] = safeLine(out[k], max);
+    if (out[k] != null) out[k] = fieldLine(out[k], max);
   }
   return out;
 }
@@ -681,7 +703,7 @@ function markerTail(s, markers) {
   }
   return 0;
 }
-const UNDERLINE = `${ESC}4m`;
+const UNDERLINE = paintSgr(4);
 /** How a link looks: underlined, in the cyan the rest of the screen uses for
  *  things to act on. The OSC 8 sequence itself is added after the line is
  *  fitted (see _render).
@@ -1048,7 +1070,7 @@ export class TUI {
 
   onRequestRouted(id, info) {
     const r = this.active.get(id);
-    if (r) r.account = info.account == null ? info.account : safeLine(info.account, 64);
+    if (r) r.account = info.account == null ? info.account : fieldLine(info.account, 64);
   }
 
   onRequestEnd(id, info) {
@@ -1724,7 +1746,7 @@ export class TUI {
       // prefer that over what was highlighted here. `eligible: false` means the
       // switch applied to an account that cannot currently serve requests, which
       // the row already shows but is worth stating at the moment it is chosen.
-      const name = res?.account ? safeLine(res.account, 64) || acct.name : acct.name;
+      const name = res?.account ? fieldLine(res.account, 64) || acct.name : acct.name;
       if (res?.eligible === false) {
         // The server knows WHY — disabled, out of quota, outranked by a
         // higher-priority account — so quote it rather than restating the
@@ -1807,7 +1829,7 @@ export class TUI {
       login.prompt.submit(login.buf);
       this._closeLogin();
     } catch (/** @type {any} */ e) {
-      login.error = safeLine(e?.message || String(e), 300);
+      login.error = fieldLine(e?.message || String(e), 300);
       login.buf = '';
     }
   }
@@ -2000,7 +2022,7 @@ export class TUI {
     if (!acct) return;
     // `none`, as the CLI and the MCP tool spell it: _promptInput drops a blank
     // entry, which is the right meaning for blank here too (no change).
-    this._promptInput(`Proxy for ${safeLine(acct.name, 40)} (URL${acct.routing ? ', or none to clear' : ''})`,
+    this._promptInput(`Proxy for ${fieldLine(acct.name, 40)} (URL${acct.routing ? ', or none to clear' : ''})`,
       (/** @type {string} */ v) => this._doSetAccountRouting(idx, v.trim()));
   }
 
@@ -2048,8 +2070,8 @@ export class TUI {
     try { await this.saveConfig(this.config); }
     catch (/** @type {any} */ e) { this._addLog(`Failed to save: ${e.message}`); }
     this._addLog(routing
-      ? `"${safeLine(acct.name, 64)}" now leaves through ${describeRouting(routing)}`
-      : `Cleared the proxy for "${safeLine(acct.name, 64)}"; it uses the fleet egress`);
+      ? `"${fieldLine(acct.name, 64)}" now leaves through ${describeRouting(routing)}`
+      : `Cleared the proxy for "${fieldLine(acct.name, 64)}"; it uses the fleet egress`);
     if (this.running) this.render();
   }
 
@@ -2295,7 +2317,7 @@ export class TUI {
         // has been read, so that one lookup cannot go through a proxy it has
         // not found yet. Said, because the operator routed this account to
         // keep its traffic off this machine's address.
-        if (prev.routing) this._addLog(`Note: "${safeLine(prev.name, 64)}" has its own proxy, and this import's profile lookup did not go through it`);
+        if (prev.routing) this._addLog(`Note: "${fieldLine(prev.name, 64)}" has its own proxy, and this import's profile lookup did not go through it`);
       } else {
         // New org for this person: disambiguate colliding email names with " (org)".
         if (profile?.accountUuid) {
@@ -2685,9 +2707,11 @@ export class TUI {
       // F35): truncate only runs on a line too wide for the terminal, and a
       // foreign value (a remote status field, an upstream currency, an sx.org
       // host) can leave its line narrow and its escapes intact.
+      // The marks come off last (PAINT_MARK): fitLine's own reset is marked too.
       const link = links.get(lines[i]);
-      const row = fitLine(scrubLine(lines[i] || ''), W);
-      buf += link ? row.replace(link.text, () => hyperlink(link.url, link.text, { id: link.id })) : row;
+      const row = unmark(fitLine(scrubLine(lines[i] || ''), W));
+      const linkShown = link ? unmark(scrubLine(link.text)) : '';
+      buf += link ? row.replace(linkShown, () => hyperlink(link.url, linkShown, { id: link.id })) : row;
       if (i < H - 1) buf += '\r\n';
     }
     // Show cursor only in input mode
@@ -2721,7 +2745,7 @@ export class TUI {
     if (!login) return { lines, links };
     const prompt = login.prompt;
     const brand = prompt?.provider === 'codex' ? 'OpenAI' : prompt ? 'Claude' : '';
-    lines.push(` ${bold(`Sign in "${safeLine(login.account, 60)}"`)}${brand ? dim(` · ${brand}`) : ''}`);
+    lines.push(` ${bold(`Sign in "${fieldLine(login.account, 60)}"`)}${brand ? dim(` · ${brand}`) : ''}`);
     lines.push('');
     if (!prompt) {
       lines.push(dim('   Starting the sign-in...'));
@@ -2766,7 +2790,7 @@ export class TUI {
       // The listener is up but out of reach of a browser on another machine,
       // and one ssh flag puts it within reach.
       if (prompt.listening && prompt.remote) prose('Tip: connect with ssh -L 1455:localhost:1455 and the browser reaches this machine, so the sign-in finishes by itself.', dim);
-      if (prompt.note) prose(`${safeLine(prompt.note, 200)}, so only a pasted address can finish this sign-in.`, yellow);
+      if (prompt.note) prose(`${fieldLine(prompt.note, 200)}, so only a pasted address can finish this sign-in.`, yellow);
     }
 
     lines.push('');
@@ -2812,7 +2836,7 @@ export class TUI {
     const typeCell = pane == null ? typeColumn(this.am.accounts).width + 1 : 0;
     const floor = pane == null ? LIST_MIN : PANE_MIN;
     // The columns every name needs past NAME_MIN to be whole.
-    const longestName = Math.max(0, ...accts.map(a => vw(a.name)));
+    const longestName = Math.max(0, ...accts.map(a => vw(outside(a.name))));
     const nameWant = Math.max(0, longestName - NAME_MIN);
     const budgetFor = (/** @type {string} */ cat, /** @type {any[]} */ members) => {
       const anyFable = members.some(a => a.quota.unified7dFable != null);
@@ -3123,7 +3147,7 @@ export class TUI {
     // shifting everything after it. truncate stops a column short of the limit
     // when it drops a wide glyph that would straddle it, so rpad finishes the
     // cell.
-    const rawName = rpad(truncate(a.name, nameW), nameW);
+    const rawName = rpad(truncate(outside(a.name), nameW), nameW);
     const name = isSel ? bold(rawName) : rawName;
 
     // Type — or the provider, once the pool serves more than one.

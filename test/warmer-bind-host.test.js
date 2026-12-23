@@ -37,24 +37,35 @@ const answer = (seen) => (req, res) => { seen.push(req.headers['x-api-key']); re
  * Bind the proxy stand-in with `proxyOpts`, then a squatter on `squatHost` at the same port; warm once through the
  * live socket address. Returns what each saw, or null when this machine cannot make the binds (no IPv6, say).
  * `beforeSquat(port, attempt)` runs between the two binds (tests use it to occupy the port first).
+ * The port is the proxy's ephemeral one, so another process may already hold it on squatHost: EADDRINUSE there
+ * means "taken", not "cannot bind", and is retried on a fresh port (`tries` in all); taken every time throws.
  */
-async function warmAgainstSquatter(proxyOpts, squatHost, { beforeSquat = async () => {} } = {}) {
-  const seen = { proxy: [], squatter: [] };
-  const proxy = http.createServer(answer(seen.proxy));
-  const squatter = http.createServer(answer(seen.squatter));
-  try {
-    const addr = await listen(proxy, { port: 0, ...proxyOpts });
-    await beforeSquat(addr.port, 0);
-    try { await listen(squatter, { port: addr.port, host: squatHost }); } catch { return null; }
-    const am = new AccountManager([oauth('solo')], 0.98);
-    const w = new Warmer(am, { transport: 'direct', port: addr.port, host: () => dialAddress(proxy.address()), apiKey: 'operator-key', log: () => {} });
-    await w.warmAll();
-    return seen;
-  } catch {
-    return null;
-  } finally {
-    proxy.close(); squatter.close();
+async function warmAgainstSquatter(proxyOpts, squatHost, { beforeSquat = async () => {}, tries = 5 } = {}) {
+  const close = (s) => new Promise((resolve) => s.close(() => resolve()));
+  for (let attempt = 0; attempt < tries; attempt++) {
+    const seen = { proxy: [], squatter: [] };
+    const proxy = http.createServer(answer(seen.proxy));
+    const squatter = http.createServer(answer(seen.squatter));
+    try {
+      const addr = await listen(proxy, { port: 0, ...proxyOpts });
+      await beforeSquat(addr.port, attempt);
+      try {
+        await listen(squatter, { port: addr.port, host: squatHost });
+      } catch (e) {
+        if (e?.code === 'EADDRINUSE') continue;   // taken by someone else: a fresh port (the finally closes both)
+        return null;                             // the address itself cannot be bound here (no IPv6, say)
+      }
+      const am = new AccountManager([oauth('solo')], 0.98);
+      const w = new Warmer(am, { transport: 'direct', port: addr.port, host: () => dialAddress(proxy.address()), apiKey: 'operator-key', log: () => {} });
+      await w.warmAll();
+      return seen;
+    } catch {
+      return null;
+    } finally {
+      await close(proxy); await close(squatter);
+    }
   }
+  throw new Error(`the squatter's port was taken on ${squatHost} in all ${tries} tries`);
 }
 
 test('F13: a server bound to one IPv4 address gets the key; a squatter on 127.0.0.1 gets nothing', async () => {

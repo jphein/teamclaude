@@ -63,8 +63,10 @@ if command -v "$dk" >/dev/null 2>&1; then
     labels="" bad=0
     # shellcheck disable=SC2086 # image ids are hex digests, one word each
     # Labels through index, never .Config.Labels: docker 29 reads .Config as a map with missingkey=error, so that
-    # fails for every image without labels (measured 12-23: 21 of 27 images on one gate host, exit 1).
-    [ -z "$ids" ] || labels=$(low 60 "$dk" image inspect --format '{{.Id}}|{{with index .Config "Labels"}}{{index . "com.docker.compose.project"}}{{end}}' $ids 2>/dev/null | tr '\000' '\001'; r=$?; printf x; exit "$r") || bad=1
+    # fails for every image without labels (measured 12-23: 21 of 27 images on one gate host, exit 1). The label comes
+    # as JSON, last on its line (nothing without Labels, null without the compose label, else a one-line string), so a
+    # label holding the protocol's | or a newline cannot split the record (xreview #212 r10).
+    [ -z "$ids" ] || labels=$(low 60 "$dk" image inspect --format '{{.Id}}|{{with index .Config "Labels"}}{{json (index . "com.docker.compose.project")}}{{end}}' $ids 2>/dev/null | tr '\000' '\001'; r=$?; printf x; exit "$r") || bad=1
     labels=${labels%x}
     sdf=$(low 30 "$dk" system df --format '{{.Type}}|{{.Size}}' 2>/dev/null | tr '\000' '\001'; r=$?; printf x; exit "$r") || bad=1
     sdf=${sdf%x}
@@ -82,8 +84,12 @@ if command -v "$dk" >/dev/null 2>&1; then
       | awk -F'|' -v bad="$bad" "$sizes"'
       function digest(s) { return s ~ /^sha256:[0-9a-f]+$/ && length(s) == 71 }
       function safe(s) { gsub(/[^A-Za-z0-9 ._\/~:@+-]/, "_", s); return substr(s, 1, 100) }
-      $1 == "L" { if (NF != 3 || !digest($2)) { bad = 1; next }
-                  proj[$2] = ($3 == "<no value>") ? "" : $3; next }   # the template prints <no value> for no label
+      $1 == "L" { if (NF < 3 || !digest($2)) { bad = 1; next }
+                  v = $0; sub(/^L[|][^|]*[|]/, "", v)   # the label is the rest of the line: it may hold a |
+                  if (v == "" || v == "null") { proj[$2] = ""; next }
+                  if (v !~ /^".*"$/) { bad = 1; next }
+                  v = substr(v, 2, length(v) - 2); gsub(/\\u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|\\./, "_", v)
+                  proj[$2] = v; next }   # a JSON escape is one character outside the set: one _
       $1 == "I" { if (NF != 4 || !digest($2)) { bad = 1; next }
                   if (!($2 in proj)) bad = 1   # inspect did not answer for it: its project is unknown
                   if ($4 == "N/A") next         # docker knows no size for it
@@ -112,6 +118,7 @@ du_rec=$'^([0-9]{1,15})\t([^\n\001]*)\n$'
 # hold the next part. A parent we may not enter (or a path that is there but no dir) is not confirmed absent.
 absent() {
   local a=$1 up
+  while [[ "$a" == */ && "$a" != / ]]; do a=${a%/}; done   # file/ is no test of file (xreview #212 r10)
   while [ "$a" != / ] && [ -n "$a" ]; do
     up=$(dirname -- "$a")
     if [ -d "$up" ] && [ -x "$up" ]; then [ ! -e "$a" ] && [ ! -L "$a" ]; return; fi

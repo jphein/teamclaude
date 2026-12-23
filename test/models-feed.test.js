@@ -24,15 +24,20 @@ const route = {
 const hosts = {
   katana: { schema: 'forge.host/v1', host: 'katana', kind: 'llm', model: 'qwen3.5:9b', state: 'asleep', ts: iso(NOW - 120_000), vram_mib: { total: 11264, used: 0 }, endpoint: { kind: 'ollama', litellm_model: 'local/katana-qwen35-9b' }, error: null },
   'familiar-piper-cori': { schema: 'forge.host/v1', host: 'familiar-piper-cori', kind: 'speech', role: 'tts', model: 'en_GB-cori-high', state: 'idle', ts: iso(NOW - 60_000), endpoint: { kind: 'wyoming' }, error: null },
+  'familiar-scribe': { schema: 'forge.host/v1', host: 'familiar-scribe', kind: 'speech', role: 'asr', model: 'en_GB-cori-high', state: 'idle', ts: iso(NOW - 60_000), endpoint: { kind: 'http' }, error: null },
   'familiar-old': { schema: 'forge.host/v1', host: 'familiar-old', kind: 'llm', model: 'old', state: 'loaded', ts: iso(NOW - 3 * 3600_000), error: null },
 };
 const direct = {
   schema: 'forge.direct/v1', ts: iso(NOW - 6 * 3600_000), models: [
     { name: 'assemblyai', label: 'AssemblyAI', route: 'vendor', provider: 'AssemblyAI', kind: 'stt', tier: 'credit ($150 hackathon credits)', policy: 'vendor-direct', vault: 'assemblyai-api-key', reachable: false, checked: iso(NOW - 6 * 3600_000), error: 'vault locked' },
     { name: 'openwakeword', label: 'openWakeWord', route: 'local', kind: 'wake', host: 'familiar', tier: 'local', policy: 'local', reachable: true, checked: iso(NOW - 6 * 3600_000), error: null },
+    { name: 'claude-opus-5-5', label: 'Opus 5.5', route: 'vendor', provider: 'Anthropic', kind: 'chat', tier: 'seat', policy: 'claude-teamclaude-only', reachable: true, checked: iso(NOW - 6 * 3600_000), error: null },
+    { name: 'foundry-inner-auth', label: 'Foundry (Entra)', route: 'vendor', provider: 'Azure', kind: 'chat', auth: 'entra', tier: 'credit (Sponsorship)', reachable: true, checked: iso(NOW - 6 * 3600_000), error: null },
+    { name: 'google-ai', label: 'Google AI', route: 'vendor', provider: 'Google', kind: 'chat', tier: 'AI Studio key', vault: 'aistudio someone@example.com API gemini', reachable: false, checked: iso(NOW - 6 * 3600_000), error: 'vault locked' },
   ],
 };
 const spend = { ok: true, rows: [
+  { day: '2026-12-10', key_alias: 'jobs', provider: 'azure', model: 'foundry/gpt-6.1-sol', spend_usd: 40, requests: 1000, tokens_in: 9, tokens_out: 9 },   // before the week
   { day: '2026-12-20', key_alias: 'jobs', provider: 'azure', model: 'foundry/gpt-6.1-sol', spend_usd: 1.5, requests: 10, tokens_in: 1000, tokens_out: 200 },
   { day: '2026-12-23', key_alias: 'dreamteam', provider: 'azure', model: 'foundry/gpt-6.1-sol', spend_usd: 0.5, requests: 5, tokens_in: 100, tokens_out: 50 },
   { day: '2026-12-23', key_alias: 'dreamteam', provider: 'local', model: 'local/katana-qwen35-9b', spend_usd: 0, requests: 2, tokens_in: 771, tokens_out: 159 },
@@ -47,7 +52,8 @@ test('models-feed: every gateway model, host-feed model and direct model is one 
   assert.equal(doc.ts, iso(NOW));
   assert.equal(doc.poller, 'teamclaude-models-feed');
   const names = doc.models.map((m) => m.name).sort();
-  assert.deepEqual(names, ['assemblyai', 'en_GB-cori-high', 'foundry/gpt-6.1-sol', 'local/familiar-nomic-embed', 'local/katana-qwen35-9b', 'nebius/glm-5.4', 'old', 'openwakeword']);
+  assert.deepEqual(names, ['assemblyai', 'claude-opus-5-5', 'en_GB-cori-high', 'en_GB-cori-high@familiar-scribe', 'foundry-inner-auth', 'foundry/gpt-6.1-sol',
+    'google-ai', 'local/familiar-nomic-embed', 'local/katana-qwen35-9b', 'nebius/glm-5.4', 'old', 'openwakeword']);
 });
 
 test('models-feed: a gateway model carries host, card, VRAM, purpose, endpoint, auth, health, week use and cost class', () => {
@@ -89,7 +95,7 @@ test('models-feed: host-feed speech and direct rows; a stale host report says st
   assert.deepEqual(old.health, { state: 'stale', last: 'loaded', source: 'host feed', at: iso(NOW - 3 * 3600_000) });
   const a = row(doc, 'assemblyai');
   assert.equal(a.cost, 'credit');
-  assert.equal(a.auth, 'vault item assemblyai-api-key');
+  assert.equal(a.auth, 'vault key');            // the kind, never the item's name (names can hold an address)
   assert.deepEqual(a.health, { state: 'unreachable', reason: 'vault locked', source: 'nightly check', at: iso(NOW - 6 * 3600_000) });
   assert.deepEqual(a.endpoint, { via: 'vendor' });
   const w = row(doc, 'openwakeword');
@@ -97,9 +103,19 @@ test('models-feed: host-feed speech and direct rows; a stale host report says st
   assert.deepEqual(w.health, { state: 'reachable', source: 'nightly check', at: iso(NOW - 6 * 3600_000) });
 });
 
+test('models-feed: a seat model, an Entra model and a vault model say their kind of auth and cost', () => {
+  const doc = build(inp(), NOW);
+  assert.equal(row(doc, 'claude-opus-5-5').cost, 'seat');
+  assert.equal(row(doc, 'claude-opus-5-5').auth, 'teamclaude seat');
+  assert.equal(row(doc, 'foundry-inner-auth').auth, 'Entra token');
+  assert.equal(row(doc, 'foundry-inner-auth').cost, 'credit');
+  assert.equal(row(doc, 'google-ai').auth, 'vault key');
+  assert.equal(row(doc, 'en_GB-cori-high@familiar-scribe').purpose, 'speech to text');
+});
+
 test('models-feed: no address, note or key text reaches the feed', () => {
   const s = JSON.stringify(build(inp(), NOW));
-  assert.ok(!/10\.0\.6\.|https?:\/\/|secret-ish|RTX 2080 Ti; /.test(s), s);
+  assert.ok(!/10\.0\.6\.|https?:\/\/|secret-ish|RTX 2080 Ti; |@example|aistudio/.test(s), s);
 });
 
 test('models-feed: a source that cannot be read is named in errors, and the rest still builds', () => {
@@ -122,8 +138,8 @@ test('models-feed: the script writes models.json 0640 from fixture inputs and pr
   const out = await new Promise((res) => execFile('node', [join(C, 'models-feed.mjs')], {
     env: { PATH: process.env.PATH, HOME: d, MODELS_FEED_INPUTS: f, MODELS_FEED_PLAN: plan, MODELS_FEED_NOW_MS: String(NOW) },
   }, (e, so) => res(so)));
-  assert.match(out, /^ok\t8 models \(4 gateway, 2 host feed, 2 direct\)\n$/);
+  assert.match(out, /^ok\t12 models \(4 gateway, 3 host feed, 5 direct\)\n$/);
   const doc = JSON.parse(readFileSync(join(plan, 'models.json'), 'utf8'));
-  assert.equal(doc.models.length, 8);
+  assert.equal(doc.models.length, 12);
   assert.equal(statSync(join(plan, 'models.json')).mode & 0o777, 0o640);
 });

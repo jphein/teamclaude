@@ -74,8 +74,12 @@ export function sanitizeText(value) {
 //       sequences such as 👩‍💻; xreview r2 #5). C0, DEL and C1 are never
 //       drawn (a terminal executes them; a newline never starts a line);
 //   (c) the diagram is for bytes: a code point U+00A0 or above INSIDE a
-//       sequence is taken as part of it (the final byte of an ESC command, an
-//       ignored byte of a CSI, payload of a string), not as text that ends it.
+//       sequence is taken as part of it, never as text or as what ends it: in
+//       ESC and an ESC command it is ignored and the state is kept (the
+//       diagram ignores A0-FF there; taking it as the final byte drew what the
+//       sequence consumes, `ESC é [31m`: xreview r5 #1), in a CSI an ignored
+//       byte, in a string payload. Keeping the state only hides more: until
+//       ground both draw nothing, and from ground on they agree.
 // A private-use character (a Powerline glyph, U+E000-U+F8FF and the planes
 // beyond) is printable and stays.
 // An SGR may stay only for a caller that painted the line itself, and then only
@@ -139,7 +143,7 @@ export function terminalSpans(value) {
           drawn = !held && c >= 0x20 && c !== 0x7f && !(wide && c !== 0x200c && c !== 0x200d && NOT_DRAWN.test(s.slice(i, i + len)));
           break;
         case ESCAPE:
-          if (isC0Executed(c) || c === 0x7f) break;
+          if (isC0Executed(c) || c === 0x7f || wide) break;            // (c): ignored, as the diagram's A0-FF
           if (c === 0x5b) { state = CSI; plain = plain && i === escAt + 1; }
           else if (c >= 0x20 && c <= 0x2f) state = ESCAPE_INTERMEDIATE;
           else if (c === 0x5d) state = OSC;
@@ -147,7 +151,7 @@ export function terminalSpans(value) {
           else state = GROUND;                                           // the final byte
           break;
         case ESCAPE_INTERMEDIATE:
-          if (!(isC0Executed(c) || c === 0x7f || (c >= 0x20 && c <= 0x2f))) state = GROUND;
+          if (!(isC0Executed(c) || c === 0x7f || wide || (c >= 0x20 && c <= 0x2f))) state = GROUND;
           break;
         case CSI:
           if (c >= 0x40 && c <= 0x7e) {                                  // the final byte

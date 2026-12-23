@@ -615,9 +615,11 @@ test('r4 #1: a CSI with a parameter after an intermediate (csi_ignore) goes whol
 //       the parser still runs, so a sequence the hold ends inside of is hidden to its end too.
 //   (b) in ground, \p{Cf} other than ZWJ and ZWNJ, and \p{Cs}, are not printed (xreview r2 #5, r3 #3); C0, DEL
 //       and C1 are never printed (a terminal executes them; nothing is drawn either way).
-//   (c) the diagram is for bytes: a code point U+00A0 or above inside a sequence is, here, the final byte of an
-//       ESC command (escape, escape_intermediate), an ignored byte of a CSI (csi_ignore) and payload of a string,
-//       so it is hidden with the sequence rather than ending it and being drawn.
+//   (c) the diagram is for bytes: it ignores A0-FF in escape and escape_intermediate (the state is kept) and
+//       takes them as GL-like bytes elsewhere. Here every code point U+00A0 or above is treated the same way:
+//       ignored in escape and escape_intermediate (xreview r5 #1: taking it as the final byte drew what the
+//       sequence then consumes), an ignored byte of a CSI (csi_ignore), payload of a string. So it is hidden with
+//       the sequence rather than ending it and being drawn.
 // `vt500(s, { hold: false })` is the diagram with (b) and (c) only: the test checks that terminalLine prints a
 // SUBSET of what it prints, position for position, on every input.
 const isC0x = (/** @type {number} */ c) => c <= 0x17 || c === 0x19 || (c >= 0x1c && c <= 0x1f);   // executed in a sequence
@@ -660,16 +662,16 @@ function vt500(s, { hold: useHold = true, keepSgr = false } = {}) {
             && !(wide && /^[\p{Cf}\p{Cs}]$/u.test(ch) && c !== 0x200c && c !== 0x200d)) { out += ch; printed.push(i); }   // (b)
           break;
         case 'escape':
-          if (isC0x(c) || c === 0x7f) break;
+          if (isC0x(c) || c === 0x7f || wide) break;            // A0-FF (and (c) beyond): ignore, stay
           if (c >= 0x20 && c <= 0x2f) state = 'escape_intermediate';
           else if (c === 0x5b) state = 'csi_entry';
           else if (c === 0x5d) state = 'osc_string';
           else if (c === 0x50) state = 'dcs_entry';
           else if (c === 0x58 || c === 0x5e || c === 0x5f) state = 'sos_pm_apc_string';
-          else state = 'ground';                                  // esc_dispatch (0x30-0x7E; (c) for wide)
+          else state = 'ground';                                  // esc_dispatch (0x30-0x7E)
           break;
         case 'escape_intermediate':
-          if (isC0x(c) || c === 0x7f || (c >= 0x20 && c <= 0x2f)) break;
+          if (isC0x(c) || c === 0x7f || wide || (c >= 0x20 && c <= 0x2f)) break;   // wide: A0-FF ignored, (c)
           state = 'ground';                                       // esc_dispatch
           break;
         case 'csi_entry':

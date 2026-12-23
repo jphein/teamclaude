@@ -17,7 +17,7 @@ import { formatPercent, heldResetCredits, showSessionRow, showWeeklyRow } from '
 import { resolveMaxUsage, resolveMaxSpendMinor, switchThresholdDiffs, modelLabel, EFFORT_SEP } from './model.js';
 import { parseProxyUrl, proxyToUrl, describeProxy, describeSelfProxy, resolveUpstreamProxy, setUpstreamProxy, getUpstreamProxy, localListener, isSelfProxy } from './upstream-proxy.js';
 import { describeRouting, parseRoutingUrl, routingToUrl, checkRouting } from './account-routing.js';
-import { sanitizeText, safeLine, terminalLine, terminalControlAt } from './safe-text.js';
+import { sanitizeText, safeLine, terminalLine, terminalSpans } from './safe-text.js';
 // The setting rules live in one module; the CLI, the MCP tools and this screen
 // all read them from there, so they cannot drift apart (#426).
 import { MAX_PROBE_SECONDS, ROUTE_COLORS } from './config-ops.js';
@@ -214,28 +214,23 @@ function splitCsv(value) {
 export function truncate(s, w) {
   let width = 0;
   let out = '';
-  let i = 0;
-  while (i < s.length) {
-    // Only a well-formed SGR is copied through. Copying "ESC up to the next m"
-    // carried an erase or a clipboard write into the frame whole, and dropping
-    // an ESC alone left its OSC or DCS payload behind as text (xreview PR 201
-    // r2 #3): any other escape or control goes WHOLE, as the line rule removes
-    // it (safe-text.js terminalControlAt), a stray BEL or C1 byte with it.
-    const ctl = terminalControlAt(s, i);
-    if (ctl) {
-      if (ctl.sgr) out += ctl.text;
-      i += ctl.text.length;
-      continue;
+  // Only a plain SGR is copied through. Copying "ESC up to the next m" carried
+  // an erase or a clipboard write into the frame whole, and dropping an ESC
+  // alone left its OSC or DCS payload behind as text (xreview PR 201 r2 #3):
+  // the line is cut into the pieces the line rule sees (safe-text.js
+  // terminalSpans), so every other escape or control goes WHOLE, as
+  // terminalLine removes it, a stray BEL or C1 byte with it.
+  fit: for (const span of terminalSpans(s)) {
+    if (span.kind === 'sgr') { out += span.text; continue; }
+    if (span.kind === 'control') continue;
+    for (const ch of span.text) {
+      const cw = charWidth(/** @type {number} */ (ch.codePointAt(0)));
+      // A wide glyph that would cross the limit is dropped whole rather than split;
+      // the one leftover column is filled by the caller's padding.
+      if (width + cw > w) break fit;
+      out += ch;
+      width += cw;
     }
-    const cp = s.codePointAt(i);
-    const cw = charWidth(cp);
-    // A wide glyph that would cross the limit is dropped whole rather than split;
-    // the one leftover column is filled by the caller's padding.
-    if (width + cw > w) break;
-    const len = cp > 0xffff ? 2 : 1;
-    out += s.slice(i, i + len);
-    width += cw;
-    i += len;
   }
   return out + RESET;
 }

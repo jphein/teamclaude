@@ -11,7 +11,7 @@ import { spawn } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { TUI, paintSgr } from '../src/tui.js';
+import { TUI, paintSgr, truncate } from '../src/tui.js';
 import { RemoteAccountManager } from '../src/tui-remote.js';
 import { formatMoney } from '../src/oauth.js';
 import { renderStatus } from '../src/status-renderer.js';
@@ -552,7 +552,10 @@ test('r3 #5: 8-bit ST inside a 7-bit OSC, nested introducers, a trailing lone ES
     ['a\x1bPx\x9cb', 'ab'],                   // 7-bit DCS, 8-bit ST
     ['a\x1b]0;x\x1b]0;y\x07b', 'ab'],         // an OSC inside an OSC: the first BEL ends both
     ['a\x1bPx\x1bPy\x1b\\b', 'ab'],           // a DCS inside a DCS: the first ST
-    ['a\x1b]0;x\x90y\x07b', 'ab'],            // a C1 DCS introducer inside an OSC
+    // a C1 DCS introducer inside an OSC: a terminal is in that DCS from there, BEL does not end it, and `b` is
+    // its payload (r4 #2: the old pin 'ab' drew text a terminal hides)
+    ['a\x1b]0;x\x90y\x07b', 'a'],
+    ['a\x1b]0;x\x90y\x07b\x1b\\c', 'ac'],        // ... to its ST
     ['a\x1bPx\x1b]0;y\x07z\x1b\\b', 'ab'],    // an OSC inside a DCS: BEL does not end the DCS
     ['a\x1b', 'a'],                           // a lone ESC at the end
     ['a\x1bPx\x1b', 'a'],                     // ... inside a DCS
@@ -561,56 +564,22 @@ test('r3 #5: 8-bit ST inside a 7-bit OSC, nested introducers, a trailing lone ES
   for (const [input, want] of cases) assert.equal(terminalLine(input), want, JSON.stringify(input));
 });
 
-// The walker (terminalControlAt, for truncate) and the line rule (TERMINAL_CONTROL) remove the same spans.
-function walk(/** @type {string} */ s, /** @type {boolean} */ keepSgr) {
-  let out = '';
-  for (let i = 0; i < s.length;) {
-    const c = safeText.terminalControlAt(s, i);
-    if (c) { out += keepSgr && c.sgr ? c.text : '|'; i += c.text.length; continue; }
-    const cp = /** @type {number} */ (s.codePointAt(i));
-    const len = cp > 0xffff ? 2 : 1;
-    out += s.slice(i, i + len);
-    i += len;
-  }
-  return out;
-}
-
-test('r3 #5: terminalControlAt walks exactly the spans TERMINAL_CONTROL removes (fixed cases and 3000 generated ones)', () => {
-  const alphabet = ['\x1b', '[', ']', 'P', '_', '\\', '\x07', '\x9c', '\x9b', '\x9d', '\x90', 'm', '1', ';', 'a', '(', '0',
-    '\x18', '\x1a', '\t', '\x7f', '\r', '‍', '‌', '‮', '‏', '😀', '\u{E0041}', '\ud800', ' ', '~'];
-  let seed = 201;
-  const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648);
-  const inputs = [PAY, HIDDEN, SPLIT, 'a\x1b[3\x071mSECRET', 'a\x1b]0;hidden\x1b(0PAYLOAD\x07b', 'a\x1bP hidden\x1b(0PAYLOAD\x1b\\b'];
-  for (let n = 0; n < 3000; n++) {
-    let s = '';
-    for (let len = 1 + (next() % 14); len > 0; len--) s += alphabet[next() % alphabet.length];
-    inputs.push(s);
-  }
+// terminalSpans is the one walk terminalLine and tui.js truncate share (xreview r4 #2): its pieces join back to the
+// value, a `sgr` piece is one plain SGR, and truncate with room for everything draws what terminalLine draws.
+test('r3 #5 / r4 #2: terminalSpans cuts the value into pieces that join back to it; truncate draws what terminalLine draws', () => {
+  const inputs = [PAY, HIDDEN, SPLIT, 'a\x1b[3\x071mSECRET', 'a\x1b[1;2m\x1b[0mb', ...hostileStrings(3000)];
   for (const s of inputs) {
-    assert.equal(walk(s, false), terminalLine(s, { replacement: '|' }), JSON.stringify(s));
-    assert.equal(walk(s, true), terminalLine(s, { replacement: '|', sgr: () => true }), `sgr kept: ${JSON.stringify(s)}`);
+    const spans = safeText.terminalSpans(s);
+    assert.equal(spans.map((p) => p.text).join(''), s, JSON.stringify(s));
+    for (const p of spans) {
+      assert.ok(p.text !== '', 'no empty piece');
+      if (p.kind === 'sgr') assert.match(p.text, /^\x1b\[[0-9;]*m$/, JSON.stringify(s));
+    }
+    for (let k = 1; k < spans.length; k++) {
+      assert.ok(!(spans[k].kind === spans[k - 1].kind && spans[k].kind !== 'sgr'), `two ${spans[k].kind} pieces in a row: ${JSON.stringify(s)}`);
+    }
+    assert.equal(truncate(s, 1e9), terminalLine(s, { sgr: () => true }) + paintSgr(0), JSON.stringify(s));
   }
-});
-
-// r3 follow-up: a C0 control (or DEL) between ESC and the rest of its sequence is executed by a terminal and the
-// sequence goes on, as in a CSI (r3 #1): a two-character command goes through its final byte, and an ESC that a C0
-// separates from `[ ] P ^ _ X` still opens that CSI or string. CAN, SUB and ESC still end it.
-test('r3: a C0 or DEL inside a two-character ESC command, or before an introducer, does not split it: exact outputs', () => {
-  const cases = /** @type {Array<[string, string]>} */ ([
-    ['a\x1b(\x070b', 'ab'],                  // designate G0, BEL between the intermediate and the final
-    ['a\x1b\x07(0b', 'ab'],                  // BEL between ESC and the intermediate
-    ['a\x1b(\x7f0b', 'ab'],                  // DEL
-    ['a\x1b\x7f7b', 'ab'],                   // DEL before the final (save cursor)
-    ['a\x1b\t\r#8b', 'ab'],                  // TAB CR, then DECALN
-    ['a\x1b\x07]0;FAKE\x07b', 'ab'],         // ESC BEL ] is still an OSC: its payload goes too
-    ['a\x1b\x07[31mb', 'ab'],                // ... and ESC BEL [ a CSI
-    ['a\x1b\x07PFAKE\x1b\\b', 'ab'],         // ... and ESC BEL P a DCS
-    ['a\x1b\x18(0b', 'a(0b'],                // CAN cancels: what follows is text
-    ['a\x1b(\x1a0b', 'a0b'],                 // SUB too
-    ['a\x1b\x07', 'a'],                      // cut short
-  ]);
-  for (const [input, want] of cases) assert.equal(terminalLine(input), want, JSON.stringify(input));
-  assert.equal(terminalLine('a\x1b\x07[31mb', { sgr: safeText.sgrPalette(['31']) }), 'ab', 'not a palette SGR');
 });
 
 // ── xreview r4 (PR 201) ─────────────────────────────────────────────────────

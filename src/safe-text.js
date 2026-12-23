@@ -31,73 +31,152 @@ export function sanitizeText(value) {
 }
 
 // The one rule for a line drawn on an operator's terminal (Flow a25c397e, scan
-// F24 F25 F35 F38 F39 F40 F42; xreview PR 201 r1, r2, r3): every escape sequence
-// goes WHOLE, its payload with it, so none of it is left as misleading text:
-//   - a STRING control runs to ITS terminator or to the end of the value, and
-//     nothing inside it ends it early (xreview r2 #2): OSC, 7- or 8-bit (ESC ]
-//     or 0x9d), through BEL or ST (ESC \ or 0x9c); DCS, SOS, PM and APC (ESC P
-//     X ^ _, or 0x90 0x98 0x9e 0x9f), through ST. An ESC inside one that is not
-//     ESC \ (`ESC ( 0`, a CSI) is part of the string: a terminal would abort
-//     the string there and print what follows, and this removes it with the
-//     rest, which hides more than a terminal would and never less;
-//   - CSI, 7- or 8-bit (ESC [ or 0x9b), with its parameters, through its final
-//     byte, also when it is cut short (no final byte: the end of the value or a
-//     character outside CSI). A C0 control inside it (BEL, TAB, CR, LF ... and
-//     DEL) is part of it, because a terminal executes or ignores that control
-//     and goes on reading the CSI (xreview r3 #1: `ESC [ 3 BEL 1 m` is still
-//     an SGR 31); only CAN, SUB and ESC end it, as they do in a terminal, and
-//     what follows CAN or SUB is text;
-//   - a two-character ESC command (ESC ( 0, ESC 7, ESC c, ESC # 8 ...),
-//     through its final byte, also when it is cut short: ESC and the
-//     intermediates it collected go (a lone ESC is one of these);
-//   - and in each of these a C0 control or DEL between the ESC and the rest
-//     (`ESC ( BEL 0`, `ESC BEL ] ...`) is part of the sequence, as in a CSI:
-//     a terminal executes it and goes on, so ESC BEL ] still opens an OSC and
-//     its payload goes with it (xreview r3, follow-up). CAN, SUB and ESC end
-//     it there, and what follows is text. The SGR a palette may keep is only
-//     the plain form, `ESC [ digits ; m`, with nothing between;
-// and then every control or format character left over, named, not \p{C}:
-// C0 (ESC, BEL, CR, LF, TAB ...), DEL, C1 (0x80-0x9f), a lone surrogate, and
-// every format character \p{Cf} but two: the bidi embeddings, overrides and
-// isolates (U+202A-202E, U+2066-2069, the Trojan Source set), the bidi marks
-// LRM, RLM and ALM (U+200E U+200F U+061C: RLM and ALM are strong right-to-left
-// characters, so around `123-456` they can draw it `456-123`, and they move
-// neutral punctuation; xreview r3 #3), the zero-width space and word joiner,
-// the BOM, the soft hyphen, the tag characters (U+E0001, U+E0020-E007F:
-// invisible ASCII; the cost is a subdivision flag such as Scotland's, drawn as
-// a black flag). The cost of the marks is a mixed-direction name drawn in the
-// order the terminal's own bidi gives it, which is how most terminals draw
-// everything. Kept, because text is wrong without them (xreview r2 #5): ZWNJ
-// and ZWJ (U+200C U+200D: Persian and Indic shaping, emoji sequences such as
-// 👩‍💻); they join or part the characters beside them and move nothing.
-// A private-use character (a Powerline glyph,
-// U+E000-U+F8FF and the planes beyond) is printable and stays. A newline never
-// stays, so a value cannot start a line of its own.
+// F24 F25 F35 F38 F39 F40 F42; xreview PR 201 r1-r4). A character of a value
+// is drawn only when a terminal would print it, AND it is not inside a string
+// control this rule holds open; everything else goes, every escape sequence
+// WHOLE with its payload, so none of it is left as misleading text.
+//
+// "Would print" is a PARSER, not a pattern (xreview r4: a pattern kept finding
+// corners a terminal parses differently, csi_ignore the last of them): the
+// VT500-series state machine of vt100.net (Paul Williams, "A parser for DEC's
+// ANSI-compatible video terminals"), run on code points. Only a character that
+// reaches `print` in ground is drawn. So:
+//   - ESC, CAN and SUB act anywhere (ESC starts a sequence; CAN and SUB cancel
+//     one, and what follows is text), and so do the C1 controls: 0x9B is a CSI,
+//     0x9D an OSC, 0x90 0x98 0x9E 0x9F a DCS, SOS, PM, APC; the rest, ST (0x9C)
+//     among them, are executed and end any sequence;
+//   - a C0 control or DEL inside a sequence is executed or ignored and the
+//     sequence goes on (`ESC [ 3 BEL 1 m` is an SGR 31; `ESC BEL ]` an OSC);
+//   - a CSI runs through its final byte (0x40-0x7E), csi_ignore included (a
+//     parameter after an intermediate: `ESC [ 1 SP 2 m`); an ESC command
+//     through its final byte (0x30-0x7E); an OSC to BEL or ST; a DCS, SOS, PM
+//     or APC to ST; any of them to the end of the value when cut short.
+// On top of the parser, three choices, each hiding MORE than a terminal does,
+// never less (test/terminal-sanitize.test.js checks that, against a reference
+// parser of its own, on thousands of hostile strings):
+//   (a) a string control (OSC; DCS, SOS, PM, APC) is HELD to its OWN
+//       terminator (OSC: BEL or ST; the others: ST) or the end of the value
+//       (xreview r2 #2). A terminal aborts one at an ESC, CAN, SUB or C1 and
+//       prints what follows (`ESC ] 0 ; t ESC ( 0 PAYLOAD BEL`); here that is
+//       hidden too. The parser runs on while it is held, so a sequence the
+//       hold ends inside of is hidden to its own end, and if the parser is in
+//       a string when a hold ends, a new hold starts;
+//   (b) of what ground would print, a format character \p{Cf} other than ZWNJ
+//       and ZWJ (U+200C U+200D) and a lone surrogate \p{Cs} are not drawn:
+//       the bidi embeddings, overrides and isolates (U+202A-202E, U+2066-2069,
+//       the Trojan Source set) and the bidi marks LRM, RLM, ALM (U+200E U+200F
+//       U+061C: RLM and ALM are strong right-to-left characters, so around
+//       `123-456` they can draw it `456-123`; xreview r3 #3), the zero-width
+//       space and word joiner, the BOM, the soft hyphen, the tag characters
+//       (U+E0001, U+E0020-E007F: invisible ASCII; the cost is a subdivision
+//       flag such as Scotland's, drawn as a black flag). ZWNJ and ZWJ stay
+//       because text is wrong without them (Persian and Indic shaping, emoji
+//       sequences such as 👩‍💻; xreview r2 #5). C0, DEL and C1 are never
+//       drawn (a terminal executes them; a newline never starts a line);
+//   (c) the diagram is for bytes: a code point U+00A0 or above INSIDE a
+//       sequence is taken as part of it (the final byte of an ESC command, an
+//       ignored byte of a CSI, payload of a string), not as text that ends it.
+// A private-use character (a Powerline glyph, U+E000-U+F8FF and the planes
+// beyond) is printable and stays.
 // An SGR may stay only for a caller that painted the line itself, and then only
-// an SGR in that caller's PALETTE (`sgr`, see sgrPalette): a final pass over a
+// a PLAIN SGR (`ESC [` digits and `;`, then `m`, nothing else inside, not held)
+// in that caller's PALETTE (`sgr`, see sgrPalette): a final pass over a
 // composed line cannot tell the renderer's colour from a value's, so the value
 // must go through this rule with no SGR at all BEFORE it is painted
 // (terminalPayload; the TUI marks its own SGR instead, see tui.js PAINT_MARK).
 // Unlike sanitizeText the spacing is left alone (`replacement` is what each
-// removed piece becomes, '' by default), so a line whose columns were measured
+// removed run becomes, '' by default), so a line whose columns were measured
 // keeps them.
-const TERMINAL_CONTROL_SOURCE = String.raw`(\x1b\[[0-9;]*m)|(?:\x1b[\x00-\x17\x19\x1c-\x1f\x7f]*\]|\x9d)(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c)?|(?:\x1b[\x00-\x17\x19\x1c-\x1f\x7f]*[P^_X]|[\x90\x98\x9e\x9f])(?:[^\x1b\x9c]|\x1b(?!\\))*(?:\x1b\\|\x9c)?|(?:\x1b[\x00-\x17\x19\x1c-\x1f\x7f]*\[|\x9b)[0-?\x00-\x17\x19\x1c-\x1f\x7f]*[ -/\x00-\x17\x19\x1c-\x1f\x7f]*[@-~]?|\x1b[ -/\x00-\x17\x19\x1c-\x1f\x7f]*[0-~]?|[\x00-\x1f\x7f-\x9f]|(?![\u200c\u200d])\p{Cf}|\p{Cs}`;
-const TERMINAL_CONTROL = new RegExp(TERMINAL_CONTROL_SOURCE, 'gu');
-const TERMINAL_CONTROL_AT = new RegExp(TERMINAL_CONTROL_SOURCE, 'uy');
+
+const GROUND = 0, ESCAPE = 1, ESCAPE_INTERMEDIATE = 2, CSI = 3, OSC = 4, STRING = 5;
+// A C0 control a sequence executes and goes on after: all but CAN, SUB, ESC.
+const isC0Executed = (/** @type {number} */ c) => c <= 0x17 || c === 0x19 || (c >= 0x1c && c <= 0x1f);
+const NOT_DRAWN = /^[\p{Cf}\p{Cs}]$/u;
 
 /**
- * The escape sequence or control that starts exactly at `at` in `s`, as the
- * line rule (TERMINAL_CONTROL) would remove it whole, or null: for a walker
- * that copies a line piece by piece (tui.js truncate) and must never split an
- * introducer off its payload (xreview PR 201 r2 #3). `sgr` is true for an SGR.
- * @param {string} s
- * @param {number} at
- * @returns {{ text: string, sgr: boolean } | null}
+ * A value cut into the pieces the line rule sees (see above), in order, and
+ * joining back to the value: `text` a terminal draws, a `sgr` (one plain SGR,
+ * in ground, not held) and `control` (one run of everything else). The one
+ * walk terminalLine and tui.js truncate share, so the two cannot disagree.
+ * @param {unknown} value
+ * @returns {Array<{ text: string, kind: 'text' | 'sgr' | 'control' }>}
  */
-export function terminalControlAt(s, at) {
-  TERMINAL_CONTROL_AT.lastIndex = at;
-  const m = TERMINAL_CONTROL_AT.exec(s);
-  return m ? { text: m[0], sgr: m[1] !== undefined } : null;
+export function terminalSpans(value) {
+  const s = String(value);
+  /** @type {Array<{ text: string, kind: 'text' | 'sgr' | 'control' }>} */
+  const spans = [];
+  let state = GROUND;
+  let hold = 0;          // 0, OSC or STRING: the string control (a) holds open
+  let holdEsc = false;   // the character before, inside the hold, was ESC
+  let escAt = -1;        // where the last ESC was
+  let plain = false;     // the sequence from escAt is still `ESC [ digits ;`
+  let start = 0;         // where the open span began
+  /** @type {'text' | 'control' | null} */
+  let kind = null;
+  /** @param {number} end @param {'text' | 'sgr' | 'control'} k */
+  const close = (end, k) => { if (end > start) spans.push({ text: s.slice(start, end), kind: k }); start = end; };
+  for (let i = 0; i < s.length;) {
+    const c = /** @type {number} */ (s.codePointAt(i));
+    const len = c > 0xffff ? 2 : 1;
+    const held = hold !== 0;
+    let ends = false;
+    if (held) {
+      ends = c === 0x9c || (holdEsc && c === 0x5c) || (hold === OSC && c === 0x07);
+      holdEsc = c === 0x1b;
+    }
+    let drawn = false;
+    /** @type {number} */
+    let sgrFrom = -1;
+    if (c === 0x18 || c === 0x1a) state = GROUND;                       // CAN, SUB: cancel
+    else if (c === 0x1b) { state = ESCAPE; escAt = i; plain = true; }    // ESC: anywhere
+    else if (c >= 0x80 && c <= 0x9f) {                                   // C1: anywhere
+      plain = false;
+      state = c === 0x9b ? CSI : c === 0x9d ? OSC : (c === 0x90 || c === 0x98 || c === 0x9e || c === 0x9f) ? STRING : GROUND;
+    } else {
+      const wide = c >= 0xa0;   // (c)
+      switch (state) {
+        case GROUND:
+          drawn = !held && c >= 0x20 && c !== 0x7f && !(wide && c !== 0x200c && c !== 0x200d && NOT_DRAWN.test(s.slice(i, i + len)));
+          break;
+        case ESCAPE:
+          if (isC0Executed(c) || c === 0x7f) break;
+          if (c === 0x5b) { state = CSI; plain = plain && i === escAt + 1; }
+          else if (c >= 0x20 && c <= 0x2f) state = ESCAPE_INTERMEDIATE;
+          else if (c === 0x5d) state = OSC;
+          else if (c === 0x50 || c === 0x58 || c === 0x5e || c === 0x5f) state = STRING;
+          else state = GROUND;                                           // the final byte
+          break;
+        case ESCAPE_INTERMEDIATE:
+          if (!(isC0Executed(c) || c === 0x7f || (c >= 0x20 && c <= 0x2f))) state = GROUND;
+          break;
+        case CSI:
+          if (c >= 0x40 && c <= 0x7e) {                                  // the final byte
+            if (plain && c === 0x6d && !held) sgrFrom = escAt;
+            state = GROUND;
+          } else if (!((c >= 0x30 && c <= 0x39) || c === 0x3b)) plain = false;   // a C0, DEL, intermediate, : < = > ?, (c)
+          break;
+        case OSC:
+          if (c === 0x07) state = GROUND;
+          break;
+        default:                                                         // STRING: to ST, ESC, CAN, SUB or a C1
+          break;
+      }
+    }
+    if (ends) hold = 0;
+    if (hold === 0 && (state === OSC || state === STRING)) { hold = state; holdEsc = false; }   // (a)
+    if (sgrFrom !== -1) {
+      // a plain SGR: ESC [ digits ; m, every character of it control until now
+      close(sgrFrom, 'control');
+      close(i + len, 'sgr');
+      kind = null;
+    } else {
+      const k = drawn ? 'text' : 'control';
+      if (k !== kind) { if (kind) close(i, kind); kind = k; }
+    }
+    i += len;
+  }
+  if (kind) close(s.length, kind);
+  return spans;
 }
 
 /**
@@ -114,13 +193,21 @@ export function sgrPalette(codes, pattern = null) {
 }
 
 /**
- * A value as one line an operator's terminal may draw (see TERMINAL_CONTROL).
+ * A value as one line an operator's terminal may draw (the rule above): its
+ * text, a plain SGR in the `sgr` palette as it is, and every other run (each
+ * dropped SGR, each run of controls) as `replacement`.
  * @param {unknown} value
  * @param {{ sgr?: ((params: string) => boolean) | null, replacement?: string }} [opts]
  */
 export function terminalLine(value, { sgr = null, replacement = '' } = {}) {
-  // anything but a palette function (an old `sgr: true`) keeps no SGR at all
-  return String(value).replace(TERMINAL_CONTROL, (_m, colour) => (colour && typeof sgr === 'function' && sgr(colour.slice(2, -1)) ? colour : replacement));
+  let out = '';
+  for (const span of terminalSpans(value)) {
+    if (span.kind === 'text') out += span.text;
+    // anything but a palette function (an old `sgr: true`) keeps no SGR at all
+    else if (span.kind === 'sgr' && typeof sgr === 'function' && sgr(span.text.slice(2, -1))) out += span.text;
+    else out += replacement;
+  }
+  return out;
 }
 
 /**

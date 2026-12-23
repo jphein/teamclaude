@@ -48,7 +48,7 @@ EOF
 ${[...new Map(s.docker.map((i) => [i.id, `${sha(i.id)}|${i.proj ?? ''}`])).values()].join('\n')}
 EOF`}
          exit ${s.inspectExit ?? 0}; } ;;
-  system) ${s.sdf === 'unterminated' ? `printf 'Images|1GB\\nBuild Cache|%s' '${s.cache ?? '0B'}'` : s.sdf === 'nocache' ? "printf 'Images|1GB\\n'" : `printf 'Images|1GB\\nBuild Cache|%s\\n' '${s.cache ?? '0B'}'`}; printf '${s.sdfAfter ?? ''}'; exit ${s.sdfExit ?? 0} ;;
+  system) ${s.sdfRaw !== undefined ? `printf '${s.sdfRaw}'` : s.sdf === 'unterminated' ? `printf 'Images|1GB\\nBuild Cache|%s' '${s.cache ?? '0B'}'` : s.sdf === 'nocache' ? "printf 'Images|1GB\\n'" : `printf 'Images|1GB\\nBuild Cache|%s\\n' '${s.cache ?? '0B'}'`}; printf '${s.sdfAfter ?? ''}'; exit ${s.sdfExit ?? 0} ;;
 esac
 exit 1`);
     } else if (s.docker === null) {
@@ -385,4 +385,33 @@ test('DISK: a docker size no disk holds marks docker unreadable; the failing hos
     const r = check(f, { CHECK_DISK_DIRS: '~/.cache' });
     assert.match(r.line, /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: .*\(docker unreadable\); gpu1 56\.0G free, at /, JSON.stringify(s));
   }
+});
+
+// xreview #212 r5 (12-23): a negative Available is a full disk, not garbage; Used and Available together fit the size;
+// every system df row is a known type with a size
+test('DISK: a negative Available (reserved space used up) is 0 free and fails, never UNREAD', () => {
+  const df = `Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 ${SIZE} ${SIZE - 1000} -1024 101% /`;
+  const f = fleet({ gpu0: { df }, gpu1: { free: 56 * G } });
+  assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line, /^CHECK gate-host-disk fail · gpu0 0\.0G free, under 10G\b.*; gpu1 56\.0G free, at /);
+});
+
+test('DISK: a df record whose Used and Available overrun the size is refused', () => {
+  const head = 'Filesystem 1024-blocks Used Available Capacity Mounted on';
+  for (const df of [`${head}\n/dev/sda1 ${SIZE} ${SIZE} ${56 * G} 100% /`, `${head}\n/dev/sda1 ${SIZE} ${SIZE - 1} 2 99% /`]) {
+    const f = fleet({ gpu0: { df } });
+    assert.match(check(f).line, /^CHECK gate-host-disk fail · gpu0 UNREAD \(no free-space reading\), at /, df);
+  }
+});
+
+test('DISK: every system df row is a known type with a size, else docker is a partial read', () => {
+  for (const sdfRaw of ['Images|garbage\\nBuild Cache|0B\\n', 'nonsense|1GB\\nBuild Cache|0B\\n', 'Images|1GB|x\\nBuild Cache|0B\\n']) {
+    const f = fleet({ gpu1: { free: 14 * G, docker: [{ id: 1, repo: 'app', size: '2GB', proj: 'stack' }], sdfRaw } });
+    assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
+      /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: .*\(docker unreadable\), at /, sdfRaw);
+  }
+  const f = fleet({ gpu1: { free: 14 * G, docker: [{ id: 1, repo: 'app', size: '2GB', proj: 'stack' }],
+    sdfRaw: 'Images|32.63GB\\nContainers|3.967GB\\nLocal Volumes|2.181GB\\nBuild Cache|8.075GB\\n' } });
+  const line = check(f, { CHECK_DISK_DIRS: '~/.cache' }).line;
+  assert.doesNotMatch(line, /docker unreadable/, line);   // the four real row types, as docker 29 prints them
+  assert.match(line, /docker build cache 7\.5G/, line);
 });

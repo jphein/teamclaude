@@ -11,7 +11,7 @@ import { spawn } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { TUI } from '../src/tui.js';
+import { TUI, paintSgr } from '../src/tui.js';
 import { RemoteAccountManager } from '../src/tui-remote.js';
 import { formatMoney } from '../src/oauth.js';
 import { renderStatus } from '../src/status-renderer.js';
@@ -77,8 +77,14 @@ function frameOf(/** @type {any} */ tui) {
     if (cols) Object.defineProperty(process.stdout, 'columns', cols);
     if (rows) Object.defineProperty(process.stdout, 'rows', rows);
   }
+  // stripSgr below would remove a paint mark as it removes any SGR: so every
+  // frame is checked for the mark itself (xreview r3 #4)
+  assert.ok(!frame.includes(MARK), 'a paint mark reached the frame');
   return frame;
 }
+
+// The TUI's paint mark (PAINT_MARK in tui.js): paintSgr(n) is the mark, then the SGR.
+const MARK = paintSgr(0).slice(0, -'\x1b[0m'.length);
 
 test('F24: a hostile sessions.active is drawn without its escapes in the header', () => {
   const frame = frameOf(tuiWith({ sessions: { active: PAY, known: 1 } }));
@@ -336,8 +342,8 @@ test('r1 #3: C0, DEL, C1, bidi and format controls go; a private-use glyph (Powe
     if ([0x90, 0x98, 0x9b, 0x9d, 0x9e, 0x9f].includes(c)) continue;   // introducers: their payload goes too (#2)
     assert.equal(terminalLine(`a${String.fromCharCode(c)}b`), 'ab', `C1 ${c.toString(16)}`);
   }
-  // ALM, LRM and RLM (U+061C, U+200E, U+200F) are marks and stay (xreview r2 #5)
-  for (const f of ['​', '‪', '‫', '‬', '‭', '‮', '⁦', '⁧', '⁨', '⁩', '⁠', '﻿', '­']) {
+  // ALM, LRM and RLM (U+061C, U+200E, U+200F) go too: they reorder digits and neutrals (xreview r3 #3)
+  for (const f of ['؜', '​', '‎', '‏', '‪', '‫', '‬', '‭', '‮', '⁦', '⁧', '⁨', '⁩', '⁠', '﻿', '­']) {
     assert.equal(terminalLine(`a${f}b`), 'ab', `format U+${f.codePointAt(0)?.toString(16)}`);
   }
 });
@@ -462,16 +468,126 @@ test('r2 #4: terminalPayload: every printable coercion is cleaned (boxed primiti
 });
 
 // #5: format characters that make text what it is stay; the bidi controls that reorder it go.
-test('r2 #5: ZWJ, ZWNJ and the bidi marks stay; embeddings, overrides and isolates go', () => {
+test('r2 #5 / r3 #3: ZWJ and ZWNJ stay; the bidi marks, embeddings, overrides and isolates go', () => {
   assert.equal(terminalLine('👩‍💻'), '👩‍💻', 'a ZWJ emoji sequence (U+200D)');
   assert.equal(terminalLine('می‌خواهم'), 'می‌خواهم', 'a ZWNJ inside a Persian word (U+200C)');
   assert.equal(terminalLine('שלום עולם'), 'שלום עולם', 'Hebrew');
   assert.equal(terminalLine('مرحبا'), 'مرحبا', 'Arabic');
-  assert.equal(terminalLine('a‎b‏c؜d'), 'a‎b‏c؜d', 'LRM, RLM, ALM: marks, not controls');
+  // RLM and ALM are strong right-to-left characters: around `123-456` they can draw it `456-123` (xreview r3 #3)
+  assert.equal(terminalLine('a‎b‏c؜d'), 'abcd', 'LRM, RLM, ALM go');
+  assert.equal(terminalLine('‏123-456‏'), '123-456');
   for (const f of ['‪', '‫', '‬', '‭', '‮', '⁦', '⁧', '⁨', '⁩']) {
     assert.equal(terminalLine(`a${f}b`), 'ab', `bidi control U+${f.codePointAt(0)?.toString(16)}`);
   }
   for (const f of ['​', '⁠', '﻿', '­', '\u{E0041}']) {
     assert.equal(terminalLine(`a${f}b`), 'ab', `invisible U+${f.codePointAt(0)?.toString(16)}`);
+  }
+});
+
+// ── xreview r3 (PR 201) ─────────────────────────────────────────────────────
+
+// #1: a C0 control inside a CSI is executed by a terminal and the CSI goes on (BEL, TAB, CR, LF ...; DEL is
+// ignored); only CAN, SUB or ESC end it. So the whole CSI goes, through its final byte.
+test('r3 #1: a CSI with a C0 inside goes whole, through its final byte: exact outputs', () => {
+  const cases = /** @type {Array<[string, string]>} */ ([
+    ['a\x1b[3\x071mSECRET', 'aSECRET'],     // BEL (the review's case)
+    ['a\x1b[3\t1mSECRET', 'aSECRET'],       // TAB
+    ['a\x1b[3\x7f1mSECRET', 'aSECRET'],     // DEL
+    ['a\x1b[3\r\n1mSECRET', 'aSECRET'],     // CR LF: executed, and never a line of their own
+    ['a\x1b[\x0731;1\x07mX', 'aX'],          // several, around the parameters
+    ['a\x1b[1 \x07qX', 'aX'],               // between an intermediate and the final byte (DECSCUSR)
+    ['a\x9b3\x071mX', 'aX'],                // 8-bit CSI
+    ['a\x1b[3\x071', 'a'],                  // cut short after a C0
+    ['a\x1b[3\x181mX', 'a1mX'],             // CAN cancels it: what follows is text, as a terminal prints it
+    ['a\x1b[3\x1a1mX', 'a1mX'],             // SUB too
+    ['a\x1b[3\x1b[1mX', 'aX'],              // ESC starts the next sequence
+  ]);
+  for (const [input, want] of cases) assert.equal(terminalLine(input), want, JSON.stringify(input));
+  assert.equal(terminalLine('a\x1b[3\x071mb', { sgr: safeText.sgrPalette(['31']) }), 'ab', 'an SGR with a C0 inside is not a palette SGR');
+});
+
+// #2: the reason a remote switch answers with goes through the line rule BEFORE it is cut to 60.
+test('r3 #2: an ineligible remote switch quotes its reason without an OSC or DCS payload, across the 60 cap too', async () => {
+  const reasons = [
+    '\x1b]0;FAKE\x07disabled',
+    '\x1bPFAKE\x1b\\disabled',
+    `${'x'.repeat(55)}\x1b]0;FAKE\x07 tail`,    // the OSC straddles the cap
+    `${'x'.repeat(58)}\x1b]0;FAKE\x07`,         // the cap falls inside the OSC
+    `${'x'.repeat(57)}\x1bPFAKE\x1b\\`,         // and inside a DCS
+  ];
+  for (const reason of reasons) {
+    const tui = tuiWith();
+    tui.applySwitch = async () => ({ account: 'a', eligible: false, reason });
+    await tui._doSwitchRemote({ name: 'a' });
+    const shown = stripSgr(paintFree(tui.log[0].msg));
+    assert.match(shown, /^Switched to "a" — it is /, JSON.stringify(reason));
+    assert.doesNotMatch(shown, /FAKE|\]0|\bP?FA|[\x00-\x1f\x7f-\x9f]/, JSON.stringify(reason));
+    assert.ok(shown.length <= 'Switched to "a" — it is '.length + 60, `${shown.length}: ${JSON.stringify(reason)}`);
+  }
+});
+const paintFree = (/** @type {string} */ s) => s.split(MARK).join('');
+
+// #4: no paint mark in a real frame: a row cut to fit, a replayed log entry (the login link is in
+// tui-login-panel.test.js). frameOf checks every frame in this file; these draw the shapes the review named.
+test('r3 #4: a truncated row and a replayed log entry reach the frame without a paint mark', () => {
+  const tui = tuiWith({ accounts: [{ name: `${'n'.repeat(300)}@example.com`, index: 0, type: 'oauth', quota: {}, status: 'active' }] });
+  tui._addLog(`${'w'.repeat(400)} \x1b[31mvalue`);   // wider than the frame: cut by fitLine
+  tui.onRequestEnd('r1', { method: 'POST', path: '/v1/messages', account: 'a', status: 200, model: 'claude-x', effort: 'high', sessionId: 'abc123def' });
+  assert.ok(tui.log[0].msg.includes(MARK), 'the stored log entry carries marks (control: the frame must take them off)');
+  const frame = frameOf(tui);
+  assert.match(stripSgr(frame), /wwww/, 'the long entry is drawn');
+  assert.match(stripSgr(frame), /claude-x/, 'the request entry is replayed');
+  assert.ok(!frame.includes(MARK));
+});
+
+test('r3 #4: the paint mark is an SGR of four ten-digit numbers, drawn per process', () => {
+  assert.match(MARK, /^\x1b\[\d{10};\d{10};\d{10};\d{10}m$/);
+});
+
+// #5 (informational): the string-control cases the review found right, pinned.
+test('r3 #5: 8-bit ST inside a 7-bit OSC, nested introducers, a trailing lone ESC: exact outputs', () => {
+  const cases = /** @type {Array<[string, string]>} */ ([
+    ['a\x1b]0;x\x9cb', 'ab'],                 // 7-bit OSC, 8-bit ST
+    ['a\x9d0;x\x1b\\b', 'ab'],               // 8-bit OSC, 7-bit ST
+    ['a\x1bPx\x9cb', 'ab'],                   // 7-bit DCS, 8-bit ST
+    ['a\x1b]0;x\x1b]0;y\x07b', 'ab'],         // an OSC inside an OSC: the first BEL ends both
+    ['a\x1bPx\x1bPy\x1b\\b', 'ab'],           // a DCS inside a DCS: the first ST
+    ['a\x1b]0;x\x90y\x07b', 'ab'],            // a C1 DCS introducer inside an OSC
+    ['a\x1bPx\x1b]0;y\x07z\x1b\\b', 'ab'],    // an OSC inside a DCS: BEL does not end the DCS
+    ['a\x1b', 'a'],                           // a lone ESC at the end
+    ['a\x1bPx\x1b', 'a'],                     // ... inside a DCS
+    ['a\x1b[31m\x1b', 'a'],
+  ]);
+  for (const [input, want] of cases) assert.equal(terminalLine(input), want, JSON.stringify(input));
+});
+
+// The walker (terminalControlAt, for truncate) and the line rule (TERMINAL_CONTROL) remove the same spans.
+function walk(/** @type {string} */ s, /** @type {boolean} */ keepSgr) {
+  let out = '';
+  for (let i = 0; i < s.length;) {
+    const c = safeText.terminalControlAt(s, i);
+    if (c) { out += keepSgr && c.sgr ? c.text : '|'; i += c.text.length; continue; }
+    const cp = /** @type {number} */ (s.codePointAt(i));
+    const len = cp > 0xffff ? 2 : 1;
+    out += s.slice(i, i + len);
+    i += len;
+  }
+  return out;
+}
+
+test('r3 #5: terminalControlAt walks exactly the spans TERMINAL_CONTROL removes (fixed cases and 3000 generated ones)', () => {
+  const alphabet = ['\x1b', '[', ']', 'P', '_', '\\', '\x07', '\x9c', '\x9b', '\x9d', '\x90', 'm', '1', ';', 'a', '(', '0',
+    '\x18', '\x1a', '\t', '\x7f', '\r', '‍', '‌', '‮', '‏', '😀', '\u{E0041}', '\ud800', ' ', '~'];
+  let seed = 201;
+  const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648);
+  const inputs = [PAY, HIDDEN, SPLIT, 'a\x1b[3\x071mSECRET', 'a\x1b]0;hidden\x1b(0PAYLOAD\x07b', 'a\x1bP hidden\x1b(0PAYLOAD\x1b\\b'];
+  for (let n = 0; n < 3000; n++) {
+    let s = '';
+    for (let len = 1 + (next() % 14); len > 0; len--) s += alphabet[next() % alphabet.length];
+    inputs.push(s);
+  }
+  for (const s of inputs) {
+    assert.equal(walk(s, false), terminalLine(s, { replacement: '|' }), JSON.stringify(s));
+    assert.equal(walk(s, true), terminalLine(s, { replacement: '|', sgr: () => true }), `sgr kept: ${JSON.stringify(s)}`);
   }
 });

@@ -33,6 +33,7 @@ How a run exits: always 0, whatever it found. A check reports, it never gates; `
 | `usage-ledger` | `teamclaude-check-usage-ledger.timer` | every 15 min (:02/:17/:32/:47) | The usage ledger itself: an answered sample in the last 15 minutes, and the gateway spend read in the last 2 hours | teamclaude lane | The sampler cannot vouch for itself: a stopped sampler writes nothing (Sen 2026-12-02: "fail when a sample is missed for 15 min"). |
 | `master-red` | `teamclaude-check-master-red.timer` | hourly at :35 | The default branch's newest commit and its check runs (GitHub), and the open Flow rows (`flow list --open --json`): green, red (which workflow and run, since when, which row owns it) or unmeasured | teamclaude lane | The date bomb of #99 kept master red with nobody's row on it (Sen 2026-11-24 06:4x): a red master is a Flow row within the hour (`test/README.md`). |
 | `request-pull` | `teamclaude-check-request-pull.timer` | every 5 min (:04/:09/…) | Copies the proxy's request ledger (one JSONL file per UTC day on the VM, `~/.config/teamclaude-requests/requests-<day>.jsonl`, written at each request's completion) to `~/Projects/plan.realm.watch/data/usage-ledger/requests/`: rsync mirrors the VM into a private staging directory, and a copy is replaced only, by an atomic rename, with a file that starts with exactly its bytes. Fail when the transfer fails or rsync is older than 3.4.0, warn when a VM file differs from its copy other than by growing (the copy is kept) or there is no day file | teamclaude lane | Sen 2026-12-10 (#120 r1 #7, row 6addc194): the 5-minute samples lose what happens between them and across a restart; the per-request log is the durable record, and the plan reads it on familiar. |
+| `local-model-share` | `teamclaude-check-local-model-share.timer` | weekly, Mon 05:20 (after forge-models) | Over the last 7 days' calls on mechanical aliases: per key alias, local and paid calls and tokens and the local share, then the fleet total; red when any was served by a paid provider (anthropic, foundry), naming key→alias. |
 
 ### forge-models
 
@@ -157,6 +158,18 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 - **Informational:** refused calls by inactive keys in the last 7 days, and how many of those came from deleted keys. Someone trying a revoked key shows up here.
 - **fail:** the database cannot be read, or its answer is incomplete.
 - **Example:** `CHECK forge-keys ok · 12 active keys, none outside its allowlist, none idle 30 days, no unknown spenders, refused calls by inactive keys in 7 days: 11 (4 by deleted keys), at 10:18 · next run tomorrow 07:20 · owner teamclaude lane (gateway: palace-nemotron)`
+
+### local-model-share
+
+- **What it reads.** The gateway's routing (`registry/routing.yaml` in the gateway checkout, the seed of the live routing; `CHECK_LMS_ROUTING` overrides it) for every alias marked `mechanical: true` (rule local-first: its chain starts on a local model), and one read-only SELECT on LiteLLM's spend log through `psql` inside `forge-db-1`: the last 7 days' successful calls and their `total_tokens`, by the alias asked, the deployment that served and the key alias (`user_api_key_alias` in the call's metadata, a name). No key, key hash or token value is read.
+- **Which alias a call asked for:** `model_group`, or for a call the router moved on by fallback, `original_model_group`, trusted only with `attempted_fallbacks >= 1` (as in forge-keys). **Who served it:** a deployment `<provider>/<model>`, or an alias, whose first chain entry serves.
+- **The line** gives, per key (its key alias, one per caller; `(unknown)` for a call with none), `<key> <local>/<paid> calls <local>/<paid> tokens <calls %>/<tokens %>` local, then `fleet total` in the same shape (`k`/`M` from 100000; `-` for a share of nothing). Only calls on a mechanical alias count. Keys that pay come first, by paid tokens. A paid call is also named first as `key→alias ×n calls, t tokens paid` (exact numbers). The line is held to 300 bytes: the paid pairs, then unknown deployments, then the keys; a list that does not fit names what fits and counts the rest (`+N more`), and room is always kept for the top key and the fleet total.
+- **fail (red):** any mechanical call served by a paid provider (`anthropic`, `foundry`), directly or through an alias whose chain starts there; also an unreadable, cut-off or malformed answer, a routing with no mechanical alias, or no gateway host configured.
+- **warn:** a call served by a deployment the routing cannot place.
+- **Not paid:** a fallback to a credit provider (`nebius`, `bedrock`) is neither local nor paid: it lowers the local share and stays ok.
+- **The host** is kept out of this public repo: `FORGE_DB_HOST`, else the one line of `~/.config/teamclaude-checks/forge-db-host`. Only a host name is read from it (letters, digits, `.` and `-`, not starting with `-`), never shell or environment, so it cannot set a test seam; the unit takes no variables from outside.
+- **Example:** `CHECK local-model-share ok · by key, local/paid calls tokens, local %: job-a 412/0 388k/0 96%/91%; job-b 3120/0 41k/0 100%/100%; fleet total 3532/0 429k/0 99%/99%, at 05:20 · next Mon 05:20 · owner: gateway checks`
+- **Example (red):** `CHECK local-model-share fail · paid calls on a mechanical alias: job-c→mail-sort ×3 calls, 5120 tokens paid; by key, local/paid calls tokens, local %: job-c 0/3 0/5120 0%/0% +2 more; fleet total 3532/3 429k/5120 99%/98%, at 05:20 · next Mon 05:20 · owner: gateway checks`
 
 ### fable-use
 
@@ -306,7 +319,7 @@ The script does the following:
 To update, run it again with the newer commit. To roll back:
 
 ```
-systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan,proxy-creds,usage-sample,usage-ledger,master-red,request-pull}.timer
+systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan,proxy-creds,usage-sample,usage-ledger,master-red,request-pull,local-model-share}.timer
 ```
 
 ## Adding a check

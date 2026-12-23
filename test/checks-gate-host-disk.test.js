@@ -48,7 +48,7 @@ EOF
 ${[...new Map(s.docker.map((i) => [i.id, `${sha(i.id)}|${i.proj ?? ''}`])).values()].join('\n')}
 EOF`}
          exit ${s.inspectExit ?? 0}; } ;;
-  system) ${s.sdf === 'nocache' ? "printf 'Images|1GB\\n'" : `printf 'Images|1GB\\nBuild Cache|%s\\n' '${s.cache ?? '0B'}'`}; printf '${s.sdfAfter ?? ''}'; exit ${s.sdfExit ?? 0} ;;
+  system) ${s.sdf === 'unterminated' ? `printf 'Images|1GB\\nBuild Cache|%s' '${s.cache ?? '0B'}'` : s.sdf === 'nocache' ? "printf 'Images|1GB\\n'" : `printf 'Images|1GB\\nBuild Cache|%s\\n' '${s.cache ?? '0B'}'`}; printf '${s.sdfAfter ?? ''}'; exit ${s.sdfExit ?? 0} ;;
 esac
 exit 1`);
     } else if (s.docker === null) {
@@ -364,4 +364,25 @@ test('DISK: docker metadata outside the protocol is made safe on the host: a low
 test('DISK: a dir entry past 100 characters fails as a bad entry, before any ssh', () => {
   const f = fleet({ gpu0: { free: 56 * G } });
   assert.match(check(f, { CHECK_DISK_DIRS: `~/${'d'.repeat(100)}` }).line, /^CHECK gate-host-disk fail · bad dir entry in CHECK_DISK_DIRS/);
+});
+
+// xreview #212 r4 (12-23): an answer ends in a terminated end line; a docker answer ends in a newline; a size no disk
+// holds is a partial docker read, never a reason to unread the host
+test('DISK: an answer whose end line is unterminated is UNREAD', () => {
+  const f = fleet({ gpu0: { answer: `free_kb ${56 * G} size_kb ${SIZE}\\nend` }, gpu1: { free: 56 * G } });
+  assert.match(check(f).line, /^CHECK gate-host-disk warn · gpu0 UNREAD \(answer not in the probe shape\); gpu1 56\.0G free, at /);
+});
+
+test('DISK: an unterminated docker answer is a partial read', () => {
+  const f = fleet({ gpu1: { free: 14 * G, docker: [{ id: 1, repo: 'app', size: '2GB', proj: 'stack' }], cache: '1GB', sdf: 'unterminated' } });
+  assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
+    /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: .*\(docker unreadable\), at /);
+});
+
+test('DISK: a docker size no disk holds marks docker unreadable; the failing host still fails', () => {
+  for (const s of [{ docker: [{ id: 1, repo: 'big', size: '999999999TB' }] }, { docker: [{ id: 1, repo: 'app', size: '2GB' }], cache: '999999999TB' }]) {
+    const f = fleet({ gpu0: { free: 5 * G, ...s }, gpu1: { free: 56 * G } });
+    const r = check(f, { CHECK_DISK_DIRS: '~/.cache' });
+    assert.match(r.line, /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: .*\(docker unreadable\); gpu1 56\.0G free, at /, JSON.stringify(s));
+  }
 });

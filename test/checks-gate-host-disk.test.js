@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fresh, run, LINE } from '../test-helpers/checks-harness.js';
 
 const G = 1024 * 1024; // KiB per GiB
@@ -299,4 +300,21 @@ test('DISK: a docker read that fails after the image list is named (docker unrea
   const f = fleet({ gpu1: { free: 14 * G, docker: img, cache: '1GB', du: { '~/.cache': 1 * G } } });
   assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
     /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: docker compose:stack 1\.9G, ~\/\.cache 1\.0G, docker build cache 0\.9G, at /);
+});
+
+test('DISK: the probe alone refuses an impossible df record: exit 3 and nothing printed (each end guards it)', () => {
+  const head = 'Filesystem 1024-blocks Used Available Capacity Mounted on';
+  const probe = join(import.meta.dirname, '..', 'scripts', 'checks', 'gate-host-disk-probe.sh');
+  for (const df of [
+    `${head}\n/dev/sda1 1 0 58720256 50% /`,              // Available over the size
+    `${head}\n/dev/sda1 ${SIZE} ${SIZE + 1} 0 100% /`,   // Used over the size
+    `${head}\n/dev/sda1 0 0 0 0% /`,                      // no size
+  ]) {
+    const f = fleet({ gpu0: { df } });
+    const r = spawnSync('bash', [probe, String(25 * G)], {
+      encoding: 'utf8', env: { PATH: `${join(f.d, 'bin', 'gpu0')}:${process.env.PATH}`, HOME: join(f.d, 'home', 'gpu0') },
+    });
+    assert.equal(r.status, 3, JSON.stringify(df));
+    assert.equal(r.stdout, '', JSON.stringify(df));
+  }
 });

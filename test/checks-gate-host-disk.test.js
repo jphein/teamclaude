@@ -4,7 +4,7 @@
 // (CHECK_DISK_SSH) that runs the real probe script locally with a per-host PATH of fake df, docker and du.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync } from 'node:fs';
+import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fresh, run, LINE } from '../test-helpers/checks-harness.js';
@@ -45,9 +45,15 @@ EOF
 ${[...new Map(s.docker.filter((i) => i.proj !== undefined).map((i) => [i.id, `${sha(i.id)}|${i.proj}`])).values()].join('\n')}
 EOF
          exit ${s.docker.some((i) => i.proj === undefined) ? 1 : 0} ;; esac
-         [ "$2" = inspect ] && { ${s.inspect === 'empty' ? ':' : `cat <<'EOF'
+         # a template asking for json gets what docker 29 prints (measured 12-23): nothing for an image without
+         # Labels, null for one without the compose label, else the label as a one-line JSON string
+         [ "$2" = inspect ] && { ${s.inspect === 'empty' ? ':' : `case "$*" in *json*) cat <<'EOF'
+${[...new Map(s.docker.map((i) => [i.id, `${sha(i.id)}|${i.proj === undefined ? '' : i.proj === '<no value>' ? 'null' : JSON.stringify(i.proj)}`])).values()].join('\n')}
+EOF
+;; *) cat <<'EOF'
 ${[...new Map(s.docker.map((i) => [i.id, `${sha(i.id)}|${i.proj ?? ''}`])).values()].join('\n')}
-EOF`}
+EOF
+;; esac`}
          exit ${s.inspectExit ?? 0}; } ;;
   system) ${s.sdfRaw !== undefined ? `printf '${s.sdfRaw}'` : s.sdf === 'unterminated' ? `printf 'Images|1GB\\nBuild Cache|%s' '${s.cache ?? '0B'}'` : s.sdf === 'nocache' ? "printf 'Images|1GB\\n'" : `printf 'Images|1GB\\nBuild Cache|%s\\n' '${s.cache ?? '0B'}'`}; printf '${s.sdfAfter ?? ''}'; exit ${s.sdfExit ?? 0} ;;
 esac
@@ -497,5 +503,32 @@ test('DISK: a dir behind a parent the probe cannot enter is unread, not absent',
   // the control: a dir that is not there, under a parent we can enter, is skipped without a note
   const g = fleet({ gpu1: { free: 14 * G, du: { '~/.cache': 2 * G } } });
   assert.match(check(g, { CHECK_DISK_DIRS: `~/.cache ${join(g.d, 'home', 'gpu1', 'absent', 'models')}` }).line,
+    /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: ~\/\.cache 2\.0G, at /);
+});
+
+// xreview #212 r10 (12-23): a compose project label holding the protocol's | or a newline split the record before it
+// was made safe, so a readable docker read as partial; now the label travels as JSON and is decoded, then made safe
+test('DISK: a compose label with | or a newline is read and made safe, not a partial docker read', () => {
+  for (const proj of ['a|b', 'a\nb']) {
+    const f = fleet({ gpu0: { free: 5 * G, cache: '0B', docker: [{ id: 1, repo: 'r', size: '2GB', proj }] } });
+    const line = check(f, { CHECK_DISK_DIRS: '~/.cache' }).line;
+    assert.match(line, /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: docker compose:a_b 1\.9G, at /, `${JSON.stringify(proj)}: ${line}`);
+  }
+});
+
+// xreview #212 r10: a trailing slash made [ -e file/ ] false, so an existing non-dir read as absent
+test('DISK: a dir entry with a trailing slash that names a file is unread, not absent', () => {
+  for (const kind of ['file', 'link to a file']) {
+    const f = fleet({ gpu1: { free: 14 * G, du: { '~/.cache': 2 * G } } });
+    const home = join(f.d, 'home', 'gpu1');
+    writeFileSync(join(home, 'plain'), 'x');
+    if (kind !== 'file') symlinkSync(join(home, 'plain'), join(home, 'linked'));
+    const entry = join(home, kind === 'file' ? 'plain' : 'linked') + '/';
+    const line = check(f, { CHECK_DISK_DIRS: `~/.cache ${entry}` }).line;
+    assert.match(line, /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: ~\/\.cache 2\.0G \(dir unreadable\), at /, `${kind}: ${line}`);
+  }
+  // the control: a trailing slash on a dir that is not there is still absent
+  const g = fleet({ gpu1: { free: 14 * G, du: { '~/.cache': 2 * G } } });
+  assert.match(check(g, { CHECK_DISK_DIRS: `~/.cache ${join(g.d, 'home', 'gpu1', 'nothing')}/` }).line,
     /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: ~\/\.cache 2\.0G, at /);
 });

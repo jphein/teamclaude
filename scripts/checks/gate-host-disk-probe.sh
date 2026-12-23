@@ -67,7 +67,7 @@ if command -v "$dk" >/dev/null 2>&1; then
     sizes='function bytes(v,  n, u, m) {
       n = v; sub(/[A-Za-z]+$/, "", n); u = v; sub(/^[0-9.]+/, "", u)
       m = (u == "B") ? 1 : (u == "kB" || u == "KB") ? 1e3 : (u == "MB") ? 1e6 : (u == "GB") ? 1e9 : (u == "TB") ? 1e12 : 0
-      return (n ~ /^[0-9]+(\.[0-9]+)?$/ && m > 0 && n * m < 1e15) ? n * m : -1   # 1 PB: no disk here holds more
+      return (n ~ /^[0-9]+(\.[0-9]+)?$/ && m > 0) ? n * m : -1
     }'
     # Every line of every answer must parse: an image inspect did not answer for, a size that is not one, a system df
     # without its Build Cache row, a blank record, or any other line makes the read partial ("note docker unreadable").
@@ -92,7 +92,7 @@ if command -v "$dk" >/dev/null 2>&1; then
                   cache = 1; b = bytes($3); if (b < 0) bad = 1; else kb["docker build cache"] += b / 1024; next }
       { bad = 1 }
       END { if (!cache) bad = 1
-            for (k in kb) if (kb[k] >= 1e14) bad = 1; else if (kb[k] >= 1) printf "use %d %s\n", kb[k], k
+            for (k in kb) if (kb[k] >= 1e12) bad = 1; else if (kb[k] >= 1) printf "use %d %s\n", kb[k], k   # 1 PB (1e12 KB): no disk here holds it
             if (bad) print "note docker unreadable" }'
   else
     echo "note docker unreadable"

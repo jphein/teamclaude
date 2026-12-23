@@ -8,8 +8,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TUI } from '../src/tui.js';
@@ -20,6 +19,7 @@ import { connectThroughProxy } from '../src/sx.js';
 import { describeConnectError } from '../src/server.js';
 import { titleSequence } from '../src/terminal-title.js';
 import * as safeText from '../src/safe-text.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 const terminalLine = (/** @type {any[]} */ ...a) => /** @type {any} */ (safeText).terminalLine(...a);
 
 const CLIP = '\x1b]52;c;aGVsbG8=\x07';   // OSC 52: write the clipboard
@@ -201,9 +201,9 @@ function runCli(/** @type {string} */ configPath, /** @type {string[]} */ cliArg
   return new Promise(resolve => child.on('close', code => resolve({ code, stdout, stderr })));
 }
 
-test('F40: `resets` and `resets redeem` print hostile server strings without escapes or forged lines', async () => {
+test('F40: `resets` and `resets redeem` print hostile server strings without escapes or forged lines', async (t) => {
   const fake = await fakeResetsServer();
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-term-sanitize-'));
+  const dir = await tmpDir(t, 'teamclaude-term-sanitize-');   // removed by t.after (#203)
   try {
     const configPath = join(dir, 'config.json');
     await writeFile(configPath, JSON.stringify({
@@ -226,7 +226,6 @@ test('F40: `resets` and `resets redeem` print hostile server strings without esc
     assert.doesNotMatch(redeemText, /^forged/m);
   } finally {
     await fake.close();
-    await rm(dir, { recursive: true, force: true });
   }
 });
 

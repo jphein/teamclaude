@@ -55,9 +55,11 @@ const ESC = '\x1b[';
 // does not help: two allowed ones, 100 and 90, are bright-black text on a
 // bright-black ground. The mark is itself an SGR, `ESC [ n;n;n;n m` with four
 // random ten-digit numbers drawn at start, so every width measure, `strip` and
-// truncate already treat it as zero columns and copy it, and a terminal that
-// somehow got one would ignore it (no SGR code is ten digits). A value cannot
-// carry it: it would have to guess 128 random bits it is never shown.
+// truncate already treat it as zero columns and copy it. It is never written
+// to the terminal: the frame takes it off (unmark) after the line is fitted,
+// and the frame tests check every frame for it (xreview r3 #4); how a terminal
+// would read one is not relied on. A value cannot carry it: it would have to
+// guess 128 random bits it is never shown.
 // scrubLine keeps a marked SGR, mark included, and removes everything else a
 // terminal would act on, every unmarked SGR with it; the frame takes the marks
 // off after the line is fitted (unmark).
@@ -1750,11 +1752,12 @@ export class TUI {
       if (res?.eligible === false) {
         // The server knows WHY — disabled, out of quota, outranked by a
         // higher-priority account — so quote it rather than restating the
-        // generic case. Control characters and length are clamped: this string
-        // arrives over the wire and is drawn into a fixed-width frame.
+        // generic case. Escapes and length are clamped: this string arrives
+        // over the wire and is drawn into a fixed-width frame. fieldLine takes a
+        // string control off whole BEFORE the cap (xreview PR 201 r3 #2).
         // The server's reasons are phrased to follow "<name> is ...", so they are
         // composed that way here too.
-        const given = typeof res.reason === 'string' ? res.reason.replace(/\p{C}/gu, ' ').trim().slice(0, 60) : '';
+        const given = typeof res.reason === 'string' ? fieldLine(res.reason, 60) : '';
         this._addLog(`Switched to "${name}" — ${given ? `it is ${given}` : 'it cannot serve requests right now'}`);
       } else {
         this._addLog(`Switched to "${name}"`);

@@ -31,7 +31,7 @@ export function sanitizeText(value) {
 }
 
 // The one rule for a line drawn on an operator's terminal (Flow a25c397e, scan
-// F24 F25 F35 F38 F39 F40 F42; xreview PR 201 r1, r2): every escape sequence
+// F24 F25 F35 F38 F39 F40 F42; xreview PR 201 r1, r2, r3): every escape sequence
 // goes WHOLE, its payload with it, so none of it is left as misleading text:
 //   - a STRING control runs to ITS terminator or to the end of the value, and
 //     nothing inside it ends it early (xreview r2 #2): OSC, 7- or 8-bit (ESC ]
@@ -40,21 +40,29 @@ export function sanitizeText(value) {
 //     ESC \ (`ESC ( 0`, a CSI) is part of the string: a terminal would abort
 //     the string there and print what follows, and this removes it with the
 //     rest, which hides more than a terminal would and never less;
-//   - CSI, 7- or 8-bit (ESC [ or 0x9b), with its parameters, also when it is cut
-//     short (no final byte: the end of the value or a character outside CSI);
+//   - CSI, 7- or 8-bit (ESC [ or 0x9b), with its parameters, through its final
+//     byte, also when it is cut short (no final byte: the end of the value or a
+//     character outside CSI). A C0 control inside it (BEL, TAB, CR, LF ... and
+//     DEL) is part of it, because a terminal executes or ignores that control
+//     and goes on reading the CSI (xreview r3 #1: `ESC [ 3 BEL 1 m` is still
+//     an SGR 31); only CAN, SUB and ESC end it, as they do in a terminal, and
+//     what follows CAN or SUB is text;
 //   - a two-character ESC command (ESC ( 0, ESC 7, ESC c, ESC # 8 ...);
 // and then every control or format character left over, named, not \p{C}:
 // C0 (ESC, BEL, CR, LF, TAB ...), DEL, C1 (0x80-0x9f), a lone surrogate, and
-// the format characters \p{Cf} that only hide or reorder text: the bidi
-// embeddings, overrides and isolates (U+202A-202E, U+2066-2069, the Trojan
-// Source set), the zero-width space and word joiner, the BOM, the soft hyphen,
-// the tag characters (U+E0001, U+E0020-E007F: invisible ASCII; the cost is a
-// subdivision flag such as Scotland's, drawn as a black flag). Kept, because
-// text is wrong without them (xreview r2 #5): ZWNJ and ZWJ (U+200C U+200D:
-// Persian and Indic shaping, emoji sequences such as 👩‍💻) and the bidi
-// MARKS LRM, RLM and ALM (U+200E U+200F U+061C), which set the direction of
-// the neutral characters beside them and cannot reorder a run the way an
-// override or isolate does. A private-use character (a Powerline glyph,
+// every format character \p{Cf} but two: the bidi embeddings, overrides and
+// isolates (U+202A-202E, U+2066-2069, the Trojan Source set), the bidi marks
+// LRM, RLM and ALM (U+200E U+200F U+061C: RLM and ALM are strong right-to-left
+// characters, so around `123-456` they can draw it `456-123`, and they move
+// neutral punctuation; xreview r3 #3), the zero-width space and word joiner,
+// the BOM, the soft hyphen, the tag characters (U+E0001, U+E0020-E007F:
+// invisible ASCII; the cost is a subdivision flag such as Scotland's, drawn as
+// a black flag). The cost of the marks is a mixed-direction name drawn in the
+// order the terminal's own bidi gives it, which is how most terminals draw
+// everything. Kept, because text is wrong without them (xreview r2 #5): ZWNJ
+// and ZWJ (U+200C U+200D: Persian and Indic shaping, emoji sequences such as
+// 👩‍💻); they join or part the characters beside them and move nothing.
+// A private-use character (a Powerline glyph,
 // U+E000-U+F8FF and the planes beyond) is printable and stays. A newline never
 // stays, so a value cannot start a line of its own.
 // An SGR may stay only for a caller that painted the line itself, and then only
@@ -65,7 +73,7 @@ export function sanitizeText(value) {
 // Unlike sanitizeText the spacing is left alone (`replacement` is what each
 // removed piece becomes, '' by default), so a line whose columns were measured
 // keeps them.
-const TERMINAL_CONTROL_SOURCE = String.raw`(\x1b\[[0-9;]*m)|(?:\x1b\]|\x9d)(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c)?|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])(?:[^\x1b\x9c]|\x1b(?!\\))*(?:\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?|\x1b[ -/]*[0-~]|[\x00-\x1f\x7f-\x9f]|(?![\u200c-\u200f\u061c])\p{Cf}|\p{Cs}`;
+const TERMINAL_CONTROL_SOURCE = String.raw`(\x1b\[[0-9;]*m)|(?:\x1b\]|\x9d)(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c)?|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])(?:[^\x1b\x9c]|\x1b(?!\\))*(?:\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?\x00-\x17\x19\x1c-\x1f\x7f]*[ -/\x00-\x17\x19\x1c-\x1f\x7f]*[@-~]?|\x1b[ -/]*[0-~]|[\x00-\x1f\x7f-\x9f]|(?![\u200c\u200d])\p{Cf}|\p{Cs}`;
 const TERMINAL_CONTROL = new RegExp(TERMINAL_CONTROL_SOURCE, 'gu');
 const TERMINAL_CONTROL_AT = new RegExp(TERMINAL_CONTROL_SOURCE, 'uy');
 

@@ -194,7 +194,7 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
     ~/models`, `du -xsk`. A dir that does not exist is skipped.
   - A docker that is installed but cannot be read is named "(docker unreadable)", and so is one read only in
     part: any docker read that exits non-zero, an image `inspect` gives no line for, a size that does not parse
-    (on every row, a repeated image's too), a docker total of 1 PB or more, a blank record anywhere in an answer, an
+    (on every row, a repeated image's too), a `system df` row of an unknown type, a docker total of 1 PB or more, a blank record anywhere in an answer, an
     answer whose last line is unterminated, a `system df` without its Build Cache row. The entries it did read are still named. Labels are made safe on the host (characters outside the
     line protocol's set become `_`, at most 100 characters), so docker metadata never unreads a valid reading. A host without docker (gpu0
     on 2026-12-23) has no docker entries. The label is read as `index .Config "Labels"`: docker 29 reads `.Config`
@@ -211,8 +211,8 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
   warn line (the probe reads none there). None of these is ever counted as ok.
 - **The probe** is `gate-host-disk-probe.sh`, sent over ssh's stdin (BatchMode, 8 s connect timeout), so nothing is
   installed on the hosts. It reads `/` only from a `df -Pk /` that exits 0 and prints exactly its header and one
-  six-field record mounted on `/` that can be true: Capacity `N%`, a size above 0, Used and Available each within
-  it. The capture must be exactly those two lines, each terminated, with no NUL anywhere. Anything else exits 3
+  six-field record mounted on `/` that can be true: Capacity `N%`, a size above 0, Used plus Available within it. A
+  negative Available (root's writes into the reserved blocks) is read as 0 free, so that host fails. The capture must be exactly those two lines, each terminated, with no NUL anywhere. Anything else exits 3
   with nothing printed. A dir entry in `CHECK_DISK_DIRS` is at most 100 characters. It runs on the host under its own
   deadline (`timeout -k 10 240`), inside the local 300 s bound on ssh (KILL 10 s later).
 - **Example (live, 2026-12-22 16:42, run by hand from the repo):** `CHECK gate-host-disk warn · gpu0 19.0G free, under 25G: ~/.cache 14.6G, ~/.claude/projects 10.4G; gpu1 14.5G free, under 25G: /var/lib/llama-dev/models 21.8G, ~/.claude/projects 10.4G, ~/.cache 8.9G; serialhub 56.3G free, at 16:42 · next run in 1 h · owner teamclaude lane`. gpu1's largest docker entries that hour were an image repository at 7.9G and the build cache at 7.5G, below its top three.

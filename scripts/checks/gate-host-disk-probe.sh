@@ -31,10 +31,13 @@ dfo=${dfo%x}
 [ "$dfo" = "$hdr"$'\n'"$rec"$'\n' ] && [[ "$dfo" != *$'\001'* ]] || exit 3
 [[ "$hdr" =~ ^Filesystem\ +1024-blocks\ +Used\ +Available\ +Capacity\ +Mounted\ on$ ]] || exit 3
 read -r -a f <<<"$rec"
-[ ${#f[@]} = 6 ] && [ "${f[5]}" = / ] && [[ "${f[1]}" =~ ^[0-9]{1,15}$ && "${f[2]}" =~ ^[0-9]{1,15}$ && "${f[3]}" =~ ^[0-9]{1,15}$ ]] \
+# Available may be negative: root's writes into the reserved blocks (xreview #212 r5); that disk has 0 free
+[ ${#f[@]} = 6 ] && [ "${f[5]}" = / ] && [[ "${f[1]}" =~ ^[0-9]{1,15}$ && "${f[2]}" =~ ^[0-9]{1,15}$ && "${f[3]}" =~ ^-?[0-9]{1,15}$ ]] \
   && [[ "${f[4]}" =~ ^[0-9]{1,3}%$ ]] || exit 3
-size=${f[1]} used=${f[2]} avail=${f[3]}
-[ "$size" -gt 0 ] && [ "$used" -le "$size" ] && [ "$avail" -le "$size" ] || exit 3
+size=${f[1]} used=${f[2]} avail=$((10#${f[3]#-}))
+[[ "${f[3]}" == -* ]] && avail=0
+# Used and Available together fit the size (reserved blocks are the rest); a record overrunning it is not true
+[ "$size" -gt 0 ] && [ "$((used + avail))" -le "$size" ] || exit 3
 echo "free_kb $avail size_kb $size"
 [ "$avail" -lt "$warn_kb" ] || { echo end; exit 0; }
 
@@ -88,8 +91,10 @@ if command -v "$dk" >/dev/null 2>&1; then
                   else if ($3 != "" && $3 != "<none>") key = "docker image:" $3
                   else key = "docker image:untagged"
                   kb[safe(key)] += b / 1024; next }
-      $1 == "S" && NF == 3 { if ($2 != "Build Cache") next
-                  cache = 1; b = bytes($3); if (b < 0) bad = 1; else kb["docker build cache"] += b / 1024; next }
+      $1 == "S" && NF == 3 { b = bytes($3)   # every row: a known type with a size (xreview #212 r5)
+                  if (b < 0 || $2 !~ /^(Images|Containers|Local Volumes|Build Cache)$/) { bad = 1; next }
+                  if ($2 == "Build Cache") { cache = 1; kb["docker build cache"] += b / 1024 }
+                  next }
       { bad = 1 }
       END { if (!cache) bad = 1
             for (k in kb) if (kb[k] >= 1e12) bad = 1; else if (kb[k] >= 1) printf "use %d %s\n", kb[k], k   # 1 PB (1e12 KB): no disk here holds it

@@ -191,7 +191,8 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
     layers shared between images count once per image;
   - the docker build cache (`docker system df`);
   - each existing dir in `CHECK_DISK_DIRS`. The default is `~/.cache ~/.claude/projects /var/lib/llama-dev/models
-    ~/models`, `du -xsk`. A dir that does not exist is skipped.
+    ~/models`, `du -xsk`. A dir that does not exist is skipped. A `du` that exits non-zero (a subtree it could not
+    read, a timeout after its first line) gives no size for that dir, and the host is marked "(dir unreadable)".
   - A docker that is installed but cannot be read is named "(docker unreadable)", and so is one read only in
     part: any docker read that exits non-zero, an image `inspect` gives no line for, a size that does not parse
     (on every row, a repeated image's too), a `system df` row of an unknown type or of 1 PB or more, a docker

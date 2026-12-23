@@ -443,10 +443,10 @@ test('DISK: a du that fails or reads in part gives no size, and says a dir went 
   for (const duExit of [1, 124]) {
     const f = fleet({ gpu1: { free: 14 * G, du: { '~/.cache': 2 * G, '~/models': 3 * G }, duExit } });
     const line = check(f, { CHECK_DISK_DIRS: '~/.cache ~/models' }).line;
-    assert.match(line, /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: \(dir unreadable\), at /, `${duExit}: ${line}`);
+    assert.match(line, /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: no consumer read \(dir unreadable\), at /, `${duExit}: ${line}`);
   }
   // a failing host still fails, with the note
   const f = fleet({ gpu0: { free: 5 * G, du: { '~/.cache': 2 * G }, duExit: 1 }, gpu1: { free: 56 * G } });
   assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
-    /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: \(dir unreadable\); gpu1 56\.0G free, at /);
+    /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: no consumer read \(dir unreadable\); gpu1 56\.0G free, at /);
 });

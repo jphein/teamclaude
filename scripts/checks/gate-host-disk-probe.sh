@@ -5,7 +5,8 @@
 # read the consumers, one "use <KiB> <label>" line each:
 #   - docker images summed by compose project (the image's com.docker.compose.project label), else by repository
 #     (shared layers count once per image, as docker image inspect reports them), and the build cache;
-#   - each <dir> that exists (~/ is this host's home), du -xsk at idle I/O priority.
+#   - each <dir> that exists (~/ is this host's home), du -xsk at idle I/O priority; a du that fails or times out
+#     prints no size, and "note dir unreadable" once.
 # A docker that is installed but cannot be read prints "note docker unreadable", and so does one read only in part (a
 # later read failing or answering outside its shape, xreview #212 r2): the use lines it did read still print. One not
 # installed prints nothing. A
@@ -110,8 +111,12 @@ for d in "$@"; do
   # shellcheck disable=SC2088 # the dir entry is the literal text ~/ (the check sends it quoted), expanded here
   [[ "$p" == "~/"* ]] && p="$HOME/${p#\~/}"
   [ -d "$p" ] || continue
-  kb=$(low 90 du -xsk "$p" 2>/dev/null | awk 'NR == 1 { print $1 }')
-  [[ "$kb" =~ ^[0-9]{1,15}$ ]] && echo "use $kb $d"
+  # du exits non-zero when it could not read a subtree or timed out after its first line: that total is partial, so it
+  # is not printed (xreview #212 r7); pipefail carries du's status through the pipe
+  kb=$(low 90 du -xsk "$p" 2>/dev/null | awk 'NR == 1 { print $1 }') && [[ "$kb" =~ ^[0-9]{1,15}$ ]] \
+    && { echo "use $kb $d"; continue; }
+  dirs_bad=1
 done
+[ -z "${dirs_bad-}" ] || echo "note dir unreadable"
 echo end
 exit 0

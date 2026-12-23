@@ -65,11 +65,12 @@ for h in "${hosts[@]}"; do
     if [[ "$l" =~ ^use\ ([0-9]{1,15})\ ([A-Za-z0-9\ ._/~:@+-]{1,120})$ ]]; then items+=("${BASH_REMATCH[1]}"$'\t'"${BASH_REMATCH[2]}")
     elif [ "$l" = "note docker unreadable" ]; then note="$note (docker unreadable)"
     elif [ "$l" = "note no idle io priority" ]; then noio=" (no idle I/O priority)"
+    elif [ "$l" = "note dir unreadable" ]; then dirnote=" (dir unreadable)"
     else odd=1; fi
   done
   [ "$odd" = 0 ] || { unread+=("$h UNREAD (answer not in the probe shape)"); continue; }
   if [ "$free" -ge "$warn_kb" ]; then fine+=("$h $(gib "$free") free"); continue; fi
-  note="$note${noio-}"; unset noio
+  note="$note${dirnote-}${noio-}"; unset noio dirnote
   top=""
   if [ ${#items[@]} -gt 0 ]; then
     while IFS=$'\t' read -r kb label; do top+="${top:+, }$label $(gib "$kb")"; done \

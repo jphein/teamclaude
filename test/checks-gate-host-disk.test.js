@@ -481,3 +481,21 @@ test('DISK: a note on a host read as UNREAD does not mark the next host', () => 
   assert.match(line, /gpu1 14\.0G free, under 25G: ~\/\.cache 2\.0G[,;]/, line);
   assert.match(line, /gpu0 UNREAD/, line);
 });
+
+// xreview #212 r9 (12-23): [ -d ] is false both for a dir that is not there and for one whose parent we may not enter;
+// only the first is skipped
+test('DISK: a dir behind a parent the probe cannot enter is unread, not absent', (t) => {
+  if (process.getuid?.() === 0) { t.skip('root enters any dir'); return; }
+  const f = fleet({ gpu1: { free: 14 * G, du: { '/locked/models': 3 * G, '~/.cache': 2 * G } } });
+  const locked = join(f.d, 'home', 'gpu1', 'locked');
+  const dirs = `~/.cache ${join(locked, 'models')} ${join(f.d, 'home', 'gpu1', 'absent', 'models')}`;
+  chmodSync(locked, 0o000);
+  try {
+    const line = check(f, { CHECK_DISK_DIRS: dirs }).line;
+    assert.match(line, /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: ~\/\.cache 2\.0G \(dir unreadable\), at /, line);
+  } finally { chmodSync(locked, 0o755); }
+  // the control: a dir that is not there, under a parent we can enter, is skipped without a note
+  const g = fleet({ gpu1: { free: 14 * G, du: { '~/.cache': 2 * G } } });
+  assert.match(check(g, { CHECK_DISK_DIRS: `~/.cache ${join(g.d, 'home', 'gpu1', 'absent', 'models')}` }).line,
+    /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: ~\/\.cache 2\.0G, at /);
+});

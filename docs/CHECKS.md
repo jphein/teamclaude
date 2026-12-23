@@ -33,6 +33,7 @@ How a run exits: always 0, whatever it found. A check reports, it never gates; `
 | `usage-ledger` | `teamclaude-check-usage-ledger.timer` | every 15 min (:02/:17/:32/:47) | The usage ledger itself: an answered sample in the last 15 minutes, and the gateway spend read in the last 2 hours | teamclaude lane | The sampler cannot vouch for itself: a stopped sampler writes nothing (Sen 2026-12-02: "fail when a sample is missed for 15 min"). |
 | `master-red` | `teamclaude-check-master-red.timer` | hourly at :35 | The default branch's newest commit and its check runs (GitHub), and the open Flow rows (`flow list --open --json`): green, red (which workflow and run, since when, which row owns it) or unmeasured | teamclaude lane | The date bomb of #99 kept master red with nobody's row on it (Sen 2026-11-24 06:4x): a red master is a Flow row within the hour (`test/README.md`). |
 | `request-pull` | `teamclaude-check-request-pull.timer` | every 5 min (:04/:09/…) | Copies the proxy's request ledger (one JSONL file per UTC day on the VM, `~/.config/teamclaude-requests/requests-<day>.jsonl`, written at each request's completion) to `~/Projects/plan.realm.watch/data/usage-ledger/requests/`: rsync mirrors the VM into a private staging directory, and a copy is replaced only, by an atomic rename, with a file that starts with exactly its bytes. Fail when the transfer fails or rsync is older than 3.4.0, warn when a VM file differs from its copy other than by growing (the copy is kept) or there is no day file | teamclaude lane | Sen 2026-12-10 (#120 r1 #7, row 6addc194): the 5-minute samples lose what happens between them and across a restart; the per-request log is the durable record, and the plan reads it on familiar. |
+| `gate-host-disk` | `teamclaude-check-gate-host-disk.timer` | hourly at :41 | Root (`/`) free space on the gate hosts (serialhub, gpu0, gpu1) over ssh: under 10 G fails, under 25 G warns. A host that warns or fails is named with its top three consumers. A host that does not answer is UNREAD (a warn, never ok); no host read at all is a fail | teamclaude lane | Sen 2026-12-22 (row e6539510): gpu1 reached 96 % used, 4.9 G free, before anyone looked. The consumers were containerd images (about 27 G of another lane's gate images), the build cache (8.3 G) and model files (21.9 G) |
 
 ### forge-models
 
@@ -178,6 +179,48 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 - **Informational:** seats without a reading are named.
 - **Example:** `CHECK resets-banked ok · banked: weekly-clearing 2 (soonest expiry Dec 10), 5h-only 14 (soonest expiry Mar 9); spent in 7 days: 2, at 07:45 · next run tomorrow 07:45 · owner teamclaude lane`
 
+### gate-host-disk
+
+- **What it reads.** On each host, `df -Pk /`: the Available column, the space a non-root build can use.
+- **When it reads consumers.** Only on a host under the warn line, so a healthy hour costs one `df` per host. Each
+  consumer read is bounded (`timeout` with a KILL 5 s later) and runs at nice 15 and idle I/O priority (`ionice
+  -c3`); a host without ionice says "(no idle I/O priority)". For docker that priority is the client's: the work
+  the running daemon does for it runs at the daemon's own priority. They are:
+  - docker images, summed by their `com.docker.compose.project` label (read with `docker image inspect`), else by
+    repository. Sizes are `docker image ls`'s (unpacked); an image listed under several tags counts once, and
+    layers shared between images count once per image;
+  - the docker build cache (`docker system df`);
+  - each existing dir in `CHECK_DISK_DIRS`. The default is `~/.cache ~/.claude/projects /var/lib/llama-dev/models
+    ~/models`, `du -xsk`. A dir confirmed not there (its parent can be entered and does not hold it) is skipped; one
+    behind a parent the probe may not enter is unread. A `du` that exits non-zero (a subtree it could not
+    read, a timeout after its first line), or an answer that is not exactly one terminated `<KiB><tab><dir>` record,
+    gives no size for that dir, and the host is marked "(dir unreadable)". Notes stay with the host that sent them.
+  - A docker that is installed but cannot be read is named "(docker unreadable)", and so is one read only in
+    part: any docker read that exits non-zero, an image `inspect` gives no line for, a size that does not parse
+    (on every row, a repeated image's too), a `system df` row of an unknown type or of 1 PB or more, a docker
+    total (every counted consumer together) of 1 PB or more, a blank record anywhere in an answer, an answer
+    whose last line is unterminated, a `system df` without its Build Cache row. The entries it did read are still named. Labels are made safe on the host (characters outside the
+    line protocol's set become `_`, at most 100 characters), so docker metadata never unreads a valid reading. A host without docker (gpu0
+    on 2026-12-23) has no docker entries. The label is read as `index .Config "Labels"`: docker 29 reads `.Config`
+    as a map with missingkey=error, so `.Config.Labels` fails for every image without labels (21 of 27 on gpu1,
+    2026-12-23; until r3 that failure was silent and those images fell back to their repository).
+- **UNREAD.** The answer is taken as bytes: a NUL becomes a visible byte before bash reads it (bash drops NULs,
+  and the digits around one would join), and trailing lines are kept, so a NUL or a blank line anywhere breaks the
+  shape below. The transport is read first: a timeout (124, or 137 after the KILL) or ssh's own failure (255) is
+  "UNREAD (no answer)", and any other non-zero exit is "UNREAD (no free-space reading)", whatever was printed
+  before it. Then the whole answer: its first line must be `free_kb N size_kb N` with a size above 0 and free not
+  above it, else "UNREAD (no free-space reading)"; every later line must be a `use`, a `note`, or the closing `end`, which must be last and end in a
+  newline, else "UNREAD
+  (answer not in the probe shape)". That covers a cut-off answer, and a consumer line from a host above the
+  warn line (the probe reads none there). None of these is ever counted as ok.
+- **The probe** is `gate-host-disk-probe.sh`, sent over ssh's stdin (BatchMode, 8 s connect timeout), so nothing is
+  installed on the hosts. It reads `/` only from a `df -Pk /` that exits 0 and prints exactly its header and one
+  six-field record mounted on `/` that can be true: Capacity `N%`, a size above 0, Used plus Available within it. A
+  negative Available (root's writes into the reserved blocks) is read as 0 free, so that host fails. The capture must be exactly those two lines, each terminated, with no NUL anywhere. Anything else exits 3
+  with nothing printed. A dir entry in `CHECK_DISK_DIRS` is at most 100 characters. It runs on the host under its own
+  deadline (`timeout -k 10 240`), inside the local 300 s bound on ssh (KILL 10 s later).
+- **Example (live, 2026-12-22 16:42, run by hand from the repo):** `CHECK gate-host-disk warn · gpu0 19.0G free, under 25G: ~/.cache 14.6G, ~/.claude/projects 10.4G; gpu1 14.5G free, under 25G: /var/lib/llama-dev/models 21.8G, ~/.claude/projects 10.4G, ~/.cache 8.9G; serialhub 56.3G free, at 16:42 · next run in 1 h · owner teamclaude lane`. gpu1's largest docker entries that hour were an image repository at 7.9G and the build cache at 7.5G, below its top three.
+
 ### request-pull
 
 - **What it copies.** Only regular files named `requests-YYYY-MM-DD.jsonl` from the VM's `~/.config/teamclaude-requests/` (src/request-ledger.js, PR 132): no symlink, directory or other name. Each record is one finished request: time, seat, client, session id, model, method, route label, status, ms and token counts; no prompt or answer text.
@@ -306,7 +349,7 @@ The script does the following:
 To update, run it again with the newer commit. To roll back:
 
 ```
-systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan,proxy-creds,usage-sample,usage-ledger,master-red,request-pull}.timer
+systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan,proxy-creds,usage-sample,usage-ledger,master-red,request-pull,gate-host-disk}.timer
 ```
 
 ## Adding a check

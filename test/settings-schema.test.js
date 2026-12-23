@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, readdir, mkdtemp, writeFile, stat, rm } from 'node:fs/promises';
+import { readFile, readdir, writeFile, stat, rm } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
-import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import {
   FIELDS, ACCOUNT_FIELDS, ACCOUNT_READONLY, ACCOUNT_DEPRECATED, MASK, ORDER_HELP,
   publicSettings, applySettingsChanges, backupConfig, SettingsError,
 } from '../src/settings.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // The Settings view must stay complete: every config key the code reads, and
 // every key the docs describe, has a row in the schema (2026-10-11, JP: "all
@@ -209,7 +209,7 @@ test('per-account fields: editable ones apply, tokens and unknown fields are ref
 });
 
 test('backups: 0600, one per save, newest 20 kept', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-settings-'));
+  const dir = await tmpDir('tc-settings-');
   try {
     const cfg = join(dir, 'teamclaude.json');
     await writeFile(cfg, '{"v":0}', { mode: 0o600 });
@@ -392,7 +392,7 @@ test('a client key equal to the shared key is refused (it would lock the admin o
 
 test('backups never overwrite or write through something already at the name', async () => {
   const { symlink } = await import('node:fs/promises');
-  const dir = await mkdtemp(join(tmpdir(), 'tc-settings-excl-'));
+  const dir = await tmpDir('tc-settings-excl-');
   try {
     const cfg = join(dir, 'teamclaude.json');
     await writeFile(cfg, '{"v":1}', { mode: 0o600 });

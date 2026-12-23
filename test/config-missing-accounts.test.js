@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadConfig, atomicConfigUpdate } from '../src/config.js';
 import { mergeAccountsForSave } from '../src/account-pairing.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // A config.json without an `accounts` key is what an empty or hand-trimmed
 // file looks like. The load is where it first enters memory, so the load is
@@ -12,7 +12,7 @@ import { mergeAccountsForSave } from '../src/account-pairing.js';
 // save path included, assumes the list exists (#330).
 
 async function withConfig(raw, fn) {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-config-'));
+  const dir = await tmpDir('tc-config-');
   const path = join(dir, 'config.json');
   await writeFile(path, JSON.stringify(raw));
   const prev = process.env.TEAMCLAUDE_CONFIG;

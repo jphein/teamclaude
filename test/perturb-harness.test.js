@@ -4,14 +4,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync, mkdirSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync, rmSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 const harness = new URL('../scripts/perturb-mitm-chain.sh', import.meta.url).pathname;
 /** @param {string} tap @param {number} rc @param {number} base */
 function judge(tap, rc, base) {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-judge-'));
+  const dir = tmpDirSync('tc-judge-');
   try {
     writeFileSync(join(dir, 'out.tap'), tap);
     const r = spawnSync('sh', [harness, '--judge', join(dir, 'out.tap'), String(rc), String(base)], { encoding: 'utf8' });
@@ -42,7 +42,7 @@ for (const [what, tap, rc] of /** @type {Array<[string, string, number]>} */ ([
 // The harness restores each mutation with `git checkout -- <file>`, which would also discard uncommitted work: it never
 // starts on a dirty tree, and leaves the uncommitted change exactly as it was.
 test('the harness refuses to start on a tree with uncommitted changes, touching nothing', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-perturb-dirty-'));
+  const dir = tmpDirSync('tc-perturb-dirty-');
   try {
     const g = (...a) => spawnSync('git', a, { cwd: dir, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
     g('init', '-q');

@@ -2,9 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import http from 'node:http';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // An account's own routing proxy going down is the failure this feature adds,
 // and the one the forward path's older reasoning gets backwards: a refused
@@ -13,7 +12,7 @@ import { join } from 'node:path';
 // the retry would land on the same dead path. These pin the behaviour that
 // follows from that: fail over at once, then hold the account out briefly.
 
-const TMP = mkdtempSync(join(tmpdir(), 'tc-routing-failover-'));
+const TMP = tmpDirSync('tc-routing-failover-');
 process.env.TEAMCLAUDE_CONFIG = join(TMP, 'config.json');
 // Before the imports: the budget routingAgent gives a tunnel is read once, at
 // module load. Its 20s default is what a black-holed proxy costs a request in

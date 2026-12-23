@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // `teamclaude env` as a subprocess against a throwaway config: the mode it
 // emits is decided by `defaultClientMode` unless a flag says otherwise. The
@@ -18,7 +18,7 @@ const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
  *   setup runs in the config dir before the command, inspect after it (before the dir is removed).
  */
 async function runEnv(args = [], { config = {}, env = {}, setup = null, inspect = null } = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-env-'));
+  const dir = await tmpDir('teamclaude-env-');
   const configPath = join(dir, 'config.json');
   await writeFile(configPath, JSON.stringify({
     proxy: { port: 3456, apiKey: 'test' },

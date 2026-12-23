@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closedPort } from '../test-helpers/spawn-server.js';
 import { childEnvWithoutProxy } from '../test-helpers/env.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // `teamclaude routing` and `login --routing` drive the real CLI as a subprocess
 // against a throwaway TEAMCLAUDE_CONFIG, so the user's real config is never
@@ -34,7 +34,7 @@ let listenerLookup;
 const listenerPort = () => (listenerLookup ??= closedPort().catch(err => { listenerLookup = undefined; throw err; }));
 
 async function writeConfig(accounts, { upstream = 'https://api.anthropic.com', upstreamProxy = false } = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-routing-'));
+  const dir = await tmpDir('teamclaude-routing-');
   const path = join(dir, 'config.json');
   const config = {
     proxy: { port: await listenerPort(), apiKey: 'tc-test' },

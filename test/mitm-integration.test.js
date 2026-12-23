@@ -7,14 +7,14 @@ import tls from 'node:tls';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { generateCertChain } from '../src/x509.js';
 import { createConnectHandler } from '../src/mitm.js';
 import { KEEP_ALIVE_TIMEOUT_MS } from '../src/server.js';
 import { allowLoopbackForward } from '../src/forward-target.js';
 import { AccountManager } from '../src/account-manager.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // The MITM now TERMINATES the tunnel (real h2/h1 server) and forwards each
 // request with the shared buffering/retrying proxy listener — so these tests
@@ -386,7 +386,7 @@ test('MITM logs proxied requests when a log dir is set', T, async () => {
   const upstream = makeUpstream(() => ({ status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' }));
   const upPort = await listen(upstream);
 
-  const logDir = mkdtempSync(join(tmpdir(), 'tc-mitm-log-'));
+  const logDir = tmpDirSync('tc-mitm-log-');
   const am = new AccountManager([oauthAccount('acct@x', 'REAL-TOKEN')], 0.98);
   const proxy = makeProxy(am, upPort, { caCertPem, leafCertPem, leafKeyPem }, { logDir });
   const proxyPort = await listen(proxy);

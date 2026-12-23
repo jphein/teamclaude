@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // `teamclaude status --json` is read through a pipe by anything that is not a
 // terminal (`| jq`, a script), and process.stdout.write is asynchronous on a
@@ -53,7 +53,7 @@ async function fakeControlPlane(status) {
 }
 
 async function writeConfig(port) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-status-pipe-'));
+  const dir = await tmpDir('teamclaude-status-pipe-');
   const path = join(dir, 'config.json');
   await writeFile(path, JSON.stringify({
     proxy: { port, apiKey: 'tc-test' },

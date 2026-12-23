@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import tls from 'node:tls';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnServer, closedPort } from '../test-helpers/spawn-server.js';
 import { generateCertChain } from '../src/x509.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // The MITM chain a client is handed has to be the one the running proxy
 // presents. `teamclaude env` and `run` used to regenerate the whole chain, CA
@@ -107,7 +107,7 @@ test('env keeps the CA the running proxy presents when the host list grows', T, 
 });
 
 test('a starting server renews a stored chain that falls short before its port opens', T, async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-served-ca-'));
+  const dir = await tmpDir('tc-served-ca-');
   const deadPort = await closedPort();
   // Ten days left: under the 30-day margin, so it is due for renewal.
   const stale = generateCertChain(['127.0.0.1', 'api.anthropic.com', 'www.example.org'], { leafDays: 10 });

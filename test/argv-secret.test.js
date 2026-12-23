@@ -3,14 +3,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import {
   resolveSecretArg, fromEnvSpelling, readStdinText, urlHasCredentials, inlineSecretWarning, ArgvSecretError, MAX_STDIN_SECRET_BYTES,
 } from '../src/argv-secret.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'index.js');
 const stream = (/** @type {string} */ s) => Readable.from([Buffer.from(s)]);
@@ -40,7 +40,7 @@ test('F34: a proxy URL with a user or password is told apart from one without', 
 
 /** Run the CLI with HOME in a temp dir (nothing real is touched; the network is never reached). */
 function cli(/** @type {string[]} */ argv, /** @type {{input?: string, env?: Record<string,string>}} */ { input, env = {} } = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'tc-f34-'));
+  const home = tmpDirSync('tc-f34-');
   try {
     const r = spawnSync(process.execPath, [CLI, ...argv], {
       input, encoding: 'utf8', timeout: 20_000,
@@ -100,7 +100,7 @@ test('F34: --routing env:NAME reads the URL from the environment; an inline pass
 });
 
 test('F34: `routing <name> env:NAME` stores the URL from the environment; an inline password warns', () => {
-  const home = mkdtempSync(join(tmpdir(), 'tc-f34-'));
+  const home = tmpDirSync('tc-f34-');
   try {
     const cfg = join(home, 'config.json');
     // Port 1: the reload notice after the save reaches no server (nothing listens there).

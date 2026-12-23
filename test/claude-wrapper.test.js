@@ -5,14 +5,14 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, chmodSync, rmSync, mkdirSync, existsSync } from 'node:fs';
+import { writeFileSync, chmodSync, rmSync, mkdirSync, existsSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join, dirname } from 'node:path';
-import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 const WRAPPER = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'claude-wrapper.sh');
-const dir = mkdtempSync(join(tmpdir(), 'tc-wrapper-'));
+const dir = tmpDirSync('tc-wrapper-');
 after(() => rmSync(dir, { recursive: true, force: true }));
 
 // The fake claude prints its args and the proxy env it was handed.

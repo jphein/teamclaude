@@ -2,9 +2,10 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, spawn } from 'node:child_process';
-import { writeFileSync, readFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, existsSync, readdirSync } from 'node:fs';
+import { writeFileSync, readFileSync, chmodSync, mkdirSync, rmSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fresh, BASE_ENV, run, LINE, C as CHECKS } from '../test-helpers/checks-harness.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // ---------- security-scan (row f3fb83d4: JP 2026-11-23 "scan teamclaude and litellm all the time")
 // What is real in these tests, by name: "[live VM]" runs the real VM script (sh, against a git clone) and the
@@ -303,10 +304,8 @@ test('security-scan: a burst of new upstream commits files ONE row listing every
 // Flow d81fdd86: an overflow row ends with the list file's FULL path, and every row is cut to Flow's 300 characters
 // (lib.sh check_flow_row), so no bound can be derived past the path's length: a long TMPDIR (heavy-run's private dir
 // plus the runner's own) left these cases no room. The cases that reach the overflow path take a SHORT state dir of
-// their own, whatever TMPDIR is (mkdtemp /tmp/tcs-, removed after the file).
-const shortStates = [];
-after(() => shortStates.forEach((d) => rmSync(d, { recursive: true, force: true })));
-const shortState = () => { const d = mkdtempSync('/tmp/tcs-'); shortStates.push(d); return d; };
+// their own, whatever TMPDIR is (tmpDirSync with the absolute prefix /tmp/tcs-, removed when the file's process exits).
+const shortState = () => tmpDirSync('/tmp/tcs-');
 test('security-scan: a burst too long for one Flow line names what fits and the state file listing every full SHA; the row stays within 300 characters', () => {
   const repo = scanRepo(); const state = shortState();
   scan(scanFixtures(), { repo, state });

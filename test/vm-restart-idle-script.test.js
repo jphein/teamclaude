@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync, existsSync, symlinkSync, chmodSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, mkdirSync, writeFileSync, rmSync, utimesSync, existsSync, symlinkSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // The VM restart script must never put the operator key where `ps` shows it:
 // no argv, no environment, no shell variable. Node reads it from the config
@@ -31,7 +31,7 @@ test('the node snippet is fed on stdin, not with -e', () => {
 const snippet = script.slice(script.indexOf("<<'JS'\n") + 7, script.indexOf('\nJS\n'));
 
 async function idleExit(status, body) {
-  const home = mkdtempSync(join(tmpdir(), 'tc-idle-'));
+  const home = tmpDirSync('tc-idle-');
   mkdirSync(join(home, '.config'));
   writeFileSync(join(home, '.config', 'teamclaude.json'), JSON.stringify({ proxy: { apiKey: 'tc-fake' } }));
   let seenKey = null;
@@ -77,7 +77,7 @@ test('idle check: a redirect is refused and the key never follows it', async () 
   await new Promise(r => other.listen(0, '127.0.0.1', r));
   const to = `http://127.0.0.1:${/** @type {any} */ (other.address()).port}/teamclaude/status`;
   try {
-    const home = mkdtempSync(join(tmpdir(), 'tc-idle-'));
+    const home = tmpDirSync('tc-idle-');
     mkdirSync(join(home, '.config'));
     writeFileSync(join(home, '.config', 'teamclaude.json'), JSON.stringify({ proxy: { apiKey: 'tc-fake' } }));
     const redirector = createServer((req, res) => { res.writeHead(302, { location: to }); res.end(); });
@@ -103,7 +103,7 @@ test('the wait is a wall-clock deadline, re-checked before the restart', () => {
 });
 
 test('idle check: a malformed config exits 2 and prints nothing', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'tc-idle-'));
+  const home = tmpDirSync('tc-idle-');
   mkdirSync(join(home, '.config'));
   writeFileSync(join(home, '.config', 'teamclaude.json'), '{"proxy": {"apiKey": tc-unquoted-secret}}');
   try {
@@ -125,7 +125,7 @@ test('idle check: a malformed config exits 2 and prints nothing', async () => {
 // ---------- JP's sittings (Sen 2026-11-16 11:4x: a drained restart still cut a live Squire sitting into a
 // retryable 503). The whole script runs with a fake `ssh` first on PATH that records whether it was called.
 async function gateRun(/** @type {{ flagAgeS?: number|null, args?: string[], ok?: boolean, onWait?: string, waitRc?: number, onRestart?: string, restartRcFirst?: number, drainRc?: number, setup?: (d: string, flag: string) => void }} */ o) {
-  const d = mkdtempSync(join(tmpdir(), 'tc-sitting-'));
+  const d = tmpDirSync('tc-sitting-');
   mkdirSync(join(d, 'bin'));
   mkdirSync(join(d, 'state'));
   const flag = join(d, 'state', 'sitting.active');

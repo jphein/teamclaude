@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { X509Certificate, randomBytes } from 'node:crypto';
-import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import tls from 'node:tls';
 import { generateCertChain, keyIdentifier, authorityKeyId, createCA, createLeaf } from '../src/x509.js';
 import { ensureCerts } from '../src/mitm.js';
 import { ensureListenerCerts, LISTENER_CA_CN } from '../src/tls-listener.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // Same-name CAs in one trust store shadowed each other: a client picks an
 // issuer by NAME and took the first match ("certificate signature failure",
@@ -52,7 +52,7 @@ test('two CAs with the SAME name in one bundle: each leaf still verifies, in eit
 });
 
 test('listener CAs get a unique per-generation name; a pre-SKI chain is reissued', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-ski-'));
+  const dir = await tmpDir('tc-ski-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   // A chain exactly as #15 wrote it (fixed name, NO key identifiers), generated
   // by the pre-SKI x509.js and committed as a fixture.
@@ -68,7 +68,7 @@ test('listener CAs get a unique per-generation name; a pre-SKI chain is reissued
   assert.match(subject, new RegExp(`CN=${LISTENER_CA_CN} [0-9a-f]{12}`));
   assert.ok(has(c.cert, AKI_OID));
   // Two generations never share a name.
-  const dir2 = await mkdtemp(join(tmpdir(), 'tc-ski-'));
+  const dir2 = await tmpDir('tc-ski-');
   t.after(() => rm(dir2, { recursive: true, force: true }));
   const c2 = await ensureListenerCerts(['localhost'], dir2);
   assert.notEqual(new X509Certificate(await readFile(c2.caPath, 'utf8')).subject, subject);
@@ -77,7 +77,7 @@ test('listener CAs get a unique per-generation name; a pre-SKI chain is reissued
 });
 
 test('the MITM chain is NOT force-renewed by this change: an existing valid pair is reused', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'tc-ski-home-'));
+  const home = await tmpDir('tc-ski-home-');
   t.after(() => rm(home, { recursive: true, force: true }));
   const prev = process.env.TEAMCLAUDE_CONFIG;
   process.env.TEAMCLAUDE_CONFIG = join(home, 'teamclaude.json');
@@ -92,7 +92,7 @@ test('the MITM chain is NOT force-renewed by this change: an existing valid pair
 });
 
 test('a chain with a unique name but NO key identifiers is still reissued', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-ski-'));
+  const dir = await tmpDir('tc-ski-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   const fx = (f) => readFile(new URL(`./fixtures/pre-ski-listener-named/${f}`, import.meta.url), 'utf8');
   await writeFile(join(dir, 'teamclaude-listener-ca.pem'), await fx('ca.pem'));
@@ -102,7 +102,7 @@ test('a chain with a unique name but NO key identifiers is still reissued', asyn
 });
 
 test('a chain WITH key identifiers but the old fixed name is still reissued (name rule, Oracle #19)', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-ski-'));
+  const dir = await tmpDir('tc-ski-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   // Current generator (so the leaf HAS an AKI), but the pre-#19 fixed CA name.
   const c = generateCertChain(['localhost'], { caCn: LISTENER_CA_CN });
@@ -140,7 +140,7 @@ test('a leaf signed by the right CA but carrying a WRONG AKI is reissued (AKI mu
   // clause is what rejects it (Oracle re-verify of #19 refuted the claim that
   // the clause was unreachable). Reachable when teamclaude itself writes a
   // stale keyId, so it guards regressions rather than attacks.
-  const dir = await mkdtemp(join(tmpdir(), 'tc-ski-'));
+  const dir = await tmpDir('tc-ski-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   const ca = createCA(`${LISTENER_CA_CN} 0123456789ab`);
   ca.keyId = randomBytes(20);                 // wrong key id, right signing key

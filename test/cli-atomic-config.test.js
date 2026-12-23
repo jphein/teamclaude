@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { existsSync } from 'node:fs';
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closedPort } from '../test-helpers/spawn-server.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // The config-changing commands (`priority`, `disable`, `rename`, ...) loaded
 // the config, changed one field and saved the copy they had loaded. The save
@@ -74,7 +74,7 @@ function rotatedConfig(port) {
  */
 async function stageRace(serverEdit = () => {}, diskEdit = () => {}) {
   const port = await listenerPort();
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-cli-atomic-'));
+  const dir = await tmpDir('teamclaude-cli-atomic-');
   const configPath = join(dir, 'config.json');
   const racePath = join(dir, 'server-save.json');
   const disk = baseConfig(port);
@@ -318,7 +318,7 @@ test('accounts writes the ids a file lacks, once', async () => {
 // A first run has no file to read: the config is created then, with no
 // accounts and so no id to write, and the command carries on from it.
 test('accounts on a first run creates the config, with no accounts', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-cli-atomic-'));
+  const dir = await tmpDir('teamclaude-cli-atomic-');
   const configPath = join(dir, 'config.json');
   const res = await runCli({ configPath }, ['accounts']);
   assert.equal(res.code, 0, res.stderr);

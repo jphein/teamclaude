@@ -769,3 +769,22 @@ test('r4 #2: terminalLine prints exactly what the reference prints, and never mo
   }
   assert.deepEqual(wrong.slice(0, 12), [], `${wrong.length} of ${inputs.length} differ`);
 });
+
+test('r5 #1: a code point U+00A0 and above inside ESC or an ESC command is ignored there, not its final byte', () => {
+  // The diagram ignores A0-FF in escape and escape_intermediate; ending the sequence there drew what it consumes.
+  const pins = /** @type {Array<[string, string]>} */ ([
+    ['a\x1bé[31mSECRET', 'aSECRET'],          // escape: é ignored, then [ opens the CSI
+    ['a\x1b(é0b', 'ab'],                       // escape_intermediate: é ignored, 0 is the final byte
+    ['a\x1b😀[31mX', 'aX'],                    // the same for an astral code point
+    ['a\x1b(😀0b', 'ab'],
+    ['a\x1b日\x07]0;FAKE\x07b', 'ab'],          // a C0 and a wide code point before the OSC introducer
+    ['a\x1bé\x18[31mb', 'a[31mb'],             // CAN still cancels it, and what follows is text
+    ['a\x1bé', 'a'],                           // cut short at the end of the value
+  ]);
+  for (const [input, want] of pins) {
+    assert.equal(terminalLine(input), want, JSON.stringify(input));
+    assert.equal(vt500(input).out, want, `reference, held: ${JSON.stringify(input)}`);
+    assert.equal(vt500(input, { hold: false }).out, want, `reference, bare: ${JSON.stringify(input)}`);
+    assert.equal(truncate(input, 1e9), want + paintSgr(0), `truncate: ${JSON.stringify(input)}`);
+  }
+});

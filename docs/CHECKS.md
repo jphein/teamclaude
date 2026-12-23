@@ -183,7 +183,9 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 
 - **What it reads.** On each host, `df -Pk /`: the Available column, the space a non-root build can use.
 - **When it reads consumers.** Only on a host under the warn line, so a healthy hour costs one `df` per host. Each
-  consumer read is bounded (90 s) and runs at idle I/O priority. They are:
+  consumer read is bounded (`timeout` with a KILL 5 s later) and runs at nice 15 and idle I/O priority (`ionice
+  -c3`); a host without ionice says "(no idle I/O priority)". For docker that priority is the client's: the work
+  the running daemon does for it runs at the daemon's own priority. They are:
   - docker images, summed by their `com.docker.compose.project` label, else by repository. Layers shared between
     images are counted once per image, as `docker image inspect` reports them;
   - the docker build cache (`docker system df`);
@@ -191,10 +193,16 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
     ~/models`, `du -xsk`. A dir that does not exist is skipped.
   - A docker that is installed but cannot be read is named "(docker unreadable)". A host without docker
     (serialhub and gpu0 today) has no docker entries.
-- **UNREAD.** No ssh answer (exit 255, or the 300 s bound) is "UNREAD (no answer)". An answer whose first line is
-  not the probe's `free_kb N size_kb N` is "UNREAD (no free-space reading)". Neither is ever counted as ok.
+- **UNREAD.** The transport is read first: a timeout (124, or 137 after the KILL) or ssh's own failure (255) is
+  "UNREAD (no answer)", and any other non-zero exit is "UNREAD (no free-space reading)", whatever was printed
+  before it. Then the whole answer: its first line must be `free_kb N size_kb N`, else "UNREAD (no free-space
+  reading)"; every later line must be a `use`, a `note`, or the closing `end`, which must be last, else "UNREAD
+  (answer not in the probe shape)". That covers a cut-off answer, and a consumer line from a host above the
+  warn line (the probe reads none there). None of these is ever counted as ok.
 - **The probe** is `gate-host-disk-probe.sh`, sent over ssh's stdin (BatchMode, 8 s connect timeout), so nothing is
-  installed on the hosts.
+  installed on the hosts. It reads `/` only from a `df -Pk /` that exits 0 and prints exactly its header and one
+  six-field record mounted on `/`; anything else exits 3 with nothing printed. It runs on the host under its own
+  deadline (`timeout -k 10 240`), inside the local 300 s bound on ssh (KILL 10 s later).
 - **Example (live, 2026-12-22 16:42, run by hand from the repo):** `CHECK gate-host-disk warn · gpu0 19.0G free, under 25G: ~/.cache 14.6G, ~/.claude/projects 10.4G; gpu1 14.5G free, under 25G: /var/lib/llama-dev/models 21.8G, ~/.claude/projects 10.4G, ~/.cache 8.9G; serialhub 56.3G free, at 16:42 · next run in 1 h · owner teamclaude lane`. gpu1's largest docker entries that hour were an image repository at 7.9G and the build cache at 7.5G, below its top three.
 
 ### request-pull

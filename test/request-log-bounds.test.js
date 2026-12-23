@@ -4,7 +4,8 @@ import http from 'node:http';
 import { EventEmitter } from 'node:events';
 import { ReadableStream } from 'node:stream/web';
 import { TextEncoder } from 'node:util';
-import { readdirSync, readFileSync, rmSync } from 'node:fs';
+import fs, { readdirSync, readFileSync, rmSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, resolveLogLevel, resolveLogMaxBodyBytes, streamResponse } from '../src/server.js';
@@ -43,6 +44,28 @@ function readOnlyLog(dir) {
   const file = readdirSync(dir).find(f => f.endsWith('.log'));
   assert.ok(file, 'a log file was written');
   return readFileSync(join(dir, file), 'utf8');
+}
+
+// A loaded runner, made exact (Flow 26aca015: a fixed 150 ms wait read the request log before it was written, 1 run in
+// 5,379 under the full suite). Every request log opened while this is on holds its first write for delayMs; the
+// writes after it queue behind it as they would on a slow disk. Test-only: fs.createWriteStream is wrapped and
+// syncBuiltinESMExports() carries the wrapper to server.js's named import. Returns the restore.
+function slowRequestLogs(delayMs) {
+  const orig = fs.createWriteStream;
+  fs.createWriteStream = function (path, opts) {
+    const ws = orig.call(this, path, opts);
+    if (!String(path).endsWith('.log')) return ws;
+    let first = true;
+    const hold = (fn) => (...a) => {
+      if (!first) return fn.apply(ws, a);
+      first = false; setTimeout(() => fn.apply(ws, a), delayMs);
+    };
+    ws._write = hold(ws._write);
+    if (ws._writev) ws._writev = hold(ws._writev);
+    return ws;
+  };
+  syncBuiltinESMExports();
+  return () => { fs.createWriteStream = orig; syncBuiltinESMExports(); };
 }
 
 const REQ_MARKER = 'QQQREQUESTBODYQQQ';
@@ -314,6 +337,7 @@ test('logMaxBodyBytes truncates the request body and still forwards it whole', {
     proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upPort}`, logDir: dir, logMaxBodyBytes: 4096,
   });
   const proxyPort = await listen(proxy);
+  const restore = slowRequestLogs(1000);   // the log's first write waits a second; the request does not
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: payload,
@@ -329,6 +353,7 @@ test('logMaxBodyBytes truncates the request body and still forwards it whole', {
     assert.ok(!content.includes(MID), 'middle of the request body is dropped');
     assert.match(content, /truncated/);
   } finally {
+    restore();
     proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true });
   }
 });

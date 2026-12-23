@@ -10,6 +10,10 @@
 //   await tmpDir(t, 'prefix-')   tmpDirSync(t, 'prefix-')   removed by t.after()
 //   await tmpDir('prefix-')      tmpDirSync('prefix-')      removed when the process exits
 //
+// An absolute prefix ('/tmp/tcs-') is taken as it is, not joined to
+// os.tmpdir(): for a case that needs a short path whatever TMPDIR is (a long
+// TMPDIR leaves a 300-character Flow row no room for a path).
+//
 // `t` is the test context (anything with an after(fn)). Without one the
 // directory is removed by a process 'exit' hook: `node --test` runs each test
 // file in its own process, so that is the end of the file. A process killed by
@@ -17,7 +21,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, isAbsolute } from 'node:path';
 
 const atExit = new Set();
 let hooked = false;
@@ -39,20 +43,22 @@ function args(a, b) {
   return { t: a ?? null, prefix: b };
 }
 
+const under = (prefix) => (isAbsolute(prefix) ? prefix : join(tmpdir(), prefix));
+
 function register(t, dir, sync) {
   if (t) t.after(() => (sync ? rmSync(dir, { recursive: true, force: true }) : rm(dir, { recursive: true, force: true })));
   else removeAtExit(dir);
   return dir;
 }
 
-/** A new directory under os.tmpdir(), removed by t.after() or at process exit. */
+/** A new directory under os.tmpdir() (or at an absolute prefix), removed by t.after() or at process exit. */
 export async function tmpDir(a, b) {
   const { t, prefix } = args(a, b);
-  return register(t, await mkdtemp(join(tmpdir(), prefix)), false);
+  return register(t, await mkdtemp(under(prefix)), false);
 }
 
 /** The synchronous form of tmpDir. */
 export function tmpDirSync(a, b) {
   const { t, prefix } = args(a, b);
-  return register(t, mkdtempSync(join(tmpdir(), prefix)), true);
+  return register(t, mkdtempSync(under(prefix)), true);
 }

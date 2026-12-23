@@ -83,3 +83,13 @@ test('tmpDir refuses a missing prefix and a t without after', async () => {
   await assert.rejects(() => tmpDir({ after() {} }), TypeError);
   assert.throws(() => tmpDirSync({}, 'x-'), TypeError);
 });
+
+test('an absolute prefix is taken as it is, not joined to TMPDIR, and still removed', async () => {
+  const after = [];
+  const t = { after: (fn) => after.push(fn) };
+  const a = await tmpDir(t, '/tmp/tc-tmp-abs-');
+  const b = tmpDirSync(t, '/tmp/tc-tmp-abs-');
+  for (const d of [a, b]) assert.ok(d.startsWith('/tmp/tc-tmp-abs-') && statSync(d).isDirectory(), d);
+  for (const fn of after) await fn();
+  for (const d of [a, b]) assert.throws(() => statSync(d), { code: 'ENOENT' });
+});

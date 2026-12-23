@@ -37,7 +37,7 @@ case "$1" in
   image) [ "$2" = ls ] && { cat <<'EOF'
 ${s.docker.map((i) => `${sha(i.id)}|${i.repo}|${i.size}`).join('\n')}
 EOF
-         exit 0; }
+         printf '${s.lsAfter ?? ''}'; exit 0; }
          # docker 29 (measured on two gate hosts 12-23): .Config is a map read with missingkey=error, so a template
          # naming .Config.Labels fails for an image with no Labels key: no line for it, exit 1
          [ "$2" = inspect ] && case "$*" in *.Config.Labels*) cat <<'EOF'
@@ -48,7 +48,7 @@ EOF
 ${[...new Map(s.docker.map((i) => [i.id, `${sha(i.id)}|${i.proj ?? ''}`])).values()].join('\n')}
 EOF`}
          exit ${s.inspectExit ?? 0}; } ;;
-  system) ${s.sdf === 'nocache' ? "printf 'Images|1GB\\n'" : `printf 'Images|1GB\\nBuild Cache|%s\\n' '${s.cache ?? '0B'}'`}; exit ${s.sdfExit ?? 0} ;;
+  system) ${s.sdf === 'nocache' ? "printf 'Images|1GB\\n'" : `printf 'Images|1GB\\nBuild Cache|%s\\n' '${s.cache ?? '0B'}'`}; printf '${s.sdfAfter ?? ''}'; exit ${s.sdfExit ?? 0} ;;
 esac
 exit 1`);
     } else if (s.docker === null) {
@@ -317,4 +317,51 @@ test('DISK: the probe alone refuses an impossible df record: exit 3 and nothing 
     assert.equal(r.status, 3, JSON.stringify(df));
     assert.equal(r.stdout, '', JSON.stringify(df));
   }
+});
+
+// xreview #212 r3 (12-23): the df capture is exactly two terminated lines with no NUL; every docker capture keeps its
+// tail and every row is checked before it is counted; consumer labels are made safe on the host
+test('DISK: the probe refuses an unterminated extra df line and a NUL anywhere in the record', () => {
+  const head = 'Filesystem 1024-blocks Used Available Capacity Mounted on';
+  for (const dfRaw of [
+    `${head}\\n/dev/sda1 ${SIZE} 0 ${56 * G} 54%% /\\ngarbage`,      // an extra line with no newline
+    `${head}\\n/dev/sda\\0001 ${SIZE} 0 ${56 * G} 54%% /\\n`,         // a NUL in the filesystem field
+    `${head}\\n/dev/sda1 ${SIZE} 0 ${56 * G} 54%% /`,                // the record itself unterminated
+  ]) {
+    const f = fleet({ gpu0: { dfRaw } });
+    assert.match(check(f).line, /^CHECK gate-host-disk fail · gpu0 UNREAD \(no free-space reading\), at /, JSON.stringify(dfRaw));
+  }
+});
+
+test('DISK: a blank record in a docker answer, at the end or inside, is a partial read', () => {
+  const img = [{ id: 1, repo: 'app', size: '2GB', proj: 'stack' }];
+  for (const s of [
+    { lsAfter: '\\n' },                                    // a blank line after the image list
+    { lsAfter: `\\n${sha(1)}|app|2GB\\n` },                // a blank record inside it (the row after is a known image)
+    { sdfAfter: '\\n\\n' },                                // blank lines after system df
+  ]) {
+    const f = fleet({ gpu1: { free: 14 * G, docker: img, cache: '1GB', du: { '~/.cache': 1 * G }, ...s } });
+    assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
+      /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: .*\(docker unreadable\), at /, JSON.stringify(s));
+  }
+});
+
+test('DISK: a second row for a known image is still checked: a bad size there is a partial read', () => {
+  const f = fleet({ gpu1: { free: 14 * G, docker: [{ id: 1, repo: 'app', size: '2GB' }, { id: 1, repo: 'app', size: 'garbage' }], cache: '1GB' } });
+  assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
+    /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: .*\(docker unreadable\), at /);
+});
+
+test('DISK: docker metadata outside the protocol is made safe on the host: a low host still fails, never UNREAD', () => {
+  const f = fleet({ gpu0: { free: 5 * G, cache: '0B', docker: [
+    { id: 1, repo: 'r', size: '2GB', proj: 'a,b' },          // a compose project label with a comma
+    { id: 2, repo: 'x'.repeat(150), size: '1GB' },           // a repository name past the line's bound
+  ] } });
+  const r = check(f, { CHECK_DISK_DIRS: '~/.cache' });
+  assert.match(r.line, /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: docker compose:a_b 1\.9G, docker image:x{87} 0\.9G, at /, r.line);
+});
+
+test('DISK: a dir entry past 100 characters fails as a bad entry, before any ssh', () => {
+  const f = fleet({ gpu0: { free: 56 * G } });
+  assert.match(check(f, { CHECK_DISK_DIRS: `~/${'d'.repeat(100)}` }).line, /^CHECK gate-host-disk fail · bad dir entry in CHECK_DISK_DIRS/);
 });

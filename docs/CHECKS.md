@@ -194,8 +194,9 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
     ~/models`, `du -xsk`. A dir that does not exist is skipped.
   - A docker that is installed but cannot be read is named "(docker unreadable)", and so is one read only in
     part: any docker read that exits non-zero, an image `inspect` gives no line for, a size that does not parse
-    (on every row, a repeated image's too), a `system df` row of an unknown type, a docker total of 1 PB or more, a blank record anywhere in an answer, an
-    answer whose last line is unterminated, a `system df` without its Build Cache row. The entries it did read are still named. Labels are made safe on the host (characters outside the
+    (on every row, a repeated image's too), a `system df` row of an unknown type or of 1 PB or more, a docker
+    total (every counted consumer together) of 1 PB or more, a blank record anywhere in an answer, an answer
+    whose last line is unterminated, a `system df` without its Build Cache row. The entries it did read are still named. Labels are made safe on the host (characters outside the
     line protocol's set become `_`, at most 100 characters), so docker metadata never unreads a valid reading. A host without docker (gpu0
     on 2026-12-23) has no docker entries. The label is read as `index .Config "Labels"`: docker 29 reads `.Config`
     as a map with missingkey=error, so `.Config.Labels` fails for every image without labels (21 of 27 on gpu1,

@@ -34,7 +34,7 @@ read -r -a f <<<"$rec"
 # Available may be negative: root's writes into the reserved blocks (xreview #212 r5); that disk has 0 free
 [ ${#f[@]} = 6 ] && [ "${f[5]}" = / ] && [[ "${f[1]}" =~ ^[0-9]{1,15}$ && "${f[2]}" =~ ^[0-9]{1,15}$ && "${f[3]}" =~ ^-?[0-9]{1,15}$ ]] \
   && [[ "${f[4]}" =~ ^[0-9]{1,3}%$ ]] || exit 3
-size=${f[1]} used=${f[2]} avail=$((10#${f[3]#-}))
+size=$((10#${f[1]})) used=$((10#${f[2]})) avail=$((10#${f[3]#-}))   # decimal, a leading zero too (r6)
 [[ "${f[3]}" == -* ]] && avail=0
 # Used and Available together fit the size (reserved blocks are the rest); a record overrunning it is not true
 [ "$size" -gt 0 ] && [ "$((used + avail))" -le "$size" ] || exit 3
@@ -92,12 +92,13 @@ if command -v "$dk" >/dev/null 2>&1; then
                   else key = "docker image:untagged"
                   kb[safe(key)] += b / 1024; next }
       $1 == "S" && NF == 3 { b = bytes($3)   # every row: a known type with a size (xreview #212 r5)
-                  if (b < 0 || $2 !~ /^(Images|Containers|Local Volumes|Build Cache)$/) { bad = 1; next }
+                  if (b < 0 || b >= 1024e12 || $2 !~ /^(Images|Containers|Local Volumes|Build Cache)$/) { bad = 1; next }
                   if ($2 == "Build Cache") { cache = 1; kb["docker build cache"] += b / 1024 }
                   next }
       { bad = 1 }
       END { if (!cache) bad = 1
-            for (k in kb) if (kb[k] >= 1e12) bad = 1; else if (kb[k] >= 1) printf "use %d %s\n", kb[k], k   # 1 PB (1e12 KB): no disk here holds it
+            for (k in kb) tot += kb[k]   # the bound is on the total (r6): 1 PB (1e12 KB), no disk here holds it
+            if (tot >= 1e12) bad = 1; else for (k in kb) if (kb[k] >= 1) printf "use %.0f %s\n", kb[k], k   # %.0f: no int cap
             if (bad) print "note docker unreadable" }'
   else
     echo "note docker unreadable"

@@ -108,11 +108,24 @@ if command -v "$dk" >/dev/null 2>&1; then
 fi
 
 du_rec=$'^([0-9]{1,15})\t([^\n\001]*)\n$'
+# absent <path>: the path is confirmed not there: walking up, the first parent that is a dir we may enter does not
+# hold the next part. A parent we may not enter (or a path that is there but no dir) is not confirmed absent.
+absent() {
+  local a=$1 up
+  while [ "$a" != / ] && [ -n "$a" ]; do
+    up=$(dirname -- "$a")
+    if [ -d "$up" ] && [ -x "$up" ]; then [ ! -e "$a" ] && [ ! -L "$a" ]; return; fi
+    a=$up
+  done
+  return 1
+}
 for d in "$@"; do
   p=$d
   # shellcheck disable=SC2088 # the dir entry is the literal text ~/ (the check sends it quoted), expanded here
   [[ "$p" == "~/"* ]] && p="$HOME/${p#\~/}"
-  [ -d "$p" ] || continue
+  # [ -d ] is false for a dir that is not there and for one behind a parent we may not enter: only the first is
+  # skipped, the second is unread (xreview #212 r9)
+  if [ ! -d "$p" ]; then absent "$p" && continue; dirs_bad=1; continue; fi
   # du exits non-zero when it could not read a subtree or timed out after its first line: that total is partial, so it
   # is not printed (xreview #212 r7); pipefail carries du's status through the pipe. A size is one terminated
   # "<KiB><tab><dir>" record and nothing else, read with the df guards (a NUL made visible, the tail kept; r8)

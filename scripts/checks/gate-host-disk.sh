@@ -38,16 +38,21 @@ gib() { awk -v k="$1" 'BEGIN { printf "%.1fG", k / 1048576 }'; }
 
 failed=() unread=() warned=() fine=()
 for h in "${hosts[@]}"; do
-  out=$(probe "$h" 2>/dev/null); prc=$?
+  # xreview #212 r2: the bytes as sent. A NUL becomes a visible \001 (bash would drop it and join the digits around
+  # it) and the trailing lines stay (the x guard keeps a command substitution from stripping them), so a NUL or a blank
+  # line anywhere is outside the protocol below. pipefail keeps the transport's exit as the status.
+  out=$(probe "$h" 2>/dev/null | tr '\000' '\001'; r=$?; printf x; exit "$r"); prc=$?
+  out=${out%x}
   # xreview #212 r1: the transport first. A timeout (124, or 137 after the KILL), ssh's own failure (255) or any other
   # non-zero exit is UNREAD whatever was printed before it.
   if [ "$prc" != 0 ]; then
     case $prc in 124|137|255) unread+=("$h UNREAD (no answer)") ;; *) unread+=("$h UNREAD (no free-space reading)") ;; esac
     continue
   fi
-  mapfile -t L <<<"$out"
-  if [[ ! "${L[0]-}" =~ ^free_kb\ ([0-9]{1,15})\ size_kb\ ([0-9]{1,15})$ ]]; then
-    unread+=("$h UNREAD (no free-space reading)"); continue
+  mapfile -t L < <(printf '%s' "$out")
+  if [[ ! "${L[0]-}" =~ ^free_kb\ ([0-9]{1,15})\ size_kb\ ([0-9]{1,15})$ ]] \
+     || [ "${BASH_REMATCH[2]}" -lt 1 ] || [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
+    unread+=("$h UNREAD (no free-space reading)"); continue   # no reading, or one that cannot be true
   fi
   free=${BASH_REMATCH[1]}
   # then the whole answer: the reading, the probe's own lines, and "end" last. Anything else, a cut-off answer, or a

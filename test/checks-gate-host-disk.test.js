@@ -37,6 +37,12 @@ case "$1" in
 ${s.docker.map((i) => `${sha(i.id)}|${i.repo}|${i.size}`).join('\n')}
 EOF
          exit 0; }
+         # docker 29 (measured on two gate hosts 12-23): .Config is a map read with missingkey=error, so a template
+         # naming .Config.Labels fails for an image with no Labels key: no line for it, exit 1
+         [ "$2" = inspect ] && case "$*" in *.Config.Labels*) cat <<'EOF'
+${[...new Map(s.docker.filter((i) => i.proj !== undefined).map((i) => [i.id, `${sha(i.id)}|${i.proj}`])).values()].join('\n')}
+EOF
+         exit ${s.docker.some((i) => i.proj === undefined) ? 1 : 0} ;; esac
          [ "$2" = inspect ] && { ${s.inspect === 'empty' ? ':' : `cat <<'EOF'
 ${[...new Map(s.docker.map((i) => [i.id, `${sha(i.id)}|${i.proj ?? ''}`])).values()].join('\n')}
 EOF`}

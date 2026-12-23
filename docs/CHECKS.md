@@ -186,22 +186,30 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
   consumer read is bounded (`timeout` with a KILL 5 s later) and runs at nice 15 and idle I/O priority (`ionice
   -c3`); a host without ionice says "(no idle I/O priority)". For docker that priority is the client's: the work
   the running daemon does for it runs at the daemon's own priority. They are:
-  - docker images, summed by their `com.docker.compose.project` label, else by repository. Layers shared between
-    images are counted once per image, as `docker image inspect` reports them;
+  - docker images, summed by their `com.docker.compose.project` label (read with `docker image inspect`), else by
+    repository. Sizes are `docker image ls`'s (unpacked); an image listed under several tags counts once, and
+    layers shared between images count once per image;
   - the docker build cache (`docker system df`);
   - each existing dir in `CHECK_DISK_DIRS`. The default is `~/.cache ~/.claude/projects /var/lib/llama-dev/models
     ~/models`, `du -xsk`. A dir that does not exist is skipped.
-  - A docker that is installed but cannot be read is named "(docker unreadable)". A host without docker
-    (serialhub and gpu0 today) has no docker entries.
-- **UNREAD.** The transport is read first: a timeout (124, or 137 after the KILL) or ssh's own failure (255) is
+  - A docker that is installed but cannot be read is named "(docker unreadable)", and so is one read only in
+    part: any docker read that exits non-zero, an image `inspect` gives no line for, a size that does not parse, a
+    `system df` without its Build Cache row. The entries it did read are still named. A host without docker (gpu0
+    on 2026-12-23) has no docker entries. The label is read as `index .Config "Labels"`: docker 29 reads `.Config`
+    as a map with missingkey=error, so `.Config.Labels` fails for every image without labels (21 of 27 on gpu1,
+    2026-12-23; until r3 that failure was silent and those images fell back to their repository).
+- **UNREAD.** The answer is taken as bytes: a NUL becomes a visible byte before bash reads it (bash drops NULs,
+  and the digits around one would join), and trailing lines are kept, so a NUL or a blank line anywhere breaks the
+  shape below. The transport is read first: a timeout (124, or 137 after the KILL) or ssh's own failure (255) is
   "UNREAD (no answer)", and any other non-zero exit is "UNREAD (no free-space reading)", whatever was printed
-  before it. Then the whole answer: its first line must be `free_kb N size_kb N`, else "UNREAD (no free-space
-  reading)"; every later line must be a `use`, a `note`, or the closing `end`, which must be last, else "UNREAD
+  before it. Then the whole answer: its first line must be `free_kb N size_kb N` with a size above 0 and free not
+  above it, else "UNREAD (no free-space reading)"; every later line must be a `use`, a `note`, or the closing `end`, which must be last, else "UNREAD
   (answer not in the probe shape)". That covers a cut-off answer, and a consumer line from a host above the
   warn line (the probe reads none there). None of these is ever counted as ok.
 - **The probe** is `gate-host-disk-probe.sh`, sent over ssh's stdin (BatchMode, 8 s connect timeout), so nothing is
   installed on the hosts. It reads `/` only from a `df -Pk /` that exits 0 and prints exactly its header and one
-  six-field record mounted on `/`; anything else exits 3 with nothing printed. It runs on the host under its own
+  six-field record mounted on `/` that can be true: Capacity `N%`, a size above 0, Used and Available each within
+  it, no NUL, and nothing after it. Anything else exits 3 with nothing printed. It runs on the host under its own
   deadline (`timeout -k 10 240`), inside the local 300 s bound on ssh (KILL 10 s later).
 - **Example (live, 2026-12-22 16:42, run by hand from the repo):** `CHECK gate-host-disk warn · gpu0 19.0G free, under 25G: ~/.cache 14.6G, ~/.claude/projects 10.4G; gpu1 14.5G free, under 25G: /var/lib/llama-dev/models 21.8G, ~/.claude/projects 10.4G, ~/.cache 8.9G; serialhub 56.3G free, at 16:42 · next run in 1 h · owner teamclaude lane`. gpu1's largest docker entries that hour were an image repository at 7.9G and the build cache at 7.5G, below its top three.
 

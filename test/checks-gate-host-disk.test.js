@@ -4,7 +4,7 @@
 // (CHECK_DISK_SSH) that runs the real probe script locally with a per-host PATH of fake df, docker and du.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, chmodSync, existsSync } from 'node:fs';
+import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fresh, run, LINE } from '../test-helpers/checks-harness.js';
 
@@ -24,9 +24,12 @@ function fleet(spec) {
     const bin = join(d, 'bin', h); const home = join(d, 'home', h);
     mkdirSync(bin, { recursive: true }); mkdirSync(home, { recursive: true });
     const df = s.df ?? `Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 ${SIZE} ${SIZE - Math.round(s.free)} ${Math.round(s.free)} 90% /`;
-    exe(join(bin, 'df'), `[ "$*" = "-Pk /" ] || exit 9\ncat <<'EOF'\n${df}\nEOF`);
+    exe(join(bin, 'df'), `[ "$*" = "-Pk /" ] || exit 9\ncat <<'EOF'\n${df}\nEOF\nexit ${s.dfExit ?? 0}`);
+    // ionice marks what it runs, so a test can see which remote reads ran at idle I/O priority
+    exe(join(bin, 'ionice'), `[ "$1" = -c3 ] || exit 9\nshift\nexport UNDER_IONICE=1\nexec "$@"`);
     if (s.docker) {
-      exe(join(bin, 'docker'), `case "$1" in
+      exe(join(bin, 'docker'), `echo "$1 \${UNDER_IONICE:-0}" >> "${join(d, `docker-calls-${h}`)}"
+case "$1" in
   info) exit 0 ;;
   image) [ "$2" = ls ] && { cat <<'EOF'
 ${s.docker.map((i) => `${sha(i.id)}|${i.repo}|${i.size}`).join('\n')}
@@ -57,6 +60,10 @@ export PATH="${join(d, 'bin')}/$h:$PATH" HOME="${join(d, 'home')}/$h"
 # a host given no docker has none, whatever the test host itself has installed
 [ -x "${join(d, 'bin')}/$h/docker" ] || export GATE_DISK_DOCKER=docker-not-on-this-fixture-host
 # like ssh, the remote command is the arguments joined into one line for the remote shell
+${Object.entries(spec).map(([h, s]) => `[ "$h" = ${h} ] && export GATE_DISK_IONICE=${s.noIonice ? 'ionice-not-on-this-fixture-host' : 'ionice'}`).join('\n')}
+# a transport that misbehaves after or during the answer: extra output, a cut-off answer, an ssh exit code
+${Object.entries(spec).filter(([, s]) => s.after !== undefined || s.cut || s.exit !== undefined).map(([h, s]) =>
+    `if [ "$h" = ${h} ]; then bash -c "$*" | ${s.cut ? 'head -n 1' : 'cat'}; ${s.after !== undefined ? `printf '%s\\n' '${s.after}';` : ''} exit ${s.exit ?? 0}; fi`).join('\n')}
 exec bash -c "$*"`);
   return { d, ssh, hosts: Object.keys(spec).join(' ') };
 }
@@ -155,4 +162,65 @@ test('DISK: the defaults are the three gate hosts and the documented thresholds'
   const f = fleet({ serialhub: { free: 24 * G }, gpu0: { free: 9 * G }, gpu1: { free: 26 * G } });
   const r = run('gate-host-disk.sh', { CHECK_DISK_SSH: f.ssh, CHECK_DISK_DIRS: '~/.cache' });
   assert.match(r.line, /^CHECK gate-host-disk fail · gpu0 9\.0G free, under 10G: no consumer read; serialhub 24\.0G free, under 25G: no consumer read; gpu1 26\.0G free, at /);
+});
+
+// xreview #212 r1 (12-23): a reading counts only when the whole answer is the probe's and the transport ended cleanly
+test('DISK: a valid reading over a transport that then fails (timeout 124, ssh 255, any non-zero) is UNREAD', () => {
+  for (const [exit, why] of [[255, 'no answer'], [124, 'no answer'], [1, 'no free-space reading']]) {
+    const f = fleet({ gpu0: { free: 56 * G, exit }, gpu1: { free: 56 * G } });
+    assert.match(check(f).line, new RegExp(`^CHECK gate-host-disk warn · gpu0 UNREAD \\(${why.replace(/ /g, ' ')}\\); gpu1 56\\.0G free, at `), String(exit));
+  }
+});
+
+test('DISK: an answer cut off before its end line is UNREAD, never a reading', () => {
+  const f = fleet({ gpu0: { free: 56 * G, cut: true }, gpu1: { free: 56 * G } });
+  assert.match(check(f).line, /^CHECK gate-host-disk warn · gpu0 UNREAD \(answer not in the probe shape\); gpu1 56\.0G free, at /);
+});
+
+test('DISK: any line outside the probe protocol makes the host UNREAD, healthy or low', () => {
+  for (const free of [56 * G, 14 * G]) {
+    const f = fleet({ gpu0: { free, after: 'garbage' }, gpu1: { free: 56 * G } });
+    assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
+      /^CHECK gate-host-disk warn · gpu0 UNREAD \(answer not in the probe shape\); gpu1 56\.0G free, at /, String(free));
+  }
+});
+
+test('DISK: the probe accepts only a whole df -Pk / record that exited 0', () => {
+  const head = 'Filesystem 1024-blocks Used Available Capacity Mounted on';
+  for (const df of [
+    `garbage header\n/dev/sda1 ${SIZE} 0 ${56 * G} 50% /`,          // a header that is not df's
+    `garbage header\n/dev/sda1 ${SIZE} 0 ${56 * G}`,                 // and a short record (r1 item 2's own example)
+    `${head}\n/dev/sda1 ${SIZE} 0 ${56 * G} 50% /home`,              // another mount
+    `${head}\n/dev/sda1 ${SIZE} 0 ${56 * G} 50%`,                    // a record cut short
+    `${head}\n/dev/sda1 ${SIZE} 0 ${56 * G} 50% /\n/dev/sdb1 1 0 1 1% /`, // two records
+  ]) {
+    const f = fleet({ gpu0: { df } });
+    assert.match(check(f).line, /^CHECK gate-host-disk fail · gpu0 UNREAD \(no free-space reading\), at /, JSON.stringify(df));
+  }
+  const f = fleet({ gpu0: { free: 56 * G, dfExit: 1 } });
+  assert.match(check(f).line, /^CHECK gate-host-disk fail · gpu0 UNREAD \(no free-space reading\), at /, 'df exit 1');
+});
+
+test('DISK: every docker read runs at idle I/O priority, like du', () => {
+  const f = fleet({ gpu1: { free: 14 * G, docker: [{ id: 1, repo: 'app', size: '2GB' }], cache: '1GB', du: { '~/.cache': 1 * G } } });
+  check(f, { CHECK_DISK_DIRS: '~/.cache' });
+  const calls = readFileSync(join(f.d, 'docker-calls-gpu1'), 'utf8').trim().split('\n');
+  assert.ok(calls.length >= 3, calls.join('|'));
+  for (const c of calls) assert.match(c, / 1$/, `docker ${c.split(' ')[0]} ran without ionice`);
+});
+
+test('DISK: a host without ionice still reads its consumers and says they ran without idle I/O priority', () => {
+  const f = fleet({ gpu0: { free: 14 * G, noIonice: true, du: { '~/.cache': 2 * G } } });
+  assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
+    /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: ~\/\.cache 2\.0G \(no idle I\/O priority\), at /);
+});
+
+test('DISK: every timeout escalates to KILL, and the probe has a deadline on the host itself', () => {
+  for (const s of ['gate-host-disk.sh', 'gate-host-disk-probe.sh']) {
+    const t = readFileSync(join(import.meta.dirname, '..', 'scripts', 'checks', s), 'utf8');
+    const bare = t.split('\n').filter((l) => !/^\s*#/.test(l) && /\btimeout [0-9]/.test(l));
+    assert.deepEqual(bare, [], `${s}: a timeout without -k`);
+  }
+  const c = readFileSync(join(import.meta.dirname, '..', 'scripts', 'checks', 'gate-host-disk.sh'), 'utf8');
+  assert.match(c, /remote="timeout -k [0-9]+ [0-9]+ bash -s --/);
 });

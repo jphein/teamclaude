@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import fs, { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -78,7 +78,7 @@ function makeStack(upstreamHandler) {
 
 test('reverse-proxy logs a non-streaming JSON response (pretty, masked)', { timeout: 20000 }, async (t) => {
   recordLogStreams(t);
-  const dir = mkdtempSync(join(tmpdir(), 'tc-revlog-'));
+  const dir = tmpDirSync('tc-revlog-');
   const { upstream, am } = makeStack((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ id: 'msg_1', usage: { input_tokens: 3, output_tokens: 5 } }));
@@ -109,7 +109,7 @@ test('reverse-proxy logs a non-streaming JSON response (pretty, masked)', { time
 
 test('reverse-proxy streams an SSE response to the log as it arrives', { timeout: 20000 }, async (t) => {
   recordLogStreams(t);
-  const dir = mkdtempSync(join(tmpdir(), 'tc-revlog-sse-'));
+  const dir = tmpDirSync('tc-revlog-sse-');
   const { upstream, am } = makeStack(async (_req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write('event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":7}}}\n\n');
@@ -140,7 +140,7 @@ test('reverse-proxy streams an SSE response to the log as it arrives', { timeout
 
 test('log files are created 0600 in a 0700 directory', { skip: process.platform === 'win32' }, async (t) => {
   recordLogStreams(t);
-  const parent = mkdtempSync(join(tmpdir(), 'tc-logmode-'));
+  const parent = tmpDirSync('tc-logmode-');
   const dir = join(parent, 'logs'); // created by the server
   const { upstream, am } = makeStack((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -162,7 +162,7 @@ test('log files are created 0600 in a 0700 directory', { skip: process.platform 
 
 test('the logged request body is the one sent upstream, not the one the client sent', { timeout: 20000 }, async (t) => {
   recordLogStreams(t);
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logsend-'));
+  const dir = tmpDirSync('tc-logsend-');
   let upstreamSaw = '';
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', c => { b += c; });
@@ -194,7 +194,7 @@ test('the logged request body is the one sent upstream, not the one the client s
 
 test('a malformed JSON response body neither fails the request nor crashes the log', { timeout: 20000 }, async (t) => {
   recordLogStreams(t);
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logbad-'));
+  const dir = tmpDirSync('tc-logbad-');
   const bad = '{"a":1}}}]';
   const { upstream, am } = makeStack((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -214,7 +214,7 @@ test('a malformed JSON response body neither fails the request nor crashes the l
 });
 
 test('an uncreatable logDir is reported once at startup and requests still flow', { timeout: 20000 }, async () => {
-  const parent = mkdtempSync(join(tmpdir(), 'tc-lognodir-'));
+  const parent = tmpDirSync('tc-lognodir-');
   const notADir = join(parent, 'file');
   writeFileSync(notADir, 'x'); // a regular file on the path: mkdir cannot succeed
   const { upstream, am } = makeStack((_req, res) => {

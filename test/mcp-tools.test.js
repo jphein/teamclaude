@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { AccountManager } from '../src/account-manager.js';
 import { QUOTA_BUCKETS } from '../src/config-ops.js';
 import { createToolSet } from '../src/mcp-tools.js';
 import { WEEKLY_BUCKET_KEYS } from '../src/model.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // The write tools drive a real AccountManager against a throwaway config file,
 // with the hooks a server would wire in replaced by spies. Whether reloading
@@ -22,7 +22,7 @@ const accounts = () => [
 ];
 
 async function fixture({ mode = 'full', hooks = {}, fleet = accounts, options = {} } = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-mcp-tools-'));
+  const dir = await tmpDir('teamclaude-mcp-tools-');
   const configPath = join(dir, 'config.json');
   process.env.TEAMCLAUDE_CONFIG = configPath;
   const config = {

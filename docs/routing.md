@@ -36,6 +36,32 @@ Reacting the wrong way to either one makes things worse, so they are handled sep
 
 Rotating on a rate-limit 429 would just move the burst to the next account and throw away the first account's prompt cache.
 
+## Model families that need usage credits
+
+A Claude plan that does not include a model family (or has spent its included allowance for it) refuses a request for it with a JSON `429` and `error.details.error_code: credits_required`, with or without `x-should-retry: false` or rate-limit headers. It counts as a family refusal only when the message also says the credits are "required for this model". The same code on a refusal about a request option (fast mode, for example), or the sentence without the code, goes to the client unchanged. A `429` that also reports a rejected 5-hour or weekly window (`7d_oi` included) takes the quota path.
+
+To tell, TeamClaude reads the start of every JSON `429` that names no spent window: at most 64 KiB, each read within the body-idle deadline (`TEAMCLAUDE_UPSTREAM_BODY_TIMEOUT_MS`, 120 s by default). Every byte it read, and the rest of a longer body, still reaches the client or the throttle path. A body that stays silent past the deadline is cancelled, and one that breaks off is a transport failure; neither is answered as an empty `429`. The rate-limit headers of an inspected `429` are stored on the account only when its body is not a usage-credits refusal: a family or request refusal that also carries a bare `anthropic-ratelimit-unified-status: rejected` does not bar the account for other families. A body that times out before it is read keeps its headers, as before.
+
+On a family refusal TeamClaude keeps the account out of rotation **for that family only** (an advisor model in the family included; the account still serves every other family), and sends the request on to another account, so the client never sees the `429` while another account can serve the family. The hold is 24 h when the plan does not include the family, 1 h when `exhausted_included_allowance` is true. It extends, never shortens. A model outside the known families is held by its exact, whole ID; an ID longer than 128 characters, or with characters a model ID does not use, holds nothing (the request still fails over). A hold keeps the family or ID, the reason, its times and a count, and none of upstream's text. The log line that arms it names the account as configured (which can be an email address) and the family or model ID, as the proxy's other account lines do; it carries no token and no upstream text.
+
+A hold ends in one of two ways only: it expires (checked when it is next looked at), or a completion succeeds on that account for a request sent after the hold was armed. A plan or tier change does not end it (upstream clears holds then; the fork does not yet). These are limitations of this port, not upstream behaviour:
+
+- holds are kept in memory only: after a restart the first request for the family pays one refusal, fails over, and arms the hold again;
+- `teamclaude status`, the dashboard and the TUI do not draw the hold; `/teamclaude/quota`'s `live_by_model` counts such an account under `barred` as `credits-required` for that family only;
+- a pin's refusal goes to its client at once (below), as upstream's does.
+
+If every account that could take the request sits out the family:
+
+- a refusal this request drew goes to the client as upstream gave it (status, headers and body);
+- otherwise the request is sent once, to the held account whose hold ends first and that can otherwise serve it (checked again after admission), and the client gets that answer when it is a success or a credits refusal (a plan that serves the family again ends its hold this way). A `401`, a `403`, a throttle or spent window, a `5xx` or a transport failure on that one send ends the request with the `429` below: nothing is sent again, and no other account is tried, even one that came free meanwhile. A `401` still refreshes the token for later requests, and a throttle still pauses the account;
+- with neither, the client gets a `429` at once, its `retry-after` naming the soonest hold's end; `holdSeconds` does not hold such a request, since nothing frees sooner.
+
+In both endings (every account sits out the family, or the one re-check was sent) the [local stand-in](configuration.md) is not used, even for a client in `failover.standInClients`: the answer is the pool's `429`.
+
+If some accounts are held and others are only out of quota or throttled, the request waits for quota as usual. A [`TC_ACCT` pin](#pin-a-session-to-one-account) still reaches its account despite a hold, and a pin's refusal goes to its client at once.
+
+(Port of upstream a10aab7 by behaviour, W3x: upstream also accepts the code on a `400`, `402` or `403`, keeps the holds in the state file, clears them on a plan change, and draws them in the TUI and the status renderer; the fork does not, yet.)
+
 ## OAuth entitlement denials
 
 A `403` whose structured error code is `error.details.error_code: oauth_not_allowed_for_organization` means the selected account's organization does not permit OAuth authentication. TeamClaude fails the current request over to another account and keeps the denied account out of automatic rotation for a cooldown shared by later requests. The cooldown expires on its own, so an organization policy change can recover without restarting the proxy, and it lengthens while the denials keep coming with no served request in between: 5 min, 15 min, then 1 h for every one after that. A `403` to a request sent before the last denial was recorded was already in flight then and does not count as another. None of this is persisted. Other `403` responses still fail over for that request but do not quarantine the account.

@@ -2,21 +2,21 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import https from 'node:https';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFile, rm } from 'node:fs/promises';
+import { rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { createSsoGate, ssoPolicy, ssoEligiblePath, SSO_MIN_SECRET } from '../src/sso.js';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { ensureListenerCerts, listenerHosts, createTlsListener } from '../src/tls-listener.js';
 import { publicSettings, applySettingsChanges, MASK } from '../src/settings.js';
+import { tmpDir, tmpDirSync } from '../test-helpers/tmp.js';
 
 // Dashboard SSO (2026-10-26): Authelia's Remote-User, relayed by the Caddy
 // front proxy, signs the operator in — believed only from that hop (its
 // address, TLS, the hop secret) and only on the dashboard's routes.
 
-process.env.TEAMCLAUDE_CONFIG = join(mkdtempSync(join(tmpdir(), 'tc-sso-home-')), 'teamclaude.json');
+process.env.TEAMCLAUDE_CONFIG = join(tmpDirSync('tc-sso-home-'), 'teamclaude.json');
 after(() => rmSync(dirname(/** @type {string} */ (process.env.TEAMCLAUDE_CONFIG)), { recursive: true, force: true }));
 
 const SECRET = 's'.repeat(SSO_MIN_SECRET);
@@ -306,7 +306,7 @@ test('TLS is required by default: plain HTTP is refused, the TLS listener admits
   await plain(SSO, async ({ call }) => {
     assert.equal((await call('/teamclaude/status', { headers: HOP })).status, 401);
   });
-  const dir = await mkdtemp(join(tmpdir(), 'tc-sso-tls-'));
+  const dir = await tmpDir('tc-sso-tls-');
   const proxy = proxyWith(SSO);
   const creds = await ensureListenerCerts(listenerHosts({ hosts: [] }), dir);
   const ca = await readFile(creds.caPath, 'utf8');

@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { resolveUpstreamProxy, localListener } from '../src/upstream-proxy.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // The self-proxy guard needs the config's own listener to compare against.
 // Resolving from an EMPTY config — which is what the lazy fallback does when no
@@ -25,7 +25,7 @@ test('the self-proxy guard needs a config, and silently cannot fire without one'
 // A first run creates the config; the proxy setting must be applied to it, not
 // skipped because loadConfig returned early on ENOENT.
 test('loadOrCreateConfig applies the proxy setting to a config it creates', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-firstrun-'));
+  const dir = await tmpDir('tc-firstrun-');
   const path = join(dir, 'teamclaude.json');
   process.env.TEAMCLAUDE_CONFIG = path;
   const prevProxy = process.env.HTTPS_PROXY;

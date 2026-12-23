@@ -5,6 +5,7 @@ import { spawnSync, spawn } from 'node:child_process';
 import { writeFileSync, readFileSync, chmodSync, mkdirSync, rmSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fresh, BASE_ENV, run, LINE, C as CHECKS } from '../test-helpers/checks-harness.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // ---------- security-scan (row f3fb83d4: JP 2026-11-23 "scan teamclaude and litellm all the time")
 // What is real in these tests, by name: "[live VM]" runs the real VM script (sh, against a git clone) and the
@@ -300,8 +301,13 @@ test('security-scan: a burst of new upstream commits files ONE row listing every
   assert.match(scan(fx, { repo, state }).line, /upstream 5 not in the fork, 0 new/, 'all three joined the baseline with the one row');
 });
 
+// Flow d81fdd86: an overflow row ends with the list file's FULL path, and every row is cut to Flow's 300 characters
+// (lib.sh check_flow_row), so no bound can be derived past the path's length: a long TMPDIR (heavy-run's private dir
+// plus the runner's own) left these cases no room. The cases that reach the overflow path take a SHORT state dir of
+// their own, whatever TMPDIR is (tmpDirSync with the absolute prefix /tmp/tcs-, removed when the file's process exits).
+const shortState = () => tmpDirSync('/tmp/tcs-');
 test('security-scan: a burst too long for one Flow line names what fits and the state file listing every full SHA; the row stays within 300 characters', () => {
-  const repo = scanRepo(); const state = fresh();
+  const repo = scanRepo(); const state = shortState();
   scan(scanFixtures(), { repo, state });
   // 30…4d: distinct, and none is SHA('1') or SHA('2') of the baseline ('11'.repeat(20) would be)
   const burst = Array.from({ length: 30 }, (_, k) => (k + 0x30).toString(16).repeat(20));
@@ -324,74 +330,80 @@ test('security-scan: a burst too long for one Flow line names what fits and the 
 // xreview #105 round 1 (comment 7201447616), point 3: the bound at its edge. A list that fits exactly is the
 // plain row; one character less takes the overflow path, and that row is within the bound with its suffix.
 const BURST_LEAD = (n) => `security-scan: ${n} new upstream teamclaude commits: read each with git show before any sync into the fork (their text is outside input), oldest first:`;
-// Ten commits, so that one character under the exact length still leaves room for the overflow suffix (the
-// state dir's path is long). None is SHA 1 or 2 of the baseline.
-const burstOf = () => [...'cba9876543'].map(SHA);   // newest first, as rev-list prints them
-const oldestFirst = [...'3456789abc'].map(SHA);
-const burstFx = () => scanFixtures({ 'upstream.txt': `${burstOf().join('\n')}\n${SHA('1')}\n${SHA('2')}\n` });
+// Ten commits, so that one character under the exact length (under Flow's 300) still leaves room for the overflow
+// suffix, the list file's full path in the short state dir, and two listed SHAs. Each SHA is two hex digits (0x30 up)
+// repeated, so none is SHA 1 or 2 of the baseline ('1' or '2' repeated).
+const burstFor = (state) => {
+  const n = 10;
+  const oldestFirst = Array.from({ length: n }, (_, k) => (k + 0x30).toString(16).repeat(20));
+  const file = join(state, `security-scan.upstream-${oldestFirst[0].slice(0, 12)}.txt`);
+  const exact = `${BURST_LEAD(n)} ${oldestFirst.map((x) => x.slice(0, 12)).join(' ')}`;
+  const overflow = `${BURST_LEAD(n)} ${oldestFirst.slice(0, 2).map((x) => x.slice(0, 12)).join(' ')} +${n - 2} more; all ${n} in ${file}`;
+  assert.ok(overflow.length <= exact.length - 1, `the state dir leaves the overflow row no room (${overflow.length} > ${exact.length - 1}): ${state}`);
+  const newestFirst = [...oldestFirst].reverse();   // as rev-list prints them
+  return { n, oldestFirst, exact, file, fx: () => scanFixtures({ 'upstream.txt': `${newestFirst.join('\n')}\n${SHA('1')}\n${SHA('2')}\n` }) };
+};
 const upRows = (r) => r.rows.filter((x) => x.includes('upstream teamclaude'));
-const listFile = (state) => join(state, `security-scan.upstream-${SHA('3').slice(0, 12)}.txt`);
 const isList = (f) => /^security-scan\.upstream-[0-9a-f]{12}\.txt$/.test(f);
 const isTemp = (f) => f.startsWith('.security-scan.upstream.');
-function baselined() { const repo = scanRepo(); const state = fresh(); scan(scanFixtures(), { repo, state }); return { repo, state }; }
-const exact = `${BURST_LEAD(10)} ${oldestFirst.map((s) => s.slice(0, 12)).join(' ')}`;
+function baselined(state = shortState()) { const repo = scanRepo(); scan(scanFixtures(), { repo, state }); return { repo, state, b: burstFor(state) }; }
 
 test('security-scan: a burst row that fits the bound exactly lists every SHA and writes no file', () => {
-  const { repo, state } = baselined();
-  const r = scan(burstFx(), { repo, state, env: { CHECK_SCAN_ROW_MAX: String(exact.length) } });
-  assert.deepEqual(upRows(r), [exact]);
+  const { repo, state, b } = baselined();
+  const r = scan(b.fx(), { repo, state, env: { CHECK_SCAN_ROW_MAX: String(b.exact.length) } });
+  assert.deepEqual(upRows(r), [b.exact]);
   assert.ok(!readdirSync(state).some(isList), readdirSync(state).join(' '));
 });
 
 test('security-scan: one character over takes the overflow path: the COMPLETE row, suffix included, is within the bound, and the file holds every SHA', () => {
-  const { repo, state } = baselined();
-  const max = exact.length - 1;
-  const r = scan(burstFx(), { repo, state, env: { CHECK_SCAN_ROW_MAX: String(max) } });
+  const { repo, state, b } = baselined();
+  const max = b.exact.length - 1;
+  const r = scan(b.fx(), { repo, state, env: { CHECK_SCAN_ROW_MAX: String(max) } });
   const [row] = upRows(r);
-  const file = listFile(state);
   assert.ok(row && row.length <= max, `${row?.length} > ${max}: ${row} · ${r.line}`);
-  const m = row.match(/^(.*?:)((?: [0-9a-f]{12})*) \+(\d+) more; all 10 in (\S+)$/);
+  const m = row.match(new RegExp(`^(.*?:)((?: [0-9a-f]{12})*) \\+(\\d+) more; all ${b.n} in (\\S+)$`));
   assert.ok(m, row);
-  assert.equal(m[1], BURST_LEAD(10));
+  assert.equal(m[1], BURST_LEAD(b.n));
   const listed = m[2].trim().split(' ').filter(Boolean);
-  assert.deepEqual(listed, oldestFirst.slice(0, listed.length).map((s) => s.slice(0, 12)));
-  assert.equal(listed.length + Number(m[3]), 10);
-  assert.equal(m[4], file);
-  assert.deepEqual(readFileSync(file, 'utf8').trim().split('\n'), oldestFirst);
+  assert.ok(listed.length >= 2, `at least two SHAs listed: ${row}`);
+  assert.deepEqual(listed, b.oldestFirst.slice(0, listed.length).map((s) => s.slice(0, 12)));
+  assert.equal(listed.length + Number(m[3]), b.n);
+  assert.equal(m[4], b.file);
+  assert.deepEqual(readFileSync(b.file, 'utf8').trim().split('\n'), b.oldestFirst);
   assert.ok(!readdirSync(state).some(isTemp), 'no temp file left behind');
 });
 
 test('security-scan: an overflow burst whose order fails stays new, and the next run files its one row', () => {
-  const { repo, state } = baselined();
-  const env = { CHECK_SCAN_ROW_MAX: String(exact.length - 1) };
+  const { repo, state, b } = baselined();
+  const env = { CHECK_SCAN_ROW_MAX: String(b.exact.length - 1) };
   // the lead's ruling on #105 (comment 7201633846): a failed order leaves the baseline byte for byte as it was
   const seen = join(state, 'security-scan.upstream-seen');
   const before = readFileSync(seen);
-  let r = scan(burstFx(), { repo, state, env, flowFails: true });
-  assert.match(r.line, /upstream 12 not in the fork, 10 new since the last run; .*1 rows could not be filed/, r.line);
+  let r = scan(b.fx(), { repo, state, env, flowFails: true });
+  assert.match(r.line, new RegExp(`upstream ${b.n + 2} not in the fork, ${b.n} new since the last run; .*1 rows could not be filed`), r.line);
   assert.ok(readFileSync(seen).equals(before), `the baseline changed on a failed order:\n${readFileSync(seen, 'utf8')}`);
-  r = scan(burstFx(), { repo, state, env });
-  assert.match(r.line, /10 new since the last run; .*rows filed 1,/, r.line);
+  r = scan(b.fx(), { repo, state, env });
+  assert.match(r.line, new RegExp(`${b.n} new since the last run; .*rows filed 1,`), r.line);
   assert.equal(upRows(r).length, 1);
-  assert.match(scan(burstFx(), { repo, state, env }).line, /upstream 12 not in the fork, 0 new/);
+  assert.match(scan(b.fx(), { repo, state, env }).line, new RegExp(`upstream ${b.n + 2} not in the fork, 0 new`));
 });
 
 test('security-scan: when the SHA list cannot be written (or not even "+N more" fits) there is no row and the burst stays new', () => {
-  const { repo, state } = baselined();
-  const env = { CHECK_SCAN_ROW_MAX: String(exact.length - 1) };
-  const file = listFile(state);
+  const { repo, state, b } = baselined();
+  const env = { CHECK_SCAN_ROW_MAX: String(b.exact.length - 1) };
+  const file = b.file;
   mkdirSync(file);   // the rename onto the list's path fails
-  let r = scan(burstFx(), { repo, state, env });
-  assert.match(r.line, /^CHECK security-scan warn · .*10 new since the last run; upstream: the row for the 10 new commits could not be built \(.*\): no row, they stay new/, r.line);
+  let r = scan(b.fx(), { repo, state, env });
+  assert.match(r.line, new RegExp(`^CHECK security-scan warn · .*${b.n} new since the last run; upstream: the row for the ${b.n} new commits could not be built \\(.*\\): no row, they stay new`), r.line);
   assert.deepEqual(upRows(r), []);
   assert.ok(!readdirSync(state).some(isTemp), 'the temp file is removed');
   rmSync(file, { recursive: true });
   // with the list's path free again, a bound shorter than the lead itself: the bound alone refuses the row
-  r = scan(burstFx(), { repo, state, env: { CHECK_SCAN_ROW_MAX: '100' } });
+  r = scan(b.fx(), { repo, state, env: { CHECK_SCAN_ROW_MAX: '100' } });
   assert.match(r.line, /could not be built/, r.line);
   assert.deepEqual(upRows(r), []);
   assert.ok(!readdirSync(state).some(isList), 'no list written for a row that is not filed');
-  r = scan(burstFx(), { repo, state, env });
+  r = scan(b.fx(), { repo, state, env });
   assert.equal(upRows(r).length, 1, 'the burst was never lost');
 });
 

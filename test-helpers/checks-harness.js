@@ -3,14 +3,14 @@
 // imports its own copy, so each process gets its own temporary directory, removed after its tests.
 import { after } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { tmpDirSync } from './tmp.js';
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 export const C = join(ROOT, 'scripts', 'checks');
-export const dir = mkdtempSync(join(tmpdir(), 'tc-checks-'));
+export const dir = tmpDirSync('tc-checks-');
 after(() => rmSync(dir, { recursive: true, force: true }));
 let n = 0;
 export const fresh = () => { const d = join(dir, `s${n++}`); mkdirSync(d, { recursive: true }); return d; };

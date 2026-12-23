@@ -2,12 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { ledgerRoute, ledgerMethod, createRequestLedger, requestLedgerFrom } from '../src/request-ledger.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // Flow row ea2a3877 (Sen 2026-12-02 20:15, from PR 120's review): the usage ledger samples the proxy's cumulative
 // counters every 5 minutes, so a request that starts and ends between two samples, or one that ends just before a
@@ -15,7 +15,7 @@ import { ledgerRoute, ledgerMethod, createRequestLedger, requestLedgerFrom } fro
 // per finished request (seat, client, session id, model, status, tokens in/out/cache) to a JSONL file on its own disk,
 // written synchronously at completion: a restart loses no finished request.
 
-const tmpdir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'tc-ledger-'));
+const tmpdir = () => tmpDirSync('tc-ledger-');
 const lines = (file) => fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
 const at = (iso) => () => new Date(iso);
 const REC = { seat: 'claude3', client: 'katana', session: 'sess-1', model: 'claude-opus-5-5', method: 'POST', path: '/v1/messages', status: 200, ms: 1234,

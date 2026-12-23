@@ -820,6 +820,100 @@ test('forge-models collect: malformed Wyoming wake data is no answer, never a cr
 
 
 // ---------- Row 1d742c98 (Sen 2026-11-30 23:2x): each pre-existing red gets a fix or an accept line with an expiry.
+// Reds expected while a provider's key is stopped (Sen 11:2x 2026-12-22: money's Nebius STOP, the key paused until the
+// lifetime cap lands, Flow 6c693fa3, forge-gateway #94): `expectedWhileStop: [{provider, errors, until, row, ref}]`. A
+// probe of that provider's model failing with one of the named errors warns, every one listed with row/ref and the date;
+// not_found is never expected (an id gone from the catalog is not explained by a stopped key); past `until` they fail.
+const STOP = (over = {}) => ({ ...FM_CFG, expectedWhileStop: [{ provider: 'nebius', errors: ['auth'], until: '2026-11-30T00:00:00-08:00', row: '6c693fa3', ref: 'fg#94', ...over }] });
+const nebFail = (errs) => fmIn({
+  registry: [...fmIn().registry, { name: 'nebius/hermes-4-405b', provider: 'nebius', enabled: true, mode: 'chat', upstream: 'nebius/NousResearch/Hermes-4-405B' },
+    { name: 'nebius/minimax-m3', provider: 'nebius', enabled: true, mode: 'chat', upstream: 'nebius/MiniMaxAI/MiniMax-M3' }],
+  gatewayProbes: { ...fmIn().gatewayProbes, 'nebius/glm-5.3': { ok: false, error: errs[0] }, 'nebius/hermes-4-405b': { ok: false, error: errs[1] },
+    'nebius/minimax-m3': { ok: false, error: errs[2] } },
+  nebius: ['zai-org/GLM-5.3', 'NousResearch/Hermes-4-405B', 'MiniMaxAI/MiniMax-M3'],
+});
+test('forge-models: Nebius auth failures while its STOP is on warn, each listed with 6c693fa3/fg#94 and the date', () => {
+  const r = fm(nebFail(['auth', 'auth', 'auth']), {}, STOP());
+  assert.match(r.line, /^CHECK forge-models warn · /);
+  assert.match(r.line, /; expected while nebius STOP \(6c693fa3\/fg#94\) until 2026-11-30: nebius\/glm-5\.3 \(auth\), nebius\/hermes-4-405b \(auth\), nebius\/minimax-m3 \(auth\)/);
+  assert.doesNotMatch(r.line, /didn't answer/);
+});
+test('forge-models: under the STOP, a not_found Nebius model still fails (the id may have left the catalog)', () => {
+  const r = fm(nebFail(['auth', 'auth', 'not_found']), {}, STOP());
+  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/minimax-m3 \(not_found\)/);
+  assert.match(r.line, /; expected while nebius STOP \(6c693fa3\/fg#94\) until 2026-11-30: nebius\/glm-5\.3 \(auth\), nebius\/hermes-4-405b \(auth\)/);
+});
+test('forge-models: the STOP covers only its provider and its named errors: an upstream error, or another provider, still fails', () => {
+  const r = fm(fmIn({ gatewayProbes: { ...fmIn().gatewayProbes, 'nebius/glm-5.3': { ok: false, error: 'upstream' }, 'foundry/gpt-6.1-sol': { ok: false, error: 'auth' } } }), {}, STOP());
+  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: .*nebius\/glm-5\.3 \(upstream\)/);
+  assert.match(r.line, /didn't answer: .*foundry\/gpt-6\.1-sol \(auth\)/);
+  assert.doesNotMatch(r.line, /expected while/);
+});
+test('forge-models: past its date the STOP expects nothing: the reds fail again and the line says it lapsed', () => {
+  const r = fm(nebFail(['auth', 'auth', 'auth']), {}, STOP({ until: '2026-11-17T04:00:00-08:00' }));
+  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/glm-5\.3 \(auth\)/);
+  assert.match(r.line, /; STOP expectation lapsed: nebius \(6c693fa3\/fg#94, 2026-11-17\)/);
+});
+test('forge-models: a STOP row that is malformed, expects not_found, or runs past 31 days is a named config error (fail)', () => {
+  for (const [over, why] of [[{ errors: ['not_found'] }, 'not_found'], [{ errors: ['auth', 'not_found'] }, 'not_found too'],
+    [{ until: '2027-01-30T00:00:00Z' }, 'past 31 days'], [{ until: '2026-11-30' }, 'no zone'], [{ row: 'zz' }, 'bad row'],
+    [{ ref: 'see me' }, 'bad ref'], [{ provider: 'Neb ius' }, 'bad provider'], [{ errors: [] }, 'no errors'], [{ errors: ['made-up'] }, 'unknown error']]) {
+    const r = fm(nebFail(['auth', 'auth', 'auth']), {}, STOP(over));
+    assert.match(r.line, /^CHECK forge-models fail · .*config: a STOP expectation needs/, why);
+    assert.match(r.line, /expectedWhileStop\[0\] \(nebius|expectedWhileStop\[0\] \(provider/, why);
+  }
+});
+// The cap is live (forge-gateway #94, 2026-12-22 14:20): the STOP row comes out, so Nebius auth reds fail honestly again
+// (Sen 14:2x 2026-12-22).
+test('forge-models: the shipped config carries no STOP row now the Nebius cap is live', () => {
+  const cfg = JSON.parse(readFileSync(new URL('../scripts/checks/forge-direct.json', import.meta.url), 'utf8'));
+  assert.deepEqual(cfg.expectedWhileStop ?? [], []);
+});
+
+// An id gone from its provider's catalog (Sen 14:2x 2026-12-22): accepted BY NAME, code `left-catalog`, with `left`
+// (the date it left: a real YYYY-MM-DD, not after now, not after the review) and `until` as its review date. It
+// covers that id's not_found red only: another error on the same id still fails, and so does a fifth id that leaves.
+const LEFT = (over = {}) => ({ ...FM_CFG, accepted: [{ id: 'nebius/minimax-m3', until: '2026-12-16T00:00:00-08:00', code: 'left-catalog',
+  left: '2026-11-16', row: '63aa095e', ...over }] });
+const m3 = (err) => fmIn({
+  registry: [...fmIn().registry, { name: 'nebius/minimax-m3', provider: 'nebius', enabled: true, mode: 'chat', upstream: 'nebius/MiniMaxAI/MiniMax-M3' }],
+  gatewayProbes: { ...fmIn().gatewayProbes, 'nebius/minimax-m3': { ok: false, error: err } },
+  nebius: [...fmIn().nebius, 'MiniMaxAI/MiniMax-M3'],
+});
+test('forge-models: an id that left the catalog is accepted by name, listed with the date it left and its review date', () => {
+  const r = fm(m3('not_found'), {}, LEFT());
+  assert.match(r.line, /^CHECK forge-models warn · /);
+  assert.match(r.line, /; accepted until a date: nebius\/minimax-m3 \(not_found; left the catalog 2026-11-16, review 2026-12-16, row 63aa095e\)/);
+  assert.doesNotMatch(r.line, /didn't answer/);
+});
+test('forge-models: a left-catalog acceptance covers only that id\'s not_found: another error on it, or a fifth id, still fails', () => {
+  let r = fm(m3('auth'), {}, LEFT());
+  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/minimax-m3 \(auth\)/);
+  assert.doesNotMatch(r.line, /accepted until a date/);
+  r = fm(nebFail(['not_found', 'not_found', 'not_found']), {}, LEFT());
+  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/glm-5\.3 \(not_found\), nebius\/hermes-4-405b \(not_found\)/);
+  assert.match(r.line, /; accepted until a date: nebius\/minimax-m3 \(not_found; left the catalog 2026-11-16, review 2026-12-16, row 63aa095e\)/);
+});
+test('forge-models: a left-catalog acceptance with no real leave date, one in the future or after its review, is a config error', () => {
+  for (const [over, why] of [[{ left: undefined }, 'no left'], [{ left: 'yesterday' }, 'not a date'], [{ left: '2026-02-30' }, 'not a calendar date'],
+    [{ left: '2026-11-18' }, 'after now'], [{ left: '2026-11-12', until: '2026-11-10T00:00:00-08:00' }, 'after the review (both before now, so only the review rule refuses it)'],
+    [{ left: '2026-11-16T00:00:00Z' }, 'a time, not a date']]) {
+    const r = fm(m3('not_found'), {}, LEFT(over));
+    assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/minimax-m3 \(not_found\)/, why);
+    assert.match(r.line, /config: an acceptance needs .* in [^ ;]*\/cfg\.json: accepted\[0\] \(id nebius\/minimax-m3\)/, why);
+  }
+});
+test('forge-models: the shipped config accepts exactly the four Nebius ids gone from the catalog, by name, row 63aa095e', () => {
+  const cfg = JSON.parse(readFileSync(new URL('../scripts/checks/forge-direct.json', import.meta.url), 'utf8'));
+  const left = (cfg.accepted ?? []).filter((a) => a.code === 'left-catalog');
+  assert.deepEqual(left.map((a) => a.id).sort(), ['nebius/glm-5.2', 'nebius/minimax-m3', 'nebius/nemotron-3-super-120b', 'nebius/nemotron-ultra']);
+  for (const a of left) {
+    assert.equal(a.left, '2026-12-22', a.id);
+    assert.equal(a.row, '63aa095e', a.id);
+    assert.match(a.until, /^2027-01-21T/, a.id);
+  }
+});
+
 // A red accepted until a date stays on the line (warn) with its code, the date and its Flow row; past the date it
 // fails again. No acceptance runs longer than 31 days, so none becomes a silent standing exception.
 const RED = () => fmIn({ gatewayProbes: { ...fmIn().gatewayProbes, 'foundry/gpt-5.4-pro': { ok: false, error: 'auth' } } });
@@ -1180,3 +1274,23 @@ for (const [name, setup, rx] of [
     }
   });
 }
+
+// ---------- Sen 2026-12-22 05:1x: the 04:55 run failed on two new seat-picker ids (claude-opus-5-6, claude-sonnet-5-6)
+// and on the per-consumer b60 keys the fg#89 switch (2026-12-21) put in the vault as "llama-server b60 key: <consumer>".
+// The real config lists both ids and accounts that name prefix; a vendor key that merely mentions llama still fails.
+test('forge-models: the real config lists the 5.6 seat ids and accounts the per-consumer b60 keys, nothing wider', async () => {
+  const { judge } = await import(join(C, 'forge-models.mjs'));
+  const real = JSON.parse(readFileSync(join(C, 'forge-direct.json'), 'utf8'));
+  const ids = real.claude.map((c) => c.id);
+  for (const id of ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5']) assert.ok(ids.includes(id), `${id} not listed`);
+  assert.equal(new Set(ids).size, ids.length, 'a claude id is listed twice');
+  const b60 = ['dreamteam-embed', 'familiar-sleep-now', 'forge-litellm', 'gnome-speaks'].map((c) => ({ name: `llama-server b60 key: ${c}`, hosts: [] }));
+  const other = [{ name: 'llama api key openrouter', hosts: [] }, { name: 'x llama-server b60 key: gnome-speaks', hosts: [] }];
+  const v = judge(real, fmIn({ vaultItems: [...b60, ...other] }), FM_NOW);
+  assert.ok(!v.unlisted.some((u) => /^vault:llama-server b60 key: /.test(u)), `named as unlisted: ${v.unlisted.join(', ')}`);
+  assert.ok(v.unlisted.includes('vault:llama api key openrouter'), v.unlisted.join(', '));
+  assert.ok(v.unlisted.includes('vault:x llama-server b60 key: gnome-speaks'), v.unlisted.join(', '));
+  assert.ok(!v.unread.some((u) => /vault/.test(u)), `the scan did not run: ${v.unread.join(', ')}`);
+  const cat = judge(real, fmIn({ claudeCatalog: ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5'] }), FM_NOW);
+  assert.ok(!cat.unlisted.some((u) => /^claude:/.test(u)), `named as unlisted: ${cat.unlisted.join(', ')}`);
+});

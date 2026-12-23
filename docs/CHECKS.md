@@ -33,6 +33,7 @@ How a run exits: always 0, whatever it found. A check reports, it never gates; `
 | `usage-ledger` | `teamclaude-check-usage-ledger.timer` | every 15 min (:02/:17/:32/:47) | The usage ledger itself: an answered sample in the last 15 minutes, and the gateway spend read in the last 2 hours | teamclaude lane | The sampler cannot vouch for itself: a stopped sampler writes nothing (Sen 2026-12-02: "fail when a sample is missed for 15 min"). |
 | `master-red` | `teamclaude-check-master-red.timer` | hourly at :35 | The default branch's newest commit and its check runs (GitHub), and the open Flow rows (`flow list --open --json`): green, red (which workflow and run, since when, which row owns it) or unmeasured | teamclaude lane | The date bomb of #99 kept master red with nobody's row on it (Sen 2026-11-24 06:4x): a red master is a Flow row within the hour (`test/README.md`). |
 | `request-pull` | `teamclaude-check-request-pull.timer` | every 5 min (:04/:09/…) | Copies the proxy's request ledger (one JSONL file per UTC day on the VM, `~/.config/teamclaude-requests/requests-<day>.jsonl`, written at each request's completion) to `~/Projects/plan.realm.watch/data/usage-ledger/requests/`: rsync mirrors the VM into a private staging directory, and a copy is replaced only, by an atomic rename, with a file that starts with exactly its bytes. Fail when the transfer fails or rsync is older than 3.4.0, warn when a VM file differs from its copy other than by growing (the copy is kept) or there is no day file | teamclaude lane | Sen 2026-12-10 (#120 r1 #7, row 6addc194): the 5-minute samples lose what happens between them and across a restart; the per-request log is the durable record, and the plan reads it on familiar. |
+| `gate-host-disk` | `teamclaude-check-gate-host-disk.timer` | hourly at :41 | Root (`/`) free space on the gate hosts (serialhub, gpu0, gpu1) over ssh: under 10 G fails, under 25 G warns. A host that warns or fails is named with its top three consumers. A host that does not answer is UNREAD (a warn, never ok); no host read at all is a fail | teamclaude lane | Sen 2026-12-22 (row e6539510): gpu1 reached 96 % used, 4.9 G free, before anyone looked. The consumers were containerd images (about 27 G of another lane's gate images), the build cache (8.3 G) and model files (21.9 G) |
 
 ### forge-models
 
@@ -78,6 +79,8 @@ Each night it reads what is listed and what is reachable, and probes every liste
 - **fail:** a reachable model is unlisted; a listed one did not answer, or left the seat catalog; deployment drift.
 - **warn:** a source could not be read (each is named); a desktop host is asleep. Katana's failed probe is then not counted as dead. Also warn: a model unlisted on purpose. That is a gateway registry row with `enabled: false` and a non-empty `disabled_reason`, which accounts for its upstream (a Nebius id or a Foundry deployment). `disabled_reason` is a **code**, compared exactly: `no-published-price`, `upstream-deprecated`, `cost`, `quality`, `duplicate`, `policy`, `awaiting-key` or `other`. `awaiting-key` comes from forge-gateway #47, where a provider ships off until its vault item exists and its models inherit the reason (row 1d742c98, 2026-12-01). The line names the model with its code (`unlisted on purpose: nebius:<id> (no-published-price)`). Any other value still accounts for the model, but prints `reason not shown`: the line never prints free text from the registry (the lead's ruling on PR 102). A human note, if wanted, goes in a field the check does not read, such as the row's `note`. A disabled row with no reason accounts for nothing (fail). Added 2026-11-24 (row 1d742c98): Nebius publishes no price for its `-fast` tier, so it cannot get an enabled row.
 - **warn, accepted until a date:** a red named in `forge-direct.json` `accepted` (`{id, until, code, row}`; row 1d742c98, Sen 2026-11-30). The id is the entry's exact id as the line prints it, before ` (`. `until` is a real calendar date-time with a zone (`YYYY-MM-DDTHH:MM[:SS]` then `Z` or `±HH:MM`, at most ±14:00), at most 31 days ahead. Every field is checked by round trip, so `2026-11-31` is refused rather than read as December 1. `code` is from the `disabled_reason` list, and `row` is the 8-character Flow id of the row that removes the red. The line names every one: `accepted until a date: foundry/o1 (deployment failed; other until 2026-12-08, row d0b8aa46)`. After `until` it fails again, with `acceptance expired: <id> (<date>)`. An entry with any field missing or invalid (the id, the date, the code or the row) accepts nothing and fails as a config error. The line names the config path, and every bad entry by its index and id (`in …/forge-direct.json: accepted[2] (id nebius/m)`). Valid entries beside it still apply. So no red becomes a standing exception.
+  - **An id gone from its provider's catalog** (Sen 2026-12-22): `code` `left-catalog` plus `left`, the date it left (`YYYY-MM-DD`, a real date, not after today and not after the review day), with `until` as its review date and `row` the Flow row that reviews it. It covers that id's `not_found` red only: any other error on the same id still fails, and an id with no entry of its own (a fifth disappearance) still fails. The line names each: `accepted until a date: nebius/minimax-m3 (not_found; left the catalog 2026-12-22, review 2027-01-21, row 63aa095e)`. The four Nebius ids that answered at 04:55 on 2026-12-22 and read `not_found` from 11:24 (glm-5.2 from 14:26) are listed this way; `expectedWhileStop` is empty again since forge-gateway #94's cap went live (14:20 that day), so Nebius `auth` reds fail.
+- **warn, expected while a provider's key is stopped:** a gateway probe of a provider named in `forge-direct.json` `expectedWhileStop` (`{provider, errors, until, row, ref}`; Sen 11:2x 2026-12-22: money's Nebius STOP, the key paused until forge-gateway #94's lifetime cap lands, row 6c693fa3) that fails with one of `errors` warns. The line lists every one: `expected while nebius STOP (6c693fa3/fg#94) until 2027-01-05: nebius/hermes-4-405b (auth), …`. Only the named errors are expected (`auth` for Nebius), and never `not_found`: an id gone from the provider's catalog is not explained by a stopped key, so it stays red. `until` follows the acceptance rules (a real date-time with a zone, at most 31 days ahead), so the row cannot outlive the STOP unseen. After it the reds fail again, with `STOP expectation lapsed: nebius (6c693fa3/fg#94, <date>)`. A row with any field missing or invalid, or one naming `not_found`, expects nothing and fails as a config error (`expectedWhileStop[0] (nebius)`). Remove the row when the STOP lifts.
 - **warn, no live seat:** when `/teamclaude/quota` reads `live_seats: 0`, the Claude models are not probed, and the line says `not read: Claude models (the pool has no live seat)`. With no seat, every probe fails, which says nothing about the models. Every Claude model read `error` in the 04:50 runs of 2026-11-25, 26, 28 and 29 (the "seat probes" red); whether the pool was dry each time was not recorded. If the pool cannot be read, the models are probed as before.
 - **ok:** every listed model answered, and nothing reachable is unlisted.
 
@@ -175,6 +178,48 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 - **fail:** the endpoint does not answer or holds no valid `seats` list (a malformed `resets` block included), or no seat has a fresh reading (the probe is down; a stale count must not read as ok).
 - **Informational:** seats without a reading are named.
 - **Example:** `CHECK resets-banked ok · banked: weekly-clearing 2 (soonest expiry Dec 10), 5h-only 14 (soonest expiry Mar 9); spent in 7 days: 2, at 07:45 · next run tomorrow 07:45 · owner teamclaude lane`
+
+### gate-host-disk
+
+- **What it reads.** On each host, `df -Pk /`: the Available column, the space a non-root build can use.
+- **When it reads consumers.** Only on a host under the warn line, so a healthy hour costs one `df` per host. Each
+  consumer read is bounded (`timeout` with a KILL 5 s later) and runs at nice 15 and idle I/O priority (`ionice
+  -c3`); a host without ionice says "(no idle I/O priority)". For docker that priority is the client's: the work
+  the running daemon does for it runs at the daemon's own priority. They are:
+  - docker images, summed by their `com.docker.compose.project` label (read with `docker image inspect`), else by
+    repository. Sizes are `docker image ls`'s (unpacked); an image listed under several tags counts once, and
+    layers shared between images count once per image;
+  - the docker build cache (`docker system df`);
+  - each existing dir in `CHECK_DISK_DIRS`. The default is `~/.cache ~/.claude/projects /var/lib/llama-dev/models
+    ~/models`, `du -xsk`. A dir confirmed not there (its parent can be entered and does not hold it) is skipped; one
+    behind a parent the probe may not enter is unread. A `du` that exits non-zero (a subtree it could not
+    read, a timeout after its first line), or an answer that is not exactly one terminated `<KiB><tab><dir>` record,
+    gives no size for that dir, and the host is marked "(dir unreadable)". Notes stay with the host that sent them.
+  - A docker that is installed but cannot be read is named "(docker unreadable)", and so is one read only in
+    part: any docker read that exits non-zero, an image `inspect` gives no line for, a size that does not parse
+    (on every row, a repeated image's too), a `system df` row of an unknown type or of 1 PB or more, a docker
+    total (every counted consumer together) of 1 PB or more, a blank record anywhere in an answer, an answer
+    whose last line is unterminated, a `system df` without its Build Cache row. The entries it did read are still named. Labels are made safe on the host (characters outside the
+    line protocol's set become `_`, at most 100 characters), so docker metadata never unreads a valid reading. A host without docker (gpu0
+    on 2026-12-23) has no docker entries. The label is read as `index .Config "Labels"`: docker 29 reads `.Config`
+    as a map with missingkey=error, so `.Config.Labels` fails for every image without labels (21 of 27 on gpu1,
+    2026-12-23; until r3 that failure was silent and those images fell back to their repository).
+- **UNREAD.** The answer is taken as bytes: a NUL becomes a visible byte before bash reads it (bash drops NULs,
+  and the digits around one would join), and trailing lines are kept, so a NUL or a blank line anywhere breaks the
+  shape below. The transport is read first: a timeout (124, or 137 after the KILL) or ssh's own failure (255) is
+  "UNREAD (no answer)", and any other non-zero exit is "UNREAD (no free-space reading)", whatever was printed
+  before it. Then the whole answer: its first line must be `free_kb N size_kb N` with a size above 0 and free not
+  above it, else "UNREAD (no free-space reading)"; every later line must be a `use`, a `note`, or the closing `end`, which must be last and end in a
+  newline, else "UNREAD
+  (answer not in the probe shape)". That covers a cut-off answer, and a consumer line from a host above the
+  warn line (the probe reads none there). None of these is ever counted as ok.
+- **The probe** is `gate-host-disk-probe.sh`, sent over ssh's stdin (BatchMode, 8 s connect timeout), so nothing is
+  installed on the hosts. It reads `/` only from a `df -Pk /` that exits 0 and prints exactly its header and one
+  six-field record mounted on `/` that can be true: Capacity `N%`, a size above 0, Used plus Available within it. A
+  negative Available (root's writes into the reserved blocks) is read as 0 free, so that host fails. The capture must be exactly those two lines, each terminated, with no NUL anywhere. Anything else exits 3
+  with nothing printed. A dir entry in `CHECK_DISK_DIRS` is at most 100 characters. It runs on the host under its own
+  deadline (`timeout -k 10 240`), inside the local 300 s bound on ssh (KILL 10 s later).
+- **Example (live, 2026-12-22 16:42, run by hand from the repo):** `CHECK gate-host-disk warn · gpu0 19.0G free, under 25G: ~/.cache 14.6G, ~/.claude/projects 10.4G; gpu1 14.5G free, under 25G: /var/lib/llama-dev/models 21.8G, ~/.claude/projects 10.4G, ~/.cache 8.9G; serialhub 56.3G free, at 16:42 · next run in 1 h · owner teamclaude lane`. gpu1's largest docker entries that hour were an image repository at 7.9G and the build cache at 7.5G, below its top three.
 
 ### request-pull
 
@@ -304,7 +349,7 @@ The script does the following:
 To update, run it again with the newer commit. To roll back:
 
 ```
-systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan,proxy-creds,usage-sample,usage-ledger,master-red,request-pull}.timer
+systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan,proxy-creds,usage-sample,usage-ledger,master-red,request-pull,gate-host-disk}.timer
 ```
 
 ## Adding a check

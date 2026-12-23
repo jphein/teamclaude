@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { chmod, cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // `teamclaude update` as a subprocess, run from a copy of the package laid out
 // where an installer puts it: the command reads the install kind off the
@@ -33,7 +33,7 @@ const NPM_STUB = [
  */
 async function runUpdate({ pkgDir, npmRoot }) {
   // The real path: the CLI derives its package root from its own resolved URL.
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'teamclaude-update-')));
+  const dir = await realpath(await tmpDir('teamclaude-update-'));
   try {
     const root = join(dir, pkgDir);
     await mkdir(root, { recursive: true });

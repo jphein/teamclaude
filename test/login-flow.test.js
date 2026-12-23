@@ -2,10 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import { isRemoteSession, codeRace, pasteFromTerminal, openBrowserPrivately, privatePageDir, sweepStalePages, safeParent, STALE_PAGE_MS } from '../src/login-flow.js';
-import { mkdtempSync, mkdirSync, realpathSync, writeFileSync, readFileSync, statSync, existsSync, readdirSync, chmodSync, rmSync, utimesSync, lutimesSync, symlinkSync } from 'node:fs';
+import { mkdirSync, realpathSync, writeFileSync, readFileSync, statSync, existsSync, readdirSync, chmodSync, rmSync, utimesSync, lutimesSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // The pieces both OAuth logins share: whether a browser opened here would be
 // one anybody sees, and the race between the browser's redirect and a paste.
@@ -165,7 +166,7 @@ test('paste prompt: closes when the browser wins, without calling onEnd', async 
  * its directory's) while the page is still there. Returns where those land.
  */
 function recordingOpener(t) {
-  const bin = mkdtempSync(join(tmpdir(), 'tc-f20-bin-'));
+  const bin = tmpDirSync('tc-f20-bin-');
   const rec = join(bin, 'rec');
   writeFileSync(join(bin, 'xdg-open'), [
     '#!/bin/sh',
@@ -199,7 +200,7 @@ const linuxOnly = { skip: process.platform !== 'linux' && 'xdg-open is the Linux
 
 test('F20: the opener is handed a private page, never the link; the page forwards to it and goes when asked', linuxOnly, async (t) => {
   const { rec } = recordingOpener(t);
-  const dir = mkdtempSync(join(tmpdir(), 'tc-f20-run-'));
+  const dir = tmpDirSync('tc-f20-run-');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const link = 'https://callback.example/_rest/OAuth2:auth?client_id=c&redirect_uri=polltoken:poll-fixture&x="<y>"';
   const remove = openBrowserPrivately(link, { dir });
@@ -225,7 +226,7 @@ test('F20: the opener is handed a private page, never the link; the page forward
 
 test('F20: a link that is not http(s) opens nothing and leaves no page', linuxOnly, async (t) => {
   const { rec } = recordingOpener(t);
-  const dir = mkdtempSync(join(tmpdir(), 'tc-f20-run-'));
+  const dir = tmpDirSync('tc-f20-run-');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const realErr = console.error;
   const said = [];
@@ -243,7 +244,7 @@ test('F20: a link that is not http(s) opens nothing and leaves no page', linuxOn
 });
 
 test('F20: the page goes in XDG_RUNTIME_DIR only when no one else may enter it', { skip: typeof process.getuid !== 'function' && 'no uids here' }, () => {
-  const run = mkdtempSync(join(tmpdir(), 'tc-f20-xdg-'));
+  const run = tmpDirSync('tc-f20-xdg-');
   try {
     chmodSync(run, 0o700);
     assert.equal(privatePageDir({ XDG_RUNTIME_DIR: run }), run);
@@ -258,7 +259,7 @@ test('F20: the page goes in XDG_RUNTIME_DIR only when no one else may enter it',
 });
 
 test('F20 r1: on Windows nothing is opened and no page is written', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-f20-win-'));
+  const dir = tmpDirSync('tc-f20-win-');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const real = Object.getOwnPropertyDescriptor(process, 'platform');
   const realErr = console.error;
@@ -277,7 +278,7 @@ test('F20 r1: on Windows nothing is opened and no page is written', async (t) =>
 
 test('F20 r4: the page goes by itself once the browser has had time to read it', linuxOnly, async (t) => {
   recordingOpener(t);
-  const dir = mkdtempSync(join(tmpdir(), 'tc-f20-ttl-'));
+  const dir = tmpDirSync('tc-f20-ttl-');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   // A leftover from a run that ended on a signal, older than the poll token: opening a page sweeps it.
   const left = join(dir, 'teamclaude-open-left');
@@ -291,13 +292,13 @@ test('F20 r4: the page goes by itself once the browser has had time to read it',
 });
 
 test('F20 r4: a page left behind (a process ended on a signal) is swept once the poll token has lapsed, and only ours', { skip: typeof process.getuid !== 'function' && 'no uids here' }, () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-f20-sweep-'));
+  const dir = tmpDirSync('tc-f20-sweep-');
   try {
     const old = join(dir, 'teamclaude-open-old');
     const fresh = join(dir, 'teamclaude-open-new');
     const other = join(dir, 'something-else');
     for (const d of [old, fresh, other]) { mkdirSync(d, { mode: 0o700 }); writeFileSync(join(d, 'open.html'), 'x', { mode: 0o600 }); }
-    const target = mkdtempSync(join(tmpdir(), 'tc-f20-target-'));
+    const target = tmpDirSync('tc-f20-target-');
     symlinkSync(target, join(dir, 'teamclaude-open-link'));
     const past = (Date.now() - STALE_PAGE_MS - 60_000) / 1000;
     for (const d of [old, other]) utimesSync(d, past, past);
@@ -313,7 +314,7 @@ test('F20 r4: a page left behind (a process ended on a signal) is swept once the
 });
 
 test('F20 r5: no page and no sweep where other users could change the directory; sticky and private dirs are fine', { skip: typeof process.getuid !== 'function' && 'no uids here' }, async (t) => {
-  const base = mkdtempSync(join(tmpdir(), 'tc-f20-parent-'));
+  const base = tmpDirSync('tc-f20-parent-');
   t.after(() => { chmodSync(base, 0o700); rmSync(base, { recursive: true, force: true }); });
   const past = (Date.now() - STALE_PAGE_MS - 60_000) / 1000;
   const leftover = (dir) => { const l = join(dir, 'teamclaude-open-left'); mkdirSync(l, { mode: 0o700 }); utimesSync(l, past, past); return l; };

@@ -4,11 +4,11 @@ import http from 'node:http';
 import { EventEmitter } from 'node:events';
 import { ReadableStream } from 'node:stream/web';
 import { TextEncoder } from 'node:util';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, resolveLogLevel, resolveLogMaxBodyBytes, streamResponse } from '../src/server.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -49,7 +49,7 @@ const REQ_MARKER = 'QQQREQUESTBODYQQQ';
 const RES_MARKER = 'ZZZRESPONSEBODYZZZ';
 
 test('logLevel "headers" logs both heads and neither body', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-loglevel-'));
+  const dir = tmpDirSync('tc-loglevel-');
   const upstream = http.createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ marker: RES_MARKER }));
@@ -82,7 +82,7 @@ test('logLevel "headers" logs both heads and neither body', { timeout: 20000 }, 
 // tail costs nothing — and the tail is where the newest message and the latest
 // tool result live.
 test('logMaxBodyBytes keeps the head and the tail of a complete body, drops the middle', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logcap-'));
+  const dir = tmpDirSync('tc-logcap-');
   const HEAD = 'HHHHEADHHH';
   const MID = 'MMMMIDMMM';
   const TAIL = 'TTTTAILTTT';
@@ -117,7 +117,7 @@ test('logMaxBodyBytes keeps the head and the tail of a complete body, drops the 
 // The streamed path cannot keep a tail: buffering one would break the property
 // that a request blocking mid-stream leaves its partial body readable on disk.
 test('logMaxBodyBytes truncates a streamed body from the head only', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logcap-sse-'));
+  const dir = tmpDirSync('tc-logcap-sse-');
   const TAIL = 'TTTTAILTTT';
   const upstream = http.createServer(async (_req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -150,7 +150,7 @@ test('logMaxBodyBytes truncates a streamed body from the head only', { timeout: 
 // Regression pin, not a red test: a config that sets only logDir keeps the
 // fidelity it has today.
 test('a config with only logDir still logs both bodies in full', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logdefault-'));
+  const dir = tmpDirSync('tc-logdefault-');
   const upstream = http.createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ marker: RES_MARKER }));
@@ -179,7 +179,7 @@ test('a config with only logDir still logs both bodies in full', { timeout: 2000
 });
 
 test('logLevel "off" leaves the directory empty', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logoff-'));
+  const dir = tmpDirSync('tc-logoff-');
   const upstream = http.createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ marker: RES_MARKER }));
@@ -212,7 +212,7 @@ test('resolveLogLevel accepts the three modes and falls back to body', () => {
 });
 
 test('logLevel "headers" writes no section for a streamed body', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-loghdr-sse-'));
+  const dir = tmpDirSync('tc-loghdr-sse-');
   const upstream = http.createServer(async (_req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write(`event: message_start\ndata: {"marker":"${RES_MARKER}"}\n\n`);
@@ -263,7 +263,7 @@ test('resolveLogMaxBodyBytes reads each input shape', () => {
 // note describing what the cap dropped would be lost on exactly the path where
 // a reader most needs to tell a capped body from a severed one.
 test('the truncation note survives a stream that dies mid-body', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logcap-abort-'));
+  const dir = tmpDirSync('tc-logcap-abort-');
   const upstream = http.createServer(async (_req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     for (let i = 0; i < 8; i++) res.write(`event: chunk\ndata: ${'x'.repeat(500)}\n\n`);
@@ -295,7 +295,7 @@ test('the truncation note survives a stream that dies mid-body', { timeout: 2000
 // The cap applies to the request direction too, which is the headline case:
 // Claude Code re-sends the whole context on every turn.
 test('logMaxBodyBytes truncates the request body and still forwards it whole', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logcap-req-'));
+  const dir = tmpDirSync('tc-logcap-req-');
   const HEAD = 'HHHHEADHHH';
   const MID = 'MMMMIDMMM';
   const TAIL = 'TTTTAILTTT';
@@ -366,7 +366,7 @@ test('BodyWriter: a pretty-printed section writes at most PRETTY_OUTPUT_FACTOR x
  * @param {number} total
  */
 async function relayWithLog(t, contentType, total) {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logdrain-'));
+  const dir = tmpDirSync('tc-logdrain-');
   const CHUNK = 64 * 1024;
   const chunk = Buffer.alloc(CHUNK, 0x61);
   const upstream = http.createServer((req, res) => {

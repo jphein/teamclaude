@@ -5,9 +5,9 @@ import {
   GRACE_MS, POST_RESET_BUFFER_MS, TOUCH_OFFSET_MS, planWindow,
 } from '../src/warm-stagger.js';
 import { AccountManager } from '../src/account-manager.js';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // JP 2026-11-09 08:4x: "touch all active accounts several hours before I get
 // up, that way if I use all the tokens then I only have to wait minutes for the
@@ -327,7 +327,7 @@ test('each morning the slots go only to seats that can be touched: no holes for 
 });
 
 test('a restart keeps the morning plan and never replays a served slot', async () => {
-  const statePath = join(mkdtempSync(join(tmpdir(), 'tc-stagger-')), 'stagger.json');
+  const statePath = join(tmpDirSync('tc-stagger-'), 'stagger.json');
   const h = harness(['a', 'b'], { statePath });
   h.st.configure(cfg);
   await h.advance(at('02:05'));
@@ -346,7 +346,7 @@ test('a restart keeps the morning plan and never replays a served slot', async (
 });
 
 test('a plan from an earlier day is not reused', () => {
-  const statePath = join(mkdtempSync(join(tmpdir(), 'tc-stagger-')), 'stagger.json');
+  const statePath = join(tmpDirSync('tc-stagger-'), 'stagger.json');
   const h = harness(['a', 'b'], { statePath, now: at('01:00') });
   h.st.configure(cfg);
   const h2 = harness(['a', 'b'], { statePath, now: at('03:00', 1) });
@@ -355,7 +355,7 @@ test('a plan from an earlier day is not reused', () => {
 });
 
 test('a slot whose record cannot be written is not sent', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-stagger-'));
+  const dir = tmpDirSync('tc-stagger-');
   const h = harness(['a'], { statePath: join(dir, 'missing-dir', 'stagger.json') });
   h.st.configure(cfg);
   await h.advance(at('02:05'));
@@ -364,7 +364,7 @@ test('a slot whose record cannot be written is not sent', async () => {
 });
 
 test('a malformed state file is ignored as a whole', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-stagger-'));
+  const dir = tmpDirSync('tc-stagger-');
   const statePath = join(dir, 'stagger.json');
   writeFileSync(statePath, '{"signature":"x","planAt":null,"slots":{"a":120},"served":{"a@120":1e400}}');
   const h = harness(['a'], { statePath });

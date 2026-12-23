@@ -227,6 +227,37 @@ test('a failover hop reads the advisor model the way selection did', () => {
   });
 });
 
+// upstream cb5ee71 (its `unserved` half; W3x): under strict a one-hop failover
+// sets the advisor aside, as selection's degrade does, when no account of the
+// provider can serve it, tried ones included.
+test('strict: with no account able to serve the advisor, a failover hop routes by the request model', () => {
+  const am = new AccountManager([oauth('a'), oauth('b'), oauth('c')], 0.98);
+  for (const account of am.accounts) spendFable(account);
+  capture(() => {
+    const first = am.getActiveAccount(null, OPUS, FABLE);
+    assert.equal(first?.name, 'a');
+    assert.equal(am.pickAlternate(new Set([first.index]), OPUS, FABLE)?.name, 'b');
+  });
+});
+
+test('strict: an advisor family every seat sits out for usage credits is set aside on a hop too', () => {
+  const am = new AccountManager([oauth('a'), oauth('b')], 0.98);
+  capture(() => {
+    for (const account of am.accounts) am.markFamilyRefused(account.index, FABLE);
+    assert.equal(am.pickAlternate(new Set([0]), OPUS, FABLE)?.name, 'b');
+  });
+});
+
+test('strict: a hop off the only account that can serve the advisor keeps it, counting tried accounts', () => {
+  // `b` alone serves the advisor (the route). Off a and b, c cannot serve it,
+  // but b can, tried or not: the advisor is kept and the hop finds nothing.
+  const am = fleet();
+  capture(() => {
+    assert.equal(am.pickAlternate(new Set([0, 1]), OPUS, FABLE), null);
+    assert.equal(am.pickAlternate(new Set([0]), OPUS, FABLE)?.name, 'b');
+  });
+});
+
 test('no eligible account still degrades to the request model, in both modes', () => {
   for (const advisorEligibility of ['strict', 'prefer']) {
     const am = new AccountManager([oauth('a'), oauth('b')], 0.98, { advisorEligibility });

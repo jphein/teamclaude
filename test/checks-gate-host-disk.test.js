@@ -415,3 +415,24 @@ test('DISK: every system df row is a known type with a size, else docker is a pa
   assert.doesNotMatch(line, /docker unreadable/, line);   // the four real row types, as docker 29 prints them
   assert.match(line, /docker build cache 7\.5G/, line);
 });
+
+// xreview #212 r6 (12-23): df numbers are decimal even with a leading zero; the docker bound is on the total; the
+// other system df rows are bounded too
+test('DISK: a leading zero in a df number is decimal, never octal', () => {
+  const head = 'Filesystem 1024-blocks Used Available Capacity Mounted on';
+  // 0100000000 read as octal is 16777216 and would fit; as decimal Used + Available overruns the size
+  let f = fleet({ gpu0: { df: `${head}\n/dev/sda1 ${SIZE} 0100000000 50000000 50% /` } });
+  assert.match(check(f).line, /^CHECK gate-host-disk fail · gpu0 UNREAD \(no free-space reading\), at /);
+  // 080000000 is no octal number at all: a valid record, not an arithmetic error
+  f = fleet({ gpu0: { df: `${head}\n/dev/sda1 ${SIZE} 080000000 ${40 * G} 66% /` } });
+  assert.match(check(f).line, /^CHECK gate-host-disk ok · gpu0 40\.0G free, at /);
+});
+
+test('DISK: the docker bound is on the total; a system df row no disk holds is a partial read', () => {
+  const two = [{ id: 1, repo: 'a', size: '600TB' }, { id: 2, repo: 'b', size: '600TB' }];   // each under 1 PB, 1.2 PB together
+  for (const s of [{ docker: two }, { docker: [{ id: 1, repo: 'app', size: '2GB' }], sdfRaw: 'Images|999999999TB\\nBuild Cache|0B\\n' }]) {
+    const f = fleet({ gpu0: { free: 5 * G, ...s }, gpu1: { free: 56 * G } });
+    assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
+      /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: .*\(docker unreadable\); gpu1 56\.0G free, at /, JSON.stringify(s));
+  }
+});

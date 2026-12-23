@@ -14,9 +14,10 @@ const SIZE = 120 * G;
 function exe(f, body) { writeFileSync(f, `#!/bin/bash\n${body}\n`); chmodSync(f, 0o755); }
 
 /**
- * A fleet of fake hosts. spec[host] = { free (KiB) | df (raw df body) | down, docker (inspect lines) | null,
- * cache (build cache Size string), du: { dir: KiB } }.
+ * A fleet of fake hosts. spec[host] = { free (KiB) | df (raw df body) | down, docker ([{ id, repo, size, proj }],
+ * one entry per `image ls` row) | null, cache (build cache Size string), du: { dir: KiB } }.
  */
+const sha = (n) => `sha256:${String(n).repeat(64).slice(0, 64)}`;
 function fleet(spec) {
   const d = fresh();
   for (const [h, s] of Object.entries(spec)) {
@@ -27,9 +28,12 @@ function fleet(spec) {
     if (s.docker) {
       exe(join(bin, 'docker'), `case "$1" in
   info) exit 0 ;;
-  image) [ "$2" = ls ] && { printf '%s\\n' ${s.docker.map((_, i) => `img${i}`).join(' ')}; exit 0; }
+  image) [ "$2" = ls ] && { cat <<'EOF'
+${s.docker.map((i) => `${sha(i.id)}|${i.repo}|${i.size}`).join('\n')}
+EOF
+         exit 0; }
          [ "$2" = inspect ] && { cat <<'EOF'
-${s.docker.join('\n')}
+${[...new Map(s.docker.map((i) => [i.id, `${sha(i.id)}|${i.proj ?? ''}`])).values()].join('\n')}
 EOF
          exit 0; } ;;
   system) printf 'Images|1GB\\nBuild Cache|%s\\n' '${s.cache ?? '0B'}'; exit 0 ;;
@@ -38,10 +42,12 @@ exit 1`);
     } else if (s.docker === null) {
       exe(join(bin, 'docker'), 'exit 1'); // installed but its daemon cannot be read
     }
-    // du reports the configured size for a known dir and leaves a mark that it ran
-    const du = Object.entries(s.du ?? {}).map(([k, v]) => `  "${k.replace('~', home)}") echo "${v}	$2" ;;`).join('\n');
+    // du reports the configured size for a known dir and leaves a mark that it ran. A key starting ~/ is in the fake
+    // host's home; an absolute key (a model dir) is placed under that home too, at the same tail
+    const at = (k) => (k.startsWith('~/') ? join(home, k.slice(2)) : join(home, k));
+    const du = Object.entries(s.du ?? {}).map(([k, v]) => `  "${at(k)}") echo "${v}	$2" ;;`).join('\n');
     exe(join(bin, 'du'), `touch "${join(d, `du-ran-${h}`)}"\ncase "$2" in\n${du}\n  *) exit 1 ;;\nesac`);
-    for (const k of Object.keys(s.du ?? {})) mkdirSync(k.replace('~', home), { recursive: true });
+    for (const k of Object.keys(s.du ?? {})) mkdirSync(at(k), { recursive: true });
   }
   const down = Object.entries(spec).filter(([, s]) => s.down).map(([h]) => h);
   const ssh = join(d, 'ssh');
@@ -50,7 +56,8 @@ case " ${down.join(' ')} " in *" $h "*) echo "ssh: connect to host $h port 22: N
 export PATH="${join(d, 'bin')}/$h:$PATH" HOME="${join(d, 'home')}/$h"
 # a host given no docker has none, whatever the test host itself has installed
 [ -x "${join(d, 'bin')}/$h/docker" ] || export GATE_DISK_DOCKER=docker-not-on-this-fixture-host
-exec "$@"`);
+# like ssh, the remote command is the arguments joined into one line for the remote shell
+exec bash -c "$*"`);
   return { d, ssh, hosts: Object.keys(spec).join(' ') };
 }
 const check = (f, env = {}) => run('gate-host-disk.sh', { CHECK_DISK_SSH: f.ssh, CHECK_HOSTS: f.hosts, ...env });
@@ -91,7 +98,13 @@ test('DISK: docker images are summed by compose project, else by repository, wit
   const f = fleet({
     gpu1: {
       free: 14 * G,
-      docker: ['leihbase|leihbase-app:1 |4294967296', 'leihbase|leihbase-db:1 |2147483648', '|car-coop-local-gate:latest |3221225472', '| |1073741824'],
+      // image ls sizes (unpacked, decimal units); car-coop is listed under two tags and counts once
+      docker: [
+        { id: 1, repo: 'leihbase-app', size: '4.29GB', proj: 'leihbase' }, { id: 2, repo: 'leihbase-db', size: '2.15GB', proj: 'leihbase' },
+        // docker's template prints "<no value>" for an image without the label (measured on a gate host)
+        { id: 3, repo: 'car-coop-local-gate', size: '3.22GB', proj: '<no value>' }, { id: 3, repo: 'car-coop-local-gate', size: '3.22GB' },
+        { id: 4, repo: '<none>', size: '1.07GB' }, { id: 5, repo: 'ruby', size: 'N/A' },
+      ],
       cache: '8.075GB',
     },
   });

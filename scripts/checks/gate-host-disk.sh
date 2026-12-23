@@ -57,7 +57,7 @@ for h in "${hosts[@]}"; do
   free=${BASH_REMATCH[1]}
   # then the whole answer: the reading, the probe's own lines, and "end" last. Anything else, a cut-off answer, or a
   # consumer line from a host above the warn line (the probe reads none there) is outside the protocol: UNREAD.
-  n=${#L[@]} items=() note="" odd=0
+  n=${#L[@]} items=() note="" odd=0 noio="" dirnote=""   # per host: an unread host's notes stay with it (r8)
   [ "$n" -ge 2 ] && [ "${L[n-1]}" = end ] && [[ "$out" == *$'\n'end$'\n' ]] || odd=1   # end, terminated, last
   [ "$free" -lt "$warn_kb" ] || [ "$n" = 2 ] || odd=1
   m=$((n >= 2 ? n - 2 : 0))
@@ -70,7 +70,7 @@ for h in "${hosts[@]}"; do
   done
   [ "$odd" = 0 ] || { unread+=("$h UNREAD (answer not in the probe shape)"); continue; }
   if [ "$free" -ge "$warn_kb" ]; then fine+=("$h $(gib "$free") free"); continue; fi
-  note="$note${dirnote-}${noio-}"; unset noio dirnote
+  note="$note$dirnote$noio"
   top=""
   if [ ${#items[@]} -gt 0 ]; then
     while IFS=$'\t' read -r kb label; do top+="${top:+, }$label $(gib "$kb")"; done \

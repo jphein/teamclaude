@@ -311,7 +311,7 @@ test('r1 #2: C1 CSI/OSC, DCS/SOS/PM/APC, two-character ESC commands and a cut-sh
     ['a\x9b2Jb', 'ab'],                    // C1 CSI
     ['a\x9b31', 'a'],                      // C1 CSI cut short
     ['a\x1b[31', 'a'],                     // CSI cut short at the end
-    ['a\x1b[31éb', 'aéb'],       // CSI cut short by a non-ASCII character
+    ['a\x1b[31éb', 'a'],         // a non-ASCII character inside a CSI is an ignored byte (r4 #2 (c)): to the final b
     ['a\x1bPpayload\x1b\\b', 'ab'],        // DCS
     ['a\x90payload\x9cb', 'ab'],           // C1 DCS
     ['a\x1bXsos\x1b\\b', 'ab'],            // SOS
@@ -611,4 +611,192 @@ test('r3: a C0 or DEL inside a two-character ESC command, or before an introduce
   ]);
   for (const [input, want] of cases) assert.equal(terminalLine(input), want, JSON.stringify(input));
   assert.equal(terminalLine('a\x1b\x07[31mb', { sgr: safeText.sgrPalette(['31']) }), 'ab', 'not a palette SGR');
+});
+
+// ── xreview r4 (PR 201) ─────────────────────────────────────────────────────
+
+// #1: CSI-ignore. After an intermediate (0x20-0x2F), a parameter byte (0x30-0x3F) puts a VT parser into
+// csi_ignore, which still runs to the final byte (0x40-0x7E): the whole sequence goes, in both introducer forms.
+test('r4 #1: a CSI with a parameter after an intermediate (csi_ignore) goes whole, through its final byte', () => {
+  const cases = /** @type {Array<[string, string]>} */ ([
+    ['a\x1b[1 2mSECRET', 'aSECRET'],        // the review's case
+    ['a\x9b1 2mSECRET', 'aSECRET'],         // 8-bit CSI
+    ['a\x1b[1 2\x07mX', 'aX'],              // BEL inside the ignored tail
+    ['a\x9b1 2\x7fmX', 'aX'],               // DEL inside it
+    ['a\x1b[1 2\tm\x1b[1 ;mX', 'aX'],       // TAB; two of them
+    ['a\x1b[?1:2 3mX', 'aX'],               // `:` and a private marker
+    ['a\x1b[1 2\x18mX', 'amX'],             // CAN cancels: what follows is text
+    ['a\x9b1 2\x1amX', 'amX'],              // SUB
+    ['a\x1b[1 2\x1b[1mX', 'aX'],            // ESC: the next sequence
+    ['a\x1b[1 23', 'a'],                    // cut short at the end of the value
+    ['a\x9b1 2;3', 'a'],
+  ]);
+  for (const [input, want] of cases) assert.equal(terminalLine(input), want, JSON.stringify(input));
+  assert.equal(terminalLine('a\x1b[1 2mX', { sgr: () => true }), 'aX', 'csi_ignore is never a kept SGR');
+});
+
+// #2: terminalLine against a REFERENCE: the VT500-series parser of vt100.net (Paul Williams, "A parser for DEC's
+// ANSI-compatible video terminals", the state diagram), written out state by state here, independently of
+// src/safe-text.js. It prints only what a terminal prints: a character that reaches `print` in ground.
+//
+// On top of the diagram, the choices this repo made; each HIDES MORE than the diagram, never less:
+//   (a) HOLD (xreview r2 #2): a string control (OSC; DCS, SOS, PM, APC) is hidden to ITS OWN terminator (OSC: BEL
+//       or ST; the others: ST; ST is ESC \ or 0x9C) or the end of the value. A terminal aborts one at an ESC, CAN,
+//       SUB or C1 and prints what follows; that text is hidden here until the terminator. While a hold is open
+//       the parser still runs, so a sequence the hold ends inside of is hidden to its end too.
+//   (b) in ground, \p{Cf} other than ZWJ and ZWNJ, and \p{Cs}, are not printed (xreview r2 #5, r3 #3); C0, DEL
+//       and C1 are never printed (a terminal executes them; nothing is drawn either way).
+//   (c) the diagram is for bytes: a code point U+00A0 or above inside a sequence is, here, the final byte of an
+//       ESC command (escape, escape_intermediate), an ignored byte of a CSI (csi_ignore) and payload of a string,
+//       so it is hidden with the sequence rather than ending it and being drawn.
+// `vt500(s, { hold: false })` is the diagram with (b) and (c) only: the test checks that terminalLine prints a
+// SUBSET of what it prints, position for position, on every input.
+const isC0x = (/** @type {number} */ c) => c <= 0x17 || c === 0x19 || (c >= 0x1c && c <= 0x1f);   // executed in a sequence
+const STRING_STATES = new Set(['osc_string', 'dcs_entry', 'dcs_param', 'dcs_intermediate', 'dcs_passthrough', 'dcs_ignore', 'sos_pm_apc_string']);
+
+/** @param {string} s @param {{ hold?: boolean, keepSgr?: boolean }} [opts] */
+function vt500(s, { hold: useHold = true, keepSgr = false } = {}) {
+  let state = 'ground';
+  /** @type {null | 'osc' | 'str'} */
+  let hold = null;
+  let holdEsc = false;
+  let escAt = -1;
+  let out = '';
+  /** @type {number[]} */
+  const printed = [];
+  for (let i = 0; i < s.length;) {
+    const c = /** @type {number} */ (s.codePointAt(i));
+    const len = c > 0xffff ? 2 : 1;
+    const ch = s.slice(i, i + len);
+    const held = hold !== null;
+    let closes = false;
+    if (held) {
+      closes = c === 0x9c || (holdEsc && c === 0x5c) || (hold === 'osc' && c === 0x07);
+      holdEsc = c === 0x1b;
+    }
+    const from = state;
+    // "anywhere" transitions
+    if (c === 0x18 || c === 0x1a) state = 'ground';
+    else if (c === 0x1b) { state = 'escape'; escAt = i; }
+    else if (c === 0x9b) state = 'csi_entry';
+    else if (c === 0x9d) state = 'osc_string';
+    else if (c === 0x90) state = 'dcs_entry';
+    else if (c === 0x98 || c === 0x9e || c === 0x9f) state = 'sos_pm_apc_string';
+    else if (c >= 0x80 && c <= 0x9f) state = 'ground';          // the other C1, ST (0x9C) among them: executed
+    else {
+      const wide = c >= 0xa0;                                     // (c)
+      switch (state) {
+        case 'ground':
+          if (c >= 0x20 && c !== 0x7f && !held
+            && !(wide && /^[\p{Cf}\p{Cs}]$/u.test(ch) && c !== 0x200c && c !== 0x200d)) { out += ch; printed.push(i); }   // (b)
+          break;
+        case 'escape':
+          if (isC0x(c) || c === 0x7f) break;
+          if (c >= 0x20 && c <= 0x2f) state = 'escape_intermediate';
+          else if (c === 0x5b) state = 'csi_entry';
+          else if (c === 0x5d) state = 'osc_string';
+          else if (c === 0x50) state = 'dcs_entry';
+          else if (c === 0x58 || c === 0x5e || c === 0x5f) state = 'sos_pm_apc_string';
+          else state = 'ground';                                  // esc_dispatch (0x30-0x7E; (c) for wide)
+          break;
+        case 'escape_intermediate':
+          if (isC0x(c) || c === 0x7f || (c >= 0x20 && c <= 0x2f)) break;
+          state = 'ground';                                       // esc_dispatch
+          break;
+        case 'csi_entry':
+        case 'csi_param':
+        case 'csi_intermediate':
+        case 'csi_ignore':
+          if (isC0x(c) || c === 0x7f) break;                     // execute / ignore, stay
+          if (c >= 0x40 && c <= 0x7e) {                          // csi_dispatch, or the end of csi_ignore
+            if (keepSgr && state !== 'csi_ignore' && !held && /^\x1b\[[0-9;]*m$/.test(s.slice(escAt, i + 1))) out += s.slice(escAt, i + 1);
+            state = 'ground';
+          } else if (wide) state = 'csi_ignore';                 // (c)
+          else if (state === 'csi_ignore') { /* 0x20-0x3F ignored */ }
+          else if (c >= 0x20 && c <= 0x2f) state = 'csi_intermediate';
+          else if (state === 'csi_intermediate') state = 'csi_ignore';        // a parameter after an intermediate
+          else if (c === 0x3a || (state === 'csi_param' && c >= 0x3c)) state = 'csi_ignore';
+          else state = 'csi_param';
+          break;
+        case 'osc_string':
+          if (c === 0x07) state = 'ground';                      // xterm: BEL ends an OSC
+          break;
+        case 'dcs_entry':
+        case 'dcs_param':
+        case 'dcs_intermediate':
+          if (isC0x(c) || c === 0x7f) break;
+          if (c >= 0x40 && c <= 0x7e) state = 'dcs_passthrough';
+          else if (wide) state = 'dcs_ignore';
+          else if (c >= 0x20 && c <= 0x2f) state = 'dcs_intermediate';
+          else if (state === 'dcs_intermediate' || c === 0x3a || (state === 'dcs_param' && c >= 0x3c)) state = 'dcs_ignore';
+          else state = 'dcs_param';
+          break;
+        default:                                                  // dcs_passthrough, dcs_ignore, sos_pm_apc_string: to ST
+          break;
+      }
+    }
+    void from;
+    if (closes) hold = null;
+    if (useHold && hold === null && STRING_STATES.has(state)) { hold = state === 'osc_string' ? 'osc' : 'str'; holdEsc = false; }   // (a)
+    i += len;
+  }
+  return { out, printed };
+}
+
+const HOSTILE = ['\x1b', '[', ']', 'P', '^', '_', 'X', '(', '#', '\\', '\x07', '\x18', '\x1a', '\x7f', '\x9b', '\x9c', '\x9d',
+  '\x90', '\x98', '0', '1', '2', '9', ';', ':', '?', ' ', '/', 'a', 'b', 'm', 'q', '~', '\t', '\r', '\n',
+  '\u200d', '\u200c', '\u202e', 'é', '日', '\ud800', '😀'];
+
+/** `n` strings of 1-24 characters from HOSTILE, the same ones every run. */
+function hostileStrings(/** @type {number} */ n) {
+  let seed = 4;
+  const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648);
+  const all = [];
+  for (let k = 0; k < n; k++) {
+    let s = '';
+    for (let len = 1 + (next() % 24); len > 0; len--) s += HOSTILE[(next() >> 8) % HOSTILE.length];
+    all.push(s);
+  }
+  return all;
+}
+
+test('r4 #2: the reference parser itself, on the cases this file pins', () => {
+  // the diagram's own shapes, so a wrong reference cannot agree with a wrong terminalLine by accident
+  const cases = /** @type {Array<[string, string, string]>} */ ([
+    // input, with the hold (a), the bare diagram
+    ['a\x1b[31mb', 'ab', 'ab'],
+    ['a\x1b[1 2mSECRET', 'aSECRET', 'aSECRET'],
+    ['a\x1b[3\x071mSECRET', 'aSECRET', 'aSECRET'],
+    ['a\x1b[3\x181mX', 'a1mX', 'a1mX'],
+    ['a\x1b(\x070b', 'ab', 'ab'],
+    ['a\x1b\x18(0b', 'a(0b', 'a(0b'],
+    ['a\x1b]0;t\x07b', 'ab', 'ab'],
+    ['a\x1bPq\x1b\\b', 'ab', 'ab'],
+    ['a\x1bPx\x07y\x1b\\b', 'ab', 'ab'],                         // BEL does not end a DCS
+    ['a\x1b]0;hidden\x1b(0PAYLOAD\x07b', 'ab', 'aPAYLOADb'],    // (a): a terminal aborts the OSC at ESC
+    ['a\x1b]0;x\x18PAYLOAD\x07b', 'ab', 'aPAYLOADb'],           // (a): ... and at CAN
+    ['a\x1b]0;x\x9bPAYLOAD\x07b', 'ab', 'aAYLOADb'],            // (a): ... and at a C1 CSI (whose final byte is P)
+    ['a\x1b]x\x1b[1\x07;2mX', 'aX', 'aX'],                       // the hold ends inside a CSI: hidden to its end
+    ['a\x1b]x\x1bPyy\x07zz\x1b\\b', 'ab', 'ab'],                 // the hold ends inside a DCS: hidden to its ST
+    ['a\x1b[31éb', 'a', 'a'],                                     // (c)
+    ['a\u202eb\u200dc', 'ab\u200dc', 'ab\u200dc'],                                    // (b)
+  ]);
+  for (const [input, held, bare] of cases) {
+    assert.equal(vt500(input).out, held, `held ${JSON.stringify(input)}`);
+    assert.equal(vt500(input, { hold: false }).out, bare, `bare ${JSON.stringify(input)}`);
+  }
+});
+
+test('r4 #2: terminalLine prints exactly what the reference prints, and never more than a VT500 does (5000 hostile strings)', () => {
+  const inputs = [...hostileStrings(5000), PAY, HIDDEN, SPLIT];
+  /** @type {string[]} */
+  const wrong = [];
+  for (const s of inputs) {
+    const ref = vt500(s);
+    if (terminalLine(s) !== ref.out) wrong.push(`${JSON.stringify(s)}: ${JSON.stringify(terminalLine(s))} vs ${JSON.stringify(ref.out)}`);
+    else if (terminalLine(s, { sgr: () => true }) !== vt500(s, { keepSgr: true }).out) wrong.push(`sgr kept ${JSON.stringify(s)}`);
+    const bare = new Set(vt500(s, { hold: false }).printed);
+    assert.ok(ref.printed.every((i) => bare.has(i)), `the hold shows what a VT500 hides: ${JSON.stringify(s)}`);
+  }
+  assert.deepEqual(wrong.slice(0, 12), [], `${wrong.length} of ${inputs.length} differ`);
 });

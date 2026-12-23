@@ -63,7 +63,7 @@ export PATH="${join(d, 'bin')}/$h:$PATH" HOME="${join(d, 'home')}/$h"
 ${Object.entries(spec).map(([h, s]) => `[ "$h" = ${h} ] && export GATE_DISK_IONICE=${s.noIonice ? 'ionice-not-on-this-fixture-host' : 'ionice'}`).join('\n')}
 # a transport that misbehaves after or during the answer: extra output, a cut-off answer, an ssh exit code
 ${Object.entries(spec).filter(([, s]) => s.after !== undefined || s.cut || s.exit !== undefined).map(([h, s]) =>
-    `if [ "$h" = ${h} ]; then bash -c "$*" | ${s.cut ? 'head -n 1' : 'cat'}; ${s.after !== undefined ? `printf '%s\\n' '${s.after}';` : ''} exit ${s.exit ?? 0}; fi`).join('\n')}
+    `if [ "$h" = ${h} ]; then bash -c "$*" | ${s.cut ? `head -n ${s.cut === true ? 1 : s.cut}` : 'cat'}; ${s.after !== undefined ? `printf '%s\\n' '${s.after}';` : ''} exit ${s.exit ?? 0}; fi`).join('\n')}
 exec bash -c "$*"`);
   return { d, ssh, hosts: Object.keys(spec).join(' ') };
 }
@@ -175,6 +175,10 @@ test('DISK: a valid reading over a transport that then fails (timeout 124, ssh 2
 test('DISK: an answer cut off before its end line is UNREAD, never a reading', () => {
   const f = fleet({ gpu0: { free: 56 * G, cut: true }, gpu1: { free: 56 * G } });
   assert.match(check(f).line, /^CHECK gate-host-disk warn · gpu0 UNREAD \(answer not in the probe shape\); gpu1 56\.0G free, at /);
+  // a low host cut after its first consumer line: two well-formed lines and no end, so only the end line can tell
+  const g = fleet({ gpu0: { free: 14 * G, cut: 2, du: { '~/.cache': 2 * G, '~/models': 1 * G } }, gpu1: { free: 56 * G } });
+  assert.match(check(g, { CHECK_DISK_DIRS: '~/.cache ~/models' }).line,
+    /^CHECK gate-host-disk warn · gpu0 UNREAD \(answer not in the probe shape\); gpu1 56\.0G free, at /);
 });
 
 test('DISK: any line outside the probe protocol makes the host UNREAD, healthy or low', () => {

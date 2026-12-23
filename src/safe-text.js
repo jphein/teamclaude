@@ -47,7 +47,15 @@ export function sanitizeText(value) {
 //     and goes on reading the CSI (xreview r3 #1: `ESC [ 3 BEL 1 m` is still
 //     an SGR 31); only CAN, SUB and ESC end it, as they do in a terminal, and
 //     what follows CAN or SUB is text;
-//   - a two-character ESC command (ESC ( 0, ESC 7, ESC c, ESC # 8 ...);
+//   - a two-character ESC command (ESC ( 0, ESC 7, ESC c, ESC # 8 ...),
+//     through its final byte, also when it is cut short: ESC and the
+//     intermediates it collected go (a lone ESC is one of these);
+//   - and in each of these a C0 control or DEL between the ESC and the rest
+//     (`ESC ( BEL 0`, `ESC BEL ] ...`) is part of the sequence, as in a CSI:
+//     a terminal executes it and goes on, so ESC BEL ] still opens an OSC and
+//     its payload goes with it (xreview r3, follow-up). CAN, SUB and ESC end
+//     it there, and what follows is text. The SGR a palette may keep is only
+//     the plain form, `ESC [ digits ; m`, with nothing between;
 // and then every control or format character left over, named, not \p{C}:
 // C0 (ESC, BEL, CR, LF, TAB ...), DEL, C1 (0x80-0x9f), a lone surrogate, and
 // every format character \p{Cf} but two: the bidi embeddings, overrides and
@@ -73,7 +81,7 @@ export function sanitizeText(value) {
 // Unlike sanitizeText the spacing is left alone (`replacement` is what each
 // removed piece becomes, '' by default), so a line whose columns were measured
 // keeps them.
-const TERMINAL_CONTROL_SOURCE = String.raw`(\x1b\[[0-9;]*m)|(?:\x1b\]|\x9d)(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c)?|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])(?:[^\x1b\x9c]|\x1b(?!\\))*(?:\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?\x00-\x17\x19\x1c-\x1f\x7f]*[ -/\x00-\x17\x19\x1c-\x1f\x7f]*[@-~]?|\x1b[ -/]*[0-~]|[\x00-\x1f\x7f-\x9f]|(?![\u200c\u200d])\p{Cf}|\p{Cs}`;
+const TERMINAL_CONTROL_SOURCE = String.raw`(\x1b\[[0-9;]*m)|(?:\x1b[\x00-\x17\x19\x1c-\x1f\x7f]*\]|\x9d)(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c)?|(?:\x1b[\x00-\x17\x19\x1c-\x1f\x7f]*[P^_X]|[\x90\x98\x9e\x9f])(?:[^\x1b\x9c]|\x1b(?!\\))*(?:\x1b\\|\x9c)?|(?:\x1b[\x00-\x17\x19\x1c-\x1f\x7f]*\[|\x9b)[0-?\x00-\x17\x19\x1c-\x1f\x7f]*[ -/\x00-\x17\x19\x1c-\x1f\x7f]*[@-~]?|\x1b[ -/\x00-\x17\x19\x1c-\x1f\x7f]*[0-~]?|[\x00-\x1f\x7f-\x9f]|(?![\u200c\u200d])\p{Cf}|\p{Cs}`;
 const TERMINAL_CONTROL = new RegExp(TERMINAL_CONTROL_SOURCE, 'gu');
 const TERMINAL_CONTROL_AT = new RegExp(TERMINAL_CONTROL_SOURCE, 'uy');
 

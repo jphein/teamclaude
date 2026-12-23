@@ -266,7 +266,8 @@ test('r1 #2: unreadable, wrong-schema, empty, missing and stale host reports are
   const fut = { ...clone(fresh1), ts: iso(NOW + 5 * 60_000) };
   doc = build(inp({ route: r, hosts: { a: fresh1, f: fut, o: clone(hosts['familiar-old']) } }), NOW);
   assert.ok(doc.errors.includes('host feed: 2 stale report(s)'), doc.errors.join('; '));
-  assert.equal(row(doc, 'en_GB-cori-high@familiar-piper-cori')?.health.state ?? row(doc, 'en_GB-cori-high').health.state, 'idle');
+  assert.equal(row(doc, 'en_GB-cori-high').health.state, 'idle');
+  assert.equal(row(doc, 'en_GB-cori-high@familiar-piper-cori').health.state, 'stale');   // the report from the future
 });
 
 test('r1 #2: a local gateway model with no host report warns', () => {
@@ -348,10 +349,12 @@ test('r1 #4: only rows of real days in [since, today] with finite, non-negative 
   const sp = { ok: true, rows: [...spend.rows,
     { ...base, day: '2026-12-24' }, { ...base, day: '2026-12-99' }, { ...base, day: '9999' }, { ...base, day: '2026-12-10' },
     { ...base, day: '2026-12-22', requests: -5 }, { ...base, day: '2026-12-22', spend_usd: 'Infinity' }, { ...base, day: '2026-12-22', tokens_in: '7' },
-    { ...base, day: '2026-02-30' }, { ...base, day: 20261222 }] };
+    { ...base, day: '2026-02-30' }, { ...base, day: 20261222 },
+    // inside [since, today] as strings, yet no real day: only the calendar check refuses them
+    { ...base, day: '2026-12-1z' }, { ...base, day: '2026-12-2' }] };
   const doc = build(inp({ spend: sp }), NOW);
   assert.deepEqual(row(doc, 'foundry/gpt-6.1-sol').week, { calls: 15, tokens: 1350, usd: 2 });
-  assert.ok(doc.errors.includes('spend: 9 row(s) rejected'), doc.errors.join('; '));
+  assert.ok(doc.errors.includes('spend: 11 row(s) rejected'), doc.errors.join('; '));
 });
 
 test('r1 #4: unreadable spend leaves every gateway week unknown (null), never zero', () => {

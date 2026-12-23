@@ -87,7 +87,8 @@ if command -v "$dk" >/dev/null 2>&1; then
       $1 == "L" { if (NF < 3 || !digest($2)) { bad = 1; next }
                   v = $0; sub(/^L[|][^|]*[|]/, "", v)   # the label is the rest of the line: it may hold a |
                   if (v == "" || v == "null") { proj[$2] = ""; next }
-                  if (v !~ /^".*"$/) { bad = 1; next }
+                  # one whole JSON string: plain characters and the escapes JSON defines (r11: "a"junk", "a\qb")
+                  if (v !~ /^"([^"\\[:cntrl:]]|\\["\\\/bfnrt]|\\u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])*"$/) { bad = 1; next }
                   v = substr(v, 2, length(v) - 2); gsub(/\\u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|\\./, "_", v)
                   proj[$2] = v; next }   # a JSON escape is one character outside the set: one _
       $1 == "I" { if (NF != 4 || !digest($2)) { bad = 1; next }
@@ -136,7 +137,8 @@ for d in "$@"; do
   # du exits non-zero when it could not read a subtree or timed out after its first line: that total is partial, so it
   # is not printed (xreview #212 r7); pipefail carries du's status through the pipe. A size is one terminated
   # "<KiB><tab><dir>" record and nothing else, read with the df guards (a NUL made visible, the tail kept; r8)
-  if duo=$(low 90 du -xsk "$p" 2>/dev/null | tr '\000' '\001'; r=$?; printf x; exit "$r"); then
+  # -H: a configured dir that is a symlink is measured at its target, not as the link (xreview #212 r11)
+  if duo=$(low 90 du -Hxsk "$p" 2>/dev/null | tr '\000' '\001'; r=$?; printf x; exit "$r"); then
     duo=${duo%x}
     if [[ "$duo" =~ $du_rec ]] && [ "${BASH_REMATCH[2]}" = "$p" ]; then
       echo "use $((10#${BASH_REMATCH[1]})) $d"; continue

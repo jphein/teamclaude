@@ -1,0 +1,163 @@
+// scripts/checks/credit-burn.sh: the Anthropic Team API credit pinned in credit-burn.json ($500, granted 2026-12-06,
+// gone at 2027-01-06 15:52 PST, no rollover) burns out at least 7 days before it expires (Flow 262570f5 item 4, Sen
+// 2026-12-24 09:58). The rate is the mean Claude spend (key aliases jobs and palace) over the last 3 complete UTC days.
+// The tests stand in a fake forge on a PATH without the real one: it answers only `forge spend --since <since> --json`
+// from a fixture and logs each call, so the real ledger is never read.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFileSync, chmodSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { C, fresh, run, LINE } from '../test-helpers/checks-harness.js';
+
+// read per test, so a missing conf fails each test by name rather than the whole file at import
+const conf = () => JSON.parse(readFileSync(join(C, 'credit-burn.json'), 'utf8'));
+const at = (iso) => Math.floor(Date.parse(iso) / 1000);
+// no ~/.local/bin and no ~/.npm-global/bin: the real forge lives there, and must never answer a test
+const SYS_PATH = '/usr/local/bin:/usr/bin:/bin';
+const NOW = '2026-12-24T18:00:00Z';   // complete UTC days: 12-21, 12-22, 12-23; today 12-24
+
+const row = (day, alias, usd) => ({ day, key_alias: alias, provider: 'other', model: 'other', spend_usd: usd, requests: 1, tokens_in: 1, tokens_out: 1 });
+// the gateway's own probe key writes a row most days; it is never Claude spend
+const noise = ['2026-12-20', '2026-12-21', '2026-12-22', '2026-12-23'].map((d) => row(d, 'forge-probe', 0.0018));
+const spend = (rows, extra = {}) => ({ ok: true, schema: 'forge.spend/v1', since: '2026-12-06', today: '2026-12-24', tz: 'UTC', rows: [...noise, ...rows], ...extra });
+
+/**
+ * Run the check against a fake forge.
+ * @param {object|string|null} answer the JSON answer (an object), raw bytes (a string), or null for no forge at all
+ * @param {{ now?: string, exit?: number, env?: Record<string, string> }} [o]
+ */
+function check(answer, o = {}) {
+  const d = fresh(); const bin = join(d, 'bin'); mkdirSync(bin);
+  const log = join(d, 'forge-calls');
+  if (answer !== null) {
+    const fx = join(d, 'answer'); writeFileSync(fx, typeof answer === 'string' ? answer : JSON.stringify(answer));
+    writeFileSync(join(bin, 'forge'), `#!/bin/bash\nprintf '%s\\n' "$*" >> '${log}'\n[ "$*" = "spend --since ${conf().since} --json" ] || exit 9\ncat '${fx}'\nexit ${o.exit ?? 0}\n`);
+    chmodSync(join(bin, 'forge'), 0o755);
+  }
+  const r = run('credit-burn.sh', { PATH: `${bin}:${SYS_PATH}`, CHECK_NOW: String(at(o.now ?? NOW)), ...o.env });
+  const calls = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [];
+  return { ...r, calls };
+}
+// every line carries the same facts, whatever its status
+function shape(line) {
+  assert.match(line, LINE, line);
+  for (const re of [/\$\d+\.\d\d spent, \$\d+\.\d\d left of \$500\.00 \(expires 2027-01-06 15:52 PST\)/, /; today \$\d+\.\d\d; /,
+    /; rate (\$\d+\.\d\d\/day over 12-\d\d\.\.12-\d\d UTC|unknown)/, /; burns out /, /; target \$\d+\.\d\d\/day /, /, at \d\d:\d\d · next run tomorrow 08:05 · owner teamclaude lane$/]) {
+    assert.match(line, re, line);
+  }
+}
+
+test('credit-burn: the shipped conf pins the credit: $500 since 2026-12-06, gone at 2027-01-06 15:52 PST, 7 days margin, jobs and palace', () => {
+  const c = conf();
+  assert.equal(c.total_usd, 500);
+  assert.equal(c.since, '2026-12-06');
+  assert.equal(Date.parse(c.expires), Date.parse('2027-01-06T15:52:00-08:00'));
+  assert.equal(c.margin_days, 7);
+  assert.deepEqual(c.key_aliases, ['jobs', 'palace']);
+  assert.equal(c.display_tz, 'America/Los_Angeles');
+});
+
+test('credit-burn: ok when it burns out on or before expiry minus 7 days; the line carries every fact', () => {
+  // spent 300 (left 200), today 5, rate 60/day -> 3.33 days -> 12-28 02:00Z, before 12-30 23:52Z
+  const r = check(spend([row('2026-12-10', 'jobs', 100), row('2026-12-16', 'palace', 15), row('2026-12-21', 'jobs', 60),
+    row('2026-12-22', 'jobs', 60), row('2026-12-23', 'jobs', 60), row('2026-12-24', 'jobs', 5)]));
+  assert.deepEqual(r.calls, ['spend --since 2026-12-06 --json'], 'the fake forge was asked once, for the conf\'s start date');
+  shape(r.line);
+  assert.match(r.line, /^CHECK credit-burn ok · Anthropic Team API credit: \$300\.00 spent, \$200\.00 left of \$500\.00 \(expires 2027-01-06 15:52 PST\); today \$5\.00; rate \$60\.00\/day over 12-21\.\.12-23 UTC; burns out ~2026-12-27 18:00 PST, on or before 2026-12-30 15:52 PST \(7 days before expiry\); target \$32\.03\/day to burn out by 2026-12-30 15:52 PST, at /, r.line);
+});
+
+test('credit-burn: warn when it burns out after expiry minus 7 days but by expiry', () => {
+  // spent 210 (left 290), rate 30/day -> 9.67 days -> 2027-01-03 10:00Z
+  const r = check(spend([row('2026-12-10', 'jobs', 100), row('2026-12-16', 'palace', 15), row('2026-12-21', 'jobs', 30),
+    row('2026-12-22', 'palace', 30), row('2026-12-23', 'jobs', 30), row('2026-12-24', 'jobs', 5)]));
+  shape(r.line);
+  assert.match(r.line, /^CHECK credit-burn warn · Anthropic Team API credit: \$210\.00 spent, \$290\.00 left .*; rate \$30\.00\/day over 12-21\.\.12-23 UTC; burns out ~2027-01-03 02:00 PST, after 2026-12-30 15:52 PST \(7 days before expiry\); target \$46\.44\/day /, r.line);
+});
+
+test('credit-burn: fail when it burns out after expiry, naming what would expire unspent (the 2026-12-24 ledger)', () => {
+  // the real rows of 2026-12-24 (Sen 09:58): jobs 77.37 + palace 4.16; the last 3 days 2.35 + 3.56 + 51.66
+  const r = check(spend([row('2026-12-16', 'palace', 4.155484), row('2026-12-20', 'jobs', 19.798446), row('2026-12-21', 'jobs', 2.353036),
+    row('2026-12-22', 'jobs', 3.559651), row('2026-12-23', 'jobs', 51.658131)]));
+  shape(r.line);
+  assert.match(r.line, /^CHECK credit-burn fail · Anthropic Team API credit: \$81\.52 spent, \$418\.48 left .*; today \$0\.00; rate \$19\.19\/day over 12-21\.\.12-23 UTC; burns out ~2027-01-15 \d\d:\d\d PST, after expiry \(\$164\.31 would expire unspent\); target \$67\.02\/day /, r.line);
+});
+
+test('credit-burn: a rate of 0 never burns out, which is a fail, never an ok', () => {
+  const r = check(spend([row('2026-12-10', 'jobs', 100)]));   // nothing from jobs or palace in the last 3 days
+  shape(r.line);
+  assert.match(r.line, /^CHECK credit-burn fail · .*\$100\.00 spent, \$400\.00 left .*; rate \$0\.00\/day over 12-21\.\.12-23 UTC; burns out never at this rate \(\$400\.00 would expire unspent\); target \$64\.06\/day /, r.line);
+});
+
+test('credit-burn: the boundaries: exactly at expiry minus 7 days is ok, a cent later warns; exactly at expiry warns, a cent later fails', () => {
+  // 4 days before the margin date, rate 50/day: 200 left burns out exactly on it
+  const m = (early) => spend([row('2026-12-10', 'jobs', early), row('2026-12-23', 'jobs', 50), row('2026-12-24', 'jobs', 50), row('2026-12-25', 'jobs', 50)], { today: '2026-12-26' });
+  assert.match(check(m(150), { now: '2026-12-26T23:52:00Z' }).line, /^CHECK credit-burn ok · .*burns out ~2026-12-30 15:52 PST, on or before/);
+  assert.match(check(m(149.99), { now: '2026-12-26T23:52:00Z' }).line, /^CHECK credit-burn warn · .*burns out ~2026-12-30 15:52 PST, after 2026-12-30/);
+  const e = (early) => spend([row('2026-12-10', 'jobs', early), row('2026-12-30', 'jobs', 50), row('2026-12-31', 'jobs', 50), row('2027-01-01', 'jobs', 50)], { today: '2027-01-02' });
+  assert.match(check(e(150), { now: '2027-01-02T23:52:00Z' }).line, /^CHECK credit-burn warn · .*burns out ~2027-01-06 15:52 PST, after 2026-12-30/);
+  assert.match(check(e(149.99), { now: '2027-01-02T23:52:00Z' }).line, /^CHECK credit-burn fail · .*burns out ~2027-01-06 15:52 PST, after expiry/);
+});
+
+test('credit-burn: a forge that fails, or answers anything but a full reading, is a fail (an instrument zero is never ok)', () => {
+  const cases = [
+    ['exit 1, no answer', '', { exit: 1 }, /forge spend failed \(exit 1\)/],
+    ['exit 1 after a good answer', spend([row('2026-12-21', 'jobs', 60)]), { exit: 1 }, /forge spend failed \(exit 1\)/],
+    ['not JSON', 'garbage\n', {}, /forge spend answer is not one JSON object/],
+    ['two JSON documents', JSON.stringify(spend([])) + JSON.stringify(spend([])), {}, /forge spend answer is not one JSON object/],
+    ['ok false', { ok: false, error: 'usage: forge spend' }, {}, /forge spend answered ok: false/],
+    ['another schema', spend([], { schema: 'forge.spend/v2' }), {}, /forge spend answer is not forge\.spend\/v1/],
+    ['another start date', spend([], { since: '2026-12-20' }), {}, /forge spend answered for 2026-12-20, not 2026-12-06/],
+    ['local days', spend([], { tz: 'America/Los_Angeles' }), {}, /forge spend days are not UTC days/],
+    ['no rows list', { ...spend([]), rows: null }, {}, /forge spend answer has no rows list/],
+    ['no rows at all', { ...spend([]), rows: [] }, {}, /forge spend answered no rows at all/],
+  ];
+  for (const [what, answer, o, re] of cases) {
+    const r = check(answer, o);
+    assert.equal(r.status, 0, what);
+    assert.match(r.line, LINE, what);
+    assert.match(r.line, /^CHECK credit-burn fail · /, `${what}: ${r.line}`);
+    assert.match(r.line, re, `${what}: ${r.line}`);
+    assert.doesNotMatch(r.line, /usage: forge/, `${what}: forge's own text is never published`);
+  }
+  const none = check(null);
+  assert.match(none.line, /^CHECK credit-burn fail · forge spend failed \(exit 127\)/, none.line);
+});
+
+test('credit-burn: a malformed row anywhere in the answer fails the reading, naming the row, never a partial sum', () => {
+  const good = [row('2026-12-21', 'jobs', 60), row('2026-12-22', 'jobs', 60), row('2026-12-23', 'jobs', 60)];
+  const cases = [
+    ['spend as a string', { ...row('2026-12-22', 'jobs', 0), spend_usd: '60' }],
+    ['a negative spend', row('2026-12-22', 'jobs', -1)],
+    ['no day', { ...row('2026-12-22', 'jobs', 1), day: undefined }],
+    ['a day that is not a date', row('12/22/2026', 'jobs', 1)],
+    ['a day before the grant', row('2026-12-05', 'jobs', 1)],
+    ['a day after today', row('2026-12-25', 'jobs', 1)],
+    ['no key alias', { ...row('2026-12-22', 'jobs', 1), key_alias: null }],
+    ['not an object', 'jobs 60'],
+    ['another key\'s bad row', { ...row('2026-12-22', 'forge-probe', 0), spend_usd: null }],
+  ];
+  for (const [what, bad] of cases) {
+    const r = check(spend([...good, bad]));
+    assert.match(r.line, /^CHECK credit-burn fail · forge spend row 8 of 8 is malformed, at \d\d:\d\d · /, `${what}: ${r.line}`);
+  }
+  // the control: the same answer without the bad row is read
+  assert.match(check(spend(good)).line, /^CHECK credit-burn (ok|warn|fail) · Anthropic Team API credit: \$180\.00 spent/);
+});
+
+test('credit-burn: a conf that is missing or not in shape fails before forge is asked', () => {
+  const d = fresh();
+  const bad = { ...conf(), total_usd: '500' };
+  writeFileSync(join(d, 'bad.json'), JSON.stringify(bad));
+  for (const [what, path] of [['bad total', join(d, 'bad.json')], ['missing', join(d, 'nope.json')]]) {
+    const r = check(spend([]), { env: { CHECK_CREDIT_CONF: path } });
+    assert.match(r.line, /^CHECK credit-burn fail · bad conf /, `${what}: ${r.line}`);
+    assert.deepEqual(r.calls, [], `${what}: forge was asked`);
+  }
+});
+
+test('credit-burn: after expiry, credit left over is a fail; none left is ok', () => {
+  const left = check(spend([row('2026-12-10', 'jobs', 100)], { today: '2027-01-07' }), { now: '2027-01-07T12:00:00Z' });
+  assert.match(left.line, /^CHECK credit-burn fail · .*expired 2027-01-06 15:52 PST with \$400\.00 unspent/, left.line);
+  const gone = check(spend([row('2026-12-10', 'jobs', 500)], { today: '2027-01-07' }), { now: '2027-01-07T12:00:00Z' });
+  assert.match(gone.line, /^CHECK credit-burn ok · .*\$500\.00 spent, \$0\.00 left .*burns out already spent/, gone.line);
+});

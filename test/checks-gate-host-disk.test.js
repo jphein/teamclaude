@@ -713,3 +713,49 @@ test('DISK: docs/CHECKS.md describes the CHECK as it is', () => {
   assert.match(sec, /printed exactly as configured/);
   assert.match(sec, /publication boundary/);
 });
+
+// row d200a7a2 (xreview #217 r1 info 3): a host's answer is read up to 64 KiB, one byte more telling a fit from an
+// overflow. Over the cap the host is UNREAD and nothing of its answer is shown; at the cap exactly it is still read.
+const ANSWER_MAX = 64 * 1024;
+const padded = (bytes) => {
+  // a valid answer of exactly `bytes` bytes: a reading, one consumer, then notes (each said once) to pad, then end
+  const head = `free_kb ${14 * G} size_kb ${SIZE}\nuse ${G} docker images\n`;
+  const tail = 'end\n';
+  let rem = bytes - head.length - tail.length;
+  const N = ['note no idle io priority\n', 'note docker unreadable\n', 'note dir unreadable\n'];   // 25, 23, 20 bytes
+  for (let c = 0; c < 5; c++) for (let b = 0; b < 5; b++) {
+    const r = rem - c * N[1].length - b * N[2].length;
+    if (r >= 0 && r % N[0].length === 0) {
+      const real = head + N[0].repeat(r / N[0].length) + N[1].repeat(c) + N[2].repeat(b) + tail;
+      assert.equal(Buffer.byteLength(real), bytes);
+      return real.replace(/\n/g, '\\n');                 // the fake's printf format
+    }
+  }
+  throw new Error(`no padding for ${bytes}`);
+};
+test('DISK: an answer over 64 KiB is UNREAD with nothing of it shown; one of exactly 64 KiB is read', () => {
+  const at = check(fleet({ gpu0: { answer: padded(ANSWER_MAX) } })).line;
+  assert.match(at, /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: docker images 1\.0G \(docker unreadable\)/, at);
+  for (const n of [ANSWER_MAX + 1, ANSWER_MAX + 25, 4 * ANSWER_MAX]) {
+    const line = check(fleet({ gpu0: { answer: padded(n) }, gpu1: { free: 56 * G } })).line;
+    assert.match(line, /^CHECK gate-host-disk warn · gpu0 UNREAD \(answer over 64 KiB\); gpu1 56\.0G free, at /, `${n}: ${line}`);
+    assert.doesNotMatch(line, /docker images|note|unreadable|priority/, `${n}: ${line}`);
+  }
+  // raw bytes that are no answer at all, far over the cap: UNREAD the same way, never read whole
+  const junk = check(fleet({ gpu0: { answer: 'leak '.repeat(50000) } })).line;
+  assert.match(junk, /^CHECK gate-host-disk fail · gpu0 UNREAD \(answer over 64 KiB\), at /, junk);
+  assert.doesNotMatch(junk, /leak/);
+});
+
+// the CHECK reads no more than the cap and one byte from the transport: a 20 MB answer ends the read at the cap (bounded
+// here so that the red run, which buffers it whole, cannot exhaust the test host)
+test('DISK: a 20 MB answer is cut at the cap, never buffered whole', () => {
+  const f = fleet({ gpu0: { free: 56 * G } });
+  const yes = join(f.d, 'endless-ssh');
+  // the fake marks a file only if all 20 MB were taken from it: a read cut at the cap closes the pipe, and the rest fails
+  const all = join(f.d, 'wrote-all');
+  writeFileSync(yes, `#!/bin/bash\ncat >/dev/null\nif yes 'note dir unreadable' | head -c 20000000; then touch '${all}'; fi\n`, { mode: 0o755 });
+  const r = check(f, { CHECK_DISK_SSH: yes });
+  assert.match(r.line, /^CHECK gate-host-disk fail · gpu0 UNREAD \(answer over 64 KiB\), at /, r.line);
+  assert.equal(existsSync(all), false, 'the whole 20 MB answer was read');
+});

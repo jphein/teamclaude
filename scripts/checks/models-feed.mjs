@@ -25,7 +25,7 @@ const HOST_STALE_MS = 15 * 60_000;            // the host feed is written every 
 const DIRECT_STALE_MS = 36 * 3600_000;        // direct.json is nightly
 const SKEW_MS = 60_000;                       // a time more than a minute ahead is a clock problem, never "fresh"
 // NO FREE TEXT FROM ANY INPUT REACHES models.json (xreview r1 #1). Every string copied out is either a validated
-// identifier (name(): a model or host name) or a word from one of the fixed vocabularies below, else a fixed fallback.
+// identifier (model() or host(), below) or a word from one of the fixed vocabularies, else a fixed fallback.
 // The maps have no prototype and are read through pick(), so a value such as "constructor" finds nothing.
 const dict = (o) => Object.freeze(Object.assign(Object.create(null), o));
 const pick = (map, k) => (typeof k === 'string' && Object.hasOwn(map, k) ? map[k] : undefined);
@@ -44,8 +44,24 @@ const RUNTIMES = new Set(['llama-server', 'llama.cpp', 'ollama', 'wyoming', 'htt
 const HOST_STATES = new Set(['idle', 'loaded', 'busy', 'serving', 'starting', 'down', 'error', 'offline']);
 const DISABLED = dict({ 'no-published-price': 'no published price', other: 'other' });
 const BILLING = dict({ local: 'local', 'first-party': 'paid' });
+// Identifiers (xreview r2 #1). Model and host names come from fleet-owned config: the gateway registry, the host poller,
+// the nightly check. model() and host() are the backstop that keeps a secret-shaped or address-shaped value out of the
+// feed if one ever lands there; a refused one is never copied, and every refusal is counted per source.
+//   model(): the name shape below, and none of: an IPv4 address anywhere, a URL (://), an address or userinfo (@), a
+//     credential word as a whole word between separators (start/end or . _ : / + -; so "donkey" passes and "api-key"
+//     does not), a leading sk-/rk-/pk-, or an unbroken run of SECRET_RUN or more letters and digits holding both (a
+//     secret's shape; the longest such run in a real name on 2026-12-23 was 7).
+//   host(): a DNS label (lower case, digits, -), and the same refusals.
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,79}$/;
-const name = (s) => (typeof s === 'string' && NAME.test(s) ? s : null);
+const HOST = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const IPV4 = /\b\d{1,3}(\.\d{1,3}){3}\b/;
+const CRED_WORD = /(^|[._:/+-])(api[._-]?key|keys?|tokens?|secrets?|bearer|password|passwd)([._:/+-]|$)/i;
+const SECRET_RUN = 20;
+const secretShaped = (s) => IPV4.test(s) || s.includes('://') || s.includes('@') || CRED_WORD.test(s) || /^(sk|rk|pk)-/i.test(s)
+  || (s.match(/[A-Za-z0-9]+/g) || []).some((r) => r.length >= SECRET_RUN && /\d/.test(r) && /[A-Za-z]/.test(r));
+const model = (s) => (typeof s === 'string' && NAME.test(s) && !secretShaped(s) ? s : null);
+const host = (s) => (typeof s === 'string' && HOST.test(s) && !secretShaped(s) ? s : null);
+const given = (v) => v !== undefined && v !== null;   // a field that is there: refusing it counts
 const ms = (s) => { const t = typeof s === 'string' ? Date.parse(s) : NaN; return Number.isFinite(t) ? t : null; };
 const runtime = (k) => (typeof k === 'string' && RUNTIMES.has(k) ? { runtime: k } : {});
 const measure = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
@@ -96,11 +112,17 @@ export function build(inp, now) {
     dropped++;
   };
 
-  // the host feed: validated reports only; the rest are counted (r1 #2)
+  // the host feed: validated reports only; the rest are counted (r1 #2). A report is the host it says it is: its host
+  // field is a host name equal to its file's (r2 #4), else it is unreadable and lends nothing to that host.
   const hostsOk = !!inp.hosts && typeof inp.hosts === 'object' && !Array.isArray(inp.hosts);
   let unreadable = Number.isInteger(inp.hostsBad) && inp.hostsBad > 0 ? inp.hostsBad : 0;
+  const refusedHostFeed = new Set();   // reports whose model or gateway name model() refuses, each once (r2 #1, #2)
   const reports = new Map();
-  if (hostsOk) for (const [k, h] of Object.entries(inp.hosts)) { if (isReport(h)) reports.set(k, h); else unreadable++; }
+  if (hostsOk) {
+    for (const [k, h] of Object.entries(inp.hosts)) {
+      if (isReport(h) && host(h.host) && h.host === k) reports.set(k, h); else unreadable++;
+    }
+  }
   if (!hostsOk) errors.push('host feed unreadable');
   else if (reports.size === 0 && unreadable === 0) errors.push('host feed empty');
   if (unreadable) errors.push(`host feed: ${unreadable} report(s) unreadable`);
@@ -109,25 +131,30 @@ export function build(inp, now) {
   // which reports name which gateway model; two for one name is a conflict, never a pick (r1 #5)
   const byGateway = new Map();
   for (const h of reports.values()) {
-    const g = name(h.endpoint?.litellm_model);
+    const g = model(h.endpoint?.litellm_model);
     if (g) byGateway.set(g, [...(byGateway.get(g) || []), h]);
+    else if (given(h.endpoint?.litellm_model)) refusedHostFeed.add(h);   // never a fallback either: it names something
   }
   const used = new Set();
-  let conflicting = 0;
+  let conflicting = 0;   // reported after the gateway rows, which add the reports from another host (r2 #4)
   for (const list of byGateway.values()) if (list.length > 1) { conflicting += list.length; for (const h of list) used.add(h); }
-  if (conflicting) errors.push(`host feed: ${conflicting} conflicting report(s)`);
 
   // a week of spend (r1 #4): real days in [since, today], finite measures >= 0; the rest counted
+  // A rejected row never leaves a measured-looking total (r2 #3): its model's week is unknown (null), and a rejected row
+  // naming no valid model could be any model's, so then every gateway week is unknown.
   const spendOk = inp.spend?.ok === true && Array.isArray(inp.spend.rows);
   const week = new Map();
+  const partial = new Set();
+  let unattributable = false;
   if (spendOk) {
     const since = weekSince(now);
     const today = new Date(now).toISOString().slice(0, 10);
     let rejected = 0;
     for (const r of inp.spend.rows) {
-      const ok = !!r && typeof r === 'object' && realDay(r.day) && r.day >= since && r.day <= today && name(r.model)
+      const m = r && typeof r === 'object' ? model(r.model) : null;
+      const ok = !!m && realDay(r.day) && r.day >= since && r.day <= today
         && measure(r.requests) && measure(r.tokens_in) && measure(r.tokens_out) && measure(r.spend_usd);
-      if (!ok) { rejected++; continue; }
+      if (!ok) { rejected++; if (m) partial.add(m); else unattributable = true; continue; }
       const w = week.get(r.model) || { calls: 0, tokens: 0, usd: 0 };
       w.calls += r.requests; w.tokens += r.tokens_in + r.tokens_out; w.usd += r.spend_usd;
       week.set(r.model, w);
@@ -137,20 +164,31 @@ export function build(inp, now) {
 
   const at = new Date(now).toISOString();
   if (inp.route?.ok && Array.isArray(inp.route.models)) {
-    const rows = inp.route.models.filter((m) => name(m?.name));
+    // a null row, a missing name or a refused one is counted, never dropped quietly (r2 #2); so is a refused host name,
+    // which leaves that row's host null (r2 #1). A row is counted once.
+    let refused = 0;
+    const rows = [];
+    for (const m of inp.route.models) {
+      if (!model(m?.name)) { refused++; continue; }
+      if (given(m.host?.name) && !host(m.host.name)) refused++;
+      rows.push(m);
+    }
     const isLocal = (m) => m.billing_class === 'local' || m.provider === 'local';
     const localOnHost = new Map();
-    for (const m of rows) { const hn = name(m.host?.name); if (isLocal(m) && hn) localOnHost.set(hn, (localOnHost.get(hn) || 0) + 1); }
+    for (const m of rows) { const hn = host(m.host?.name); if (isLocal(m) && hn) localOnHost.set(hn, (localOnHost.get(hn) || 0) + 1); }
     let noBool = 0, unknownBilling = 0, noReport = 0;
     for (const m of rows) {
       const n = m.name;
       const local = isLocal(m);
-      const hn = name(m.host?.name);
-      // the report for a local gateway model: the one report that names it; else, only when the host's report names no
-      // gateway model and this is the one local gateway model on that host, the host's report (r1 #5)
+      const hn = host(m.host?.name);
+      // the report for a local gateway model: the one report that names it, when it comes from this model's own host
+      // (else a conflict, r2 #4); or, only when the host's report names no gateway model and this is the one local
+      // gateway model on that host, the host's report (r1 #5)
       const named = byGateway.get(n) || [];
+      const elsewhere = local && named.length === 1 && named[0].host !== hn;
+      if (elsewhere) { conflicting++; used.add(named[0]); }
       let h = null;
-      if (local && named.length === 1) h = named[0];
+      if (local && named.length === 1 && !elsewhere) h = named[0];
       else if (local && named.length === 0 && hn && reports.has(hn)) {
         const c = reports.get(hn);
         if ((c.endpoint?.litellm_model ?? null) === null && localOnHost.get(hn) === 1) h = c;
@@ -162,7 +200,7 @@ export function build(inp, now) {
         health = { state: 'disabled', ...(reason ? { reason } : {}), source: 'gateway registry', at };
       } else if (m.enabled !== true) { noBool++; health = { state: 'unknown', source: 'gateway registry', at }; }
       else if (!local) health = { state: 'enabled', source: 'gateway registry', at };
-      else if (named.length > 1) health = { state: 'conflict', source: 'host feed', at: null };
+      else if (named.length > 1 || elsewhere) health = { state: 'conflict', source: 'host feed', at: null };
       else { health = hostHealth(h, now); if (!h) noReport++; }
       const cost = pick(BILLING, m.billing_class) ?? 'unknown';
       if (cost === 'unknown') unknownBilling++;
@@ -174,8 +212,8 @@ export function build(inp, now) {
         vram_mib: local ? vram(m.host?.vram_total_mib, h) : null,
         endpoint: { via: 'gateway', model: n, ...runtime(m.host?.kind) },
         auth: 'gateway key', health,
-        // unreadable spend is unknown, never a measured zero (r1 #4)
-        week: !spendOk ? null : cost === 'local' ? { calls: w?.calls ?? 0, tokens: w?.tokens ?? 0 }
+        // unreadable or partly rejected spend is unknown, never a measured zero or a partial total (r1 #4, r2 #3)
+        week: !spendOk || unattributable || partial.has(n) ? null : cost === 'local' ? { calls: w?.calls ?? 0, tokens: w?.tokens ?? 0 }
           : { calls: w?.calls ?? 0, tokens: w?.tokens ?? 0, usd: Math.round((w?.usd ?? 0) * 100) / 100 },
         cost, ...price(m.price_usd_per_mtok),
       });
@@ -183,14 +221,17 @@ export function build(inp, now) {
     if (noBool) errors.push(`gateway registry: ${noBool} row(s) with no boolean enabled`);
     if (unknownBilling) errors.push(`gateway registry: ${unknownBilling} unknown billing class(es)`);
     if (noReport) errors.push(`host feed: no report for ${noReport} gateway model(s)`);
+    if (refused) errors.push(`gateway registry: ${refused} row(s) with a refused name`);
   } else errors.push('gateway registry unreadable');
+  if (conflicting) errors.push(`host feed: ${conflicting} conflicting report(s)`);
 
-  // the host feed's own models (speech, and anything the gateway does not route)
+  // the host feed's own models (speech, and anything the gateway does not route); a report with no model or a refused
+  // one is counted (r2 #2)
   for (const h of reports.values()) {
     if (used.has(h)) continue;
-    const m0 = name(h.model);
-    if (!m0) continue;
-    const hn = name(h.host);
+    const m0 = model(h.model);
+    if (!m0) { refusedHostFeed.add(h); continue; }
+    const hn = h.host;   // a host name equal to its file's, checked on the way in
     add({
       name: m0, label: m0, route: 'local', provider: 'local', purpose: pick(PURPOSES, h.role) ?? pick(PURPOSES, h.kind) ?? 'other',
       host: hn, card: hn ? pick(CARDS, hn) ?? null : null, vram_mib: vram(null, h),
@@ -198,6 +239,7 @@ export function build(inp, now) {
       auth: 'none (LAN)', health: hostHealth(h, now), week: null, cost: 'local',
     });
   }
+  if (refusedHostFeed.size) errors.push(`host feed: ${refusedHostFeed.size} row(s) with a refused name`);
 
   // direct.json (r1 #3): a stale or future document makes every row stale; so does a row checked long ago, never, or ahead
   const d = inp.direct;
@@ -207,10 +249,11 @@ export function build(inp, now) {
     const docAhead = dts !== null && dts - now > SKEW_MS;
     if (docOld) errors.push('direct.json stale (over 36 h)');
     if (docAhead) errors.push('direct.json dated in the future');
-    let staleRows = 0;
+    let staleRows = 0, refused = 0;   // a null row, a missing or refused name, a refused host: counted once (r2 #1, #2)
     for (const m of d.models) {
-      const n = name(m?.name);
-      if (!n) continue;
+      const n = model(m?.name);
+      if (!n) { refused++; continue; }
+      if (given(m.host) && !host(m.host)) refused++;
       const local = m.route === 'local' || m.tier === 'local';
       const checked = ms(m.checked);
       const rowStale = docOld || docAhead || checked === null || now - checked > DIRECT_STALE_MS || checked - now > SKEW_MS;
@@ -219,7 +262,7 @@ export function build(inp, now) {
       const reason = m.reachable === true ? undefined : directReason(m.error);
       const health = { state: rowStale ? 'stale' : last, ...(rowStale ? { last } : {}), ...(reason ? { reason } : {}),
         source: 'nightly check', at: checked === null ? null : new Date(checked).toISOString() };
-      const hn = name(m.host);
+      const hn = host(m.host);
       add({
         name: n, label: n, route: local ? 'local' : 'vendor',
         provider: local ? 'local' : pick(PROVIDERS, m.provider) ?? (m.provider == null ? pick(ROUTE_PROVIDERS, m.route) : undefined) ?? 'other',
@@ -231,6 +274,7 @@ export function build(inp, now) {
       });
     }
     if (staleRows) errors.push(`direct.json: ${staleRows} stale row(s)`);
+    if (refused) errors.push(`direct.json: ${refused} row(s) with a refused name`);
   } else errors.push('direct.json unreadable');
 
   if (dropped) errors.push(`models: ${dropped} duplicate row(s) dropped`);
@@ -262,7 +306,7 @@ export function collect(now) {
     for (const f of files) {
       if (!f.endsWith('.json')) continue;
       const k = f.slice(0, -5);
-      const doc = name(k) ? readJson(join(PLAN, 'hosts', f)) : null;
+      const doc = host(k) ? readJson(join(PLAN, 'hosts', f)) : null;
       if (doc && typeof doc === 'object' && !Array.isArray(doc)) hosts[k] = doc; else hostsBad++;
     }
   } catch { hosts = null; hostsBad = 0; }

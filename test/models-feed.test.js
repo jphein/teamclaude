@@ -468,6 +468,13 @@ test('r2 #1: real-shaped names pass: credential words count only as whole words,
   const d2 = build(inp({ route: hr }), NOW);
   assert.deepEqual(['local/h0', 'local/h1', 'local/h2'].map((n) => row(d2, n).host), ['familiar-donkey', 'familiar-b60', 'katana']);
   assert.ok(!d2.errors.some((e) => /refused name/.test(e)), d2.errors.join('; '));
+  // a host name is a DNS label: a model-shaped one (capitals, dots, a slash) is refused too, and leaves host null
+  const odd = { ok: true, models: ['Katana', 'katana.lan', 'a/b'].map((hn, k) => ({ name: `local/o${k}`, provider: 'local', billing_class: 'local', enabled: true, host: { kind: 'ollama', name: hn } })) };
+  const dd = { schema: 'forge.direct/v1', ts: iso(NOW - 1000), models: [{ name: 'd-odd', route: 'local', kind: 'wake', host: 'Familiar.LAN', tier: 'local', reachable: true, checked: iso(NOW - 1000), error: null }] };
+  const d3 = build(inp({ route: odd, direct: dd }), NOW);
+  for (const n of ['local/o0', 'local/o1', 'local/o2', 'd-odd']) assert.equal(row(d3, n).host, null, n);
+  assert.ok(d3.errors.includes('gateway registry: 3 row(s) with a refused name'), d3.errors.join('; '));
+  assert.ok(d3.errors.includes('direct.json: 1 row(s) with a refused name'), d3.errors.join('; '));
 });
 
 // ── xreview r2 #2: no row is dropped silently ─────────────────────────────────────────────────────────────────────

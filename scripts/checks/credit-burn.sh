@@ -60,6 +60,7 @@ IFS=$'\t' read -r cok label total since expires margin aliases tz <<<"$c"
 exp=$(date -d "$expires" +%s 2>/dev/null) || check_emit "$NAME" fail "bad conf $cname: expires, at $(check_now)" "$NEXT"
 [ -f "/usr/share/zoneinfo/$tz" ] || check_emit "$NAME" fail "bad conf $cname: display_tz, at $(check_now)" "$NEXT"
 target=$((exp - margin * DAY))
+expday=$(date -u -d "@$exp" +%F)
 m() { LC_ALL=C printf '$%.2f' "$1"; }
 when() { TZ=$tz date -d "@$1" '+%F %H:%M %Z'; }
 
@@ -80,7 +81,7 @@ win=()
 for k in 3 2 1; do d=$(date -u -d "@$((now - k * DAY))" +%F); [[ "$d" < "$since" ]] || win+=("$d"); done
 wjson=$(jq -n -c '$ARGS.positional' --args "${win[@]}")
 
-r=$(printf '%s' "$out" | jq -r -s --arg since "$since" --arg today "$today" --argjson win "$wjson" --argjson aliases "$aliases" \
+r=$(printf '%s' "$out" | jq -r -s --arg since "$since" --arg today "$today" --arg expday "$expday" --argjson win "$wjson" --argjson aliases "$aliases" \
   --argjson total "$total" --argjson now "$now" --argjson exp "$exp" --argjson target "$target" '
   def day: . as $d | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
     and (try (strptime("%Y-%m-%d") | mktime | strftime("%Y-%m-%d") == $d) catch false);
@@ -111,7 +112,8 @@ r=$(printf '%s' "$out" | jq -r -s --arg since "$since" --arg today "$today" --ar
           | if .at != null then . elif .seen[$k] then .at = $e.key + 1 else .seen[$k] = true end) | .at) as $rep
         | if $rep != null then "BAD\tforge spend row \($rep) of \($a.rows | length) repeats an earlier day, key alias, provider and model"
         else [$a.rows[] | select(.key_alias | IN($aliases[]))] as $c
-        | ($c | map(.spend_usd) | add // 0) as $spent
+        # only a day that ended before the expiry instant is surely the credit: the expiry day itself cannot be split
+        | ($c | map(select(.day < $expday) | .spend_usd) | add // 0) as $spent
         | ($c | map(select(.day == $today) | .spend_usd) | add // 0) as $tday
         | ($c | map(select(.day | IN($win[])) | .spend_usd) | add // 0) as $wsum
         | ($total - $spent | if . < 0 then 0 else . end) as $left

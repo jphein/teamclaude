@@ -1,0 +1,10 @@
+[Unit]
+Description=CHECK gate-host-disk: root free space on the gate hosts (teamclaude docs/CHECKS.md)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/libexec/teamclaude-checks/gate-host-disk.sh
+# three hosts read one after another, each bounded at 300 s
+TimeoutStartSec=1000
+Nice=10

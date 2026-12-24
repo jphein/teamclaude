@@ -8,7 +8,7 @@ import { proxyFetch } from './upstream-fetch.js';
 import { envVar } from './brand.js';
 import { creditCount } from './codex-usage.js';
 import { LOGIN_TIMEOUT_MS, codeRace, openBrowser, pasteFromTerminal } from './login-flow.js';
-import { safeLine, keepBody, refreshFailureText, refreshBodySummary, refreshBodyFields, REFRESH_BODY_MAX_BYTES } from './safe-text.js';
+import { safeLine, terminalLine, keepBody, refreshFailureText, refreshBodySummary, refreshBodyFields, REFRESH_BODY_MAX_BYTES } from './safe-text.js';
 import { holdAppealUrl } from './account-refusal.js';
 import { refreshTokenExpiryFromResponse, withFamilyExpiry, signInRefreshTokenExpiry, statesRefreshTokenLifetime } from './refresh-token-expiry.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
@@ -751,7 +751,10 @@ export function formatMoney(spend) {
     });
     // Suffix the code when there is no symbol for it, so an unfamiliar currency
     // is still identifiable rather than rendering as a bare number.
-    return sym ? `${sym}${text}` : `${text}${spend.currency ? ' ' + spend.currency : ''}`;
+    // The code is upstream's, drawn as it came only when it is plain text
+    // (Flow a25c397e F25): the value itself is stored and served unchanged.
+    const code = spend.currency ? safeLine(terminalLine(spend.currency), 12) : '';
+    return sym ? `${sym}${text}` : `${text}${code ? ' ' + code : ''}`;
   };
   const used = unit(spend.usedMinor);
   const limit = unit(spend.limitMinor);

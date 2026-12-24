@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
 import { RemoteAccountManager } from '../src/tui-remote.js';
-import { TUI, bar } from '../src/tui.js';
+import { TUI, bar, unmarkPaint } from '../src/tui.js';
 
 // The label is overlaid on the bar's background, so its foreground must
 // contrast with each fill color: black on green/yellow (both render light in
@@ -176,7 +176,7 @@ function renderRow(quota, threshold = 0.98, config = {}) {
   let drawn = '';
   try {
     const real = tui._renderAcct.bind(tui);
-    tui._renderAcct = (...args) => { const out = real(...args); drawn = out; return out; };
+    tui._renderAcct = (...args) => { const out = real(...args); drawn = unmarkPaint(out); return out; };
     tui._paint = () => {};
     tui.running = true;
     tui.render(true);
@@ -304,7 +304,7 @@ function renderRemoteRow(quota, threshold = 0.98) {
   let drawn = '';
   try {
     const real = tui._renderAcct.bind(tui);
-    tui._renderAcct = (...args) => { const out = real(...args); drawn = out; return out; };
+    tui._renderAcct = (...args) => { const out = real(...args); drawn = unmarkPaint(out); return out; };
     tui._paint = () => {};
     tui.running = true;
     tui.render(true);
@@ -352,7 +352,7 @@ function renderBackendRow(backend, config = { quotaBarPercent: true }, width = 1
   try {
     const real = tui._renderAcct.bind(tui);
     // _renderAcct's second argument is the row's bar width from the budget.
-    tui._renderAcct = (idx, bwArg, ...rest) => { const out = real(idx, bwArg, ...rest); drawn = out; bw = bwArg; return out; };
+    tui._renderAcct = (idx, bwArg, ...rest) => { const out = real(idx, bwArg, ...rest); drawn = unmarkPaint(out); bw = bwArg; return out; };
     tui._paint = () => {};
     tui.running = true;
     tui.render(true);

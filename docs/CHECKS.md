@@ -239,17 +239,20 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
   "other", so the key alias is what says Claude) and `display_tz` (times on the line). The tests read the same file.
 - **The numbers.** Spent is the sum of the `key_aliases` rows since the grant; left is the total minus that (never
   below 0). The rate is the mean of those rows over the last 3 complete UTC days (fewer only in the first 3 days, and
-  "unknown", a warn, before the first). The projected burn-out is now + left / rate, rounded up to the second. The
+  "unknown", a fail, before the first). The projected burn-out is now + left / rate, rounded up to the second. The
   daily target is left / days to expiry minus `margin_days` (to expiry once that date has passed).
 - **Status.** ok: it burns out on or before expiry minus 7 days, or nothing is left. warn: later than that, but by
   expiry (exactly at expiry is a warn). fail: after expiry, or never (a rate of 0, or not within 10 years), with what
   would expire unspent; after expiry with credit left.
-- **Never an ok from a reading that cannot see.** forge exiting non-zero (127 when it is not on `PATH`), timing out,
-  or answering anything but one JSON object with `ok: true`, schema `forge.spend/v1`, the conf's `since`, UTC days and
-  a non-empty rows list is a fail. So is any malformed row, of any key alias: a day that is not a date or is outside
-  the grant and today, a key alias that is not a string, a spend that is not a number from 0 to 10^6. The whole
-  answer is refused, never summed in part. Nothing forge prints on its own is published. A conf not in shape fails
-  before forge is asked.
+- **Never an ok from a reading that cannot see.** forge exiting non-zero (127 when it is not on `PATH`), timing out
+  (also after it printed a full answer), or answering anything but one JSON object with `ok: true`, schema
+  `forge.spend/v1`, the conf's `since`, UTC days, today's UTC date, no field beyond those and `rows`, and a non-empty
+  rows list is a fail. So is any malformed row, of any key alias: a day that is not on the calendar or is outside the
+  grant and today, an empty or missing key alias, provider or model, a spend that is not a number from 0 to 10^6; and
+  a row repeating an earlier day, key alias, provider and model. The whole answer is refused, never summed in part.
+  Nothing forge prints on its own is published.
+- **The conf** is exactly one JSON document with schema `teamclaude.credit/v1`, real calendar dates, `expires` after
+  `since`, and `since` not later than today. A conf not in shape fails before forge is asked.
 - **The line always carries** spent, left, total and expiry, today's spend, the rate and its days, the projected
   burn-out and the daily target.
 - **Example (live, 2026-12-24 10:16, run by hand from the branch):** `CHECK credit-burn fail · Anthropic Team API
@@ -379,7 +382,7 @@ scripts/checks/install.sh <commit on origin/master>
 
 The script does the following:
 1. Extracts every script, the reviewed `claude-wrapper.sh` and the units into a staging directory. It checks that each script is present and parses, and that `scripts/checks/systemd/` holds exactly the check units (two per check). A missing or extra file publishes nothing.
-2. Takes an exclusive lock for the whole run (a second install is refused). Records which timers are running (an unreadable state refuses before anything stops). Stops every check timer, and refuses if one did not stop or its state cannot be read (an unreachable user manager is not "stopped"), and waits (up to 5 minutes) for any running check to finish, so no check runs while its files are half replaced. On any exit after the stop that is not a finished install (a refusal, a failed move, an unexpected error), all the check timers are stopped first (a failed `enable --now` may have started some) and any running check is waited for; then every file already published is restored and systemd reloads it; then the timers that were running are started again, and only those. Every rollback step is checked: if a file cannot be restored or systemd cannot reload, the backups are kept and no timer is started; if the timers do not start again, the exact `systemctl --user start …` command is printed. If a timer did not stop or a check is still running after the wait, no file is replaced under it: the previous files are moved (one rename) to `~/.local/libexec/teamclaude-checks/.rollback-<time>/` with a `MANIFEST`, or, if that fails, left in the named staging directory; every timer stays stopped, and the install reports `ROLLBACK INCOMPLETE`.
+2. Takes an exclusive lock for the whole run (a second install is refused). Records which timers are running (an unreadable state refuses before anything stops). Stops every check timer, and refuses if one did not stop or its state cannot be read (an unreachable user manager is not "stopped"), and waits (up to 5 minutes) for any running check to finish, so no check runs while its files are half replaced. On any exit after the stop that is not a finished install (a refusal, a failed move, an unexpected error), all the check timers are stopped first (a failed `enable --now` may have started some) and any running check is waited for; then every timer that was not enabled before (no unit file, or `disabled`) is disabled, since a failed `enable --now` persists what it enabled; then every file already published is restored and systemd reloads it; then the timers that were running are started again, and only those. Every rollback step is checked: if a file cannot be restored or systemd cannot reload, the backups are kept and no timer is started; if the timers do not start again, the exact `systemctl --user start …` command is printed. If a timer did not stop or a check is still running after the wait, no file is replaced under it: the previous files are moved (one rename) to `~/.local/libexec/teamclaude-checks/.rollback-<time>/` with a `MANIFEST`, or, if that fails, left in the named staging directory; every timer stays stopped, and the install reports `ROLLBACK INCOMPLETE`.
 3. Preflights the destinations (writable directories, existing targets are regular files), keeps a copy of each existing file, and moves the payload into place: scripts to `~/.local/libexec/teamclaude-checks/`, units to `~/.config/systemd/user/`. If any move fails, every file already moved is restored.
 4. Reloads systemd.
 5. Enables and starts exactly the named check timers.

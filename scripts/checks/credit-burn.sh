@@ -7,12 +7,16 @@
 #   rate = the mean of that spend over the last 3 complete UTC days (fewer only right after the grant); projected
 #   burn-out = now + left / rate (a rate of 0 never burns out).
 #   ok:   it burns out on or before expiry minus margin_days, or nothing is left
-#   warn: it burns out later than that but by expiry; or no complete UTC day since the grant yet (rate unknown)
-#   fail: it burns out after expiry, or never; credit left at expiry; forge failing, or answering anything but a full
-#         forge.spend/v1 reading (an instrument zero is never ok); a malformed row anywhere in the answer; a bad conf
+#   warn: it burns out later than that but by expiry
+#   fail: it burns out after expiry, or never, or cannot be told (no complete UTC day since the grant yet); credit
+#         left at expiry; forge failing, or answering anything but a full forge.spend/v1 reading for today (an
+#         instrument zero is never ok); a malformed or repeated row anywhere in the answer; a bad conf
+# forge.spend/v1 carries ok, schema, since, tz, today and rows, and forge exits non-zero on incomplete data: an answer
+# with any other field, or with another today, is not read.
 # The line always carries spent, left, today's spend, the rate, the projected date and the daily target (left / days
 # to expiry minus margin_days). Nothing forge prints on its own is published.
-# Inputs (tests): CHECK_NOW (epoch seconds), CHECK_CREDIT_CONF (default: credit-burn.json beside this script).
+# Inputs (tests): CHECK_NOW (epoch seconds), CHECK_CREDIT_CONF (default: credit-burn.json beside this script),
+# CHECK_FORGE_TIMEOUT (seconds, 1..60; only shortens).
 set -uo pipefail
 here=$(dirname "$0")
 . "$here/lib.sh"
@@ -20,26 +24,37 @@ NAME=credit-burn
 NEXT="next run tomorrow 08:05 · owner teamclaude lane"
 ANSWER_MAX=8388608   # bytes of forge's answer read at most; 2026-12-24's answer was about 60 KiB
 DAY=86400
+forge_s=${CHECK_FORGE_TIMEOUT:-60}
+[[ "$forge_s" =~ ^([1-9]|[1-5][0-9]|60)$ ]] || forge_s=60
 now=${CHECK_NOW:-$(date +%s)}
 [[ "$now" =~ ^[0-9]{1,12}$ ]] || check_emit "$NAME" fail "bad CHECK_NOW, at $(check_now)" "$NEXT"
 
 # the conf: every field in shape, or nothing is asked
 conf=${CHECK_CREDIT_CONF:-$here/credit-burn.json}
 cname=$(basename -- "$conf")
-c=$(jq -r '
-  def day: type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$");
-  if type != "object" then "not an object"
-  elif (.label | type) != "string" or (.label | test("^[A-Za-z0-9 ._()-]{1,60}$") | not) then "label"
-  elif (.total_usd | type) != "number" or .total_usd <= 0 or .total_usd > 1000000 then "total_usd"
-  elif (.since | day | not) then "since"
-  elif (.expires | type) != "string"
-    or (.expires | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?(Z|[+-][0-9]{2}:[0-9]{2})$") | not) then "expires"
-  elif (.margin_days | type) != "number" or .margin_days < 0 or .margin_days > 60 or (.margin_days | floor) != .margin_days then "margin_days"
-  elif (.key_aliases | type) != "array" or (.key_aliases | length) == 0
-    or ([.key_aliases[] | type == "string" and test("^[A-Za-z0-9._-]{1,64}$")] | all | not) then "key_aliases"
-  elif (.display_tz | type) != "string" or (.display_tz | test("^[A-Za-z_]+(/[A-Za-z_+-]+){0,2}$") | not) then "display_tz"
-  else ["OK", .label, (.total_usd | tostring), .since, .expires, (.margin_days | tostring), (.key_aliases | tojson), .display_tz] | join("\t") end
-' "$conf" 2>/dev/null | head -n 1)
+today=$(date -u -d "@$now" +%F)
+c=$(jq -r -s --arg today "$today" '
+  # a date on the calendar: it survives the round trip (strptime alone reads February 30 as March 2)
+  def date: . as $d | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+    and (try (strptime("%Y-%m-%d") | mktime | strftime("%Y-%m-%d") == $d) catch false);
+  if length != 1 then "not exactly one JSON document" else .[0]
+  | if type != "object" then "not an object"
+    elif .schema != "teamclaude.credit/v1" then "schema"
+    elif (.label | type) != "string" or (.label | test("^[A-Za-z0-9 ._()-]{1,60}$") | not) then "label"
+    elif (.total_usd | type) != "number" or .total_usd <= 0 or .total_usd > 1000000 then "total_usd"
+    elif (.since | date | not) then "since"
+    elif (.expires | type) != "string"
+      or (.expires | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?(Z|[+-](0[0-9]|1[0-4]):[0-5][0-9])$") | not)
+      or (.expires[0:10] | date | not) then "expires"
+    elif .expires[0:10] <= .since then "expires is not after since"
+    elif .since > $today then "since is later than today"
+    elif (.margin_days | type) != "number" or .margin_days < 0 or .margin_days > 60 or (.margin_days | floor) != .margin_days then "margin_days"
+    elif (.key_aliases | type) != "array" or (.key_aliases | length) == 0
+      or ([.key_aliases[] | type == "string" and test("^[A-Za-z0-9._-]{1,64}$")] | all | not) then "key_aliases"
+    elif (.display_tz | type) != "string" or (.display_tz | test("^[A-Za-z_]+(/[A-Za-z_+-]+){0,2}$") | not) then "display_tz"
+    else ["OK", .label, (.total_usd | tostring), .since, .expires, (.margin_days | tostring), (.key_aliases | tojson), .display_tz] | join("\t") end
+  end
+' "$conf" 2>/dev/null) || c=
 IFS=$'\t' read -r cok label total since expires margin aliases tz <<<"$c"
 [ "$cok" = OK ] || check_emit "$NAME" fail "bad conf $cname: ${c:-unreadable or not JSON}, at $(check_now)" "$NEXT"
 exp=$(date -d "$expires" +%s 2>/dev/null) || check_emit "$NAME" fail "bad conf $cname: expires, at $(check_now)" "$NEXT"
@@ -50,25 +65,26 @@ when() { TZ=$tz date -d "@$1" '+%F %H:%M %Z'; }
 
 # the reading: forge with only PATH and HOME (as models-feed runs it), bounded in time and in bytes. A failed or cut
 # transport is never a zero; the bytes forge prints are not published.
-out=$(env -i PATH="$PATH" HOME="$HOME" timeout -k 5 60 forge spend --since "$since" --json 2>/dev/null \
+out=$(env -i PATH="$PATH" HOME="$HOME" timeout -k 5 "$forge_s" forge spend --since "$since" --json 2>/dev/null \
   | head -c $((ANSWER_MAX + 1)); r=${PIPESTATUS[0]}; printf x; exit "$r"); frc=$?
 out=${out%x}
 case $frc in
   0) ;;
-  124|137) check_emit "$NAME" fail "forge spend timed out (60 s), at $(check_now)" "$NEXT" ;;
+  124|137) check_emit "$NAME" fail "forge spend timed out ($forge_s s), at $(check_now)" "$NEXT" ;;
   *) check_emit "$NAME" fail "forge spend failed (exit $frc), at $(check_now)" "$NEXT" ;;
 esac
 [ "$(printf '%s' "$out" | wc -c)" -le "$ANSWER_MAX" ] || check_emit "$NAME" fail "forge spend answer over 8 MiB, at $(check_now)" "$NEXT"
 
 # the last 3 complete UTC days, none before the grant
-today=$(date -u -d "@$now" +%F)
 win=()
 for k in 3 2 1; do d=$(date -u -d "@$((now - k * DAY))" +%F); [[ "$d" < "$since" ]] || win+=("$d"); done
 wjson=$(jq -n -c '$ARGS.positional' --args "${win[@]}")
 
 r=$(printf '%s' "$out" | jq -r -s --arg since "$since" --arg today "$today" --argjson win "$wjson" --argjson aliases "$aliases" \
   --argjson total "$total" --argjson now "$now" --argjson exp "$exp" --argjson target "$target" '
-  def day: type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$");
+  def day: . as $d | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+    and (try (strptime("%Y-%m-%d") | mktime | strftime("%Y-%m-%d") == $d) catch false);
+  def name: type == "string" and length > 0;
   def money: type == "number" and . >= 0 and . < 1000000;
   if length != 1 or (.[0] | type) != "object" then "BAD\tforge spend answer is not one JSON object"
   else .[0] as $a
@@ -76,14 +92,24 @@ r=$(printf '%s' "$out" | jq -r -s --arg since "$since" --arg today "$today" --ar
     elif $a.schema != "forge.spend/v1" then "BAD\tforge spend answer is not forge.spend/v1"
     elif $a.since != $since then "BAD\tforge spend answered for \($a.since | tostring | .[0:10] | gsub("[^0-9-]"; "?")), not \($since)"
     elif $a.tz != "UTC" then "BAD\tforge spend days are not UTC days"
+    elif $a.today != $today then "BAD\tforge spend answer is not for today (\($today) UTC)"
+    elif ($a | keys - ["ok", "rows", "schema", "since", "today", "tz"] | length) > 0
+      then "BAD\tforge spend answer has fields forge.spend/v1 does not (not read as a full answer)"
     elif ($a.rows | type) != "array" then "BAD\tforge spend answer has no rows list"
     elif ($a.rows | length) == 0 then "BAD\tforge spend answered no rows at all (a ledger that shows nothing is not a zero)"
     else
       # the whole answer in shape, every row, or none of it is read (never a partial sum)
       ([$a.rows | to_entries[] | select((.value | type) != "object" or (.value.day | day | not) or .value.day < $since
-          or .value.day > $today or (.value.key_alias | type) != "string" or (.value.spend_usd | money | not)) | .key + 1]
+          or .value.day > $today or (.value.key_alias | name | not) or (.value.provider | name | not) or (.value.model | name | not)
+          or (.value.spend_usd | money | not)) | .key + 1]
         | first) as $bad
       | if $bad != null then "BAD\tforge spend row \($bad) of \($a.rows | length) is malformed"
+        else
+        # one row per day, key alias, provider and model: a repeat would be summed twice
+        (reduce ($a.rows | to_entries[]) as $e ({seen: {}, at: null};
+          ($e.value | [.day, .key_alias, .provider, .model] | tojson) as $k
+          | if .at != null then . elif .seen[$k] then .at = $e.key + 1 else .seen[$k] = true end) | .at) as $rep
+        | if $rep != null then "BAD\tforge spend row \($rep) of \($a.rows | length) repeats an earlier day, key alias, provider and model"
         else [$a.rows[] | select(.key_alias | IN($aliases[]))] as $c
         | ($c | map(.spend_usd) | add // 0) as $spent
         | ($c | map(select(.day == $today) | .spend_usd) | add // 0) as $tday
@@ -100,6 +126,7 @@ r=$(printf '%s' "$out" | jq -r -s --arg since "$since" --arg today "$today" --ar
            else ($left - $rate * ($exp - $now) / 86400) | if . < 0 then 0 else . end end) as $unspent
         | ["OK", $spent, $left, $tday, ($rate // "unknown"), $out, $goal[0], $goal[1], $unspent] | map(tostring) | join("\t")
         end
+        end
     end
   end' 2>/dev/null) || r=$'BAD\tforge spend answer is not one JSON object'
 IFS=$'\t' read -r rok spent left tday rate burnout goal goalrate unspent <<<"$r"
@@ -113,7 +140,7 @@ if [ "$now" -ge "$exp" ]; then
 else
   case $burnout in
     spent) status=ok burn="already spent" ;;
-    unknown) status=warn burn="unknown (no rate yet)" ;;
+    unknown) status=fail burn="unknown (no rate yet)" ;;
     never) status=fail burn="never at this rate ($(m "$unspent") would expire unspent)" ;;
     far) status=fail burn="not within 10 years at this rate ($(m "$unspent") would expire unspent)" ;;
     *)

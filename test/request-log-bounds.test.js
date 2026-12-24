@@ -4,12 +4,12 @@ import http from 'node:http';
 import { EventEmitter } from 'node:events';
 import { ReadableStream } from 'node:stream/web';
 import { TextEncoder } from 'node:util';
-import fs, { readdirSync, readFileSync, rmSync } from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
+import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, resolveLogLevel, resolveLogMaxBodyBytes, streamResponse } from '../src/server.js';
 import { tmpDirSync } from '../test-helpers/tmp.js';
+import { slowRequestLogs } from '../test-helpers/request-log.js';
 
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -54,27 +54,8 @@ function readOnlyLog(dir) {
   return readFileSync(join(dir, file), 'utf8');
 }
 
-// A loaded runner, made exact (Flow 26aca015: a fixed 150 ms wait read the request log before it was written, 1 run in
-// 5,379 under the full suite). Every request log opened while this is on holds its first write for delayMs; the
-// writes after it queue behind it as they would on a slow disk. Test-only: fs.createWriteStream is wrapped and
-// syncBuiltinESMExports() carries the wrapper to server.js's named import. Returns the restore.
-function slowRequestLogs(delayMs) {
-  const orig = fs.createWriteStream;
-  fs.createWriteStream = function (path, opts) {
-    const ws = orig.call(this, path, opts);
-    if (!String(path).endsWith('.log')) return ws;
-    let first = true;
-    const hold = (fn) => (...a) => {
-      if (!first) return fn.apply(ws, a);
-      first = false; setTimeout(() => fn.apply(ws, a), delayMs);
-    };
-    ws._write = hold(ws._write);
-    if (ws._writev) ws._writev = hold(ws._writev);
-    return ws;
-  };
-  syncBuiltinESMExports();
-  return () => { fs.createWriteStream = orig; syncBuiltinESMExports(); };
-}
+// A loaded runner, made exact (Flow 26aca015: a fixed wait read the request log before it was written, 1 run in
+// 5,379 under the full suite): slowRequestLogs() in test-helpers/request-log.js.
 
 const REQ_MARKER = 'QQQREQUESTBODYQQQ';
 const RES_MARKER = 'ZZZRESPONSEBODYZZZ';
@@ -306,6 +287,7 @@ test('the truncation note survives a stream that dies mid-body', { timeout: 2000
     proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upPort}`, logDir: dir, logMaxBodyBytes: 512,
   });
   const proxyPort = await listen(proxy);
+  const restore = slowRequestLogs(1000);   // the log's first write waits a second; the request does not
   try {
     try {
       const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
@@ -319,6 +301,7 @@ test('the truncation note survives a stream that dies mid-body', { timeout: 2000
     assert.match(content, /=== RESPONSE BODY \(streamed\) ===/);
     assert.match(content, /truncated/, 'the note is written from the finally, not the success path');
   } finally {
+    restore();
     proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -10,6 +10,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { ancestorProblem, ensurePrivateDir, NEW_LOG_FILE_FLAGS, pathProblem, walkPath } from '../src/private-dir.js';
 import { tmpDirSync } from '../test-helpers/tmp.js';
+import { slowRequestLogs } from '../test-helpers/request-log.js';
 
 const posix = process.platform !== 'win32';
 
@@ -262,6 +263,7 @@ test('F14 r2: the logger writes where the walk went (a link then `..`), never wh
   const { upstream, am } = makeStack();
   const upPort = await listen(upstream);
   let proxy;
+  const restore = slowRequestLogs(1000, { open: true });   // the log file opens a second late; the request does not
   try {
     proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upPort}`, logDir: asWritten });
     const port = await listen(proxy);
@@ -271,6 +273,7 @@ test('F14 r2: the logger writes where the walk went (a link then `..`), never wh
     assert.equal(readdirSync(join(base, 'x', 'logs')).length, 1, 'the log is in the directory that was checked');
     assert.throws(() => readdirSync(join(base, 'a', 'logs')), /ENOENT/, 'nothing at the lexical reading of the path');
   } finally {
+    restore();
     proxy?.close(); upstream.close();
     rmSync(base, { recursive: true, force: true });
   }

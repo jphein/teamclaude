@@ -15,6 +15,7 @@ import { KEEP_ALIVE_TIMEOUT_MS } from '../src/server.js';
 import { allowLoopbackForward } from '../src/forward-target.js';
 import { AccountManager } from '../src/account-manager.js';
 import { tmpDirSync } from '../test-helpers/tmp.js';
+import { slowRequestLogs } from '../test-helpers/request-log.js';
 
 // The MITM now TERMINATES the tunnel (real h2/h1 server) and forwards each
 // request with the shared buffering/retrying proxy listener — so these tests
@@ -390,6 +391,7 @@ test('MITM logs proxied requests when a log dir is set', T, async () => {
   const am = new AccountManager([oauthAccount('acct@x', 'REAL-TOKEN')], 0.98);
   const proxy = makeProxy(am, upPort, { caCertPem, leafCertPem, leafKeyPem }, { logDir });
   const proxyPort = await listen(proxy);
+  const restore = slowRequestLogs(1000);   // the log's first write waits a second; the request does not
 
   const tlsSock = await connectThroughProxy(proxyPort, `127.0.0.1:${upPort}`, caCertPem, ['h2', 'http/1.1']);
   try {
@@ -406,6 +408,7 @@ test('MITM logs proxied requests when a log dir is set', T, async () => {
     const contents = readFileSync(join(logDir, files[0]), 'utf8');
     assert.match(contents, /RESPONSE 200/);
   } finally {
+    restore();
     tlsSock.destroy(); closeHard(proxy); closeHard(upstream);
     rmSync(logDir, { recursive: true, force: true });
   }

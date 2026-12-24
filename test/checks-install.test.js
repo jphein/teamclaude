@@ -549,3 +549,40 @@ test('install: no check unit sets a test seam (CHECK_FM_*, CHECK_SCAN_*, LEDGER_
   const fm = readFileSync(join(dir, 'teamclaude-check-forge-models.service'), 'utf8');
   assert.doesNotMatch(fm, /CHECK_FM_/, 'the forge-models unit names a CHECK_FM_* seam');
 });
+
+// a fake systemctl that keeps enablement the way systemd does: `enable` persists even when it then fails
+function enablement(h, { enabled = [], fail = true } = {}) {
+  const on = join(h, 'enabled.d'); mkdirSync(on, { recursive: true });
+  for (const t of enabled) writeFileSync(join(on, t), '');
+  const body = `case "$2" in
+enable) shift 2; for u in "$@"; do case $u in --*) ;; *) : > '${on}'/"$u" ;; esac; done; ${fail ? 'exit 1' : 'exit 0'} ;;
+disable) shift 2; for u in "$@"; do case $u in --*) ;; *) rm -f '${on}'/"$u" ;; esac; done; exit 0 ;;
+is-enabled) if [ -e '${on}'/"$3" ]; then echo enabled; exit 0; fi; echo disabled; exit 1 ;;
+esac`;
+  return { body, list: () => readdirSync(on).sort() };
+}
+
+test('install: a failed first install leaves no timer enabled', () => {
+  const h = fresh(); const e = enablement(h);
+  const r = installWith(repoAt(payload()), h, e.body);
+  assert.notEqual(r.status, 0, r.stderr);
+  assert.deepEqual(e.list(), [], readFileSync(join(h, 'systemctl.log'), 'utf8'));
+});
+
+test('install: a failed reinstall keeps the timers that were enabled, and disables the ones it newly enabled', () => {
+  const h = fresh(); const repo = repoAt(payload());
+  assert.equal(install(repo, h).status, 0);
+  // credit-burn is new to this host (no unit yet); request-pull was installed and left disabled
+  const units = join(h, '.config', 'systemd', 'user');
+  rmSync(join(units, 'teamclaude-check-credit-burn.timer'));
+  const e = enablement(h, { enabled: ['teamclaude-check-pool-quota.timer', 'teamclaude-check-forge-keys.timer'] });
+  const r = installWith(repo, h, e.body);
+  assert.notEqual(r.status, 0, r.stderr);
+  assert.deepEqual(e.list(), ['teamclaude-check-forge-keys.timer', 'teamclaude-check-pool-quota.timer']);
+});
+
+test('install: a disable that fails in the rollback is named', () => {
+  const h = fresh(); const e = enablement(h);
+  const r = installWith(repoAt(payload()), h, `[ "$2" = disable ] && exit 1\n${e.body}`);
+  assert.match(r.stderr, /ROLLBACK INCOMPLETE: .*disable teamclaude-check-pool-quota\.timer/s, r.stderr);
+});

@@ -350,8 +350,9 @@ test('credit-burn: a forge that exits 0 and leaves a detached child on its stdou
 
 test('credit-burn: what forge can write to disk is bounded near the 8 MiB limit, not by its own appetite', () => {
   const marker = join(fresh(), 'size');
-  const r = check(spend([]), { after: `head -c 20000000 /dev/zero 2>/dev/null\nstat -L -c %s /dev/stdout > '${marker}'\n` });
+  const r = check(spend([]), { after: `head -c 20000000 /dev/zero 2>/dev/null\nstat -L -c %s /proc/$$/fd/1 > '${marker}'\n` });
   fails(r, /forge spend answer over 8 MiB/, 'a 20 MB answer');
   const wrote = Number(readFileSync(marker, 'utf8'));
-  assert.ok(wrote <= 8 * 1024 * 1024 + 1024, `forge wrote ${wrote} bytes`);
+  // above the limit, so the marker read forge's answer file and not something empty
+  assert.ok(wrote > 8 * 1024 * 1024 && wrote <= 8 * 1024 * 1024 + 1024, `forge wrote ${wrote} bytes`);
 });

@@ -1,0 +1,12 @@
+{
+  "schema": "teamclaude.credit/v1",
+  "label": "Anthropic Team API credit",
+  "total_usd": 500,
+  "since": "2026-12-06",
+  "expires": "2027-01-06T15:52:00-08:00",
+  "margin_days": 7,
+  "key_aliases": ["jobs", "palace"],
+  "display_tz": "America/Los_Angeles",
+  "row": "262570f5",
+  "ref": "Flow 262570f5 item 4 (Sen 2026-12-24 09:58): granted 2026-12-06, no rollover; Claude spend is the gateway's jobs and palace key aliases"
+}

@@ -35,6 +35,7 @@ How a run exits: always 0, whatever it found. A check reports, it never gates; `
 | `master-red` | `teamclaude-check-master-red.timer` | hourly at :35 | The default branch's newest commit and its check runs (GitHub), and the open Flow rows (`flow list --open --json`): green, red (which workflow and run, since when, which row owns it) or unmeasured | teamclaude lane | The date bomb of #99 kept master red with nobody's row on it (Sen 2026-11-24 06:4x): a red master is a Flow row within the hour (`test/README.md`). |
 | `request-pull` | `teamclaude-check-request-pull.timer` | every 5 min (:04/:09/…) | Copies the proxy's request ledger (one JSONL file per UTC day on the VM, `~/.config/teamclaude-requests/requests-<day>.jsonl`, written at each request's completion) to `~/Projects/plan.realm.watch/data/usage-ledger/requests/`: rsync mirrors the VM into a private staging directory, and a copy is replaced only, by an atomic rename, with a file that starts with exactly its bytes. Fail when the transfer fails or rsync is older than 3.4.0, warn when a VM file differs from its copy other than by growing (the copy is kept) or there is no day file | teamclaude lane | Sen 2026-12-10 (#120 r1 #7, row 6addc194): the 5-minute samples lose what happens between them and across a restart; the per-request log is the durable record, and the plan reads it on familiar. |
 | `gate-host-disk` | `teamclaude-check-gate-host-disk.timer` | hourly at :41 | Root (`/`) free space on the gate hosts (serialhub, gpu0, gpu1) over ssh: under 10 G fails, under 25 G warns. A host that warns or fails is named with its top three consumers. A host that does not answer is UNREAD (a warn, never ok); no host read at all is a fail | teamclaude lane | Sen 2026-12-22 (row e6539510): gpu1 reached 96 % used, 4.9 G free, before anyone looked. The consumers were containerd images (about 27 G of another lane's gate images), the build cache (8.3 G) and model files (21.9 G) |
+| `credit-burn` | `teamclaude-check-credit-burn.timer` | daily 08:05 (before the lead's 08:11 pass) | The $500 Anthropic Team API credit (`scripts/checks/credit-burn.json`: granted 2026-12-06, gone at 2027-01-06 15:52 PST, no rollover) burns out at least 7 days before it expires. It reads `forge spend --since 2026-12-06 --json`; Claude spend is the rows of the gateway's `jobs` and `palace` key aliases. The rate is the mean of the last 3 complete UTC days, and the projected burn-out is now + left / rate. ok: on or before expiry minus 7 days; warn: later, but by expiry; fail: after expiry, or never (a rate of 0), or a forge reading that is not a full one | teamclaude lane | Sen 2026-12-24 09:58 (Flow 262570f5 item 4): the credit had $418 left 13 days before it expired, burning about $19 a day, and nothing said so |
 
 ### forge-models
 
@@ -229,6 +230,35 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
   deadline (`timeout -k 10 240`), inside the local 300 s bound on ssh (KILL 10 s later).
 - **Example (live, 2026-12-22 16:42, run by hand from the repo):** `CHECK gate-host-disk warn · gpu0 19.0G free, under 25G: ~/.cache 14.6G, ~/.claude/projects 10.4G; gpu1 14.5G free, under 25G: /var/lib/llama-dev/models 21.8G, ~/.claude/projects 10.4G, ~/.cache 8.9G; serialhub 56.3G free, at 16:42 · next run in 1 h · owner teamclaude lane`. gpu1's largest docker entries that hour were an image repository at 7.9G and the build cache at 7.5G, below its top three.
 
+### credit-burn
+
+- **What it reads.** `forge spend --since <since> --json` (`forge.spend/v1`, one row per UTC day, key alias, provider and
+  model), run with only `PATH` and `HOME` (as `models-feed` runs it), bounded at 60 s (KILL 5 s later) and 8 MiB. The
+  credit's facts are pinned in `scripts/checks/credit-burn.json` beside the script: `total_usd`, `since`, `expires`
+  (an instant with its offset), `margin_days`, `key_aliases` (`jobs`, `palace`: this CLI buckets Claude as provider
+  "other", so the key alias is what says Claude) and `display_tz` (times on the line). The tests read the same file.
+- **The numbers.** Spent is the sum of the `key_aliases` rows since the grant; left is the total minus that (never
+  below 0). The rate is the mean of those rows over the last 3 complete UTC days (fewer only in the first 3 days, and
+  "unknown", a warn, before the first). The projected burn-out is now + left / rate, rounded up to the second. The
+  daily target is left / days to expiry minus `margin_days` (to expiry once that date has passed).
+- **Status.** ok: it burns out on or before expiry minus 7 days, or nothing is left. warn: later than that, but by
+  expiry (exactly at expiry is a warn). fail: after expiry, or never (a rate of 0, or not within 10 years), with what
+  would expire unspent; after expiry with credit left.
+- **Never an ok from a reading that cannot see.** forge exiting non-zero (127 when it is not on `PATH`), timing out,
+  or answering anything but one JSON object with `ok: true`, schema `forge.spend/v1`, the conf's `since`, UTC days and
+  a non-empty rows list is a fail. So is any malformed row, of any key alias: a day that is not a date or is outside
+  the grant and today, a key alias that is not a string, a spend that is not a number from 0 to 10^6. The whole
+  answer is refused, never summed in part. Nothing forge prints on its own is published. A conf not in shape fails
+  before forge is asked.
+- **The line always carries** spent, left, total and expiry, today's spend, the rate and its days, the projected
+  burn-out and the daily target.
+- **Example (live, 2026-12-24 10:16, run by hand from the branch):** `CHECK credit-burn fail · Anthropic Team API
+  credit: $89.30 spent, $410.70 left of $500.00 (expires 2027-01-06 15:52 PST); today $7.78; rate $19.19/day over
+  12-21..12-23 UTC; burns out ~2027-01-14 19:54 PST, after expiry ($156.75 would expire unspent); target $65.89/day to
+  burn out by 2026-12-30 15:52 PST, at 10:16 · next run tomorrow 08:05 · owner teamclaude lane`
+- **After 2027-01-06** the check has nothing left to watch: disable its timer and take it out of `install.sh` and
+  `summary.sh` (owner teamclaude lane).
+
 ### request-pull
 
 - **What it copies.** Only regular files named `requests-YYYY-MM-DD.jsonl` from the VM's `~/.config/teamclaude-requests/` (src/request-ledger.js, PR 132): no symlink, directory or other name. Each record is one finished request: time, seat, client, session id, model, method, route label, status, ms and token counts; no prompt or answer text.
@@ -348,7 +378,7 @@ scripts/checks/install.sh <commit on origin/master>
 ```
 
 The script does the following:
-1. Extracts every script, the reviewed `claude-wrapper.sh` and the units into a staging directory. It checks that each script is present and parses, and that `scripts/checks/systemd/` holds exactly the fourteen check units (two per check). A missing or extra file publishes nothing.
+1. Extracts every script, the reviewed `claude-wrapper.sh` and the units into a staging directory. It checks that each script is present and parses, and that `scripts/checks/systemd/` holds exactly the check units (two per check). A missing or extra file publishes nothing.
 2. Takes an exclusive lock for the whole run (a second install is refused). Records which timers are running (an unreadable state refuses before anything stops). Stops every check timer, and refuses if one did not stop or its state cannot be read (an unreachable user manager is not "stopped"), and waits (up to 5 minutes) for any running check to finish, so no check runs while its files are half replaced. On any exit after the stop that is not a finished install (a refusal, a failed move, an unexpected error), all the check timers are stopped first (a failed `enable --now` may have started some) and any running check is waited for; then every file already published is restored and systemd reloads it; then the timers that were running are started again, and only those. Every rollback step is checked: if a file cannot be restored or systemd cannot reload, the backups are kept and no timer is started; if the timers do not start again, the exact `systemctl --user start …` command is printed. If a timer did not stop or a check is still running after the wait, no file is replaced under it: the previous files are moved (one rename) to `~/.local/libexec/teamclaude-checks/.rollback-<time>/` with a `MANIFEST`, or, if that fails, left in the named staging directory; every timer stays stopped, and the install reports `ROLLBACK INCOMPLETE`.
 3. Preflights the destinations (writable directories, existing targets are regular files), keeps a copy of each existing file, and moves the payload into place: scripts to `~/.local/libexec/teamclaude-checks/`, units to `~/.config/systemd/user/`. If any move fails, every file already moved is restored.
 4. Reloads systemd.
@@ -357,7 +387,7 @@ The script does the following:
 To update, run it again with the newer commit. To roll back:
 
 ```
-systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan,proxy-creds,usage-sample,usage-ledger,master-red,request-pull,gate-host-disk}.timer
+systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,security-scan,proxy-creds,usage-sample,usage-ledger,master-red,request-pull,gate-host-disk,credit-burn}.timer
 ```
 
 ## Adding a check

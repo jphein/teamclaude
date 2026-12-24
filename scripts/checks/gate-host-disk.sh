@@ -3,7 +3,9 @@
 #   fail: a host has under 10 G free on /, or no host could be read at all
 #   warn: a host has under 25 G free, or a host did not answer (UNREAD: never counted as ok)
 # A host that warns or fails is named with its top three consumers, read on that host by gate-host-disk-probe.sh:
-# docker images by compose project (else by repository), the docker build cache, and the dirs in CHECK_DISK_DIRS.
+# docker images as one sum, the docker build cache, and the dirs in CHECK_DISK_DIRS. The line is public: it names no
+# docker name of any kind (repository, registry, tag, compose project), and only the labels the probe prints are read
+# (xreview #216 r1).
 # Inputs (tests): CHECK_HOSTS (default "serialhub gpu0 gpu1"), CHECK_DISK_FAIL_G (10), CHECK_DISK_WARN_G (25),
 # CHECK_DISK_DIRS (default below), CHECK_DISK_SSH (a command taking the host and the remote command, as ssh does).
 set -uo pipefail
@@ -11,6 +13,8 @@ here=$(dirname "$0")
 . "$here/lib.sh"
 NAME=gate-host-disk
 NEXT="next run in 1 h · owner teamclaude lane"
+# a host's answer holds at most 64 consumer lines, and each label's sum stays below 10^15 KiB (xreview #216 r1)
+USES_MAX=64 SUM_MAX=1000000000000000
 FAIL_G=${CHECK_DISK_FAIL_G:-10} WARN_G=${CHECK_DISK_WARN_G:-25}
 { [[ "$FAIL_G" =~ ^[1-9][0-9]{0,3}$ && "$WARN_G" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$FAIL_G" -lt "$WARN_G" ]; } \
   || check_emit "$NAME" fail "bad thresholds (fail under ${FAIL_G:0:8}G, warn under ${WARN_G:0:8}G), at $(check_now)" "$NEXT"
@@ -26,6 +30,10 @@ read -r -d '' -a dirs <<<"${CHECK_DISK_DIRS:-~/.cache ~/.claude/projects /var/li
 for d in "${dirs[@]}"; do
   [[ "$d" =~ ^(~/|/)[A-Za-z0-9._/-]*$ && "$d" != *..* ]] && [ ${#d} -le 100 ] || check_emit "$NAME" fail "bad dir entry in CHECK_DISK_DIRS, at $(check_now)" "$NEXT"
 done
+# the probe prints a line per dir and two for docker, so more dirs than 62 could not be answered within the bound
+[ ${#dirs[@]} -le $((USES_MAX - 2)) ] || check_emit "$NAME" fail "too many dir entries in CHECK_DISK_DIRS (over $((USES_MAX - 2))), at $(check_now)" "$NEXT"
+declare -A isdir
+for d in "${dirs[@]}"; do isdir[$d]=1; done
 # the remote command, each argument quoted for the remote shell (ssh joins its arguments into one command line)
 # The probe has its own deadline on the host (240 s, KILL 10 s later), inside the local bound on ssh (300 s, KILL 10 s
 # later), so a hung remote read ends on the host as well as here.
@@ -37,6 +45,7 @@ probe() {
 gib() { awk -v k="$1" 'BEGIN { printf "%.1fG", k / 1048576 }'; }
 
 failed=() unread=() warned=() fine=()
+declare -A sum
 for h in "${hosts[@]}"; do
   # xreview #212 r2: the bytes as sent. A NUL becomes a visible \001 (bash would drop it and join the digits around
   # it) and the trailing lines stay (the x guard keeps a command substitution from stripping them), so a NUL or a blank
@@ -58,23 +67,38 @@ for h in "${hosts[@]}"; do
   # then the whole answer: the reading, the probe's own lines, and "end" last. Anything else, a cut-off answer, or a
   # consumer line from a host above the warn line (the probe reads none there) is outside the protocol: UNREAD.
   n=${#L[@]} items=() note="" odd=0 noio="" dirnote=""   # per host: an unread host's notes stay with it (r8)
+  sum=() uses=0
   [ "$n" -ge 2 ] && [ "${L[n-1]}" = end ] && [[ "$out" == *$'\n'end$'\n' ]] || odd=1   # end, terminated, last
   [ "$free" -lt "$warn_kb" ] || [ "$n" = 2 ] || odd=1
   m=$((n >= 2 ? n - 2 : 0))
   for l in "${L[@]:1:m}"; do
-    if [[ "$l" =~ ^use\ ([0-9]{1,15})\ ([A-Za-z0-9\ ._/~:@+-]{1,120})$ ]]; then items+=("${BASH_REMATCH[1]}"$'\t'"${BASH_REMATCH[2]}")
+    if [[ "$l" =~ ^use\ ([0-9]{1,15})\ ([A-Za-z0-9\ ._/~:@+-]{1,120})$ ]]; then
+      kb=$((10#${BASH_REMATCH[1]})) label=${BASH_REMATCH[2]}
+      # The line is public: only the labels the probe prints are read. An older probe's "docker image:<repository>" or
+      # "docker compose:<project>" folds into docker images; any other label (a repository, a dir not configured) is
+      # outside the protocol, and the host is UNREAD with nothing of it shown.
+      case $label in
+        "docker images"|"docker build cache") ;;
+        "docker image:"*|"docker compose:"*) label="docker images" ;;
+        *) [ -n "${isdir[$label]-}" ] || { odd=1; break; } ;;
+      esac
+      # the bounds, checked before the addition so a sum cannot wrap
+      uses=$((uses + 1)) cur=${sum[$label]:-0}
+      if [ "$uses" -gt "$USES_MAX" ] || [ "$kb" -ge $((SUM_MAX - cur)) ]; then odd=1; break; fi
+      sum[$label]=$((cur + kb))
     elif [ "$l" = "note docker unreadable" ]; then note="$note (docker unreadable)"
     elif [ "$l" = "note no idle io priority" ]; then noio=" (no idle I/O priority)"
     elif [ "$l" = "note dir unreadable" ]; then dirnote=" (dir unreadable)"
     else odd=1; fi
   done
   [ "$odd" = 0 ] || { unread+=("$h UNREAD (answer not in the probe shape)"); continue; }
+  for label in "${!sum[@]}"; do items+=("${sum[$label]}"$'\t'"$label"); done
   if [ "$free" -ge "$warn_kb" ]; then fine+=("$h $(gib "$free") free"); continue; fi
   note="$note$dirnote$noio"
   top=""
   if [ ${#items[@]} -gt 0 ]; then
     while IFS=$'\t' read -r kb label; do top+="${top:+, }$label $(gib "$kb")"; done \
-      < <(printf '%s\n' "${items[@]}" | sort -t $'\t' -k1,1nr -k2,2 | head -n 3)
+      < <(printf '%s\n' "${items[@]}" | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2 | head -n 3)   # equal sizes by label, C byte order
   fi
   [ -n "$top" ] || top="no consumer read"
   if [ "$free" -lt "$fail_kb" ]; then failed+=("$h $(gib "$free") free, under ${FAIL_G}G: $top$note")

@@ -86,7 +86,7 @@ for h in "${hosts[@]}"; do
       uses=$((uses + 1)) cur=${sum[$label]:-0}
       if [ "$uses" -gt "$USES_MAX" ] || [ "$kb" -ge $((SUM_MAX - cur)) ]; then odd=1; break; fi
       sum[$label]=$((cur + kb))
-    elif [ "$l" = "note docker unreadable" ]; then note="$note (docker unreadable)"
+    elif [ "$l" = "note docker unreadable" ]; then note=" (docker unreadable)"   # a flag, said once (xreview #216 r2 #5)
     elif [ "$l" = "note no idle io priority" ]; then noio=" (no idle I/O priority)"
     elif [ "$l" = "note dir unreadable" ]; then dirnote=" (dir unreadable)"
     else odd=1; fi

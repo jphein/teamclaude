@@ -198,19 +198,18 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
     gives no size for that dir, and the host is marked "(dir unreadable)". Notes stay with the host that sent them.
     At most 62 dir entries (more fail before any ssh).
   - The check reads only the labels the probe prints: `docker images`, `docker build cache`, and each
-    `CHECK_DISK_DIRS` entry exactly as configured. An older probe's `docker image:…` or `docker compose:…` line
+    `CHECK_DISK_DIRS` entry exactly as configured, and each dir is printed exactly as configured: the operator's
+    configuration is the publication boundary, so a dir named there is public (the no-name rule above is about what
+    docker and the hosts report). An older probe's `docker image:…` or `docker compose:…` line
     folds into `docker images`. Any other label, more than 64 consumer lines, or a label whose sum reaches 10^15 KiB
     makes that host UNREAD, and nothing of the label is shown. A label sent twice is summed; equal sizes are ordered
-    by label (C byte order).
+    by label (C byte order). Each note is said once, however often a host sends it.
   - A docker that is installed but cannot be read is named "(docker unreadable)", and so is one read only in
-    part: any docker read that exits non-zero, an image `inspect` gives no line for, a size that does not parse
+    part: any docker read that exits non-zero, an image row that is not one full ID and one size, a size that does not parse
     (on every row, a repeated image's too), a `system df` row of an unknown type or of 1 PB or more, a docker
     total (every counted consumer together) of 1 PB or more, a blank record anywhere in an answer, an answer
-    whose last line is unterminated, a `system df` without its Build Cache row. The entries it did read are still named. Labels are made safe on the host (characters outside the
-    line protocol's set become `_`, at most 100 characters), so docker metadata never unreads a valid reading. A host without docker (gpu0
-    on 2026-12-23) has no docker entries. The label is read as `index .Config "Labels"`: docker 29 reads `.Config`
-    as a map with missingkey=error, so `.Config.Labels` fails for every image without labels (21 of 27 on gpu1,
-    2026-12-23; until r3 that failure was silent and those images fell back to their repository).
+    whose last line is unterminated, a `system df` without its Build Cache row. The entries it did read are still named. A host without docker (gpu0
+    on 2026-12-23) has no docker entries.
 - **UNREAD.** The answer is taken as bytes: a NUL becomes a visible byte before bash reads it (bash drops NULs,
   and the digits around one would join), and trailing lines are kept, so a NUL or a blank line anywhere breaks the
   shape below. The transport is read first: a timeout (124, or 137 after the KILL) or ssh's own failure (255) is

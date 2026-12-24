@@ -58,7 +58,7 @@ case $frc in
   124|137) check_emit "$NAME" fail "forge spend timed out (60 s), at $(check_now)" "$NEXT" ;;
   *) check_emit "$NAME" fail "forge spend failed (exit $frc), at $(check_now)" "$NEXT" ;;
 esac
-[ "${#out}" -le "$ANSWER_MAX" ] || check_emit "$NAME" fail "forge spend answer over 8 MiB, at $(check_now)" "$NEXT"
+[ "$(printf '%s' "$out" | wc -c)" -le "$ANSWER_MAX" ] || check_emit "$NAME" fail "forge spend answer over 8 MiB, at $(check_now)" "$NEXT"
 
 # the last 3 complete UTC days, none before the grant
 today=$(date -u -d "@$now" +%F)

@@ -171,9 +171,12 @@ test('credit-burn: a conf that is missing or not in shape fails before forge is 
   const d = fresh();
   const bad = { ...conf(), total_usd: '500' };
   writeFileSync(join(d, 'bad.json'), JSON.stringify(bad));
-  for (const [what, path] of [['bad total', join(d, 'bad.json')], ['missing', join(d, 'nope.json')]]) {
+  // each refusal names the field it stopped at (a later guard catching it by luck is not this rule)
+  for (const [what, path, re] of [['bad total', join(d, 'bad.json'), /bad conf bad\.json: total_usd, at /],
+    ['missing', join(d, 'nope.json'), /bad conf nope\.json: unreadable or not JSON, at /]]) {
     const r = check(spend([]), { env: { CHECK_CREDIT_CONF: path } });
     assert.match(r.line, /^CHECK credit-burn fail · bad conf /, `${what}: ${r.line}`);
+    assert.match(r.line, re, `${what}: ${r.line}`);
     assert.deepEqual(r.calls, [], `${what}: forge was asked`);
   }
 });

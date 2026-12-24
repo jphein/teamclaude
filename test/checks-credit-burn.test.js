@@ -247,6 +247,7 @@ test('credit-burn: the conf is exactly one JSON document with its schema and rea
     ['since February 30', JSON.stringify({ ...conf(), since: '2026-02-30' }), /: since/],
     ['expires not on the calendar', JSON.stringify({ ...conf(), expires: '2027-02-30T15:52:00-08:00' }), /: expires/],
     ['expires at hour 25', JSON.stringify({ ...conf(), expires: '2027-01-06T25:00:00Z' }), /: expires/],
+    ['expires with no time', JSON.stringify({ ...conf(), expires: '2027-01-06' }), /: expires/],
     ['expires before the grant', JSON.stringify({ ...conf(), expires: '2026-12-01T00:00:00Z' }), /: expires is not after since/],
     ['a grant later than today', JSON.stringify({ ...conf(), since: '2026-12-25' }), /: since is later than today/],
   ];

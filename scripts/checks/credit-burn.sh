@@ -44,8 +44,7 @@ c=$(jq -r -s --arg today "$today" '
     elif (.total_usd | type) != "number" or .total_usd <= 0 or .total_usd > 1000000 then "total_usd"
     elif (.since | date | not) then "since"
     elif (.expires | type) != "string"
-      or (.expires | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?(Z|[+-](0[0-9]|1[0-4]):[0-5][0-9])$") | not)
-      or (.expires[0:10] | date | not) then "expires"
+      or (.expires | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?(Z|[+-][0-9]{2}:[0-9]{2})$") | not) then "expires"
     elif .expires[0:10] <= .since then "expires is not after since"
     elif .since > $today then "since is later than today"
     elif (.margin_days | type) != "number" or .margin_days < 0 or .margin_days > 60 or (.margin_days | floor) != .margin_days then "margin_days"
@@ -57,6 +56,7 @@ c=$(jq -r -s --arg today "$today" '
 ' "$conf" 2>/dev/null) || c=
 IFS=$'\t' read -r cok label total since expires margin aliases tz <<<"$c"
 [ "$cok" = OK ] || check_emit "$NAME" fail "bad conf $cname: ${c:-unreadable or not JSON}, at $(check_now)" "$NEXT"
+# date -d is what refuses a day or hour that does not exist
 exp=$(date -d "$expires" +%s 2>/dev/null) || check_emit "$NAME" fail "bad conf $cname: expires, at $(check_now)" "$NEXT"
 [ -f "/usr/share/zoneinfo/$tz" ] || check_emit "$NAME" fail "bad conf $cname: display_tz, at $(check_now)" "$NEXT"
 target=$((exp - margin * DAY))

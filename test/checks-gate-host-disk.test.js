@@ -1,10 +1,10 @@
 // scripts/checks/gate-host-disk.sh: root free space on the gate hosts (Flow e6539510). Under 10 G fails, under 25 G
-// warns, and a host that warns or fails is named with its top consumers (docker images by compose project, the build
+// warns, and a host that warns or fails is named with its top consumers (docker images as one sum, the build
 // cache, ~/.cache, model dirs). A host that does not answer is UNREAD, never ok. The tests stand in a fake ssh
 // (CHECK_DISK_SSH) that runs the real probe script locally with a per-host PATH of fake df, docker and du.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync, symlinkSync } from 'node:fs';
+import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync, readdirSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fresh, run, LINE } from '../test-helpers/checks-harness.js';
@@ -15,9 +15,9 @@ const SIZE = 120 * G;
 function exe(f, body) { writeFileSync(f, `#!/bin/bash\n${body}\n`); chmodSync(f, 0o755); }
 
 /**
- * A fleet of fake hosts. spec[host] = { free (KiB) | df (raw df body) | down, docker ([{ id, repo, size, proj }],
- * one entry per `image ls` row) | null, cache (build cache Size string), du: { dir: KiB, or a shell body that answers
- * in du's place ($2 is the dir) } }.
+ * A fleet of fake hosts. spec[host] = { free (KiB) | df (raw df body) | down, docker ([{ id, repo, size }], one
+ * entry per `image ls` row; repo is what a real image carries, which the probe must never ask for) | null, cache
+ * (build cache Size string), du: { dir: KiB, or a shell body that answers in du's place ($2 is the dir) } }.
  */
 const sha = (n) => `sha256:${String(n).repeat(64).slice(0, 64)}`;
 function fleet(spec) {
@@ -32,32 +32,21 @@ function fleet(spec) {
     // ionice marks what it runs, so a test can see which remote reads ran at idle I/O priority
     exe(join(bin, 'ionice'), `[ "$1" = -c3 ] || exit 9\nshift\nexport UNDER_IONICE=1\nexec "$@"`);
     if (s.docker) {
+      // xreview #216 r1 point 4: a strict fake. It answers only the exact calls the probe may make, each in the field
+      // shape real docker prints for that template (image ls with {{.ID}}|{{.Size}}: the full ID and the size, nothing
+      // else). Any other call (another subcommand, another template: a repository, {{json .}}, image inspect) leaves a
+      // marker check() asserts absent, and exits 97.
       exe(join(bin, 'docker'), `echo "$1 \${UNDER_IONICE:-0}" >> "${join(d, `docker-calls-${h}`)}"
-case "$1" in
+case "$*" in
   info) exit 0 ;;
-  image) [ "$2" = ls ] && { cat <<'EOF'
-${s.docker.map((i) => `${sha(i.id)}|${i.repo}|${i.size}`).join('\n')}
+  'image ls --no-trunc --format {{.ID}}|{{.Size}}') cat <<'EOF'
+${s.docker.map((i) => `${sha(i.id)}|${i.size}`).join('\n')}
 EOF
-         printf '${s.lsAfter ?? ''}'; exit 0; }
-         # docker 29 (measured on two gate hosts 12-23): .Config is a map read with missingkey=error, so a template
-         # naming .Config.Labels fails for an image with no Labels key: no line for it, exit 1
-         [ "$2" = inspect ] && case "$*" in *.Config.Labels*) cat <<'EOF'
-${[...new Map(s.docker.filter((i) => i.proj !== undefined).map((i) => [i.id, `${sha(i.id)}|${i.proj}`])).values()].join('\n')}
-EOF
-         exit ${s.docker.some((i) => i.proj === undefined) ? 1 : 0} ;; esac
-         # a template asking for json gets what docker 29 prints (measured 12-23): nothing for an image without
-         # Labels, null for one without the compose label, else the label as a one-line JSON string
-         [ "$2" = inspect ] && { ${s.inspect === 'empty' ? ':' : `case "$*" in *json*) cat <<'EOF'
-${[...new Map(s.docker.map((i) => [i.id, `${sha(i.id)}|${i.labelRaw ?? (i.proj === undefined ? '' : i.proj === '<no value>' ? 'null' : JSON.stringify(i.proj))}`])).values()].join('\n')}
-EOF
-;; *) cat <<'EOF'
-${[...new Map(s.docker.map((i) => [i.id, `${sha(i.id)}|${i.proj ?? ''}`])).values()].join('\n')}
-EOF
-;; esac`}
-         exit ${s.inspectExit ?? 0}; } ;;
-  system) ${s.sdfRaw !== undefined ? `printf '${s.sdfRaw}'` : s.sdf === 'unterminated' ? `printf 'Images|1GB\\nBuild Cache|%s' '${s.cache ?? '0B'}'` : s.sdf === 'nocache' ? "printf 'Images|1GB\\n'" : `printf 'Images|1GB\\nBuild Cache|%s\\n' '${s.cache ?? '0B'}'`}; printf '${s.sdfAfter ?? ''}'; exit ${s.sdfExit ?? 0} ;;
+    printf '${s.lsAfter ?? ''}'; exit 0 ;;
+  'system df --format {{.Type}}|{{.Size}}') ${s.sdfRaw !== undefined ? `printf '${s.sdfRaw}'` : s.sdf === 'unterminated' ? `printf 'Images|1GB\\nBuild Cache|%s' '${s.cache ?? '0B'}'` : s.sdf === 'nocache' ? "printf 'Images|1GB\\n'" : `printf 'Images|1GB\\nBuild Cache|%s\\n' '${s.cache ?? '0B'}'`}; printf '${s.sdfAfter ?? ''}'; exit ${s.sdfExit ?? 0} ;;
 esac
-exit 1`);
+printf '%s\\n' "$*" >> "${join(d, `docker-unexpected-${h}`)}"
+exit 97`);
     } else if (s.docker === null) {
       exe(join(bin, 'docker'), 'exit 1'); // installed but its daemon cannot be read
     }
@@ -86,7 +75,14 @@ ${Object.entries(spec).filter(([, s]) => s.after !== undefined || s.cut || s.exi
 exec bash -c "$*"`);
   return { d, ssh, hosts: Object.keys(spec).join(' ') };
 }
-const check = (f, env = {}) => run('gate-host-disk.sh', { CHECK_DISK_SSH: f.ssh, CHECK_HOSTS: f.hosts, ...env });
+// every docker call the fake did not expect, per host ("docker-unexpected-<host>: <args>")
+const unexpectedDocker = (f) => readdirSync(f.d).filter((n) => n.startsWith('docker-unexpected-'))
+  .map((n) => `${n}: ${readFileSync(join(f.d, n), 'utf8').trim()}`);
+const check = (f, env = {}) => {
+  const r = run('gate-host-disk.sh', { CHECK_DISK_SSH: f.ssh, CHECK_HOSTS: f.hosts, ...env });
+  assert.deepEqual(unexpectedDocker(f), [], 'the probe made a docker call outside its allowed set');
+  return r;
+};
 const ranDu = (f, h) => existsSync(join(f.d, `du-ran-${h}`));
 
 test('DISK: every host above 25 G is ok, each named with its free space; no consumer is read', () => {
@@ -120,25 +116,25 @@ test('DISK: the boundaries: exactly 10 G warns (not a fail), exactly 25 G is ok'
   assert.match(r.line, /^CHECK gate-host-disk warn · a 10\.0G free, under 25G: no consumer read; b 25\.0G free, at /);
 });
 
-test('DISK: docker images are summed by compose project, the rest as docker images (other), with the build cache', () => {
+// xreview #216 r1 point 2 (decision): the line names no docker name of any kind, a compose project's included.
+// Every image is one "docker images" sum, by ID and size alone.
+test('DISK: docker images are one sum, whatever their project, repository or tag, beside the build cache', () => {
   const f = fleet({
     gpu1: {
       free: 14 * G,
-      // image ls sizes (unpacked, decimal units); example-local-gate is listed under two tags and counts once
+      // image ls sizes (unpacked, decimal units); image 3 is listed under two tags and counts once; 5 has no size
       docker: [
-        { id: 1, repo: 'leihbase-app', size: '4.29GB', proj: 'leihbase' }, { id: 2, repo: 'leihbase-db', size: '2.15GB', proj: 'leihbase' },
-        // docker's template prints "<no value>" for an image without the label (measured on a gate host)
-        { id: 3, repo: 'example-local-gate', size: '3.22GB', proj: '<no value>' }, { id: 3, repo: 'example-local-gate', size: '3.22GB' },
+        { id: 1, repo: 'shop-app', size: '4.29GB' }, { id: 2, repo: 'shop-db', size: '2.15GB' },
+        { id: 3, repo: 'example-local-gate', size: '3.22GB' }, { id: 3, repo: 'example-local-gate', size: '3.22GB' },
         { id: 4, repo: '<none>', size: '1.07GB' }, { id: 5, repo: 'ruby', size: 'N/A' },
       ],
       cache: '8.075GB',
     },
   });
   const r = check(f, { CHECK_DISK_DIRS: '~/.cache' });
-  // 6 GiB leihbase, 7.52 GiB build cache (8.075e9 bytes); the image outside a compose project and the untagged one
-  // are 4.29e9 bytes together, under no name of theirs
-  assert.match(r.line, /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: docker build cache 7\.5G, docker compose:leihbase 6\.0G, docker images \(other\) 4\.0G, at /);
-  assert.doesNotMatch(r.line, /docker image:|example-local-gate|untagged/);
+  // 10.73e9 bytes of images = 9.99 GiB; 7.52 GiB build cache (8.075e9 bytes)
+  assert.match(r.line, /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: docker images 10\.0G, docker build cache 7\.5G, at /, r.line);
+  assert.doesNotMatch(r.line, /compose|shop|example-local-gate|untagged|ruby|docker image:/);
 });
 
 test('DISK: a docker that cannot be read is named, never a silent zero', () => {
@@ -294,10 +290,8 @@ test('DISK: a df record that cannot be true is refused: Capacity not N%, Availab
 });
 
 test('DISK: a docker read that fails after the image list is named (docker unreadable), never a quiet partial report', () => {
-  const img = [{ id: 1, repo: 'app', size: '2GB', proj: 'stack' }];
+  const img = [{ id: 1, repo: 'app', size: '2GB' }];
   for (const s of [
-    { inspectExit: 1 },          // inspect fails: images would fall back to their repository quietly
-    { inspect: 'empty' },        // inspect answers nothing for an image it was asked about
     { sdfExit: 1 },              // system df fails: the build cache would vanish
     { sdf: 'nocache' },          // system df answers without its Build Cache row
   ]) {
@@ -308,7 +302,7 @@ test('DISK: a docker read that fails after the image list is named (docker unrea
   // the healthy read of the same host names no such thing
   const f = fleet({ gpu1: { free: 14 * G, docker: img, cache: '1GB', du: { '~/.cache': 1 * G } } });
   assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
-    /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: docker compose:stack 1\.9G, ~\/\.cache 1\.0G, docker build cache 0\.9G, at /);
+    /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: docker images 1\.9G, ~\/\.cache 1\.0G, docker build cache 0\.9G, at /);
 });
 
 test('DISK: the probe alone refuses an impossible df record: exit 3 and nothing printed (each end guards it)', () => {
@@ -343,10 +337,10 @@ test('DISK: the probe refuses an unterminated extra df line and a NUL anywhere i
 });
 
 test('DISK: a blank record in a docker answer, at the end or inside, is a partial read', () => {
-  const img = [{ id: 1, repo: 'app', size: '2GB', proj: 'stack' }];
+  const img = [{ id: 1, repo: 'app', size: '2GB' }];
   for (const s of [
     { lsAfter: '\\n' },                                    // a blank line after the image list
-    { lsAfter: `\\n${sha(1)}|app|2GB\\n` },                // a blank record inside it (the row after is a known image)
+    { lsAfter: `\\n${sha(1)}|2GB\\n` },                   // a blank record inside it (the row after is a known image)
     { sdfAfter: '\\n\\n' },                                // blank lines after system df
   ]) {
     const f = fleet({ gpu1: { free: 14 * G, docker: img, cache: '1GB', du: { '~/.cache': 1 * G }, ...s } });
@@ -361,13 +355,12 @@ test('DISK: a second row for a known image is still checked: a bad size there is
     /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: .*\(docker unreadable\), at /);
 });
 
-test('DISK: docker metadata outside the protocol is made safe on the host: a low host still fails, never UNREAD', () => {
+test('DISK: docker images are read by ID and size alone: a repository past any bound changes nothing, never UNREAD', () => {
   const f = fleet({ gpu0: { free: 5 * G, cache: '0B', docker: [
-    { id: 1, repo: 'r', size: '2GB', proj: 'a,b' },          // a compose project label with a comma
-    { id: 2, repo: 'x'.repeat(150), size: '1GB' },           // a repository name past the line's bound
+    { id: 1, repo: 'a,b|c', size: '2GB' }, { id: 2, repo: 'x'.repeat(150), size: '1GB' },
   ] } });
   const r = check(f, { CHECK_DISK_DIRS: '~/.cache' });
-  assert.match(r.line, /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: docker compose:a_b 1\.9G, docker images \(other\) 0\.9G, at /, r.line);
+  assert.match(r.line, /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: docker images 2\.8G, at /, r.line);
 });
 
 test('DISK: a dir entry past 100 characters fails as a bad entry, before any ssh', () => {
@@ -383,7 +376,7 @@ test('DISK: an answer whose end line is unterminated is UNREAD', () => {
 });
 
 test('DISK: an unterminated docker answer is a partial read', () => {
-  const f = fleet({ gpu1: { free: 14 * G, docker: [{ id: 1, repo: 'app', size: '2GB', proj: 'stack' }], cache: '1GB', sdf: 'unterminated' } });
+  const f = fleet({ gpu1: { free: 14 * G, docker: [{ id: 1, repo: 'app', size: '2GB' }], cache: '1GB', sdf: 'unterminated' } });
   assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
     /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: .*\(docker unreadable\), at /);
 });
@@ -414,11 +407,11 @@ test('DISK: a df record whose Used and Available overrun the size is refused', (
 
 test('DISK: every system df row is a known type with a size, else docker is a partial read', () => {
   for (const sdfRaw of ['Images|garbage\\nBuild Cache|0B\\n', 'nonsense|1GB\\nBuild Cache|0B\\n', 'Images|1GB|x\\nBuild Cache|0B\\n']) {
-    const f = fleet({ gpu1: { free: 14 * G, docker: [{ id: 1, repo: 'app', size: '2GB', proj: 'stack' }], sdfRaw } });
+    const f = fleet({ gpu1: { free: 14 * G, docker: [{ id: 1, repo: 'app', size: '2GB' }], sdfRaw } });
     assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
       /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: .*\(docker unreadable\), at /, sdfRaw);
   }
-  const f = fleet({ gpu1: { free: 14 * G, docker: [{ id: 1, repo: 'app', size: '2GB', proj: 'stack' }],
+  const f = fleet({ gpu1: { free: 14 * G, docker: [{ id: 1, repo: 'app', size: '2GB' }],
     sdfRaw: 'Images|32.63GB\\nContainers|3.967GB\\nLocal Volumes|2.181GB\\nBuild Cache|8.075GB\\n' } });
   const line = check(f, { CHECK_DISK_DIRS: '~/.cache' }).line;
   assert.doesNotMatch(line, /docker unreadable/, line);   // the four real row types, as docker 29 prints them
@@ -508,16 +501,6 @@ test('DISK: a dir behind a parent the probe cannot enter is unread, not absent',
     /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: ~\/\.cache 2\.0G, at /);
 });
 
-// xreview #212 r10 (12-23): a compose project label holding the protocol's | or a newline split the record before it
-// was made safe, so a readable docker read as partial; now the label travels as JSON and is decoded, then made safe
-test('DISK: a compose label with | or a newline is read and made safe, not a partial docker read', () => {
-  for (const proj of ['a|b', 'a\nb']) {
-    const f = fleet({ gpu0: { free: 5 * G, cache: '0B', docker: [{ id: 1, repo: 'r', size: '2GB', proj }] } });
-    const line = check(f, { CHECK_DISK_DIRS: '~/.cache' }).line;
-    assert.match(line, /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: docker compose:a_b 1\.9G, at /, `${JSON.stringify(proj)}: ${line}`);
-  }
-});
-
 // xreview #212 r10: a trailing slash made [ -e file/ ] false, so an existing non-dir read as absent
 test('DISK: a dir entry with a trailing slash that names a file is unread, not absent', () => {
   for (const kind of ['file', 'link to a file']) {
@@ -537,14 +520,6 @@ test('DISK: a dir entry with a trailing slash that names a file is unread, not a
 
 // xreview #212 r11 (12-23): an inspect label that is not one valid JSON string ("a"junk", an escape JSON has not) was
 // cut and made safe as if read; now it makes the docker read partial
-test('DISK: a compose label that is not a valid JSON string is a partial docker read', () => {
-  for (const labelRaw of ['"a"junk"', '"a\\qb"', '"a', 'a']) {
-    const f = fleet({ gpu0: { free: 5 * G, cache: '0B', docker: [{ id: 1, repo: 'r', size: '2GB', labelRaw }] } });
-    const line = check(f, { CHECK_DISK_DIRS: '~/.cache' }).line;
-    assert.match(line, /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: .*\(docker unreadable\), at /, `${labelRaw}: ${line}`);
-  }
-});
-
 // xreview #212 r11: du without -H measured a configured symlink to a dir as the link (0 KiB), read as complete;
 // this host runs the real du
 test('DISK: a configured dir that is a symlink is measured at its target (real du)', () => {
@@ -558,20 +533,19 @@ test('DISK: a configured dir that is a symlink is measured at its target (real d
   assert.match(line, /under 25G: ~\/models [0-9.]+[MG], ~\/\.cache /, line);   // the target's 4 MiB first
 });
 
-// The CHECK never names an image repository or registry (its line is public; a private registry's name is not): an
-// image outside a compose project is summed into "docker images (other)", untagged ones too. A compose project still
-// reads by its name.
-const PRIVATE = /registry\.example|:5000|team\/|\bapp\b|\bsvc\b|1\.4\.2|docker image:/;
-test('DISK: an image from a private registry, outside any compose project, is never named: its size is docker images (other)', () => {
+// The CHECK never names a docker name of any kind (its line is public; a private registry's name is not, and a compose
+// project's name may be the same text): every image is one "docker images" sum.
+const PRIVATE = /registry\.example|:5000|team\/|\bapp\b|\bsvc\b|1\.4\.2|docker image:|compose|stack/;
+test('DISK: an image from a private registry, in a compose project or not, is never named: docker images is one sum', () => {
   const f = fleet({ gpu1: { free: 14 * G, cache: '0B', docker: [
     { id: 1, repo: 'registry.example:5000/team/app', size: '7.9GB' },
     { id: 1, repo: 'registry.example:5000/team/app', size: '7.9GB' },          // the same image under a second tag: once
     { id: 2, repo: '<none>', size: '1.07GB' },
-    { id: 3, repo: 'registry.example:5000/team/svc', size: '2.15GB', proj: 'stack' },   // the control: a compose project
+    { id: 3, repo: 'registry.example:5000/team/svc', size: '2.15GB' },
   ] } });
   const r = check(f, { CHECK_DISK_DIRS: '~/.cache' });
-  // 7.9e9 + 1.07e9 bytes = 8.35 GiB; the compose project's 2.15e9 = 2.0 GiB
-  assert.match(r.line, /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: docker images \(other\) 8\.4G, docker compose:stack 2\.0G, at /, r.line);
+  // 7.9e9 + 1.07e9 + 2.15e9 bytes = 10.36 GiB
+  assert.match(r.line, /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: docker images 10\.4G, at /, r.line);
   assert.doesNotMatch(r.line, PRIVATE, r.line);
 });
 
@@ -582,22 +556,114 @@ test('DISK: the probe never asks docker for a tag, and names no repository in an
   assert.doesNotMatch(probe, /key = "docker image:"/);
 });
 
-test('DISK: a "docker image:" line from a host is folded into docker images (other) by the CHECK itself, never shown', () => {
-  const f = fleet({ gpu0: { answer: `free_kb ${14 * G} size_kb ${SIZE}\\nuse ${3 * G} docker image:registry.example/team/app\\nuse ${G} docker image:untagged\\nuse ${2 * G} docker compose:stack\\nuse ${G / 2} docker images (other)\\nend\\n` } });
+test('DISK: a legacy "docker image:" or "docker compose:" line from a host folds into docker images, never shown', () => {
+  const f = fleet({ gpu0: { answer: `free_kb ${14 * G} size_kb ${SIZE}\\nuse ${3 * G} docker image:registry.example/team/app\\nuse ${G} docker image:untagged\\nuse ${2 * G} docker compose:stack\\nuse ${G / 2} docker images\\nend\\n` } });
   const r = check(f);
-  assert.match(r.line, /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: docker images \(other\) 4\.5G, docker compose:stack 2\.0G, at /, r.line);
+  assert.match(r.line, /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: docker images 6\.5G, at /, r.line);
   assert.doesNotMatch(r.line, PRIVATE, r.line);
 });
 
-test('DISK: the probe itself prints no repository: its raw lines, read before the CHECK folds anything', () => {
+test('DISK: the probe itself prints no docker name: its raw lines, read before the CHECK folds anything', () => {
   const f = fleet({ gpu1: { free: 14 * G, cache: '0B', docker: [
     { id: 1, repo: 'registry.example:5000/team/app', size: '7.9GB' }, { id: 2, repo: '<none>', size: '1.07GB' },
-    { id: 3, repo: 'registry.example:5000/team/svc', size: '2.15GB', proj: 'stack' },
+    { id: 3, repo: 'registry.example:5000/team/svc', size: '2.15GB' },
   ] } });
   const probe = readFileSync(join(import.meta.dirname, '..', 'scripts', 'checks', 'gate-host-disk-probe.sh'), 'utf8');
   const r = spawnSync(f.ssh, ['gpu1', `bash -s -- ${25 * G}`], { input: probe, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(unexpectedDocker(f), [], 'the probe made a docker call outside its allowed set');
   const labels = r.stdout.split('\n').filter((l) => l.startsWith('use ')).map((l) => l.replace(/^use \d+ /, '')).sort();
-  assert.deepEqual(labels, ['docker compose:stack', 'docker images (other)'], r.stdout);
+  assert.deepEqual(labels, ['docker images'], r.stdout);
   assert.doesNotMatch(r.stdout, PRIVATE, r.stdout);
+});
+
+// xreview #216 r1 point 4: the strict fake fails loudly on a call outside the allowed set, and check() sees it (the
+// control for every test above: a probe asking for more than ID and size cannot pass quietly)
+test('DISK: the fake docker refuses any call outside the allowed set, and leaves the marker check() asserts absent', () => {
+  const f = fleet({ gpu1: { free: 14 * G, cache: '0B', docker: [{ id: 1, repo: 'registry.example/team/app', size: '1GB' }] } });
+  const docker = join(f.d, 'bin', 'gpu1', 'docker');
+  for (const args of [['image', 'ls', '--no-trunc', '--format', '{{json .}}'], ['image', 'ls', '--format', '{{.ID}}|{{.Size}}'],
+    ['image', 'inspect', sha(1)], ['image', 'ls', '--no-trunc', '--format', '{{.ID}}|{{.Repository}}|{{.Size}}']]) {
+    const r = spawnSync(docker, args, { encoding: 'utf8' });
+    assert.equal(r.status, 97, args.join(' '));
+    assert.equal(r.stdout, '', args.join(' '));
+  }
+  assert.equal(unexpectedDocker(f).length, 1);
+  assert.equal(readFileSync(join(f.d, 'docker-unexpected-gpu1'), 'utf8').trim().split('\n').length, 4);
+  assert.throws(() => check(f, { CHECK_DISK_DIRS: '~/.cache' }), /outside its allowed set/);
+  // the allowed calls answer in their real shapes
+  assert.equal(spawnSync(docker, ['image', 'ls', '--no-trunc', '--format', '{{.ID}}|{{.Size}}'], { encoding: 'utf8' }).stdout, `${sha(1)}|1GB\n`);
+});
+
+// xreview #216 r1 point 1: the CHECK accepts only the labels the probe prints: "docker images", "docker build cache"
+// and each CHECK_DISK_DIRS entry exactly as configured. A legacy "docker image:"/"docker compose:" line folds into
+// docker images; any other label makes that host UNREAD, and its text is never shown.
+const answerWith = (free, ...lines) => `free_kb ${free} size_kb ${SIZE}\\n${lines.map((l) => `${l}\\n`).join('')}end\\n`;
+test('DISK: a consumer label the probe does not print makes the host UNREAD, and its text never appears', () => {
+  for (const label of ['registry.example:5000/team/app:1.4.2', '/registry.example/team/app', '~/.cache/registry.example',
+    'docker images (other)', 'docker build cache registry.example', 'docker imagesregistry.example']) {
+    const f = fleet({ gpu0: { answer: answerWith(14 * G, `use ${G} ${label}`) }, gpu1: { free: 56 * G } });
+    const r = check(f, { CHECK_DISK_DIRS: '~/.cache' });
+    assert.match(r.line, /^CHECK gate-host-disk warn · gpu0 UNREAD \(answer not in the probe shape\); gpu1 56\.0G free, at /, `${label}: ${r.line}`);
+    assert.ok(!r.line.includes(label) && !/registry|team\//.test(r.line), `${label}: ${r.line}`);
+  }
+  // the control: each label the probe does print is read
+  const f = fleet({ gpu0: { answer: answerWith(14 * G, `use ${3 * G} ~/.cache`, `use ${2 * G} docker images`, `use ${G} docker build cache`) } });
+  assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
+    /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: ~\/\.cache 3\.0G, docker images 2\.0G, docker build cache 1\.0G, at /);
+});
+
+// xreview #216 r1 point 3: at most 64 consumer lines a host, each label's sum below 10^15 KiB; past either, UNREAD
+test('DISK: past 64 consumer lines a host is UNREAD; 64 are read', () => {
+  const lines = (n) => Array.from({ length: n }, () => `use ${G} docker images`);
+  const ok = fleet({ gpu0: { answer: answerWith(14 * G, ...lines(64)) } });
+  assert.match(check(ok).line, /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: docker images 64\.0G, at /);
+  const over = fleet({ gpu0: { answer: answerWith(14 * G, ...lines(65)) }, gpu1: { free: 56 * G } });
+  assert.match(check(over).line, /^CHECK gate-host-disk warn · gpu0 UNREAD \(answer not in the probe shape\); gpu1 56\.0G free, at /);
+});
+
+test('DISK: a label whose sum reaches 10^15 KiB is UNREAD; one just below it is read', () => {
+  const below = fleet({ gpu0: { answer: answerWith(14 * G, 'use 499999999999999 docker images', 'use 500000000000000 docker images') } });
+  assert.match(check(below).line, /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: docker images 953674316\.4G, at /);
+  for (const pair of [['500000000000000', '500000000000000'], ['999999999999999', '1']]) {
+    const f = fleet({ gpu0: { answer: answerWith(14 * G, ...pair.map((n) => `use ${n} docker images`)) }, gpu1: { free: 56 * G } });
+    assert.match(check(f).line, /^CHECK gate-host-disk warn · gpu0 UNREAD \(answer not in the probe shape\); gpu1 56\.0G free, at /, pair.join('+'));
+  }
+  // the bound is per label: two labels near it are each read
+  const two = fleet({ gpu0: { answer: answerWith(14 * G, 'use 999999999999999 docker images', 'use 999999999999999 docker build cache') } });
+  assert.match(check(two).line, /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: docker build cache 953674316\.4G, docker images 953674316\.4G, at /);
+});
+
+// xreview #216 r1 point 5: summing, isolation between hosts, the order of equal sizes, a healthy host's consumer line
+test('DISK: the same label twice is summed, a dir label too', () => {
+  const f = fleet({ gpu0: { answer: answerWith(14 * G, `use ${G} docker images`, `use ${G} ~/.cache`, `use ${G} docker images`, `use ${2 * G} ~/.cache`) } });
+  assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line, /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: ~\/\.cache 3\.0G, docker images 2\.0G, at /);
+});
+
+test('DISK: two low hosts keep their own sums', () => {
+  const f = fleet({ gpu0: { answer: answerWith(14 * G, `use ${3 * G} docker images`) }, gpu1: { answer: answerWith(12 * G, `use ${G} docker images`, `use ${G} ~/.cache`) } });
+  assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache' }).line,
+    /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: docker images 3\.0G; gpu1 12\.0G free, under 25G: docker images 1\.0G, ~\/\.cache 1\.0G, at /);
+});
+
+test('DISK: equal sizes are ordered by label (C byte order), so the top three are the same every run', () => {
+  const f = fleet({ gpu0: { answer: answerWith(14 * G, `use ${G} ~/models`, `use ${G} ~/.cache`, `use ${G} docker images`, `use ${G} docker build cache`) } });
+  for (const lang of [{}, { LC_ALL: 'en_US.UTF-8' }]) {
+    assert.match(check(f, { CHECK_DISK_DIRS: '~/.cache ~/models', ...lang }).line,
+      /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: docker build cache 1\.0G, docker images 1\.0G, ~\/\.cache 1\.0G, at /, JSON.stringify(lang));
+  }
+});
+
+test('DISK: a host at or above the warn line that sends a consumer line is UNREAD', () => {
+  for (const free of [25 * G, 30 * G]) {
+    const f = fleet({ gpu0: { answer: answerWith(free, `use ${G} docker images`) }, gpu1: { free: 56 * G } });
+    assert.match(check(f).line, /^CHECK gate-host-disk warn · gpu0 UNREAD \(answer not in the probe shape\); gpu1 56\.0G free, at /, String(free));
+  }
+});
+
+test('DISK: more than 62 dir entries fail before any ssh: the probe could not answer within 64 consumer lines', () => {
+  const f = fleet({ gpu0: { free: 56 * G } });
+  const dirs = (n) => Array.from({ length: n }, (_, k) => `~/d${k}`).join(' ');
+  assert.match(check(f, { CHECK_DISK_DIRS: dirs(63) }).line, /^CHECK gate-host-disk fail · too many dir entries in CHECK_DISK_DIRS \(over 62\)/);
+  assert.match(check(f, { CHECK_DISK_DIRS: dirs(62) }).line, /^CHECK gate-host-disk ok · gpu0 56\.0G free, at /);
 });

@@ -49,8 +49,10 @@ const BILLING = dict({ local: 'local', 'first-party': 'paid' });
 // feed if one ever lands there; a refused one is never copied, and every refusal is counted per source.
 //   model(): the name shape below, and none of: an IPv4 address anywhere, a URL (://), an address or userinfo (@), a
 //     credential word as a whole word between separators (start/end or . _ : / + -; so "donkey" passes and "api-key"
-//     does not), a leading sk-/rk-/pk-, or an unbroken run of SECRET_RUN or more letters and digits holding both (a
-//     secret's shape; the longest such run in a real name on 2026-12-23 was 7).
+//     does not), a leading sk-/rk-/pk-, or a run of SECRET_RUN or more letters and digits between separators (any
+//     other character, so . _ : / + - @ and the ends) holding both a letter and a digit. Real secrets are long
+//     unbroken random runs, and this catches one that a word rule misses (abcSECRETxyz…); the longest such run in a
+//     real name on 2026-12-23 was 7 of 83, so 20 leaves a wide margin.
 //   host(): a DNS label (lower case, digits, -), and the same refusals.
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,79}$/;
 const HOST = /^[a-z0-9][a-z0-9-]{0,62}$/;

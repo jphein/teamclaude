@@ -5,7 +5,7 @@
 // from a fixture and logs each call, so the real ledger is never read.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, chmodSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
+import { writeFileSync, chmodSync, readFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { C, fresh, run, LINE } from '../test-helpers/checks-harness.js';
 
@@ -24,14 +24,14 @@ const spend = (rows, extra = {}) => ({ ok: true, schema: 'forge.spend/v1', since
 /**
  * Run the check against a fake forge.
  * @param {object|string|null} answer the JSON answer (an object), raw bytes (a string), or null for no forge at all
- * @param {{ now?: string, exit?: number, hang?: number, env?: Record<string, string>, since?: string }} [o]
+ * @param {{ now?: string, exit?: number, hang?: number, env?: Record<string, string>, since?: string, after?: string }} [o]
  */
 function check(answer, o = {}) {
   const d = fresh(); const bin = join(d, 'bin'); mkdirSync(bin);
   const log = join(d, 'forge-calls');
   if (answer !== null) {
     const fx = join(d, 'answer'); writeFileSync(fx, typeof answer === 'string' ? answer : JSON.stringify(answer));
-    writeFileSync(join(bin, 'forge'), `#!/bin/bash\nprintf '%s\\n' "$*" >> '${log}'\n[ "$*" = "spend --since ${o.since ?? conf().since} --json" ] || exit 9\ncat '${fx}'\n${o.hang ? `sleep ${o.hang}\n` : ''}exit ${o.exit ?? 0}\n`);
+    writeFileSync(join(bin, 'forge'), `#!/bin/bash\nprintf '%s\\n' "$*" >> '${log}'\n[ "$*" = "spend --since ${o.since ?? conf().since} --json" ] || exit 9\ncat '${fx}'\n${o.hang ? `sleep ${o.hang}\n` : ''}${o.after ?? ''}exit ${o.exit ?? 0}\n`);
     chmodSync(join(bin, 'forge'), 0o755);
   }
   const r = run('credit-burn.sh', { PATH: `${bin}:${SYS_PATH}`, CHECK_NOW: String(at(o.now ?? NOW)), ...o.env });
@@ -307,4 +307,43 @@ test('credit-burn: with one or two complete days since the grant the rate is ove
     shape(r.line);
     assert.match(r.line, want, `${since}: ${r.line}`);
   }
+});
+
+test('credit-burn: a charge on the expiry day or after it never counts toward the credit: after expiry only the days before it can make an ok', () => {
+  const after = { now: '2027-01-07T12:00:00Z' };
+  const later = check(spend([row('2026-12-10', 'jobs', 100), row('2027-01-07', 'jobs', 400)], { today: '2027-01-07' }), after);
+  fails(later, /\$100\.00 spent, \$400\.00 left .*expired 2027-01-06 15:52 PST with \$400\.00 unspent/, 'spent after expiry');
+  // 23:52Z on 01-06 is the instant: the day's total cannot say which side its charges were on
+  const sameDay = check(spend([row('2026-12-10', 'jobs', 100), row('2027-01-06', 'jobs', 400)], { today: '2027-01-07' }), after);
+  fails(sameDay, /\$100\.00 spent, \$400\.00 left .*unspent/, 'spent on the expiry day');
+  const before = check(spend([row('2027-01-05', 'jobs', 500), row('2027-01-07', 'jobs', 9)], { today: '2027-01-07' }), after);
+  assert.match(before.line, /^CHECK credit-burn ok · .*\$500\.00 spent, \$0\.00 left .*burns out already spent/, before.line);
+});
+
+test('credit-burn: a NUL byte in the answer is a fail: the bytes forge printed are judged, not a repaired copy', () => {
+  const good = JSON.stringify(spend([row('2026-12-10', 'jobs', 500)]));
+  assert.match(check(good).line, /^CHECK credit-burn ok /);
+  const r = check(good.replace('true', 'tr\u0000ue'));
+  fails(r, /forge spend answer holds a NUL byte/, 'NUL inside a word');
+});
+
+test('credit-burn: a CHECK_NOW with a leading zero is a fresh fail over the last ok, never an arithmetic error', () => {
+  const state = fresh();
+  const rich = spend([row('2026-12-10', 'jobs', 500)]);
+  assert.match(check(rich, { env: { CHECK_STATE_DIR: state } }).line, /^CHECK credit-burn ok /);
+  const r = check(rich, { env: { CHECK_STATE_DIR: state, CHECK_NOW: `0${at(NOW)}` } });
+  fails(r, /bad CHECK_NOW/, 'leading zero');
+  assert.equal(readFileSync(join(state, 'credit-burn.line'), 'utf8').trim(), r.line);
+});
+
+test('credit-burn: a forge that exits 0 and leaves a detached child on its stdout does not hold the check', () => {
+  const d = fresh(); const pidf = join(d, 'pid'); const state = fresh();
+  const rich = spend([row('2026-12-10', 'jobs', 500)]);
+  const started = Date.now();
+  const r = check(rich, { after: `setsid sleep 60 &\necho $! > '${pidf}'\n`, env: { CHECK_STATE_DIR: state } });
+  const took = Date.now() - started;
+  try { process.kill(Number(readFileSync(pidf, 'utf8'))); } catch { /* already gone */ }
+  assert.ok(took < 20_000, `held for ${took} ms`);
+  assert.match(r.line, /^CHECK credit-burn ok /, r.line);
+  assert.deepEqual(readdirSync(state).filter((f) => f.startsWith('.')), [], 'a temporary directory was left behind');
 });

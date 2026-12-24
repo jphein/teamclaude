@@ -25,7 +25,7 @@ const payload = (omit = []) => {
   return files;
 };
 function install(repo, h) {
-  const fake = join(fresh(), 'systemctl'); writeFileSync(fake, `#!/bin/sh\necho "$@" >> '${join(h, 'systemctl.log')}'\n[ "$2" = is-active ] && { echo inactive; exit 3; }\nexit 0\n`); chmodSync(fake, 0o755);
+  const fake = join(fresh(), 'systemctl'); writeFileSync(fake, `#!/bin/sh\necho "$@" >> '${join(h, 'systemctl.log')}'\n[ "$2" = is-active ] && { echo inactive; exit 3; }\n[ "$2" = is-enabled ] && echo enabled\nexit 0\n`); chmodSync(fake, 0o755);
   return spawnSync('bash', [join(repo.dir, 'scripts', 'checks', 'install.sh'), repo.head], { cwd: repo.dir, env: { PATH: process.env.PATH, HOME: h, CHECK_SYSTEMCTL: fake }, encoding: 'utf8' });
 }
 
@@ -157,7 +157,7 @@ test('install: timers are stopped before publishing and started again after', ()
 const RUNNING = (h) => `case "$2:$3" in stop:*) : > '${join(h, 'stopped')}' ;; is-active:*.timer) if [ -e '${join(h, 'stopped')}' ]; then echo inactive; exit 3; else echo active; exit 0; fi ;; esac`;
 function installWith(repo, h, systemctlBody, extraEnv = {}) {
   const fake = join(fresh(), 'systemctl');
-  writeFileSync(fake, `#!/bin/sh\necho "$@" >> '${join(h, 'systemctl.log')}'\n${systemctlBody}\n[ "$2" = is-active ] && { echo inactive; exit 3; }\nexit 0\n`); chmodSync(fake, 0o755);
+  writeFileSync(fake, `#!/bin/sh\necho "$@" >> '${join(h, 'systemctl.log')}'\n${systemctlBody}\n[ "$2" = is-active ] && { echo inactive; exit 3; }\n[ "$2" = is-enabled ] && echo enabled\nexit 0\n`); chmodSync(fake, 0o755);
   return spawnSync('bash', [join(repo.dir, 'scripts', 'checks', 'install.sh'), repo.head], { cwd: repo.dir, env: { PATH: process.env.PATH, HOME: h, CHECK_SYSTEMCTL: fake, CHECK_INSTALL_WAIT_STEP: '0', ...extraEnv }, encoding: 'utf8' });
 }
 
@@ -585,4 +585,35 @@ test('install: a disable that fails in the rollback is named', () => {
   const h = fresh(); const e = enablement(h);
   const r = installWith(repoAt(payload()), h, `[ "$2" = disable ] && exit 1\n${e.body}`);
   assert.match(r.stderr, /ROLLBACK INCOMPLETE: .*disable teamclaude-check-pool-quota\.timer/s, r.stderr);
+});
+
+test('install: a timer whose enablement cannot be read refuses before anything is changed', () => {
+  for (const answer of ['', 'masked']) {
+    const h = fresh(); const repo = repoAt(payload());
+    assert.equal(install(repo, h).status, 0);
+    rmSync(join(h, 'systemctl.log'));
+    const changed = payload(); changed['scripts/claude-wrapper.sh'] = NEW_WRAPPER + '\n# changed\n';
+    const wrapper = join(h, '.local/libexec/teamclaude-checks/claude-wrapper.sh'); const before = readFileSync(wrapper, 'utf8');
+    const r = installWith(repoAt(changed), h, `[ "$2" = is-enabled ] && { echo '${answer}'; exit 1; }`);
+    assert.equal(r.status, 6, `${answer}: ${r.stderr}`);
+    assert.match(r.stderr, /cannot (read|keep) .*teamclaude-check-pool-quota\.timer.*nothing installed/, r.stderr);
+    assert.doesNotMatch(readFileSync(join(h, 'systemctl.log'), 'utf8'), /--user (stop|enable|disable|daemon-reload)/);
+    assert.equal(readFileSync(wrapper, 'utf8'), before);
+  }
+});
+
+test('install: a failed reinstall leaves a runtime-enabled timer runtime-enabled, not persistently', () => {
+  const h = fresh(); const repo = repoAt(payload());
+  assert.equal(install(repo, h).status, 0);
+  const on = join(h, 'on.d'), rt = join(h, 'rt.d'); mkdirSync(on); mkdirSync(rt);
+  const t = 'teamclaude-check-pool-quota.timer'; writeFileSync(join(rt, t), '');
+  const body = `case "$2" in
+enable) shift 2; d='${on}'; for u in "$@"; do case $u in --runtime) d='${rt}' ;; --*) ;; *) : > "$d/$u" ;; esac; done; [ "$d" = '${rt}' ] && exit 0; exit 1 ;;
+disable) shift 2; for u in "$@"; do case $u in --*) ;; *) rm -f '${on}'/"$u" '${rt}'/"$u" ;; esac; done; exit 0 ;;
+is-enabled) if [ -e '${on}'/"$3" ]; then echo enabled; exit 0; fi; if [ -e '${rt}'/"$3" ]; then echo enabled-runtime; exit 0; fi; echo disabled; exit 1 ;;
+esac`;
+  const r = installWith(repo, h, body);
+  assert.notEqual(r.status, 0, r.stderr);
+  assert.deepEqual(readdirSync(on), [], 'left persistently enabled');
+  assert.deepEqual(readdirSync(rt), [t], 'its runtime enablement is gone');
 });

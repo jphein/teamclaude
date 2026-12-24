@@ -15,6 +15,7 @@ NAME=gate-host-disk
 NEXT="next run in 1 h · owner teamclaude lane"
 # a host's answer holds at most 64 consumer lines, and each label's sum stays below 10^15 KiB (xreview #216 r1)
 USES_MAX=64 SUM_MAX=1000000000000000
+ANSWER_MAX=65536   # bytes of a host's answer read at most (row d200a7a2); a full answer is far under 8 KiB
 FAIL_G=${CHECK_DISK_FAIL_G:-10} WARN_G=${CHECK_DISK_WARN_G:-25}
 { [[ "$FAIL_G" =~ ^[1-9][0-9]{0,3}$ && "$WARN_G" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$FAIL_G" -lt "$WARN_G" ]; } \
   || check_emit "$NAME" fail "bad thresholds (fail under ${FAIL_G:0:8}G, warn under ${WARN_G:0:8}G), at $(check_now)" "$NEXT"
@@ -50,8 +51,12 @@ for h in "${hosts[@]}"; do
   # xreview #212 r2: the bytes as sent. A NUL becomes a visible \001 (bash would drop it and join the digits around
   # it) and the trailing lines stay (the x guard keeps a command substitution from stripping them), so a NUL or a blank
   # line anywhere is outside the protocol below. pipefail keeps the transport's exit as the status.
-  out=$(probe "$h" 2>/dev/null | tr '\000' '\001'; r=$?; printf x; exit "$r"); prc=$?
+  # Row d200a7a2: at most ANSWER_MAX bytes and one more are read, so a host cannot make the CHECK buffer an endless
+  # answer; the extra byte tells an answer that fits exactly from one that is longer. Longer is UNREAD, checked before
+  # the transport's exit (cutting the read can end the transport with SIGPIPE), and nothing of it is shown.
+  out=$(probe "$h" 2>/dev/null | head -c $((ANSWER_MAX + 1)) | tr '\000' '\001'; r=$?; printf x; exit "$r"); prc=$?
   out=${out%x}
+  if [ "$(printf '%s' "$out" | wc -c)" -gt "$ANSWER_MAX" ]; then unread+=("$h UNREAD (answer over 64 KiB)"); continue; fi
   # xreview #212 r1: the transport first. A timeout (124, or 137 after the KILL), ssh's own failure (255) or any other
   # non-zero exit is UNREAD whatever was printed before it.
   if [ "$prc" != 0 ]; then

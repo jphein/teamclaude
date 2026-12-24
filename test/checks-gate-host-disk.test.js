@@ -752,7 +752,10 @@ test('DISK: an answer over 64 KiB is UNREAD with nothing of it shown; one of exa
 test('DISK: a 20 MB answer is cut at the cap, never buffered whole', () => {
   const f = fleet({ gpu0: { free: 56 * G } });
   const yes = join(f.d, 'endless-ssh');
-  writeFileSync(yes, `#!/bin/bash\ncat >/dev/null\nyes 'note dir unreadable' | head -c 20000000\n`, { mode: 0o755 });
+  // the fake marks a file only if all 20 MB were taken from it: a read cut at the cap closes the pipe, and the rest fails
+  const all = join(f.d, 'wrote-all');
+  writeFileSync(yes, `#!/bin/bash\ncat >/dev/null\nif yes 'note dir unreadable' | head -c 20000000; then touch '${all}'; fi\n`, { mode: 0o755 });
   const r = check(f, { CHECK_DISK_SSH: yes });
   assert.match(r.line, /^CHECK gate-host-disk fail · gpu0 UNREAD \(answer over 64 KiB\), at /, r.line);
+  assert.equal(existsSync(all), false, 'the whole 20 MB answer was read');
 });

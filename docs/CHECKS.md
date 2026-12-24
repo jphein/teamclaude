@@ -212,7 +212,8 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
     on 2026-12-23) has no docker entries.
 - **UNREAD.** The answer is taken as bytes: a NUL becomes a visible byte before bash reads it (bash drops NULs,
   and the digits around one would join), and trailing lines are kept, so a NUL or a blank line anywhere breaks the
-  shape below. The transport is read first: a timeout (124, or 137 after the KILL) or ssh's own failure (255) is
+  shape below. At most 64 KiB of an answer is read (and one byte more): a longer one is "UNREAD (answer over
+  64 KiB)", and nothing of it is shown. The transport is read next: a timeout (124, or 137 after the KILL) or ssh's own failure (255) is
   "UNREAD (no answer)", and any other non-zero exit is "UNREAD (no free-space reading)", whatever was printed
   before it. Then the whole answer: its first line must be `free_kb N size_kb N` with a size above 0 and free not
   above it, else "UNREAD (no free-space reading)"; every later line must be a `use`, a `note`, or the closing `end`, which must be last and end in a

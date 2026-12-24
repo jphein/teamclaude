@@ -27,7 +27,8 @@ DAY=86400
 forge_s=${CHECK_FORGE_TIMEOUT:-60}
 [[ "$forge_s" =~ ^([1-9]|[1-5][0-9]|60)$ ]] || forge_s=60
 now=${CHECK_NOW:-$(date +%s)}
-[[ "$now" =~ ^[0-9]{1,12}$ ]] || check_emit "$NAME" fail "bad CHECK_NOW, at $(check_now)" "$NEXT"
+# no leading zero: $(( )) would read it as octal
+[[ "$now" =~ ^(0|[1-9][0-9]{0,11})$ ]] || check_emit "$NAME" fail "bad CHECK_NOW, at $(check_now)" "$NEXT"
 
 # the conf: every field in shape, or nothing is asked
 conf=${CHECK_CREDIT_CONF:-$here/credit-burn.json}

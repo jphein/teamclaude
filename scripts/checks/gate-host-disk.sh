@@ -3,7 +3,8 @@
 #   fail: a host has under 10 G free on /, or no host could be read at all
 #   warn: a host has under 25 G free, or a host did not answer (UNREAD: never counted as ok)
 # A host that warns or fails is named with its top three consumers, read on that host by gate-host-disk-probe.sh:
-# docker images by compose project (else by repository), the docker build cache, and the dirs in CHECK_DISK_DIRS.
+# docker images by compose project (every other image as "docker images (other)": no image repository or registry is
+# ever named, here or on the host), the docker build cache, and the dirs in CHECK_DISK_DIRS.
 # Inputs (tests): CHECK_HOSTS (default "serialhub gpu0 gpu1"), CHECK_DISK_FAIL_G (10), CHECK_DISK_WARN_G (25),
 # CHECK_DISK_DIRS (default below), CHECK_DISK_SSH (a command taking the host and the remote command, as ssh does).
 set -uo pipefail
@@ -37,6 +38,7 @@ probe() {
 gib() { awk -v k="$1" 'BEGIN { printf "%.1fG", k / 1048576 }'; }
 
 failed=() unread=() warned=() fine=()
+declare -A sum
 for h in "${hosts[@]}"; do
   # xreview #212 r2: the bytes as sent. A NUL becomes a visible \001 (bash would drop it and join the digits around
   # it) and the trailing lines stay (the x guard keeps a command substitution from stripping them), so a NUL or a blank
@@ -58,17 +60,23 @@ for h in "${hosts[@]}"; do
   # then the whole answer: the reading, the probe's own lines, and "end" last. Anything else, a cut-off answer, or a
   # consumer line from a host above the warn line (the probe reads none there) is outside the protocol: UNREAD.
   n=${#L[@]} items=() note="" odd=0 noio="" dirnote=""   # per host: an unread host's notes stay with it (r8)
+  sum=()
   [ "$n" -ge 2 ] && [ "${L[n-1]}" = end ] && [[ "$out" == *$'\n'end$'\n' ]] || odd=1   # end, terminated, last
   [ "$free" -lt "$warn_kb" ] || [ "$n" = 2 ] || odd=1
   m=$((n >= 2 ? n - 2 : 0))
   for l in "${L[@]:1:m}"; do
-    if [[ "$l" =~ ^use\ ([0-9]{1,15})\ ([A-Za-z0-9\ ._/~:@+-]{1,120})$ ]]; then items+=("${BASH_REMATCH[1]}"$'\t'"${BASH_REMATCH[2]}")
+    if [[ "$l" =~ ^use\ ([0-9]{1,15})\ (docker\ images\ \(other\))$ ]] || [[ "$l" =~ ^use\ ([0-9]{1,15})\ ([A-Za-z0-9\ ._/~:@+-]{1,120})$ ]]; then
+      label=${BASH_REMATCH[2]} kb=$((10#${BASH_REMATCH[1]}))
+      # the line is public: a repository line (an older probe, or any host) is folded in, never shown
+      [[ "$label" == "docker image:"* ]] && label="docker images (other)"
+      sum[$label]=$(( ${sum[$label]:-0} + kb ))
     elif [ "$l" = "note docker unreadable" ]; then note="$note (docker unreadable)"
     elif [ "$l" = "note no idle io priority" ]; then noio=" (no idle I/O priority)"
     elif [ "$l" = "note dir unreadable" ]; then dirnote=" (dir unreadable)"
     else odd=1; fi
   done
   [ "$odd" = 0 ] || { unread+=("$h UNREAD (answer not in the probe shape)"); continue; }
+  for label in "${!sum[@]}"; do items+=("${sum[$label]}"$'\t'"$label"); done
   if [ "$free" -ge "$warn_kb" ]; then fine+=("$h $(gib "$free") free"); continue; fi
   note="$note$dirnote$noio"
   top=""

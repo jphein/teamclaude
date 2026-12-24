@@ -186,8 +186,10 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
   consumer read is bounded (`timeout` with a KILL 5 s later) and runs at nice 15 and idle I/O priority (`ionice
   -c3`); a host without ionice says "(no idle I/O priority)". For docker that priority is the client's: the work
   the running daemon does for it runs at the daemon's own priority. They are:
-  - docker images, summed by their `com.docker.compose.project` label (read with `docker image inspect`), else by
-    repository. Sizes are `docker image ls`'s (unpacked); an image listed under several tags counts once, and
+  - docker images, summed by their `com.docker.compose.project` label (read with `docker image inspect`); every
+    other image, untagged ones too, is summed as `docker images (other)`. The line is public, so no image repository,
+    registry or tag is ever named: the probe does not ask docker for one, and the check folds any `docker image:` line
+    into `docker images (other)` itself. Sizes are `docker image ls`'s (unpacked); an image listed under several tags counts once, and
     layers shared between images count once per image;
   - the docker build cache (`docker system df`);
   - each existing dir in `CHECK_DISK_DIRS`. The default is `~/.cache ~/.claude/projects /var/lib/llama-dev/models

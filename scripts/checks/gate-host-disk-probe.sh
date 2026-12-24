@@ -3,8 +3,10 @@
 #   bash -s -- <warn KiB> <dir>...
 # Prints "free_kb <n> size_kb <n>" for / (df -Pk: Available, 1024-blocks). Only when free is under <warn KiB> does it
 # read the consumers, one "use <KiB> <label>" line each:
-#   - docker images summed by compose project (the image's com.docker.compose.project label), else by repository
-#     (shared layers count once per image, as docker image inspect reports them), and the build cache;
+#   - docker images summed by compose project (the image's com.docker.compose.project label), every other image
+#     (no project, untagged) summed as "docker images (other)": the check's line is public, so no image repository,
+#     registry or tag is ever read or printed (shared layers count once per image, as docker image inspect reports
+#     them), and the build cache;
 #   - each <dir> that exists (~/ is this host's home), du -xsk at idle I/O priority; a du that fails or times out
 #     prints no size, and so does an answer that is not exactly one terminated record for that dir; either prints
 #     "note dir unreadable" once.
@@ -55,9 +57,10 @@ dk=${GATE_DISK_DOCKER:-docker}
 if command -v "$dk" >/dev/null 2>&1; then
   # Sizes come from `image ls` (unpacked, as docker system df counts them): under the containerd snapshotter
   # `image inspect`'s .Size is the compressed content (measured 2026-12-22: 222 MB against 885 MB). An image listed
-  # under several tags counts once. `inspect` supplies only the compose project label.
+  # under several tags counts once. `inspect` supplies only the compose project label. The repository is not asked for
+  # (its field is left empty): a private registry's name must never reach the public line.
   if low 30 "$dk" info >/dev/null 2>&1 \
-     && ls=$(low 30 "$dk" image ls --no-trunc --format '{{.ID}}|{{.Repository}}|{{.Size}}' 2>/dev/null | tr '\000' '\001'; r=$?; printf x; exit "$r"); then
+     && ls=$(low 30 "$dk" image ls --no-trunc --format '{{.ID}}||{{.Size}}' 2>/dev/null | tr '\000' '\001'; r=$?; printf x; exit "$r"); then
     ls=${ls%x}   # every docker capture keeps its tail (the x guard), so a blank record anywhere is seen
     ids=$(cut -d'|' -f1 <<<"$ls" | grep -E '^sha256:[0-9a-f]{64}$' | sort -u)
     labels="" bad=0
@@ -96,10 +99,9 @@ if command -v "$dk" >/dev/null 2>&1; then
                   if ($4 == "N/A") next         # docker knows no size for it
                   b = bytes($4); if (b < 0) { bad = 1; next }   # every row is checked, a repeated one too
                   if (seen[$2]++) next          # an image listed under several tags counts once
-                  if (proj[$2] != "") key = "docker compose:" proj[$2]
-                  else if ($3 != "" && $3 != "<none>") key = "docker image:" $3
-                  else key = "docker image:untagged"
-                  kb[safe(key)] += b / 1024; next }
+                  # a compose project by its name; anything else under one fixed label, never its repository
+                  key = (proj[$2] != "") ? safe("docker compose:" proj[$2]) : "docker images (other)"
+                  kb[key] += b / 1024; next }
       $1 == "S" && NF == 3 { b = bytes($3)   # every row: a known type with a size (xreview #212 r5)
                   if (b < 0 || b >= 1024e12 || $2 !~ /^(Images|Containers|Local Volumes|Build Cache)$/) { bad = 1; next }
                   if ($2 == "Build Cache") { cache = 1; kb["docker build cache"] += b / 1024 }

@@ -124,11 +124,11 @@ test('DISK: docker images are summed by compose project, the rest as docker imag
   const f = fleet({
     gpu1: {
       free: 14 * G,
-      // image ls sizes (unpacked, decimal units); car-coop is listed under two tags and counts once
+      // image ls sizes (unpacked, decimal units); example-local-gate is listed under two tags and counts once
       docker: [
         { id: 1, repo: 'leihbase-app', size: '4.29GB', proj: 'leihbase' }, { id: 2, repo: 'leihbase-db', size: '2.15GB', proj: 'leihbase' },
         // docker's template prints "<no value>" for an image without the label (measured on a gate host)
-        { id: 3, repo: 'car-coop-local-gate', size: '3.22GB', proj: '<no value>' }, { id: 3, repo: 'car-coop-local-gate', size: '3.22GB' },
+        { id: 3, repo: 'example-local-gate', size: '3.22GB', proj: '<no value>' }, { id: 3, repo: 'example-local-gate', size: '3.22GB' },
         { id: 4, repo: '<none>', size: '1.07GB' }, { id: 5, repo: 'ruby', size: 'N/A' },
       ],
       cache: '8.075GB',
@@ -138,7 +138,7 @@ test('DISK: docker images are summed by compose project, the rest as docker imag
   // 6 GiB leihbase, 7.52 GiB build cache (8.075e9 bytes); the image outside a compose project and the untagged one
   // are 4.29e9 bytes together, under no name of theirs
   assert.match(r.line, /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: docker build cache 7\.5G, docker compose:leihbase 6\.0G, docker images \(other\) 4\.0G, at /);
-  assert.doesNotMatch(r.line, /docker image:|car-coop|untagged/);
+  assert.doesNotMatch(r.line, /docker image:|example-local-gate|untagged/);
 });
 
 test('DISK: a docker that cannot be read is named, never a silent zero', () => {
@@ -578,6 +578,7 @@ test('DISK: an image from a private registry, outside any compose project, is ne
 test('DISK: the probe never asks docker for a tag, and names no repository in any line it prints', () => {
   const probe = readFileSync(join(import.meta.dirname, '..', 'scripts', 'checks', 'gate-host-disk-probe.sh'), 'utf8');
   assert.doesNotMatch(probe, /\{\{\.Tag\}\}/);
+  assert.doesNotMatch(probe, /\{\{\.Repository\}\}/);
   assert.doesNotMatch(probe, /key = "docker image:"/);
 });
 
@@ -586,4 +587,17 @@ test('DISK: a "docker image:" line from a host is folded into docker images (oth
   const r = check(f);
   assert.match(r.line, /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: docker images \(other\) 4\.5G, docker compose:stack 2\.0G, at /, r.line);
   assert.doesNotMatch(r.line, PRIVATE, r.line);
+});
+
+test('DISK: the probe itself prints no repository: its raw lines, read before the CHECK folds anything', () => {
+  const f = fleet({ gpu1: { free: 14 * G, cache: '0B', docker: [
+    { id: 1, repo: 'registry.example:5000/team/app', size: '7.9GB' }, { id: 2, repo: '<none>', size: '1.07GB' },
+    { id: 3, repo: 'registry.example:5000/team/svc', size: '2.15GB', proj: 'stack' },
+  ] } });
+  const probe = readFileSync(join(import.meta.dirname, '..', 'scripts', 'checks', 'gate-host-disk-probe.sh'), 'utf8');
+  const r = spawnSync(f.ssh, ['gpu1', `bash -s -- ${25 * G}`], { input: probe, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const labels = r.stdout.split('\n').filter((l) => l.startsWith('use ')).map((l) => l.replace(/^use \d+ /, '')).sort();
+  assert.deepEqual(labels, ['docker compose:stack', 'docker images (other)'], r.stdout);
+  assert.doesNotMatch(r.stdout, PRIVATE, r.stdout);
 });

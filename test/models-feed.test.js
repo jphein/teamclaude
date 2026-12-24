@@ -256,18 +256,18 @@ test('r1 #1: a name that is also an Object property never picks up a prototype v
 test('r1 #2: unreadable, wrong-schema, empty, missing and stale host reports are counted in errors', () => {
   const r = { ok: true, models: [] };
   const fresh1 = clone(hosts['familiar-piper-cori']);
-  let doc = build(inp({ route: r, hosts: { a: fresh1, b: { schema: 'forge.host/v2', ts: iso(NOW) }, c: [], d: null, e: { schema: 'forge.host/v1', model: 'x' } }, hostsBad: 2 }), NOW);
+  let doc = build(inp({ route: r, hosts: { 'familiar-piper-cori': fresh1, b: { schema: 'forge.host/v2', ts: iso(NOW) }, c: [], d: null, e: { schema: 'forge.host/v1', model: 'x' } }, hostsBad: 2 }), NOW);
   assert.ok(doc.errors.includes('host feed: 6 report(s) unreadable'), doc.errors.join('; '));   // 2 from collect, 4 here
   assert.ok(row(doc, 'en_GB-cori-high'), 'the readable report still builds');
   doc = build(inp({ route: r, hosts: {} }), NOW);
   assert.ok(doc.errors.includes('host feed empty'), doc.errors.join('; '));
   doc = build(inp({ route: r, hosts: null }), NOW);
   assert.ok(doc.errors.includes('host feed unreadable'), doc.errors.join('; '));
-  const fut = { ...clone(fresh1), ts: iso(NOW + 5 * 60_000) };
-  doc = build(inp({ route: r, hosts: { a: fresh1, f: fut, o: clone(hosts['familiar-old']) } }), NOW);
+  const fut = { ...clone(fresh1), host: 'fpc2', ts: iso(NOW + 5 * 60_000) };
+  doc = build(inp({ route: r, hosts: { 'familiar-piper-cori': fresh1, fpc2: fut, 'familiar-old': clone(hosts['familiar-old']) } }), NOW);
   assert.ok(doc.errors.includes('host feed: 2 stale report(s)'), doc.errors.join('; '));
   assert.equal(row(doc, 'en_GB-cori-high').health.state, 'idle');
-  assert.equal(row(doc, 'en_GB-cori-high@familiar-piper-cori').health.state, 'stale');   // the report from the future
+  assert.equal(row(doc, 'en_GB-cori-high@fpc2').health.state, 'stale');   // the report from the future
 });
 
 test('r1 #2: a local gateway model with no host report warns', () => {
@@ -353,7 +353,8 @@ test('r1 #4: only rows of real days in [since, today] with finite, non-negative 
     // inside [since, today] as strings, yet no real day: only the calendar check refuses them
     { ...base, day: '2026-12-1z' }, { ...base, day: '2026-12-2' }] };
   const doc = build(inp({ spend: sp }), NOW);
-  assert.deepEqual(row(doc, 'foundry/gpt-6.1-sol').week, { calls: 15, tokens: 1350, usd: 2 });
+  assert.equal(row(doc, 'foundry/gpt-6.1-sol').week, null);   // r2 #3: a model with a rejected row has no partial total
+  assert.deepEqual(row(doc, 'local/katana-qwen35-9b').week, { calls: 2, tokens: 930 });
   assert.ok(doc.errors.includes('spend: 11 row(s) rejected'), doc.errors.join('; '));
 });
 
@@ -416,6 +417,127 @@ test('r1 #6: enabled must be a boolean and the billing class a known one; else u
   assert.equal(row(doc, 'x/seat-class').health.state, 'enabled');
   assert.ok(doc.errors.includes('gateway registry: 2 row(s) with no boolean enabled'), doc.errors.join('; '));
   assert.ok(doc.errors.includes('gateway registry: 1 unknown billing class(es)'), doc.errors.join('; '));
+});
+
+// ── xreview r2 #1: identifiers. Names come from fleet-owned config (the gateway registry, the host poller, the nightly
+// check); model() and host() are the backstop that keeps a secret-shaped or address-shaped value out if one lands there.
+const ID_SECRETS = [...SECRETS, 'assemblyai-api-key', '10.0.6.9', 'abcSECRETxyz9876543210', 'my_token', 'vault/secret/x', 'pk-test-abc',
+  'sk-live-abc123', 'user-password', 'x/bearer', 'model-10.0.0.1-q4', 'local/api_key'];
+const ID_FORBIDDEN = /SECRET|sk-live|example\.com|10\.0\.|https?:|assemblyai-api-key|"leak"|my_token|vault\/secret|pk-test|user-password|x\/bearer|api_key/;
+test('r2 #1: a secret or an address planted as a gateway name, host name, host-feed model, report name or direct name never reaches the feed; each is counted', () => {
+  for (const P of ID_SECRETS) {
+    const r = { ok: true, models: [
+      { name: P, provider: 'azure', billing_class: 'first-party', enabled: true },
+      { name: 'local/g1', provider: 'local', billing_class: 'local', enabled: true, host: { kind: 'ollama', name: P } },
+    ] };
+    const rep = (hn, over) => ({ schema: 'forge.host/v1', host: hn, kind: 'llm', role: null, model: 'm-ok', state: 'idle', ts: iso(NOW - 1000), endpoint: { kind: 'ollama', litellm_model: null }, ...over });
+    const h = { hp: rep('hp', { model: P }), hq: rep('hq', { model: 'm-q', endpoint: { kind: 'ollama', litellm_model: P } }) };
+    if (typeof P === 'string') h[P] = rep(P, { model: 'm-h' });     // a host name as its file key and its host field
+    const dd = { schema: 'forge.direct/v1', ts: iso(NOW - 1000), models: [
+      { name: P, route: 'vendor', provider: 'Google', kind: 'llm', tier: 'credit', reachable: true, checked: iso(NOW - 1000), error: null },
+      { name: 'd-ok', route: 'local', provider: null, kind: 'wake', host: P, tier: 'local', reachable: true, checked: iso(NOW - 1000), error: null },
+    ] };
+    const sp = { ok: true, rows: [{ day: '2026-12-23', key_alias: 'a', provider: 'a', model: P, spend_usd: 1, requests: 1, tokens_in: 1, tokens_out: 1 }] };
+    const doc = build({ route: r, hosts: h, direct: dd, spend: sp }, NOW);
+    const out = JSON.stringify(doc);
+    assert.ok(!ID_FORBIDDEN.test(out), `${JSON.stringify(P)} reached the feed: ${out}`);
+    const why = `${JSON.stringify(P)}: ${doc.errors.join('; ')}`;
+    assert.ok(doc.errors.includes('gateway registry: 2 row(s) with a refused name'), why);
+    assert.ok(doc.errors.includes('host feed: 2 row(s) with a refused name'), why);
+    assert.ok(doc.errors.includes('direct.json: 2 row(s) with a refused name'), why);
+    if (typeof P === 'string') assert.ok(doc.errors.includes('host feed: 1 report(s) unreadable'), why);
+    assert.equal(row(doc, 'local/g1').host, null, why);
+    assert.equal(row(doc, 'local/g1').card, null, why);
+    assert.equal(row(doc, 'd-ok').host, null, why);
+    assert.ok(row(doc, 'm-q'), why);                                 // the report is still read, its refused name is not
+    assert.equal(row(doc, 'm-h'), undefined, why);
+    assert.deepEqual(doc.models.map((m) => m.name).sort(), ['d-ok', 'local/g1', 'm-q'], why);
+  }
+});
+
+test('r2 #1: real-shaped names pass: credential words count only as whole words, a long mixed run only from 20 characters', () => {
+  const ok = ['local/donkey-4b', 'keyboard-1b', 'tokenizer-x', 'foundry-inner-auth', 'Meta-Llama-3.1-70B-Instruct', 'qwen3.5:9b',
+    'en_GB-cori-high', 'claude-opus-5-5', 'monkeys/passport-7b', 'abcdefghij123456789', 'gpt-4o-mini-2024-07-18'];
+  const bad = ['abcdefghij1234567890', 'local/key', 'secrets-store', 'x.token.y', 'Bearer', 'RK-abc', 'a://b', 'm-192.168.1.1'];
+  const r = { ok: true, models: [...ok, ...bad].map((n) => ({ name: n, provider: 'azure', billing_class: 'first-party', enabled: true })) };
+  const doc = build(inp({ route: r }), NOW);
+  for (const n of ok) assert.ok(row(doc, n), n);
+  for (const n of bad) assert.equal(row(doc, n), undefined, n);
+  assert.ok(doc.errors.includes(`gateway registry: ${bad.length} row(s) with a refused name`), doc.errors.join('; '));
+  const hr = { ok: true, models: ['familiar-donkey', 'familiar-b60', 'katana'].map((hn, k) => ({ name: `local/h${k}`, provider: 'local', billing_class: 'local', enabled: true, host: { kind: 'ollama', name: hn } })) };
+  const d2 = build(inp({ route: hr }), NOW);
+  assert.deepEqual(['local/h0', 'local/h1', 'local/h2'].map((n) => row(d2, n).host), ['familiar-donkey', 'familiar-b60', 'katana']);
+  assert.ok(!d2.errors.some((e) => /refused name/.test(e)), d2.errors.join('; '));
+});
+
+// ── xreview r2 #2: no row is dropped silently ─────────────────────────────────────────────────────────────────────
+test('r2 #2: a null row, a missing name and an invalid name are counted, per source', () => {
+  const r = { ok: true, models: [null, { provider: 'azure', billing_class: 'first-party', enabled: true }, { name: 'bad name', enabled: true }, route.models[3]] };
+  const base = { schema: 'forge.host/v1', kind: 'llm', role: null, state: 'idle', ts: iso(NOW - 1000), endpoint: { kind: 'ollama', litellm_model: null } };
+  const h = { n1: { ...base, host: 'n1' }, n2: { ...base, host: 'n2', model: 'bad name' }, n3: { ...base, host: 'n3', model: 'fine' } };
+  const dd = { schema: 'forge.direct/v1', ts: iso(NOW - 1000), models: [null, { route: 'vendor', reachable: true, checked: iso(NOW - 1000) }, { name: 'bad name', route: 'vendor' }, direct.models[0]] };
+  const doc = build(inp({ route: r, hosts: h, direct: dd }), NOW);
+  assert.ok(doc.errors.includes('gateway registry: 3 row(s) with a refused name'), doc.errors.join('; '));
+  assert.ok(doc.errors.includes('host feed: 2 row(s) with a refused name'), doc.errors.join('; '));
+  assert.ok(doc.errors.includes('direct.json: 3 row(s) with a refused name'), doc.errors.join('; '));
+  assert.deepEqual(doc.models.map((m) => m.name).sort(), ['assemblyai', 'fine', 'foundry/gpt-6.1-sol']);
+  // a document of invalid names only is not a quiet empty source
+  const only = build(inp({ direct: { schema: 'forge.direct/v1', ts: iso(NOW - 1000), models: [{ name: '' }, { name: 'a b' }] } }), NOW);
+  assert.ok(only.errors.includes('direct.json: 2 row(s) with a refused name'), only.errors.join('; '));
+  // the clean fixtures refuse nothing
+  assert.ok(!build(inp(), NOW).errors.some((e) => /refused name/.test(e)));
+});
+
+// ── xreview r2 #3: a rejected spend row never leaves a measured-looking total ──────────────────────────────────────
+test('r2 #3: a model with a rejected spend row has week null; others keep theirs; an unattributable row makes every gateway week null', () => {
+  const bad = { day: '2026-12-22', key_alias: 'jobs', provider: 'azure', spend_usd: 1, requests: -1, tokens_in: 1, tokens_out: 1 };
+  // a valid row and a rejected one for one model
+  let doc = build(inp({ spend: { ok: true, rows: [...spend.rows, { ...bad, model: 'foundry/gpt-6.1-sol' }] } }), NOW);
+  assert.equal(row(doc, 'foundry/gpt-6.1-sol').week, null);
+  assert.deepEqual(row(doc, 'local/katana-qwen35-9b').week, { calls: 2, tokens: 930 });
+  assert.deepEqual(row(doc, 'nebius/glm-5.4').week, { calls: 0, tokens: 0, usd: 0 });
+  assert.ok(doc.errors.includes('spend: 1 row(s) rejected'), doc.errors.join('; '));
+  // the only row of a model is rejected: unknown, never a zero
+  const rows = spend.rows.filter((x) => x.model !== 'local/katana-qwen35-9b');
+  doc = build(inp({ spend: { ok: true, rows: [...rows, { ...bad, model: 'local/katana-qwen35-9b', day: '2026-12-99', requests: 2 }] } }), NOW);
+  assert.equal(row(doc, 'local/katana-qwen35-9b').week, null);
+  assert.deepEqual(row(doc, 'foundry/gpt-6.1-sol').week, { calls: 15, tokens: 1350, usd: 2 });
+  // a rejected row naming no valid model could belong to any: every gateway week is unknown
+  for (const x of [{ ...bad, model: 'bad name', requests: 1 }, { ...bad, requests: 1, model: undefined }, null, 'row']) {
+    doc = build(inp({ spend: { ok: true, rows: [...spend.rows, x] } }), NOW);
+    for (const m of doc.models.filter((y) => y.route === 'gateway')) assert.equal(m.week, null, `${m.name} with ${JSON.stringify(x)}`);
+    assert.ok(doc.errors.includes('spend: 1 row(s) rejected'), doc.errors.join('; '));
+  }
+});
+
+// ── xreview r2 #4: a report is the host it says it is ─────────────────────────────────────────────────────────────
+test('r2 #4: a report whose host differs from its file name is unreadable, never lent to that host', () => {
+  const r = { ok: true, models: [{ name: 'local/a', provider: 'local', billing_class: 'local', enabled: true, host: { kind: 'ollama', name: 'hx' } }] };
+  const h = { hx: { schema: 'forge.host/v1', host: 'hy', kind: 'llm', role: null, model: 'a', state: 'loaded', ts: iso(NOW - 1000), vram_mib: { total: 8, used: 7 }, endpoint: { kind: 'ollama', litellm_model: null } } };
+  const doc = build(inp({ route: r, hosts: h }), NOW);
+  assert.deepEqual(row(doc, 'local/a').health, { state: 'no report', source: 'host feed', at: null });
+  assert.ok(doc.errors.includes('host feed: 1 report(s) unreadable'), doc.errors.join('; '));
+  assert.ok(doc.errors.includes('host feed: no report for 1 gateway model(s)'), doc.errors.join('; '));
+  assert.equal(row(doc, 'a'), undefined);
+  for (const bad of [undefined, null, 'HX', 'h x']) {
+    const d2 = build(inp({ route: r, hosts: { hx: { ...h.hx, host: bad } } }), NOW);
+    assert.equal(row(d2, 'local/a').health.state, 'no report', String(bad));
+  }
+});
+
+test('r2 #4: a report named by a gateway model but from another host is a counted conflict, not a healthy row', () => {
+  const r = { ok: true, models: [{ name: 'local/a', provider: 'local', billing_class: 'local', enabled: true, host: { kind: 'ollama', name: 'hx' } }] };
+  const h = { hz: { schema: 'forge.host/v1', host: 'hz', kind: 'llm', role: null, model: 'a', state: 'loaded', ts: iso(NOW - 1000), vram_mib: { total: 8, used: 7 }, endpoint: { kind: 'ollama', litellm_model: 'local/a' } } };
+  const doc = build(inp({ route: r, hosts: h }), NOW);
+  assert.deepEqual(row(doc, 'local/a').health, { state: 'conflict', source: 'host feed', at: null });
+  assert.equal(row(doc, 'local/a').host, 'hx');
+  assert.equal(row(doc, 'local/a').vram_mib?.used ?? null, null, 'no VRAM from another host');
+  assert.ok(doc.errors.includes('host feed: 1 conflicting report(s)'), doc.errors.join('; '));
+  assert.equal(row(doc, 'a'), undefined, 'the report is claimed, not also its own row');
+  // the control: the same report from the registered host joins
+  const ok = build(inp({ route: r, hosts: { hx: { ...h.hz, host: 'hx' } } }), NOW);
+  assert.equal(row(ok, 'local/a').health.state, 'loaded');
+  assert.ok(!ok.errors.some((e) => /conflicting/.test(e)), ok.errors.join('; '));
 });
 
 // ── publication: a failed write leaves the previous feed as it was ────────────────────────────────────────────────

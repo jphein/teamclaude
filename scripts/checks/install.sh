@@ -19,7 +19,7 @@ exec 8>"$lib/.install.lock"
 flock -n 8 || { echo "install.sh: another install is running; nothing installed" >&2; exit 7; }
 # On ANY exit after the timers were stopped (a refusal, a failed move, or an unexpected set -e
 # failure such as a daemon-reload error) the timers are started again, unless the install finished.
-quiesced=0 finished=0 enabling=0 timers=() services=() was_running=() was_off=()
+quiesced=0 finished=0 enabling=0 timers=() services=() was_running=() was_off=() was_runtime=()
 srcs=() dsts=() moved=0 keep_stage=0   # staged file i goes to dsts[i]; its previous copy is $stage/old/i
 # 0 when every timer reads inactive (or not installed); 1 when one is still armed or unreadable
 timers_stopped() {
@@ -88,6 +88,11 @@ cleanup() {
       $SYSTEMCTL --user disable "${was_off[@]}" 2>/dev/null \
         || echo "install.sh: ROLLBACK INCOMPLETE: timers may stay enabled. Run: systemctl --user disable ${was_off[*]}" >&2
     fi
+    if [ "$enabling" = 1 ] && [ ${#was_runtime[@]} -gt 0 ]; then
+      # `enable` made these persistent: put each back to enabled for this boot only
+      { $SYSTEMCTL --user disable "${was_runtime[@]}" 2>/dev/null && $SYSTEMCTL --user enable --runtime "${was_runtime[@]}" 2>/dev/null; } \
+        || echo "install.sh: ROLLBACK INCOMPLETE: timers may not be runtime-enabled as before. Run: systemctl --user disable ${was_runtime[*]}, then systemctl --user enable --runtime ${was_runtime[*]}" >&2
+    fi
     local start_ok=1
     if [ "$moved" -gt 0 ]; then
       start_ok=0
@@ -152,10 +157,17 @@ for t in "${timers[@]}"; do
     *) echo "install.sh: cannot read the state of $t (${st:-no answer}); nothing installed" >&2; exit 6 ;;
   esac
 done
-# and which were not enabled: no unit file yet, or a positive "disabled" (an unreadable state is left as it is)
+# and how each was enabled, so a rollback can put that back; no answer, or a state it cannot put back, refuses here
 for t in "${timers[@]}"; do
-  if [ ! -e "$units/$t" ]; then was_off+=("$t")
-  elif [ "$($SYSTEMCTL --user is-enabled "$t" 2>/dev/null || true)" = disabled ]; then was_off+=("$t"); fi
+  if [ ! -e "$units/$t" ]; then was_off+=("$t"); continue; fi
+  st=$($SYSTEMCTL --user is-enabled "$t" 2>/dev/null) || true
+  case $st in
+    enabled) ;;
+    disabled) was_off+=("$t") ;;
+    enabled-runtime) was_runtime+=("$t") ;;
+    '') echo "install.sh: cannot read whether $t is enabled (no answer); nothing installed" >&2; exit 6 ;;
+    *) echo "install.sh: cannot keep the enablement of $t ($st) through a rollback; nothing installed" >&2; exit 6 ;;
+  esac
 done
 quiesced=1
 $SYSTEMCTL --user stop "${timers[@]}" 2>/dev/null || true

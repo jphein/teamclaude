@@ -302,7 +302,7 @@ export class ResetsProbe {
    * and answers 401 (live 2026-11-16: 5 of 7 seats, last good reads 3-8 h old).
    * `fetchProfile(account)` / `applyProfile(account, profile)`: the seat's tier, re-read once per
    * PROFILE_REFRESH_MS (the first probe after a start reads every seat). Off when not given.
-   * @param {{ accounts: () => Record<string, any>[], fetchStatus?: Function, refresh?: (account: Record<string, any>, force: boolean) => Promise<void>, applyUsage?: (account: Record<string, any>, usage: any) => void, fetchProfile?: ((account: Record<string, any>) => Promise<any>)|null, applyProfile?: (account: Record<string, any>, profile: any) => void, now?: () => number }} opts
+   * @param {{ accounts: () => Record<string, any>[], fetchStatus?: Function, refresh?: (account: Record<string, any>, force: boolean) => Promise<void>, applyUsage?: (account: Record<string, any>, usage: any) => void, fetchProfile?: ((account: Record<string, any>) => Promise<any>)|null, applyProfile?: (account: Record<string, any>, profile: any) => void, now?: () => number, seatBudgetMs?: number }} opts
    */
   constructor({ accounts, fetchStatus = fetchClaudeResetStatus, refresh = async () => {}, applyUsage = () => {}, fetchProfile = null, applyProfile = () => {}, now = Date.now, seatBudgetMs = PROBE_SEAT_BUDGET_MS }) {
     this.accounts = accounts;

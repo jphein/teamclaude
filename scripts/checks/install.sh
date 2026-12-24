@@ -19,7 +19,7 @@ exec 8>"$lib/.install.lock"
 flock -n 8 || { echo "install.sh: another install is running; nothing installed" >&2; exit 7; }
 # On ANY exit after the timers were stopped (a refusal, a failed move, or an unexpected set -e
 # failure such as a daemon-reload error) the timers are started again, unless the install finished.
-quiesced=0 finished=0 timers=() services=() was_running=()
+quiesced=0 finished=0 enabling=0 timers=() services=() was_running=() was_off=()
 srcs=() dsts=() moved=0 keep_stage=0   # staged file i goes to dsts[i]; its previous copy is $stage/old/i
 # 0 when every timer reads inactive (or not installed); 1 when one is still armed or unreadable
 timers_stopped() {
@@ -82,6 +82,12 @@ cleanup() {
     # quiet first: stop all five timers (a failed `enable --now` may have started some) and let a
     # check that started finish, so nothing runs while files are put back
     $SYSTEMCTL --user stop "${timers[@]}" 2>/dev/null
+    # a failed `enable --now` keeps what it enabled across a reboot: undo that for every timer that was not enabled
+    # before, while its unit file is still in place
+    if [ "$enabling" = 1 ] && [ ${#was_off[@]} -gt 0 ]; then
+      $SYSTEMCTL --user disable "${was_off[@]}" 2>/dev/null \
+        || echo "install.sh: ROLLBACK INCOMPLETE: timers may stay enabled. Run: systemctl --user disable ${was_off[*]}" >&2
+    fi
     local start_ok=1
     if [ "$moved" -gt 0 ]; then
       start_ok=0
@@ -146,6 +152,11 @@ for t in "${timers[@]}"; do
     *) echo "install.sh: cannot read the state of $t (${st:-no answer}); nothing installed" >&2; exit 6 ;;
   esac
 done
+# and which were not enabled: no unit file yet, or a positive "disabled" (an unreadable state is left as it is)
+for t in "${timers[@]}"; do
+  if [ ! -e "$units/$t" ]; then was_off+=("$t")
+  elif [ "$($SYSTEMCTL --user is-enabled "$t" 2>/dev/null || true)" = disabled ]; then was_off+=("$t"); fi
+done
 quiesced=1
 $SYSTEMCTL --user stop "${timers[@]}" 2>/dev/null || true
 # a stop that failed leaves a timer armed: refuse unless every timer reads inactive (or is not
@@ -191,6 +202,7 @@ for i in "${!dsts[@]}"; do
   fi
 done
 $SYSTEMCTL --user daemon-reload
+enabling=1
 $SYSTEMCTL --user enable --now "${timers[@]}"
 finished=1
 echo "installed $(git rev-parse --short "$sha"): ${timers[*]}"

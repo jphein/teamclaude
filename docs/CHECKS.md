@@ -186,15 +186,22 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
   consumer read is bounded (`timeout` with a KILL 5 s later) and runs at nice 15 and idle I/O priority (`ionice
   -c3`); a host without ionice says "(no idle I/O priority)". For docker that priority is the client's: the work
   the running daemon does for it runs at the daemon's own priority. They are:
-  - docker images, summed by their `com.docker.compose.project` label (read with `docker image inspect`), else by
-    repository. Sizes are `docker image ls`'s (unpacked); an image listed under several tags counts once, and
-    layers shared between images count once per image;
+  - `docker images`: one sum of every image, read from `docker image ls` by ID and size alone. Sizes are unpacked;
+    an image listed under several tags counts once, and layers shared between images count once per image. The line
+    is public, so it names no docker name of any kind: no repository, registry, tag or compose project is read or
+    printed;
   - the docker build cache (`docker system df`);
   - each existing dir in `CHECK_DISK_DIRS`. The default is `~/.cache ~/.claude/projects /var/lib/llama-dev/models
     ~/models`, `du -xsk`. A dir confirmed not there (its parent can be entered and does not hold it) is skipped; one
     behind a parent the probe may not enter is unread. A `du` that exits non-zero (a subtree it could not
     read, a timeout after its first line), or an answer that is not exactly one terminated `<KiB><tab><dir>` record,
     gives no size for that dir, and the host is marked "(dir unreadable)". Notes stay with the host that sent them.
+    At most 62 dir entries (more fail before any ssh).
+  - The check reads only the labels the probe prints: `docker images`, `docker build cache`, and each
+    `CHECK_DISK_DIRS` entry exactly as configured. An older probe's `docker image:…` or `docker compose:…` line
+    folds into `docker images`. Any other label, more than 64 consumer lines, or a label whose sum reaches 10^15 KiB
+    makes that host UNREAD, and nothing of the label is shown. A label sent twice is summed; equal sizes are ordered
+    by label (C byte order).
   - A docker that is installed but cannot be read is named "(docker unreadable)", and so is one read only in
     part: any docker read that exits non-zero, an image `inspect` gives no line for, a size that does not parse
     (on every row, a repeated image's too), a `system df` row of an unknown type or of 1 PB or more, a docker

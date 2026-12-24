@@ -59,7 +59,8 @@ exit 97`);
   }
   const down = Object.entries(spec).filter(([, s]) => s.down).map(([h]) => h);
   const ssh = join(d, 'ssh');
-  exe(ssh, `h=$1; shift
+  exe(ssh, `echo "$1" >> "${join(d, 'ssh-calls')}"
+h=$1; shift
 case " ${down.join(' ')} " in *" $h "*) echo "ssh: connect to host $h port 22: No route to host" >&2; exit 255 ;; esac
 export PATH="${join(d, 'bin')}/$h:$PATH" HOME="${join(d, 'home')}/$h"
 # a host given no docker has none, whatever the test host itself has installed
@@ -84,13 +85,26 @@ const check = (f, env = {}) => {
   return r;
 };
 const ranDu = (f, h) => existsSync(join(f.d, `du-ran-${h}`));
+const sshCalls = (f) => (existsSync(join(f.d, 'ssh-calls')) ? readFileSync(join(f.d, 'ssh-calls'), 'utf8').trim().split('\n') : []);
+const dockerCalls = (f, h) => (existsSync(join(f.d, `docker-calls-${h}`)) ? readFileSync(join(f.d, `docker-calls-${h}`), 'utf8').trim().split('\n') : []);
 
 test('DISK: every host above 25 G is ok, each named with its free space; no consumer is read', () => {
-  const f = fleet({ serialhub: { free: 56 * G }, gpu0: { free: 30 * G }, gpu1: { free: 25 * G } });
-  const r = check(f);
+  // each host has docker (the strict fake, which logs every call) and a dir: an ok host reads neither (xreview #216 r2 #4)
+  const img = [{ id: 1, repo: 'registry.example/team/app', size: '1GB' }];
+  const f = fleet({ serialhub: { free: 56 * G, docker: img, du: { '~/.cache': G } }, gpu0: { free: 30 * G, docker: img, du: { '~/.cache': G } },
+    gpu1: { free: 25 * G, docker: img, du: { '~/.cache': G } } });
+  const r = check(f, { CHECK_DISK_DIRS: '~/.cache' });
   assert.match(r.line, LINE);
   assert.match(r.line, /^CHECK gate-host-disk ok · serialhub 56\.0G free; gpu0 30\.0G free; gpu1 25\.0G free, at \d\d:\d\d · /);
-  for (const h of ['serialhub', 'gpu0', 'gpu1']) assert.equal(ranDu(f, h), false, `${h}: du ran on an ok host`);
+  for (const h of ['serialhub', 'gpu0', 'gpu1']) {
+    assert.equal(ranDu(f, h), false, `${h}: du ran on an ok host`);
+    assert.deepEqual(dockerCalls(f, h), [], `${h}: docker ran on an ok host`);
+  }
+  assert.deepEqual(sshCalls(f).sort(), ['gpu0', 'gpu1', 'serialhub'], 'each host was asked once');
+  // the control: the same fleet, one host low, reads that host's docker and dir
+  const g = fleet({ gpu0: { free: 14 * G, docker: img, du: { '~/.cache': G } } });
+  check(g, { CHECK_DISK_DIRS: '~/.cache' });
+  assert.ok(dockerCalls(g, 'gpu0').length >= 2 && ranDu(g, 'gpu0'), 'a low host reads its consumers');
 });
 
 test('DISK: under 25 G warns and names the top three consumers, largest first', () => {
@@ -665,5 +679,37 @@ test('DISK: more than 62 dir entries fail before any ssh: the probe could not an
   const f = fleet({ gpu0: { free: 56 * G } });
   const dirs = (n) => Array.from({ length: n }, (_, k) => `~/d${k}`).join(' ');
   assert.match(check(f, { CHECK_DISK_DIRS: dirs(63) }).line, /^CHECK gate-host-disk fail · too many dir entries in CHECK_DISK_DIRS \(over 62\)/);
+  assert.deepEqual(sshCalls(f), [], 'no host was asked');   // xreview #216 r2 #4
   assert.match(check(f, { CHECK_DISK_DIRS: dirs(62) }).line, /^CHECK gate-host-disk ok · gpu0 56\.0G free, at /);
+  assert.deepEqual(sshCalls(f), ['gpu0'], 'the control: a good configuration asks the host');
+});
+
+test('DISK: every bad configuration fails before any ssh', () => {
+  for (const env of [{ CHECK_DISK_WARN_G: '5' }, { CHECK_DISK_DIRS: 'relative/dir' }, { CHECK_DISK_DIRS: `~/${'x'.repeat(100)}` },
+    { CHECK_HOSTS: 'gpu0 -oProxyCommand=x' }, { CHECK_HOSTS: '  ' }]) {
+    const f = fleet({ gpu0: { free: 56 * G } });
+    assert.match(check(f, env).line, /^CHECK gate-host-disk fail · /, JSON.stringify(env));
+    assert.deepEqual(sshCalls(f), [], JSON.stringify(env));
+  }
+});
+
+// xreview #216 r2 #5: a note is a flag, said once however often a host sends it, so a host cannot grow the public line
+test('DISK: a note sent many times is said once', () => {
+  const notes = ['note docker unreadable', 'note no idle io priority', 'note dir unreadable'];
+  const lines = [`use ${G} docker images`, ...Array.from({ length: 40 }, (_, k) => notes[k % 3])];
+  const f = fleet({ gpu0: { answer: `free_kb ${14 * G} size_kb ${SIZE}\\n${lines.map((l) => `${l}\\n`).join('')}end\\n` } });
+  const line = check(f).line;
+  assert.match(line, /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: docker images 1\.0G \(docker unreadable\) \(dir unreadable\) \(no idle I\/O priority\), at /, line);
+  for (const n of ['(docker unreadable)', '(dir unreadable)', '(no idle I/O priority)']) assert.equal(line.split(n).length - 1, 1, `${n}: ${line}`);
+});
+
+// xreview #216 r2 #6: the docs describe what the CHECK does now: no image inspect, no docker labels, and configured
+// dirs are printed as configured (the operator's configuration is the publication boundary)
+test('DISK: docs/CHECKS.md describes the CHECK as it is', () => {
+  const doc = readFileSync(join(import.meta.dirname, '..', 'docs', 'CHECKS.md'), 'utf8');
+  const sec = doc.slice(doc.indexOf('### gate-host-disk'), doc.indexOf('\n### ', doc.indexOf('### gate-host-disk') + 1));
+  assert.ok(sec.length > 1000, 'the gate-host-disk section');
+  assert.doesNotMatch(sec, /inspect|Labels|made safe on the host/);
+  assert.match(sec, /printed exactly as configured/);
+  assert.match(sec, /publication boundary/);
 });

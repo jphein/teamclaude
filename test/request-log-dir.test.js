@@ -10,7 +10,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { ancestorProblem, ensurePrivateDir, NEW_LOG_FILE_FLAGS, pathProblem, walkPath } from '../src/private-dir.js';
 import { tmpDirSync } from '../test-helpers/tmp.js';
-import { slowRequestLogs } from '../test-helpers/request-log.js';
+import { settledLog, slowRequestLogs } from '../test-helpers/request-log.js';
 
 const posix = process.platform !== 'win32';
 
@@ -269,7 +269,8 @@ test('F14 r2: the logger writes where the walk went (a link then `..`), never wh
     const port = await listen(proxy);
     const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: 'POST', headers: { 'x-api-key': 'k' }, body: '{"model":"x"}' });
     await res.text();
-    await new Promise(r => setTimeout(r, 300));
+    // poll until the log has settled where the walk went (bounded, failing named), never a fixed wait
+    await settledLog(join(base, 'x', 'logs'), 5000, { strict: true });
     assert.equal(readdirSync(join(base, 'x', 'logs')).length, 1, 'the log is in the directory that was checked');
     assert.throws(() => readdirSync(join(base, 'a', 'logs')), /ENOENT/, 'nothing at the lexical reading of the path');
   } finally {

@@ -7,15 +7,14 @@ import tls from 'node:tls';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readdirSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { rmSync } from 'node:fs';
 import { generateCertChain } from '../src/x509.js';
 import { createConnectHandler } from '../src/mitm.js';
 import { KEEP_ALIVE_TIMEOUT_MS } from '../src/server.js';
 import { allowLoopbackForward } from '../src/forward-target.js';
 import { AccountManager } from '../src/account-manager.js';
 import { tmpDirSync } from '../test-helpers/tmp.js';
-import { slowRequestLogs } from '../test-helpers/request-log.js';
+import { settledLog, slowRequestLogs } from '../test-helpers/request-log.js';
 
 // The MITM now TERMINATES the tunnel (real h2/h1 server) and forwards each
 // request with the shared buffering/retrying proxy listener — so these tests
@@ -401,11 +400,8 @@ test('MITM logs proxied requests when a log dir is set', T, async () => {
     await once(req, 'close');
     client.close();
 
-    // Give the async log stream a tick to flush.
-    await new Promise((r) => setTimeout(r, 50));
-    const files = readdirSync(logDir).filter((f) => f.endsWith('.log'));
-    assert.ok(files.length >= 1, 'a request log file was written');
-    const contents = readFileSync(join(logDir, files[0]), 'utf8');
+    // the log stream is finished asynchronously: poll until it has settled (bounded, failing named), never a fixed wait
+    const contents = await settledLog(logDir, 5000, { strict: true });
     assert.match(contents, /RESPONSE 200/);
   } finally {
     restore();

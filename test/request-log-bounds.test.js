@@ -4,12 +4,11 @@ import http from 'node:http';
 import { EventEmitter } from 'node:events';
 import { ReadableStream } from 'node:stream/web';
 import { TextEncoder } from 'node:util';
-import { readdirSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, rmSync } from 'node:fs';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, resolveLogLevel, resolveLogMaxBodyBytes, streamResponse } from '../src/server.js';
 import { tmpDirSync } from '../test-helpers/tmp.js';
-import { slowRequestLogs } from '../test-helpers/request-log.js';
+import { settledLog, slowRequestLogs } from '../test-helpers/request-log.js';
 
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -22,37 +21,6 @@ function makeAccounts() {
   );
 }
 
-// Read the single log file the proxy wrote for one request.
-// The request log is finished asynchronously after the client has its
-// response (a streamed body is closed when the relay ends), so a fixed sleep
-// races a slow runner — CI node 20 read an empty file once (PR #22). Poll
-// until the response section is there and the file has stopped growing.
-// strict: past the deadline, fail naming what was missing, instead of handing back whatever is there.
-async function settledLog(dir, timeoutMs = 5000, { strict = false } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  let last = -1;
-  for (;;) {
-    const file = readdirSync(dir).find(f => f.endsWith('.log'));
-    const content = file ? readFileSync(join(dir, file), 'utf8') : '';
-    if (content.includes('=== RESPONSE') && content.length === last) return content;
-    last = content.length;
-    if (Date.now() > deadline) {
-      if (strict) {
-        assert.fail(`the request log did not settle within ${timeoutMs} ms: ${file
-          ? `${content.length} bytes, ${content.includes('=== RESPONSE') ? 'still growing' : 'no RESPONSE section yet'}`
-          : 'no log file yet'}`);
-      }
-      return readOnlyLog(dir);
-    }
-    await new Promise(r => setTimeout(r, 25));
-  }
-}
-
-function readOnlyLog(dir) {
-  const file = readdirSync(dir).find(f => f.endsWith('.log'));
-  assert.ok(file, 'a log file was written');
-  return readFileSync(join(dir, file), 'utf8');
-}
 
 // A loaded runner, made exact (Flow 26aca015: a fixed wait read the request log before it was written, 1 run in
 // 5,379 under the full suite): slowRequestLogs() in test-helpers/request-log.js.
@@ -295,9 +263,8 @@ test('the truncation note survives a stream that dies mid-body', { timeout: 2000
       });
       await res.text();
     } catch { /* the severed upstream reaches the client as a broken response */ }
-    await new Promise(r => setTimeout(r, 300));
-
-    const content = readOnlyLog(dir);
+    // poll until the log has settled (bounded: a log that never settles fails, named), never a fixed wait
+    const content = await settledLog(dir, 5000, { strict: true });
     assert.match(content, /=== RESPONSE BODY \(streamed\) ===/);
     assert.match(content, /truncated/, 'the note is written from the finally, not the success path');
   } finally {

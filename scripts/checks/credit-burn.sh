@@ -4,6 +4,7 @@
 # carries it.
 #   Source: `forge spend --since <since> --json` (forge.spend/v1, UTC days). Claude spend is the rows whose key_alias is
 #   in key_aliases (this CLI buckets them as provider "other").
+#   spent counts the days before the UTC day of expiry only; that day straddles the instant.
 #   rate = the mean of that spend over the last 3 complete UTC days (fewer only right after the grant); projected
 #   burn-out = now + left / rate (a rate of 0 never burns out).
 #   ok:   it burns out on or before expiry minus margin_days, or nothing is left

@@ -111,7 +111,7 @@ test('install: a move that fails mid-publish restores every file already moved',
   const changed = payload();
   changed['scripts/checks/pool-quota.sh'] = before + '\n# changed\n';
   changed['scripts/checks/systemd/teamclaude-check-pool-quota.timer'] = unitBefore + '\n# changed\n';
-  const fake = join(fresh(), 'systemctl'); writeFileSync(fake, '#!/bin/sh\n[ "$2" = is-active ] && { echo inactive; exit 3; }\nexit 0\n'); chmodSync(fake, 0o755);
+  const fake = join(fresh(), 'systemctl'); writeFileSync(fake, '#!/bin/sh\n[ "$2" = is-active ] && { echo inactive; exit 3; }\n[ "$2" = is-enabled ] && echo enabled\nexit 0\n'); chmodSync(fake, 0o755);
   const repo = repoAt(changed);
   const r = spawnSync('bash', [join(repo.dir, 'scripts', 'checks', 'install.sh'), repo.head], { cwd: repo.dir, env: { PATH: process.env.PATH, HOME: h, CHECK_SYSTEMCTL: fake, CHECK_INSTALL_FAIL_AT: 'teamclaude-check-proxy-wrapper.timer' }, encoding: 'utf8' });
   assert.equal(r.status, 5, r.stderr);

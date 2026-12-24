@@ -24,8 +24,9 @@ const CAP = 1024 * 1024;
 const HOST_STALE_MS = 15 * 60_000;            // the host feed is written every 5 min
 const DIRECT_STALE_MS = 36 * 3600_000;        // direct.json is nightly
 const SKEW_MS = 60_000;                       // a time more than a minute ahead is a clock problem, never "fresh"
-// NO FREE TEXT FROM ANY INPUT REACHES models.json (xreview r1 #1). Every string copied out is either a validated
-// identifier (model() or host(), below) or a word from one of the fixed vocabularies, else a fixed fallback.
+// NO FREE TEXT FROM ANY INPUT REACHES models.json (xreview r1 #1). Every string copied out is either an identifier
+// (model() or host(), below) or a word from one of the fixed vocabularies, else a fixed fallback. Identifiers are
+// copied: they come from fleet-owned config, and model()/host() are a backstop over it, not a proof (xreview r3 #1).
 // The maps have no prototype and are read through pick(), so a value such as "constructor" finds nothing.
 const dict = (o) => Object.freeze(Object.assign(Object.create(null), o));
 const pick = (map, k) => (typeof k === 'string' && Object.hasOwn(map, k) ? map[k] : undefined);
@@ -44,10 +45,14 @@ const RUNTIMES = new Set(['llama-server', 'llama.cpp', 'ollama', 'wyoming', 'htt
 const HOST_STATES = new Set(['idle', 'loaded', 'busy', 'serving', 'starting', 'down', 'error', 'offline']);
 const DISABLED = dict({ 'no-published-price': 'no published price', other: 'other' });
 const BILLING = dict({ local: 'local', 'first-party': 'paid' });
-// Identifiers (xreview r2 #1). Model and host names come from fleet-owned config: the gateway registry, the host poller,
-// the nightly check. model() and host() are the backstop that keeps a secret-shaped or address-shaped value out of the
-// feed if one ever lands there; a refused one is never copied, and every refusal is counted per source.
-//   model(): the name shape below, and none of: an IPv4 address anywhere, a URL (://), an address or userinfo (@), a
+// Identifiers (xreview r2 #1, r3 #1). Model and host names come from fleet-owned config: the gateway registry, the host
+// poller, the nightly check. model() and host() are a BACKSTOP over that config: they refuse the address shapes and the
+// secret shapes listed here if one ever lands there; a refused one is never copied, and every refusal is counted per
+// source. They are not a proof that no secret or vault item name can appear: a value with none of these shapes (a
+// UUID-format key, an innocent-looking item name) passes. What keeps those out is where the names come from.
+//   model(): the name shape below, and none of: an IPv4 address anywhere, letters around it or not (m10.0.6.9q4); an
+//     IPv6 address (a `::` anywhere, or three or more colon-ended groups of 1 to 4 hex digits, any case); a URL (://),
+//     an address or userinfo (@), a
 //     credential word as a whole word between separators (start/end or . _ : / + -; so "donkey" passes and "api-key"
 //     does not), a leading sk-/rk-/pk-, or a run of SECRET_RUN or more letters and digits between separators (any
 //     other character, so . _ : / + - @ and the ends) holding both a letter and a digit. Real secrets are long
@@ -56,10 +61,11 @@ const BILLING = dict({ local: 'local', 'first-party': 'paid' });
 //   host(): a DNS label (lower case, digits, -), and the same refusals.
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,79}$/;
 const HOST = /^[a-z0-9][a-z0-9-]{0,62}$/;
-const IPV4 = /\b\d{1,3}(\.\d{1,3}){3}\b/;
+const IPV4 = /\d{1,3}(\.\d{1,3}){3}/;            // no word boundaries: letters around it hide nothing (r3 #1)
+const IPV6 = /::|([0-9a-f]{1,4}:){3,}/i;
 const CRED_WORD = /(^|[._:/+-])(api[._-]?key|keys?|tokens?|secrets?|bearer|password|passwd)([._:/+-]|$)/i;
 const SECRET_RUN = 20;
-const secretShaped = (s) => IPV4.test(s) || s.includes('://') || s.includes('@') || CRED_WORD.test(s) || /^(sk|rk|pk)-/i.test(s)
+const secretShaped = (s) => IPV4.test(s) || IPV6.test(s) || s.includes('://') || s.includes('@') || CRED_WORD.test(s) || /^(sk|rk|pk)-/i.test(s)
   || (s.match(/[A-Za-z0-9]+/g) || []).some((r) => r.length >= SECRET_RUN && /\d/.test(r) && /[A-Za-z]/.test(r));
 const model = (s) => (typeof s === 'string' && NAME.test(s) && !secretShaped(s) ? s : null);
 const host = (s) => (typeof s === 'string' && HOST.test(s) && !secretShaped(s) ? s : null);
@@ -118,11 +124,16 @@ export function build(inp, now) {
   // field is a host name equal to its file's (r2 #4), else it is unreadable and lends nothing to that host.
   const hostsOk = !!inp.hosts && typeof inp.hosts === 'object' && !Array.isArray(inp.hosts);
   let unreadable = Number.isInteger(inp.hostsBad) && inp.hostsBad > 0 ? inp.hostsBad : 0;
-  const refusedHostFeed = new Set();   // reports whose model or gateway name model() refuses, each once (r2 #1, #2)
+  // reports whose own model or gateway name model() refuses, or with no model, each once (r2 #1, #2). The own model is
+  // checked on the way in (r3 #2): a report later joined to a gateway row, or suppressed as a conflict, is counted too;
+  // a joined one still lends its health and VRAM, and the gateway's own name is what is shown.
+  const refusedHostFeed = new Set();
   const reports = new Map();
   if (hostsOk) {
     for (const [k, h] of Object.entries(inp.hosts)) {
-      if (isReport(h) && host(h.host) && h.host === k) reports.set(k, h); else unreadable++;
+      if (!(isReport(h) && host(h.host) && h.host === k)) { unreadable++; continue; }
+      reports.set(k, h);
+      if (!model(h.model)) refusedHostFeed.add(h);
     }
   }
   if (!hostsOk) errors.push('host feed unreadable');
@@ -138,8 +149,10 @@ export function build(inp, now) {
     else if (given(h.endpoint?.litellm_model)) refusedHostFeed.add(h);   // never a fallback either: it names something
   }
   const used = new Set();
-  let conflicting = 0;   // reported after the gateway rows, which add the reports from another host (r2 #4)
-  for (const list of byGateway.values()) if (list.length > 1) { conflicting += list.length; for (const h of list) used.add(h); }
+  // conflicting reports, each once however many gateway rows share its name (r3 #3); reported after the gateway rows,
+  // which add the reports from another host (r2 #4)
+  const conflicting = new Set();
+  for (const list of byGateway.values()) if (list.length > 1) for (const h of list) { conflicting.add(h); used.add(h); }
 
   // a week of spend (r1 #4): real days in [since, today], finite measures >= 0; the rest counted
   // A rejected row never leaves a measured-looking total (r2 #3): its model's week is unknown (null), and a rejected row
@@ -188,7 +201,7 @@ export function build(inp, now) {
       // gateway model on that host, the host's report (r1 #5)
       const named = byGateway.get(n) || [];
       const elsewhere = local && named.length === 1 && named[0].host !== hn;
-      if (elsewhere) { conflicting++; used.add(named[0]); }
+      if (elsewhere) { conflicting.add(named[0]); used.add(named[0]); }
       let h = null;
       if (local && named.length === 1 && !elsewhere) h = named[0];
       else if (local && named.length === 0 && hn && reports.has(hn)) {
@@ -225,14 +238,14 @@ export function build(inp, now) {
     if (noReport) errors.push(`host feed: no report for ${noReport} gateway model(s)`);
     if (refused) errors.push(`gateway registry: ${refused} row(s) with a refused name`);
   } else errors.push('gateway registry unreadable');
-  if (conflicting) errors.push(`host feed: ${conflicting} conflicting report(s)`);
+  if (conflicting.size) errors.push(`host feed: ${conflicting.size} conflicting report(s)`);
 
   // the host feed's own models (speech, and anything the gateway does not route); a report with no model or a refused
   // one is counted (r2 #2)
   for (const h of reports.values()) {
     if (used.has(h)) continue;
     const m0 = model(h.model);
-    if (!m0) { refusedHostFeed.add(h); continue; }
+    if (!m0) continue;   // counted on the way in
     const hn = h.host;   // a host name equal to its file's, checked on the way in
     add({
       name: m0, label: m0, route: 'local', provider: 'local', purpose: pick(PURPOSES, h.role) ?? pick(PURPOSES, h.kind) ?? 'other',

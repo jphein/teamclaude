@@ -424,7 +424,7 @@ test('r1 #6: enabled must be a boolean and the billing class a known one; else u
 const ID_SECRETS = [...SECRETS, 'assemblyai-api-key', '10.0.6.9', 'abcSECRETxyz9876543210', 'my_token', 'vault/secret/x', 'pk-test-abc',
   'sk-live-abc123', 'user-password', 'x/bearer', 'model-10.0.0.1-q4', 'local/api_key'];
 const ID_FORBIDDEN = /SECRET|sk-live|example\.com|10\.0\.|https?:|assemblyai-api-key|"leak"|my_token|vault\/secret|pk-test|user-password|x\/bearer|api_key/;
-test('r2 #1: a secret or an address planted as a gateway name, host name, host-feed model, report name or direct name never reaches the feed; each is counted', () => {
+test('r2 #1: the backstop: a secret-shaped or address-shaped value planted as a gateway name, host name, host-feed model, report name or direct name is refused and counted', () => {
   for (const P of ID_SECRETS) {
     const r = { ok: true, models: [
       { name: P, provider: 'azure', billing_class: 'first-party', enabled: true },
@@ -553,6 +553,85 @@ test('r2 #4: a report named by a gateway model but from another host is a counte
   const ok = build(inp({ route: r, hosts: { hx: { ...h.hz, host: 'hx' } } }), NOW);
   assert.equal(row(ok, 'local/a').health.state, 'loaded');
   assert.ok(!ok.errors.some((e) => /conflicting/.test(e)), ok.errors.join('; '));
+});
+
+// ── xreview r3 #1: an address is refused wherever it sits in a name ───────────────────────────────────────────────
+// model() and host() are a backstop over fleet-owned config, not a proof: these are the address shapes they refuse.
+const ADDRS = ['local/m10.0.6.9q4', 'm10.0.6.9', 'x192.168.1.1y', '2001:db8::1', 'local/m-2001:db8::1-q4', '::1', 'fe80:0:0:1-x',
+  'local/Fe80:aB:0:1-q4'];
+const ADDR_FORBIDDEN = /10\.0\.6\.9|192\.168\.1\.1|2001:db8|::1|fe80:0:0:1|Fe80:aB/;
+test('r3 #1: an IPv4 address with letters around it and an IPv6 address are refused as a gateway name, a host-feed model and a direct name; counted, never in the feed', () => {
+  for (const P of ADDRS) {
+    const r = { ok: true, models: [{ name: P, provider: 'azure', billing_class: 'first-party', enabled: true }, route.models[3]] };
+    const rep = (hn, over) => ({ schema: 'forge.host/v1', host: hn, kind: 'llm', role: null, model: 'm-ok', state: 'idle', ts: iso(NOW - 1000), endpoint: { kind: 'ollama', litellm_model: null }, ...over });
+    const h = { hp: rep('hp', { model: P }), hq: rep('hq', { model: 'm-q' }) };
+    const dd = { schema: 'forge.direct/v1', ts: iso(NOW - 1000), models: [
+      { name: P, route: 'vendor', provider: 'Google', kind: 'llm', tier: 'credit', reachable: true, checked: iso(NOW - 1000), error: null },
+      { name: 'd-ok', route: 'local', provider: null, kind: 'wake', host: 'familiar', tier: 'local', reachable: true, checked: iso(NOW - 1000), error: null },
+    ] };
+    const doc = build(inp({ route: r, hosts: h, direct: dd }), NOW);
+    const why = `${P}: ${doc.errors.join('; ')}`;
+    assert.ok(!ADDR_FORBIDDEN.test(JSON.stringify(doc)), `${P} reached the feed`);
+    assert.ok(doc.errors.includes('gateway registry: 1 row(s) with a refused name'), why);
+    assert.ok(doc.errors.includes('host feed: 1 row(s) with a refused name'), why);
+    assert.ok(doc.errors.includes('direct.json: 1 row(s) with a refused name'), why);
+    assert.deepEqual(doc.models.map((m) => m.name).sort(), ['d-ok', 'foundry/gpt-6.1-sol', 'm-q'], why);
+  }
+  // the control: real-shaped names with dots, digits and one colon pass
+  const ok = ['qwen3.5:9b', 'ollama/llama3:8b', 'Meta-Llama-3.1-70B-Instruct', 'gpt-4o-mini-2024-07-18', 'v1.2.3', 'local/b60-qwen36-coder',
+    'gpt-oss:20b', 'en_GB-cori-high', 'deepseek-r1:1.5b'];
+  const doc = build(inp({ route: { ok: true, models: ok.map((n) => ({ name: n, provider: 'azure', billing_class: 'first-party', enabled: true })) } }), NOW);
+  for (const n of ok) assert.ok(row(doc, n), n);
+  assert.ok(!doc.errors.some((e) => /refused name/.test(e)), doc.errors.join('; '));
+});
+
+// ── xreview r3 #2: a report's own model name is checked on the way in, joined or not ──────────────────────────────
+test('r3 #2: a report joined to a gateway row, or suppressed as a conflict, with a refused or missing model is counted once; the gateway row keeps its health', () => {
+  const b60 = hosts['familiar-b60'];
+  for (const [what, m] of [['refused', 'bad name'], ['missing', undefined], ['an address', 'm10.0.6.9q4']]) {
+    const h = { ...clone(hosts), 'familiar-b60': { ...clone(b60), model: m } };
+    if (m === undefined) delete h['familiar-b60'].model;
+    const doc = build(inp({ hosts: h }), NOW);
+    const why = `${what}: ${doc.errors.join('; ')}`;
+    assert.ok(doc.errors.includes('host feed: 1 row(s) with a refused name'), why);
+    const g = row(doc, 'local/b60-qwen36-coder');
+    assert.equal(g.health.state, 'loaded', why);                      // the join still lends health and VRAM
+    assert.deepEqual(g.vram_mib, { total: 24576, used: 20000 }, why);
+    assert.ok(!JSON.stringify(doc).includes('10.0.6.9'), why);
+  }
+  // a report whose model and gateway name are both refused is one report, counted once
+  const both = { ...clone(hosts), 'familiar-b60': { ...clone(b60), model: 'bad name', endpoint: { kind: 'llama.cpp', litellm_model: 'bad name' } } };
+  assert.ok(build(inp({ hosts: both }), NOW).errors.includes('host feed: 1 row(s) with a refused name'));
+  // suppressed as a conflict: two reports naming one gateway model, one with a refused model
+  const twin = { ...clone(b60), host: 'familiar-b61', model: 'bad name' };
+  const doc = build(inp({ hosts: { ...clone(hosts), 'familiar-b61': twin } }), NOW);
+  assert.ok(doc.errors.includes('host feed: 1 row(s) with a refused name'), doc.errors.join('; '));
+  assert.ok(doc.errors.includes('host feed: 2 conflicting report(s)'), doc.errors.join('; '));
+  assert.equal(row(doc, 'local/b60-qwen36-coder').health.state, 'conflict');
+  // suppressed as a wrong-host conflict, with no model
+  const r = { ok: true, models: [{ name: 'local/a', provider: 'local', billing_class: 'local', enabled: true, host: { kind: 'ollama', name: 'hx' } }] };
+  const hz = { hz: { schema: 'forge.host/v1', host: 'hz', kind: 'llm', role: null, state: 'loaded', ts: iso(NOW - 1000), endpoint: { kind: 'ollama', litellm_model: 'local/a' } } };
+  const d2 = build(inp({ route: r, hosts: hz }), NOW);
+  assert.ok(d2.errors.includes('host feed: 1 row(s) with a refused name'), d2.errors.join('; '));
+  assert.ok(d2.errors.includes('host feed: 1 conflicting report(s)'), d2.errors.join('; '));
+  // the control: the clean fixtures refuse no report
+  assert.ok(!build(inp(), NOW).errors.some((e) => /host feed: \d+ row\(s\) with a refused name/.test(e)));
+});
+
+// ── xreview r3 #3: conflicts are counted per report ──────────────────────────────────────────────────────────────
+test('r3 #3: one report from a fourth host naming a model three gateway rows share is 1 conflicting report; all three rows are conflict', () => {
+  const g = (hn) => ({ name: 'local/a', provider: 'local', billing_class: 'local', enabled: true, host: { kind: 'ollama', name: hn } });
+  const r = { ok: true, models: [g('h1'), g('h2'), g('h3')] };
+  const h4 = { h4: { schema: 'forge.host/v1', host: 'h4', kind: 'llm', role: null, model: 'a', state: 'loaded', ts: iso(NOW - 1000), endpoint: { kind: 'ollama', litellm_model: 'local/a' } } };
+  const doc = build(inp({ route: r, hosts: h4 }), NOW);
+  assert.ok(doc.errors.includes('host feed: 1 conflicting report(s)'), doc.errors.join('; '));
+  const rows = doc.models.filter((m) => m.route === 'gateway');
+  assert.equal(rows.length, 3);
+  for (const m of rows) assert.equal(m.health.state, 'conflict', m.name);
+  // two reports naming it from two other hosts: 2, however many rows share the name
+  const h5 = { ...h4, h5: { ...h4.h4, host: 'h5' } };
+  const d2 = build(inp({ route: r, hosts: h5 }), NOW);
+  assert.ok(d2.errors.includes('host feed: 2 conflicting report(s)'), d2.errors.join('; '));
 });
 
 // ── publication: a failed write leaves the previous feed as it was ────────────────────────────────────────────────

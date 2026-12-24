@@ -65,23 +65,33 @@ m() { LC_ALL=C printf '$%.2f' "$1"; }
 when() { TZ=$tz date -d "@$1" '+%F %H:%M %Z'; }
 
 # the reading: forge with only PATH and HOME (as models-feed runs it), bounded in time and in bytes. A failed or cut
-# transport is never a zero; the bytes forge prints are not published.
-out=$(env -i PATH="$PATH" HOME="$HOME" timeout -k 5 "$forge_s" forge spend --since "$since" --json 2>/dev/null \
-  | head -c $((ANSWER_MAX + 1)); r=${PIPESTATUS[0]}; printf x; exit "$r"); frc=$?
-out=${out%x}
+# transport is never a zero; the bytes forge prints are not published. It writes to a file, not a pipe: a child it
+# leaves behind cannot hold the check past forge's own deadline, and the bytes judged are the bytes printed (a shell
+# variable drops NULs).
+sdir=${CHECK_STATE_DIR:-$HOME/.local/state/checks}
+tmp=; trap '[ -z "$tmp" ] || rm -rf -- "$tmp"' EXIT
+mkdir -p "$sdir" 2>/dev/null && tmp=$(mktemp -d "$sdir/.$NAME.XXXXXX") \
+  || check_emit "$NAME" fail "no temporary directory for forge's answer, at $(check_now)" "$NEXT"
+(
+  ulimit -c 0
+  ulimit -f $((ANSWER_MAX / 1024 + 1)) || exit 125
+  exec env -i PATH="$PATH" HOME="$HOME" timeout -k 5 "$forge_s" forge spend --since "$since" --json > "$tmp/answer" 2>/dev/null
+); frc=$?
+size=$(stat -c %s -- "$tmp/answer" 2>/dev/null) || size=0
+[ "$size" -le "$ANSWER_MAX" ] || check_emit "$NAME" fail "forge spend answer over 8 MiB, at $(check_now)" "$NEXT"
 case $frc in
   0) ;;
   124|137) check_emit "$NAME" fail "forge spend timed out ($forge_s s), at $(check_now)" "$NEXT" ;;
   *) check_emit "$NAME" fail "forge spend failed (exit $frc), at $(check_now)" "$NEXT" ;;
 esac
-[ "$(printf '%s' "$out" | wc -c)" -le "$ANSWER_MAX" ] || check_emit "$NAME" fail "forge spend answer over 8 MiB, at $(check_now)" "$NEXT"
+[ "$(tr -d '\000' < "$tmp/answer" | wc -c)" = "$size" ] || check_emit "$NAME" fail "forge spend answer holds a NUL byte, at $(check_now)" "$NEXT"
 
 # the last 3 complete UTC days, none before the grant
 win=()
 for k in 3 2 1; do d=$(date -u -d "@$((now - k * DAY))" +%F); [[ "$d" < "$since" ]] || win+=("$d"); done
 wjson=$(jq -n -c '$ARGS.positional' --args "${win[@]}")
 
-r=$(printf '%s' "$out" | jq -r -s --arg since "$since" --arg today "$today" --arg expday "$expday" --argjson win "$wjson" --argjson aliases "$aliases" \
+r=$(jq -r -s --arg since "$since" --arg today "$today" --arg expday "$expday" --argjson win "$wjson" --argjson aliases "$aliases" \
   --argjson total "$total" --argjson now "$now" --argjson exp "$exp" --argjson target "$target" '
   def day: . as $d | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
     and (try (strptime("%Y-%m-%d") | mktime | strftime("%Y-%m-%d") == $d) catch false);
@@ -130,7 +140,7 @@ r=$(printf '%s' "$out" | jq -r -s --arg since "$since" --arg today "$today" --ar
         end
         end
     end
-  end' 2>/dev/null) || r=$'BAD\tforge spend answer is not one JSON object'
+  end' "$tmp/answer" 2>/dev/null) || r=$'BAD\tforge spend answer is not one JSON object'
 IFS=$'\t' read -r rok spent left tday rate burnout goal goalrate unspent <<<"$r"
 [ "$rok" = OK ] || check_emit "$NAME" fail "${spent:-forge spend answer not read}, at $(check_now)" "$NEXT"
 

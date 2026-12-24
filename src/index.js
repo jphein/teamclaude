@@ -38,11 +38,11 @@ import { ensureCerts, clientCa, mitmHosts, rotateMitm, probeProxyListening } fro
 import { Prober, probeApplicable } from './prober.js';
 import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { ClaudeResetRedeemer } from './claude-resets.js';
-import { WindowLedger, ResetsProbe, seatRows } from './seat-resets.js';
+import { WindowLedger, ResetsProbe, seatRows, RESETS_PROBE_EVERY_MS } from './seat-resets.js';
 import { requestLedgerFrom } from './request-ledger.js';
 import { reportResetRuleAttempt, reportResetRuleFailure, quietRefusalCounts, quietRefusalsLine } from './reset-rule-audit.js';
 import { drain, drainMsFrom, DRAIN_MARKER } from './drain.js';
-import { ruleFor, atWall } from './reset-rules.js';
+import { ruleFor, atWall, outOfRotation, byEarliestExpiry } from './reset-rules.js';
 import { Warmer, warmApplicable } from './warmer.js';
 import { StaggerAnchors } from './warm-stagger.js';
 import { RoutingEvents } from './routing-events.js';
@@ -1026,7 +1026,7 @@ async function serverCommand() {
   const probeResetsQuietly = () => resetsProbe.probe().then(() => resetRulesAfterProbe()).catch((/** @type {any} */ e) => console.error(`[TeamClaude] Seat resets probe failed: ${e?.message || e}`));
   setTimeout(probeResetsQuietly, 60_000).unref?.();
   // every 30 min (Sen 2026-11-16, JP's reset strategy item 1): one zero-spend usage read per seat
-  setInterval(probeResetsQuietly, 30 * 60_000).unref?.();
+  setInterval(probeResetsQuietly, RESETS_PROBE_EVERY_MS).unref?.();
   const seatView = (/** @type {{ dryRun?: boolean }} */ { dryRun = false } = {}) => seatRows({
     accounts: accountManager.accounts,
     ledger: windowLedger,
@@ -1050,7 +1050,9 @@ async function serverCommand() {
     const fiveHourWall = accountManager.thresholdFor('unified5h', account);
     const servable5h = () => accountManager.getQuotaSummary()?.aggregate?.fiveHour?.servableRemaining ?? null;
     const pool5hRemaining = (account.quota?.unified5h ?? 0) >= atWall(fiveHourWall) ? servable5h() : null;
-    const pick = ruleFor(account, { now: Date.now(), kept, idleMs, pool5hRemaining, fiveHourWall });
+    // A seat parked at a threshold or rejected while the others serve gets no request; the probe pass
+    // reaches it, and the 'expiring' rule spends its next grant before it expires (reset-rules.js).
+    const pick = ruleFor(account, { now: Date.now(), kept, idleMs, pool5hRemaining, fiveHourWall, outOfRotation: outOfRotation(accountManager.unavailableReason(account, null)) });
     if (!pick) return;
     // The audit fields (Flow c72cd862): when the attempt began and the pool's live_seats then, from the same
     // function /teamclaude/quota reads. Taken before the live read and any spend; the decision above is unchanged.
@@ -1064,9 +1066,10 @@ async function serverCommand() {
     }).catch((/** @type {any} */ e) => reportResetRuleFailure({ ...audit, error: e }));
   };
   accountManager.onSeatRequest(({ account, idleMs }) => tryResetRule(account, idleMs));
-  // After each probe: the 5-hour rule only (idle 0 is never a work-block start, so the expiry rule waits
-  // for a real request).
-  resetRulesAfterProbe = () => { for (const a of accountManager.accounts) tryResetRule(a, 0); };
+  // After each probe: the 5-hour rule, and the 'expiring' rule for a seat out of rotation (idle 0 is never a
+  // work-block start, so the expiry rule waits for a real request). One attempt runs at a time, so the
+  // seats are tried earliest next-grant expiry first (xreview PR 200 r1 #2).
+  resetRulesAfterProbe = () => { for (const a of byEarliestExpiry(accountManager.accounts, (a) => resetsProbe.byName.get(a.name)?.kept)) tryResetRule(a, 0); };
   hooks.getQuotaExtra = () => ({ warmup: resolveWarmupConfig(config), stagger: stagger?.status() || { enabled: false }, seats: seatView() });
   /** @type {any} */ (hooks).getSeatResets = async (/** @type {{ probe?: boolean, dryRun?: boolean }} */ { probe = false, dryRun = false } = {}) => {
     if (probe) await resetsProbe.probe();

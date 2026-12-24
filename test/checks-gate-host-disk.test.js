@@ -120,7 +120,7 @@ test('DISK: the boundaries: exactly 10 G warns (not a fail), exactly 25 G is ok'
   assert.match(r.line, /^CHECK gate-host-disk warn · a 10\.0G free, under 25G: no consumer read; b 25\.0G free, at /);
 });
 
-test('DISK: docker images are summed by compose project, else by repository, with the build cache', () => {
+test('DISK: docker images are summed by compose project, the rest as docker images (other), with the build cache', () => {
   const f = fleet({
     gpu1: {
       free: 14 * G,
@@ -135,8 +135,10 @@ test('DISK: docker images are summed by compose project, else by repository, wit
     },
   });
   const r = check(f, { CHECK_DISK_DIRS: '~/.cache' });
-  // 6 GiB leihbase, 7.52 GiB build cache (8.075e9 bytes), 3 GiB car-coop
-  assert.match(r.line, /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: docker build cache 7\.5G, docker compose:leihbase 6\.0G, docker image:car-coop-local-gate 3\.0G, at /);
+  // 6 GiB leihbase, 7.52 GiB build cache (8.075e9 bytes); the image outside a compose project and the untagged one
+  // are 4.29e9 bytes together, under no name of theirs
+  assert.match(r.line, /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: docker build cache 7\.5G, docker compose:leihbase 6\.0G, docker images \(other\) 4\.0G, at /);
+  assert.doesNotMatch(r.line, /docker image:|car-coop|untagged/);
 });
 
 test('DISK: a docker that cannot be read is named, never a silent zero', () => {
@@ -365,7 +367,7 @@ test('DISK: docker metadata outside the protocol is made safe on the host: a low
     { id: 2, repo: 'x'.repeat(150), size: '1GB' },           // a repository name past the line's bound
   ] } });
   const r = check(f, { CHECK_DISK_DIRS: '~/.cache' });
-  assert.match(r.line, /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: docker compose:a_b 1\.9G, docker image:x{87} 0\.9G, at /, r.line);
+  assert.match(r.line, /^CHECK gate-host-disk fail · gpu0 5\.0G free, under 10G: docker compose:a_b 1\.9G, docker images \(other\) 0\.9G, at /, r.line);
 });
 
 test('DISK: a dir entry past 100 characters fails as a bad entry, before any ssh', () => {
@@ -554,4 +556,34 @@ test('DISK: a configured dir that is a symlink is measured at its target (real d
   symlinkSync(join(home, 'target'), join(home, 'models'));
   const line = check(f, { CHECK_DISK_DIRS: '~/.cache ~/models' }).line;
   assert.match(line, /under 25G: ~\/models [0-9.]+[MG], ~\/\.cache /, line);   // the target's 4 MiB first
+});
+
+// The CHECK never names an image repository or registry (its line is public; a private registry's name is not): an
+// image outside a compose project is summed into "docker images (other)", untagged ones too. A compose project still
+// reads by its name.
+const PRIVATE = /registry\.example|:5000|team\/|\bapp\b|\bsvc\b|1\.4\.2|docker image:/;
+test('DISK: an image from a private registry, outside any compose project, is never named: its size is docker images (other)', () => {
+  const f = fleet({ gpu1: { free: 14 * G, cache: '0B', docker: [
+    { id: 1, repo: 'registry.example:5000/team/app', size: '7.9GB' },
+    { id: 1, repo: 'registry.example:5000/team/app', size: '7.9GB' },          // the same image under a second tag: once
+    { id: 2, repo: '<none>', size: '1.07GB' },
+    { id: 3, repo: 'registry.example:5000/team/svc', size: '2.15GB', proj: 'stack' },   // the control: a compose project
+  ] } });
+  const r = check(f, { CHECK_DISK_DIRS: '~/.cache' });
+  // 7.9e9 + 1.07e9 bytes = 8.35 GiB; the compose project's 2.15e9 = 2.0 GiB
+  assert.match(r.line, /^CHECK gate-host-disk warn · gpu1 14\.0G free, under 25G: docker images \(other\) 8\.4G, docker compose:stack 2\.0G, at /, r.line);
+  assert.doesNotMatch(r.line, PRIVATE, r.line);
+});
+
+test('DISK: the probe never asks docker for a tag, and names no repository in any line it prints', () => {
+  const probe = readFileSync(join(import.meta.dirname, '..', 'scripts', 'checks', 'gate-host-disk-probe.sh'), 'utf8');
+  assert.doesNotMatch(probe, /\{\{\.Tag\}\}/);
+  assert.doesNotMatch(probe, /key = "docker image:"/);
+});
+
+test('DISK: a "docker image:" line from a host is folded into docker images (other) by the CHECK itself, never shown', () => {
+  const f = fleet({ gpu0: { answer: `free_kb ${14 * G} size_kb ${SIZE}\\nuse ${3 * G} docker image:registry.example/team/app\\nuse ${G} docker image:untagged\\nuse ${2 * G} docker compose:stack\\nuse ${G / 2} docker images (other)\\nend\\n` } });
+  const r = check(f);
+  assert.match(r.line, /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: docker images \(other\) 4\.5G, docker compose:stack 2\.0G, at /, r.line);
+  assert.doesNotMatch(r.line, PRIVATE, r.line);
 });

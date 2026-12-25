@@ -34,7 +34,7 @@ How a run exits: always 0, whatever it found. A check reports, it never gates; `
 | `usage-ledger` | `teamclaude-check-usage-ledger.timer` | every 15 min (:02/:17/:32/:47) | The usage ledger itself: an answered sample in the last 15 minutes, and the gateway spend read in the last 2 hours | teamclaude lane | The sampler cannot vouch for itself: a stopped sampler writes nothing (Sen 2026-12-02: "fail when a sample is missed for 15 min"). |
 | `master-red` | `teamclaude-check-master-red.timer` | hourly at :35 | The default branch's newest commit and its check runs (GitHub), and the open Flow rows (`flow list --open --json`): green, red (which workflow and run, since when, which row owns it) or unmeasured | teamclaude lane | The date bomb of #99 kept master red with nobody's row on it (Sen 2026-11-24 06:4x): a red master is a Flow row within the hour (`test/README.md`). |
 | `request-pull` | `teamclaude-check-request-pull.timer` | every 5 min (:04/:09/…) | Copies the proxy's request ledger (one JSONL file per UTC day on the VM, `~/.config/teamclaude-requests/requests-<day>.jsonl`, written at each request's completion) to `~/Projects/plan.realm.watch/data/usage-ledger/requests/`: rsync mirrors the VM into a private staging directory, and a copy is replaced only, by an atomic rename, with a file that starts with exactly its bytes. Fail when the transfer fails or rsync is older than 3.4.0, warn when a VM file differs from its copy other than by growing (the copy is kept) or there is no day file | teamclaude lane | Sen 2026-12-10 (#120 r1 #7, row 6addc194): the 5-minute samples lose what happens between them and across a restart; the per-request log is the durable record, and the plan reads it on familiar. |
-| `gate-host-disk` | `teamclaude-check-gate-host-disk.timer` | hourly at :41 | Root (`/`) free space on the gate hosts (serialhub, gpu0, gpu1) over ssh: under 10 G fails, under 25 G warns. A host that warns or fails is named with its top three consumers. A host that does not answer is UNREAD (a warn, never ok); no host read at all is a fail | teamclaude lane | Sen 2026-12-22 (row e6539510): gpu1 reached 96 % used, 4.9 G free, before anyone looked. The consumers were containerd images (about 27 G of another lane's gate images), the build cache (8.3 G) and model files (21.9 G) |
+| `gate-host-disk` | `teamclaude-check-gate-host-disk.timer` | hourly at :41 | Root (`/`) free space on the gate hosts (serialhub, gpu0, gpu1) over ssh: under 10 G fails, under 25 G warns, and a host falling fast enough to reach the 10 G floor within 3 h warns at any level (its rate and the time left named). A host that warns or fails is named with its top three consumers. A host that does not answer is UNREAD (a warn, never ok); no host read at all is a fail | teamclaude lane | Sen 2026-12-22 (row e6539510): gpu1 reached 96 % used, 4.9 G free, before anyone looked. The consumers were containerd images (about 27 G of another lane's gate images), the build cache (8.3 G) and model files (21.9 G) |
 
 ### forge-models
 
@@ -211,6 +211,17 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
     total (every counted consumer together) of 1 PB or more, a blank record anywhere in an answer, an answer
     whose last line is unterminated, a `system df` without its Build Cache row. The entries it did read are still named. A host without docker (gpu0
     on 2026-12-23) has no docker entries.
+- **The runway** (Flow 20e1c2e9, Sen; 2026-12-25 02:22-02:55 gpu0 went from 20.8 G to 14.2 G free under a wave of
+  gates, and an hourly level said only "under 25G" both times). Each run keeps every host's reading in
+  `gate-host-disk.free` in the state dir, one `<host> <epoch seconds> <KiB free>` line per listed host; a host left
+  unread keeps its last line. The next run takes a rate only from a reading 10 min to 3 h old that was higher than
+  now. If the host would reach the fail floor within `CHECK_DISK_RUNWAY_H` hours (default 3, 1 to 99) at that rate,
+  it warns, even above 25 G, with `, falling 12.0G/h (10G floor in about 1h30m)` after its consumers. A host already
+  under the floor fails as before, without the clause. No rate, never a guessed one, from: a reading under 10 min or
+  over 3 h old, one from the future, a rise, a line that is not three plain fields for a listed host, or a state path
+  that is a symlink (neither read nor written through). The file is replaced by a rename, so a failed write only
+  costs the next run its rate. `CHECK_DISK_NOW` (epoch seconds) is the clock for tests; a bad clock or runway value
+  fails before any ssh.
 - **UNREAD.** The answer is taken as bytes: a NUL becomes a visible byte before bash reads it (bash drops NULs,
   and the digits around one would join), and trailing lines are kept, so a NUL or a blank line anywhere breaks the
   shape below. At most 64 KiB of an answer is read (and one byte more): a longer one is "UNREAD (answer over

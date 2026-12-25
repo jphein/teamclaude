@@ -759,3 +759,74 @@ test('DISK: a 20 MB answer is cut at the cap, never buffered whole', () => {
   assert.match(r.line, /^CHECK gate-host-disk fail · gpu0 UNREAD \(answer over 64 KiB\), at /, r.line);
   assert.equal(existsSync(all), false, 'the whole 20 MB answer was read');
 });
+
+// Flow 20e1c2e9 (Sen; lead 2026-12-25 02:2x): gpu0 went from 20.8 G to 14.2 G free in 33 minutes while the wave's gates
+// ran, and an hourly level said only "under 25G" both times. The CHECK keeps each host's last reading
+// (<state>/gate-host-disk.free) and names a fall that would reach the fail floor within CHECK_DISK_RUNWAY_H hours
+// (default 3). A host above the warn line that falls that fast warns.
+const T0 = 1798200000;
+const series = (steps, env = {}) => {
+  const state = fresh();
+  return steps.map(([t, spec]) => check(fleet(spec), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(t), CHECK_DISK_DIRS: '~/.cache', ...env }).line);
+};
+test('RUNWAY: a host above 25 G falling to the 10 G floor within 3 h warns, with its rate and the time left', () => {
+  const [a, b] = series([[T0, { gpu0: { free: 40 * G } }], [T0 + 3600, { gpu0: { free: 28 * G } }]]);
+  assert.match(a, /^CHECK gate-host-disk ok · gpu0 40\.0G free, at /, a);
+  assert.match(b, /^CHECK gate-host-disk warn · gpu0 28\.0G free, falling 12\.0G\/h \(10G floor in about 1h30m\), at /, b);
+  // the control: a slow fall (1 G/h, the floor 29 h away) stays ok and says nothing of it
+  const [, c] = series([[T0, { gpu0: { free: 40 * G } }], [T0 + 3600, { gpu0: { free: 39 * G } }]]);
+  assert.match(c, /^CHECK gate-host-disk ok · gpu0 39\.0G free, at /, c);
+});
+test('RUNWAY: a host under 25 G names its fall after its consumers; one at the floor or under is a fail as before', () => {
+  const [, b] = series([[T0, { gpu0: { free: 20 * G, du: { '~/.cache': 3 * G } } }], [T0 + 1800, { gpu0: { free: 14 * G, du: { '~/.cache': 3 * G } } }]]);
+  assert.match(b, /^CHECK gate-host-disk warn · gpu0 14\.0G free, under 25G: ~\/\.cache 3\.0G, falling 12\.0G\/h \(10G floor in about 20 min\), at /, b);
+  const [, c] = series([[T0, { gpu0: { free: 20 * G } }], [T0 + 3600, { gpu0: { free: 8 * G } }]]);
+  assert.match(c, /^CHECK gate-host-disk fail · gpu0 8\.0G free, under 10G: no consumer read, at /, c);
+});
+test('RUNWAY: no rate from a reading under 10 min or over 3 h old, from the future, from a rise, or from a bad state line', () => {
+  const low = { gpu0: { free: 28 * G } }; const high = { gpu0: { free: 40 * G } };
+  for (const dt of [599, 10801, -3600]) {
+    const [, b] = series([[T0, high], [T0 + dt, low]]);
+    assert.match(b, /^CHECK gate-host-disk ok · gpu0 28\.0G free, at /, `${dt}: ${b}`);
+  }
+  for (const dt of [600, 10800]) {   // the window's ends are inside it
+    const [, b] = series([[T0, { gpu0: { free: 100 * G } }], [T0 + dt, low]]);
+    assert.match(b, /falling/, `${dt}: ${b}`);
+  }
+  const [, up] = series([[T0, low], [T0 + 3600, high]]);
+  assert.match(up, /^CHECK gate-host-disk ok · gpu0 40\.0G free, at /, up);
+  for (const bad of ['gpu0 1798200000', 'gpu0 x 41943040', '-o 1798200000 41943040', 'other 1798200000 99999999999', `gpu0 ${T0} 4194304000000000`]) {
+    const state = fresh();
+    writeFileSync(join(state, 'gate-host-disk.free'), `${bad}\n`);
+    const r = check(fleet(low), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 3600) });
+    assert.match(r.line, /^CHECK gate-host-disk ok · gpu0 28\.0G free, at /, `${bad}: ${r.line}`);
+  }
+  // the control for the bad lines: a good one gives the rate
+  const state = fresh();
+  writeFileSync(join(state, 'gate-host-disk.free'), `gpu0 ${T0} ${40 * G}\n`);
+  assert.match(check(fleet(low), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 3600) }).line, /falling 12\.0G\/h/);
+});
+test('RUNWAY: an unread host keeps its last reading; the state holds one line per host, a link is never followed', () => {
+  const [, mid, c] = series([[T0, { gpu0: { free: 40 * G }, gpu1: { free: 50 * G } }], [T0 + 1800, { gpu0: { down: true }, gpu1: { free: 50 * G } }],
+    [T0 + 3600, { gpu0: { free: 28 * G }, gpu1: { free: 50 * G } }]]);
+  assert.match(mid, /gpu0 UNREAD/, mid);
+  assert.match(c, /^CHECK gate-host-disk warn · gpu0 28\.0G free, falling 12\.0G\/h/, c);
+  const state = fresh();
+  check(fleet({ gpu0: { free: 40 * G }, gpu1: { free: 50 * G } }), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0) });
+  assert.equal(readFileSync(join(state, 'gate-host-disk.free'), 'utf8'), `gpu0 ${T0} ${40 * G}\ngpu1 ${T0} ${50 * G}\n`);
+  // a state path that is a symlink is neither read nor written through
+  const s2 = fresh(); const target = join(s2, 'elsewhere');
+  writeFileSync(target, `gpu0 ${T0} ${40 * G}\n`);
+  symlinkSync(target, join(s2, 'gate-host-disk.free'));
+  const r = check(fleet({ gpu0: { free: 28 * G } }), { CHECK_STATE_DIR: s2, CHECK_DISK_NOW: String(T0 + 3600) });
+  assert.match(r.line, /^CHECK gate-host-disk ok · gpu0 28\.0G free, at /, r.line);
+  assert.equal(readFileSync(target, 'utf8'), `gpu0 ${T0} ${40 * G}\n`, 'the link target was written');
+});
+test('RUNWAY: a bad clock or runway setting fails before any ssh', () => {
+  for (const env of [{ CHECK_DISK_NOW: 'soon' }, { CHECK_DISK_NOW: '' }, { CHECK_DISK_RUNWAY_H: '0' }, { CHECK_DISK_RUNWAY_H: '100' }, { CHECK_DISK_RUNWAY_H: '-1' }]) {
+    const f = fleet({ gpu0: { free: 40 * G } });
+    const r = check(f, env);
+    assert.match(r.line, /^CHECK gate-host-disk fail · bad (clock|runway)/, `${JSON.stringify(env)}: ${r.line}`);
+    assert.deepEqual(sshCalls(f), [], 'ssh ran');
+  }
+});

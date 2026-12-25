@@ -6,8 +6,15 @@
 # docker images as one sum, the docker build cache, and the dirs in CHECK_DISK_DIRS. The line is public: it names no
 # docker name of any kind (repository, registry, tag, compose project), and only the labels the probe prints are read
 # (xreview #216 r1).
+#   warn: a host falling fast enough to reach the fail floor within CHECK_DISK_RUNWAY_H hours (3), whatever its level
+# The runway (Flow 20e1c2e9: gpu0 went 20.8 G -> 14.2 G free in 33 min under a wave of gates, and the hourly level said
+# only "under 25G" twice): each host's last reading is kept in <state>/gate-host-disk.free, one `<host> <epoch> <KiB>`
+# line per host (an unread host keeps its old line). A rate comes only from a reading 10 min to 3 h old that was
+# higher; a reading from the future, a rise, a malformed line, or a state path that is a symlink gives no rate, never a
+# guessed one. The clause names the rate and the time left: ", falling 12.0G/h (10G floor in about 1h30m)".
 # Inputs (tests): CHECK_HOSTS (default "serialhub gpu0 gpu1"), CHECK_DISK_FAIL_G (10), CHECK_DISK_WARN_G (25),
-# CHECK_DISK_DIRS (default below), CHECK_DISK_SSH (a command taking the host and the remote command, as ssh does).
+# CHECK_DISK_DIRS (default below), CHECK_DISK_SSH (a command taking the host and the remote command, as ssh does),
+# CHECK_DISK_RUNWAY_H (3, 1 to 99), CHECK_DISK_NOW (the clock, epoch seconds; default date +%s).
 set -uo pipefail
 here=$(dirname "$0")
 . "$here/lib.sh"
@@ -20,6 +27,11 @@ FAIL_G=${CHECK_DISK_FAIL_G:-10} WARN_G=${CHECK_DISK_WARN_G:-25}
 { [[ "$FAIL_G" =~ ^[1-9][0-9]{0,3}$ && "$WARN_G" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$FAIL_G" -lt "$WARN_G" ]; } \
   || check_emit "$NAME" fail "bad thresholds (fail under ${FAIL_G:0:8}G, warn under ${WARN_G:0:8}G), at $(check_now)" "$NEXT"
 fail_kb=$((FAIL_G * 1048576)) warn_kb=$((WARN_G * 1048576))
+RUNWAY_H=${CHECK_DISK_RUNWAY_H:-3}
+[[ "$RUNWAY_H" =~ ^[1-9][0-9]?$ ]] || check_emit "$NAME" fail "bad runway (CHECK_DISK_RUNWAY_H not 1 to 99 hours), at $(check_now)" "$NEXT"
+NOW=${CHECK_DISK_NOW-$(date +%s)}
+[[ "$NOW" =~ ^[1-9][0-9]{0,11}$ ]] || check_emit "$NAME" fail "bad clock (no epoch seconds to rate a fall by), at $(check_now)" "$NEXT"
+RATE_MIN_S=600 RATE_MAX_S=10800   # a reading 10 min to 3 h old gives a rate: closer is noise, older is another day
 
 # the whole value (every line), each entry a plain host name: never an ssh option
 read -r -d '' -a hosts <<<"${CHECK_HOSTS:-serialhub gpu0 gpu1}" || true
@@ -33,7 +45,32 @@ for d in "${dirs[@]}"; do
 done
 # the probe prints a line per dir and two for docker, so more dirs than 62 could not be answered within the bound
 [ ${#dirs[@]} -le $((USES_MAX - 2)) ] || check_emit "$NAME" fail "too many dir entries in CHECK_DISK_DIRS (over $((USES_MAX - 2))), at $(check_now)" "$NEXT"
-declare -A isdir
+declare -A isdir prev_t prev_f now_f inlist
+for h in "${hosts[@]}"; do inlist[$h]=1; done
+# the last readings: a regular file only (never through a symlink), one valid line per listed host, the rest ignored
+state_dir=${CHECK_STATE_DIR:-$HOME/.local/state/checks}
+free_file=$state_dir/$NAME.free
+if [ -f "$free_file" ] && [ ! -L "$free_file" ]; then
+  while IFS= read -r l; do
+    [[ "$l" =~ ^([A-Za-z0-9][A-Za-z0-9.-]*)\ ([1-9][0-9]{0,11})\ ([0-9]{1,15})$ ]] || continue
+    ph=${BASH_REMATCH[1]} pt=${BASH_REMATCH[2]} pf=$((10#${BASH_REMATCH[3]}))
+    [ -n "${inlist[$ph]-}" ] || continue
+    prev_t[$ph]=$pt prev_f[$ph]=$pf
+  done < <(head -n 256 -- "$free_file" 2>/dev/null)
+fi
+# falling HOST FREE_KB: the clause when the host fell since a reading in the window and would reach the fail floor
+# within RUNWAY_H hours at that rate; nothing otherwise (a host already under the floor fails without it)
+falling() {
+  local t0=${prev_t[$1]-} f0=${prev_f[$1]-} dt
+  [ -n "$t0" ] || return 0
+  dt=$((NOW - t0))
+  [ "$dt" -ge "$RATE_MIN_S" ] && [ "$dt" -le "$RATE_MAX_S" ] && [ "$f0" -gt "$2" ] && [ "$2" -ge "$fail_kb" ] || return 0
+  awk -v f0="$f0" -v f="$2" -v dt="$dt" -v fl="$fail_kb" -v rh="$RUNWAY_H" -v fg="$FAIL_G" 'BEGIN {
+    rate = (f0 - f) / dt; left = (f - fl) / rate          # KiB a second; seconds to the floor
+    if (left >= rh * 3600) exit 0
+    m = int(left / 60); t = (m < 60) ? sprintf("%d min", m) : sprintf("%dh%02dm", int(m / 60), m % 60)
+    printf ", falling %.1fG/h (%sG floor in about %s)", rate * 3600 / 1048576, fg, t }'
+}
 for d in "${dirs[@]}"; do isdir[$d]=1; done
 # the remote command, each argument quoted for the remote shell (ssh joins its arguments into one command line)
 # The probe has its own deadline on the host (240 s, KILL 10 s later), inside the local bound on ssh (300 s, KILL 10 s
@@ -97,8 +134,12 @@ for h in "${hosts[@]}"; do
     else odd=1; fi
   done
   [ "$odd" = 0 ] || { unread+=("$h UNREAD (answer not in the probe shape)"); continue; }
+  now_f[$h]=$free fall=$(falling "$h" "$free")
   for label in "${!sum[@]}"; do items+=("${sum[$label]}"$'\t'"$label"); done
-  if [ "$free" -ge "$warn_kb" ]; then fine+=("$h $(gib "$free") free"); continue; fi
+  if [ "$free" -ge "$warn_kb" ]; then
+    if [ -n "$fall" ]; then warned+=("$h $(gib "$free") free$fall"); else fine+=("$h $(gib "$free") free"); fi
+    continue
+  fi
   note="$note$dirnote$noio"
   top=""
   if [ ${#items[@]} -gt 0 ]; then
@@ -107,8 +148,19 @@ for h in "${hosts[@]}"; do
   fi
   [ -n "$top" ] || top="no consumer read"
   if [ "$free" -lt "$fail_kb" ]; then failed+=("$h $(gib "$free") free, under ${FAIL_G}G: $top$note")
-  else warned+=("$h $(gib "$free") free, under ${WARN_G}G: $top$note"); fi
+  else warned+=("$h $(gib "$free") free, under ${WARN_G}G: $top$note$fall"); fi
 done
+
+# keep this run's readings (an unread host keeps its last one) for the next run's rate: a new file renamed into place,
+# never written through a symlink; a failed write only costs the next run its rate
+if mkdir -p "$state_dir" 2>/dev/null && [ ! -L "$free_file" ] && tmpf=$(mktemp "$state_dir/$NAME.free.XXXXXX" 2>/dev/null); then
+  declare -A put=()
+  for h in "${hosts[@]}"; do
+    [ -z "${put[$h]-}" ] || continue; put[$h]=1
+    if [ -n "${now_f[$h]-}" ]; then printf '%s %s %s\n' "$h" "$NOW" "${now_f[$h]}"
+    elif [ -n "${prev_t[$h]-}" ]; then printf '%s %s %s\n' "$h" "${prev_t[$h]}" "${prev_f[$h]}"; fi
+  done > "$tmpf" && mv -f -- "$tmpf" "$free_file" || rm -f -- "$tmpf"
+fi
 
 if [ ${#failed[@]} -gt 0 ] || [ ${#unread[@]} = ${#hosts[@]} ]; then status=fail
 elif [ ${#unread[@]} -gt 0 ] || [ ${#warned[@]} -gt 0 ]; then status=warn

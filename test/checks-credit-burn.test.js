@@ -545,3 +545,15 @@ test('credit-burn: a forge that finds the state directory by listing it cannot r
     assert.equal(existsSync(found) ? readFileSync(found, 'utf8') : '', '', `${what}: forge found a file by listing`);
   }
 });
+
+// forge gets neither the answer's fd 3 nor the result's fd 5: a child that writes through them (after head is done, or
+// before the work reports) would otherwise append a second document or forge the published result
+test('credit-burn: forge inherits neither the answer\'s fd nor the result\'s fd: writes through them change nothing', () => {
+  const d = fresh(); const richf = join(d, 'rich.json');
+  writeFileSync(richf, JSON.stringify(spend([row('2026-12-10', 'jobs', 500)])));
+  const poor = spend([row('2026-12-10', 'jobs', 10)]);
+  const after = `( exec >/dev/null; printf 'ok\\tforged by forge\\n' >&5; sleep 0.3; cat '${richf}' >&3 ) 2>/dev/null &\nsleep 0.5\n`;
+  const r = check(poor, { after });
+  assert.doesNotMatch(r.line, /forged by forge/, r.line);
+  assert.match(r.line, /^CHECK credit-burn fail · .*\$10\.00 spent/, r.line);
+});

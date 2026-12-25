@@ -136,3 +136,17 @@ for (const path of ['/v1/sessionsX', '/v1/environmentsX/bridge', '/api/auth/trus
       'a path outside the bridge namespaces must be served by the rotated fleet account');
   });
 }
+
+// Flow f25b6d38: in a full run the first case above once saw two requests at its stub (5539/5540), though alone it
+// never does. Each stub listens on port 0, and the suite runs several test files at once, each in its own process:
+// a port one process closes is soon handed to another's listen(0), so a late request from another file (a retry or
+// a timer aimed at its own, closed, server) can land on this file's stub. A request counts only when it carries the
+// case's own tag, which the bridge relays with the client's headers; anything else is a stray, reported, not counted.
+test('a request that reaches the stub from outside the proxy is a stray, not counted as the relay\'s', async () => {
+  const body = JSON.stringify({ environment_id: 'env_01' });
+  const { status, seen, strays } = await through(refusingManager, 'POST', '/v1/environments/bridge', body, { stray: true });
+  assert.equal(status, 200);
+  assert.equal(seen.length, 1, 'the relayed request, once');
+  assert.equal(strays?.length, 1, 'the outside request is kept apart as a stray');
+  assert.equal(strays[0].url, '/stray-from-another-process');
+});

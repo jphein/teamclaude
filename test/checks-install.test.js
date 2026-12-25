@@ -24,8 +24,11 @@ const payload = (omit = []) => {
   files['scripts/claude-wrapper.sh'] = NEW_WRAPPER;
   return files;
 };
+// the fakes answer `show -p FragmentPath -p DropInPaths <unit>` the way systemd does: the unit file in the config dir,
+// and every <unit>.d/*.conf beside it as a drop-in
+const SHOW = `[ "$2" = show ] && [ "$4" = FragmentPath ] && { for u; do :; done; d="$HOME/.config/systemd/user"; echo "FragmentPath=$d/$u"; printf 'DropInPaths='; for f in "$d/$u.d"/*.conf; do [ -e "$f" ] && printf '%s ' "$f"; done; echo; exit 0; }`;
 function install(repo, h) {
-  const fake = join(fresh(), 'systemctl'); writeFileSync(fake, `#!/bin/sh\necho "$@" >> '${join(h, 'systemctl.log')}'\n[ "$2" = is-active ] && { echo inactive; exit 3; }\n[ "$2" = is-enabled ] && echo enabled\nexit 0\n`); chmodSync(fake, 0o755);
+  const fake = join(fresh(), 'systemctl'); writeFileSync(fake, `#!/bin/sh\necho "$@" >> '${join(h, 'systemctl.log')}'\n${SHOW}\n[ "$2" = is-active ] && { echo inactive; exit 3; }\n[ "$2" = is-enabled ] && echo enabled\nexit 0\n`); chmodSync(fake, 0o755);
   return spawnSync('bash', [join(repo.dir, 'scripts', 'checks', 'install.sh'), repo.head], { cwd: repo.dir, env: { PATH: process.env.PATH, HOME: h, CHECK_SYSTEMCTL: fake }, encoding: 'utf8' });
 }
 
@@ -111,7 +114,7 @@ test('install: a move that fails mid-publish restores every file already moved',
   const changed = payload();
   changed['scripts/checks/pool-quota.sh'] = before + '\n# changed\n';
   changed['scripts/checks/systemd/teamclaude-check-pool-quota.timer'] = unitBefore + '\n# changed\n';
-  const fake = join(fresh(), 'systemctl'); writeFileSync(fake, '#!/bin/sh\n[ "$2" = is-active ] && { echo inactive; exit 3; }\n[ "$2" = is-enabled ] && echo enabled\nexit 0\n'); chmodSync(fake, 0o755);
+  const fake = join(fresh(), 'systemctl'); writeFileSync(fake, '#!/bin/sh\n' + SHOW + '\n[ "$2" = is-active ] && { echo inactive; exit 3; }\n[ "$2" = is-enabled ] && echo enabled\nexit 0\n'); chmodSync(fake, 0o755);
   const repo = repoAt(changed);
   const r = spawnSync('bash', [join(repo.dir, 'scripts', 'checks', 'install.sh'), repo.head], { cwd: repo.dir, env: { PATH: process.env.PATH, HOME: h, CHECK_SYSTEMCTL: fake, CHECK_INSTALL_FAIL_AT: 'teamclaude-check-proxy-wrapper.timer' }, encoding: 'utf8' });
   assert.equal(r.status, 5, r.stderr);
@@ -157,7 +160,7 @@ test('install: timers are stopped before publishing and started again after', ()
 const RUNNING = (h) => `case "$2:$3" in stop:*) : > '${join(h, 'stopped')}' ;; is-active:*.timer) if [ -e '${join(h, 'stopped')}' ]; then echo inactive; exit 3; else echo active; exit 0; fi ;; esac`;
 function installWith(repo, h, systemctlBody, extraEnv = {}) {
   const fake = join(fresh(), 'systemctl');
-  writeFileSync(fake, `#!/bin/sh\necho "$@" >> '${join(h, 'systemctl.log')}'\n${systemctlBody}\n[ "$2" = is-active ] && { echo inactive; exit 3; }\n[ "$2" = is-enabled ] && echo enabled\nexit 0\n`); chmodSync(fake, 0o755);
+  writeFileSync(fake, `#!/bin/sh\necho "$@" >> '${join(h, 'systemctl.log')}'\n${systemctlBody}\n${SHOW}\n[ "$2" = is-active ] && { echo inactive; exit 3; }\n[ "$2" = is-enabled ] && echo enabled\nexit 0\n`); chmodSync(fake, 0o755);
   return spawnSync('bash', [join(repo.dir, 'scripts', 'checks', 'install.sh'), repo.head], { cwd: repo.dir, env: { PATH: process.env.PATH, HOME: h, CHECK_SYSTEMCTL: fake, CHECK_INSTALL_WAIT_STEP: '0', ...extraEnv }, encoding: 'utf8' });
 }
 
@@ -656,9 +659,36 @@ test('install: a timer with no unit file whose enablement cannot be read refuses
 
 test('install: an older systemd that prints nothing for a missing unit is read through its load state (not-found: off)', () => {
   const h = fresh(); const e = enablement(h);
-  const body = `[ "$2" = is-enabled ] && [ ! -e '${join(h, 'enabled.d')}'/"$3" ] && exit 1\n[ "$2" = show ] && { echo not-found; exit 0; }\n${e.body}`;
+  const body = `[ "$2" = is-enabled ] && [ ! -e '${join(h, 'enabled.d')}'/"$3" ] && exit 1\n[ "$2" = show ] && [ "$4" = LoadState ] && { echo not-found; exit 0; }\n${e.body}`;
   const r = installWith(repoAt(payload()), h, body);
   assert.notEqual(r.status, 0, r.stderr);
   assert.deepEqual(e.list(), [], 'a timer it newly enabled stays enabled');
   assert.match(readFileSync(join(h, 'systemctl.log'), 'utf8'), /^--user show -p LoadState --value teamclaude-check-pool-quota\.timer$/m);
+});
+
+// xreview #219 r4.3: a unit systemd runs is its fragment plus every drop-in. After the reload and before any enable,
+// each installed unit must load from the file just installed with no drop-in; otherwise the install is refused, the
+// previous files are put back, and the unit and the drop-in are named.
+test('install: a drop-in beside an installed unit refuses before any enable, restores the previous files and names it', () => {
+  const h = fresh(); const repo = repoAt(payload());
+  assert.equal(install(repo, h).status, 0);
+  const units = join(h, '.config', 'systemd', 'user');
+  const dd = join(units, 'teamclaude-check-credit-burn.timer.d'); mkdirSync(dd);
+  writeFileSync(join(dd, 'override.conf'), '[Timer]\nOnCalendar=\nOnCalendar=yearly\n');
+  rmSync(join(h, 'systemctl.log'));
+  const changed = payload(); changed['scripts/claude-wrapper.sh'] = NEW_WRAPPER + '\n# changed\n';
+  const wrapper = join(h, '.local/libexec/teamclaude-checks/claude-wrapper.sh'); const before = readFileSync(wrapper, 'utf8');
+  const r = installWith(repoAt(changed), h, '');
+  assert.notEqual(r.status, 0, r.stderr);
+  assert.match(r.stderr, /teamclaude-check-credit-burn\.timer .*drop-in.*teamclaude-check-credit-burn\.timer\.d\/override\.conf/s, r.stderr);
+  assert.equal(readFileSync(wrapper, 'utf8'), before, 'the previous files are not back');
+  assert.doesNotMatch(readFileSync(join(h, 'systemctl.log'), 'utf8'), /^--user enable/m, 'enabled before the check');
+});
+
+test('install: a unit that loads from anywhere but the file just installed (masked, or a higher search path) refuses', () => {
+  const h = fresh();
+  const r = installWith(repoAt(payload()), h, `[ "$2" = show ] && [ "$4" = FragmentPath ] && { echo FragmentPath=/dev/null; echo DropInPaths=; exit 0; }`);
+  assert.notEqual(r.status, 0, r.stderr);
+  assert.match(r.stderr, /teamclaude-check-[a-z-]+\.(service|timer) loads from \/dev\/null, not .*\.config\/systemd\/user/, r.stderr);
+  assert.doesNotMatch(readFileSync(join(h, 'systemctl.log'), 'utf8'), /^--user enable/m);
 });

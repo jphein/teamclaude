@@ -337,15 +337,20 @@ test('credit-burn: a CHECK_NOW with a leading zero is a fresh fail over the last
   assert.equal(readFileSync(join(state, 'credit-burn.line'), 'utf8').trim(), r.line);
 });
 
-test('credit-burn: a forge that exits 0 and leaves a detached child on its stdout does not hold the check', () => {
+// xreview #219 r4.1: a child still holding forge's stdout (even one that left forge's process group with setsid) is a
+// writer that outlived forge: the answer is not known to be finished, so it is killed and the reading fails, at once
+test('credit-burn: a forge that exits 0 and leaves a detached child on its stdout is a fail, killed, and never holds the check', () => {
   const d = fresh(); const pidf = join(d, 'pid'); const state = fresh();
   const rich = spend([row('2026-12-10', 'jobs', 500)]);
   const started = Date.now();
   const r = check(rich, { after: `setsid sleep 60 &\necho $! > '${pidf}'\n`, env: { CHECK_STATE_DIR: state } });
   const took = Date.now() - started;
-  try { process.kill(Number(readFileSync(pidf, 'utf8'))); } catch { /* already gone */ }
+  const pid = Number(readFileSync(pidf, 'utf8')); let alive = true;
+  try { process.kill(pid, 0); } catch { alive = false; }
+  if (alive) process.kill(pid);
   assert.ok(took < 20_000, `held for ${took} ms`);
-  assert.match(r.line, /^CHECK credit-burn ok /, r.line);
+  fails(r, /a writer outlived forge/, 'setsid child on stdout');
+  assert.equal(alive, false, 'the writer was left running');
   assert.deepEqual(readdirSync(state).filter((f) => f.startsWith('.')), [], 'a temporary directory was left behind');
 });
 
@@ -393,13 +398,13 @@ test('credit-burn: a conf that is a FIFO with no writer, /dev/zero, a link to a 
 // JSON checks must all judge ONE copy taken after forge's deadline. This child appends JSON whitespace in 16-byte
 // writes, before and after forge's exit: any copy of it is a valid answer, while two reads of the live file see
 // different sizes.
-test('credit-burn: a detached child that keeps appending to the answer after forge exits: every check judges one snapshot', () => {
+test('credit-burn: a detached child that keeps appending to the answer after forge exits is a writer that outlived forge: a fail', () => {
   const d = fresh(); const pidf = join(d, 'pid'); const state = fresh();
   const rich = spend([row('2026-12-10', 'jobs', 500)]);
   // forge waits until the child is mid-stream, then exits: about one 16-byte write a millisecond, for 2 s after it
   const r = check(rich, { after: `setsid bash -c 'end=$((SECONDS + 3)); while [ $SECONDS -lt $end ]; do printf "%16s" " "; sleep 0.001; done' &\necho $! > '${pidf}'\nsleep 0.3\n`, env: { CHECK_STATE_DIR: state } });
   try { process.kill(Number(readFileSync(pidf, 'utf8'))); } catch { /* already gone */ }
-  assert.match(r.line, /^CHECK credit-burn ok /, r.line);
+  fails(r, /a writer outlived forge/, 'appending child');
   assert.deepEqual(readdirSync(state).filter((f) => f.startsWith('.')), [], 'a temporary file was left behind');
 });
 
@@ -414,4 +419,38 @@ test('credit-burn: only forge\'s redirect and the one copy name the live answer;
   assert.match(src, /stat -c %s -- "\$snap"/);
   assert.match(src, /tr -d '\\000' < "\$snap"/);
   assert.match(src, /end' "\$snap" 2>\/dev\/null\) \|\| r=/);
+});
+
+// xreview #219 r4.1 (the reviewer's case): forge prints a complete-looking answer, leaves a child in its process group
+// that appends a second document a second later, and exits 0. A snapshot at forge's exit reads the first document
+// (ok); the producer's answer is malformed. Any process left in forge's group fails the reading.
+test('credit-burn: a child left in forge\'s process group that appends a second document after forge exits 0 is a fail', () => {
+  const rich = spend([row('2026-12-10', 'jobs', 500)]);
+  const started = Date.now();
+  const r = check(rich, { after: `( sleep 1; printf '{"ok":true}\\n' ) &\n` });
+  assert.ok(Date.now() - started < 20_000, 'held');
+  fails(r, /a writer outlived forge/, 'second document');
+});
+
+// xreview #219 r4.2: the decision uses the clock after acquisition. CHECK_NOW_AFTER (only with CHECK_NOW) stands in
+// for the clock read once forge is done, so no test really sleeps across a boundary.
+test('credit-burn: an acquisition that runs past expiry is judged at its end: the reviewer\'s 23:51:50Z case fails, never warns', () => {
+  // $499.99 before the expiry day, $100 on each of 01-03..01-05: at 23:51:50Z it burns out 9 s later (a warn); at
+  // 23:52:10Z, after forge took 20 s, the credit has expired with $0.01 left (a fail)
+  const ans = spend([row('2026-12-10', 'jobs', 199.99), row('2027-01-03', 'jobs', 100), row('2027-01-04', 'jobs', 100),
+    row('2027-01-05', 'jobs', 100)], { today: '2027-01-06' });
+  assert.match(check(ans, { now: '2027-01-06T23:51:50Z' }).line, /^CHECK credit-burn warn /, 'the control: judged at the start it warns');
+  const r = check(ans, { now: '2027-01-06T23:51:50Z', env: { CHECK_NOW_AFTER: String(at('2027-01-06T23:52:10Z')) } });
+  fails(r, /expired 2027-01-06 15:52 PST with \$0\.01 unspent/, 'judged at the end');
+});
+
+test('credit-burn: an acquisition that crosses a UTC day, a clock that went back, or a bad CHECK_NOW_AFTER is a fail', () => {
+  const rich = spend([row('2026-12-10', 'jobs', 500)]);
+  for (const [what, now, after, re] of [
+    ['crosses midnight UTC', '2026-12-24T23:59:50Z', String(at('2026-12-25T00:00:10Z')), /acquisition crossed a UTC day \(began 2026-12-24\)/],
+    ['the clock went back', '2026-12-24T18:00:00Z', String(at('2026-12-24T17:59:00Z')), /the clock went back during acquisition/],
+    ['a leading zero', '2026-12-24T18:00:00Z', `0${at('2026-12-24T18:00:10Z')}`, /bad CHECK_NOW_AFTER/]]) {
+    assert.match(check(rich, { now }).line, /^CHECK credit-burn ok /, `${what}: the control`);
+    fails(check(rich, { now, env: { CHECK_NOW_AFTER: after } }), re, what);
+  }
 });

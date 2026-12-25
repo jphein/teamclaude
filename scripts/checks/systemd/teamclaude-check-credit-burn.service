@@ -1,0 +1,12 @@
+[Unit]
+Description=CHECK credit-burn: the Team API credit burns out 7 days before it expires (teamclaude docs/CHECKS.md)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/libexec/teamclaude-checks/credit-burn.sh
+# forge lives in ~/.local/bin. The check publishes within 111 s at most (its whole work under a 75 s deadline, the
+# publish under 34 s), so a stall is a fail the check publishes, never this timeout
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+TimeoutStartSec=120
+Nice=10

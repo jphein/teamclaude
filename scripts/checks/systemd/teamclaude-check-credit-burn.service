@@ -5,7 +5,8 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=%h/.local/libexec/teamclaude-checks/credit-burn.sh
-# forge lives in ~/.local/bin; one forge spend read (60 s, KILL 5 s later)
+# forge lives in ~/.local/bin. The check's own bounds add up to 101 s at most (conf 12, forge and its pipe 65, two
+# reads of the answer 12 each), so a stall is a fail the check publishes, never this timeout
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 TimeoutStartSec=120
 Nice=10

@@ -103,17 +103,21 @@ cleanup() {
       elif ! restore_published; then
         incomplete "could not restore ${failed[*]}"
       elif ! $SYSTEMCTL --user daemon-reload 2>/dev/null; then
-        echo "install.sh: ROLLBACK INCOMPLETE: previous files restored but systemd did not reload them; timers left stopped. Run: systemctl --user daemon-reload, then start ${was_running[*]:-nothing}" >&2
+        # the backups and the staging stay (xreview #219 r5.4): what is in place was never loaded
+        incomplete "previous files restored but systemd did not reload them. Run: systemctl --user daemon-reload, then start ${was_running[*]:-nothing}"
       else
         echo "install.sh: failed after publishing; the previous install is restored" >&2
         start_ok=1
       fi
     fi
     # a timer that was enabled for this boot only gets that back, after the reload, against the previous unit files (one
-    # that lives only in the runtime unit dir is loaded from there again)
-    if [ "$rt_back" = 1 ]; then
+    # that lives only in the runtime unit dir is loaded from there again); only once those files are back AND reloaded
+    # (xreview #219 r5.4), since against the new files it would enable the wrong unit
+    if [ "$rt_back" = 1 ] && [ "$start_ok" = 1 ]; then
       $SYSTEMCTL --user enable --runtime "${was_runtime[@]}" 2>/dev/null \
         || echo "install.sh: ROLLBACK INCOMPLETE: timers may not be runtime-enabled as before. Run: systemctl --user enable --runtime ${was_runtime[*]}" >&2
+    elif [ "$rt_back" = 1 ]; then
+      echo "install.sh: ROLLBACK INCOMPLETE: ${was_runtime[*]} not runtime-enabled again, since the previous unit files are not back and reloaded. Once they are, run: systemctl --user enable --runtime ${was_runtime[*]}" >&2
     fi
     # then start only the timers that were running before this install, and say if that fails
     if [ "$start_ok" = 1 ] && [ ${#was_running[@]} -gt 0 ]; then
@@ -236,9 +240,13 @@ for f in "${dsts[@]}"; do
   if ! shown=$($SYSTEMCTL --user show -p FragmentPath -p DropInPaths "$u"); then
     bad_units+=("$u: systemd did not say where it loads from"); continue
   fi
+  hf=0 hd=0
   while IFS='=' read -r k v; do
-    case $k in FragmentPath) frag=$v ;; DropInPaths) drop=$v ;; esac
+    case $k in FragmentPath) frag=$v hf=1 ;; DropInPaths) drop=$v hd=1 ;; esac
   done <<<"$shown"
+  # both keys, or it is unknown (xreview #219 r5.5): a missing DropInPaths is not "no drop-ins"
+  [ "$hf" = 1 ] || { bad_units+=("$u: systemd did not report FragmentPath"); continue; }
+  [ "$hd" = 1 ] || { bad_units+=("$u: systemd did not report DropInPaths"); continue; }
   [ "$frag" = "$f" ] || bad_units+=("$u loads from ${frag:-nowhere}, not $f")
   [ -z "${drop//[[:space:]]/}" ] || bad_units+=("$u has a drop-in this install does not manage: ${drop% }")
 done

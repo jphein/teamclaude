@@ -18,7 +18,8 @@
 # to expiry minus margin_days). Nothing forge prints on its own is published.
 # Inputs (tests): CHECK_NOW (epoch seconds), CHECK_NOW_AFTER (epoch seconds: the clock once forge is done; read only
 # with CHECK_NOW, which defaults it), CHECK_CREDIT_CONF (default: credit-burn.json beside this script),
-# CHECK_FORGE_TIMEOUT (seconds, 1..60; only shortens).
+# CHECK_FORGE_TIMEOUT (seconds, 1..60; only shortens), CHECK_READ_TIMEOUT (seconds, 1..10, each read of the answer;
+# only shortens).
 set -uo pipefail
 here=$(dirname "$0")
 . "$here/lib.sh"
@@ -30,6 +31,10 @@ CONF_S=10            # seconds the conf may take to read
 DAY=86400
 forge_s=${CHECK_FORGE_TIMEOUT:-60}
 [[ "$forge_s" =~ ^([1-9]|[1-5][0-9]|60)$ ]] || forge_s=60
+# every bound together stays under the unit's TimeoutStartSec=120, so a stall is a published fail, never a kill:
+# conf CONF_S+2, forge and its pipe forge_s+3+2, two reads of the answer read_s+2 each: 12 + 65 + 12 + 12 = 101 s
+read_s=${CHECK_READ_TIMEOUT:-10}
+[[ "$read_s" =~ ^([1-9]|10)$ ]] || read_s=10
 now=${CHECK_NOW:-$(date +%s)}
 # no leading zero: $(( )) would read it as octal
 [[ "$now" =~ ^(0|[1-9][0-9]{0,11})$ ]] || check_emit "$NAME" fail "bad CHECK_NOW, at $(check_now)" "$NEXT"
@@ -39,8 +44,6 @@ sdir=${CHECK_STATE_DIR:-$HOME/.local/state/checks}
 tmp=; trap '[ -z "$tmp" ] || rm -rf -- "$tmp"' EXIT
 mkdir -p "$sdir" 2>/dev/null && tmp=$(mktemp -d "$sdir/.$NAME.XXXXXX") \
   || check_emit "$NAME" fail "no temporary directory for forge's answer, at $(check_now)" "$NEXT"
-# an absolute path: fuser (psmisc) takes no `--` and would read a leading dash as an option
-case $tmp in /*) ;; *) tmp=$PWD/$tmp ;; esac
 
 # the conf: a regular file (after links), at most CONF_MAX bytes, read within CONF_S seconds into a copy only this
 # check writes; every field in shape, or nothing is asked (xreview #219 r3.1: a FIFO with no writer would block the
@@ -95,51 +98,34 @@ m() { LC_ALL=C printf '$%.2f' "$1"; }
 when() { TZ=$tz date -d "@$1" '+%F %H:%M %Z'; }
 
 # the reading: forge with only PATH and HOME (as models-feed runs it), bounded in time and in bytes. A failed or cut
-# transport is never a zero; the bytes forge prints are not published. It writes to a file, not a pipe: a child it
-# leaves behind cannot hold the check past forge's own deadline, and the bytes judged are the bytes printed (a shell
-# variable drops NULs). forge leads its own process group: a background subshell is never a group leader, so setsid
-# does not fork and the group's id is $!.
-(
-  ulimit -c 0
-  ulimit -f $((ANSWER_MAX / 1024 + 1)) || exit 125
-  exec setsid env -i PATH="$PATH" HOME="$HOME" timeout -k 5 "$forge_s" forge spend --since "$since" --json > "$tmp/answer" 2>/dev/null < /dev/null
-) & fpid=$!
-wait "$fpid"; frc=$?
-# the answer is finished when its writers are, not when forge exits (xreview #219 r4.1). A process left in forge's
-# group (a zombie is not one), or one still holding the answer open (it may have left the group with setsid), is a
-# writer that outlived forge: each is killed and the reading fails. pgrep exits 1 when the group is empty; fuser exits
-# 1 when no process holds the file (and on a usage error, so its argument is an absolute path and nothing else). Any
-# other answer from either but 0 means it could not tell (a pgrep without -r, a missing tool), a fail as well.
-group=$(pgrep -g "$fpid" -r D,I,R,S,T,t,W 2>/dev/null); grc=$?
-holders=$(fuser "$tmp/answer" 2>/dev/null); hrc=$?
-mapfile -t writers < <(tr -s ' \t' '\n' <<<"$group $holders" | grep -Ex '[0-9]+' | sort -un)
-if [ ${#writers[@]} -gt 0 ]; then
-  kill -KILL -- "-$fpid" "${writers[@]}" 2>/dev/null
-  # wait (up to 2 s) until each is gone or a zombie, so none is left running when the line is out
-  for _ in $(seq 20); do
-    live=0
-    for p in "${writers[@]}"; do st=; read -r _ _ st _ < "/proc/$p/stat" 2>/dev/null && [ "$st" != Z ] && live=1; done
-    [ "$live" = 0 ] && break; sleep 0.1
-  done
-  check_emit "$NAME" fail "a writer outlived forge (${#writers[@]} process(es), killed), at $(check_now)" "$NEXT"
-fi
-[ "$grc" -le 1 ] || check_emit "$NAME" fail "could not tell whether a writer outlived forge (pgrep exit $grc), at $(check_now)" "$NEXT"
-[ "$hrc" -le 1 ] || check_emit "$NAME" fail "could not tell whether a writer outlived forge (fuser exit $hrc), at $(check_now)" "$NEXT"
-# ONE copy, taken once, after forge and every writer are gone (xreview #219 r3.2): the size, the NUL test and the
-# reading all judge this copy, which only the check writes; at most one byte over the limit is copied, which is enough
-# to refuse it
-snap=$(mktemp "$tmp/snap.XXXXXX") || check_emit "$NAME" fail "no temporary file for forge's answer, at $(check_now)" "$NEXT"
-if ! head -c $((ANSWER_MAX + 1)) -- "$tmp/answer" > "$snap" 2>/dev/null; then
-  check_emit "$NAME" fail "forge spend answer could not be copied, at $(check_now)" "$NEXT"
-fi
-size=$(stat -c %s -- "$snap" 2>/dev/null) || size=0
+# transport is never a zero; the bytes forge prints are not published. forge is given no path (xreview #219 r5): its
+# stdout is a pipe, and the check's own head is the one process that opens the answer file. The pipe ends only when
+# every holder of forge's stdout has closed it, so a child that outlives forge and keeps it open (writing or not) runs
+# the read into its deadline, forge's plus 3 s: a fail. Nothing is hunted or killed. Once head is done no other process
+# holds the file, so the size, the NUL test and the reading all judge the bytes printed (a shell variable would drop
+# NULs). Out of scope: a same-uid process that deliberately reopens the check's private directory through /proc (a
+# single-user host, the trust model of every check here).
+ulimit -c 0
+env -i PATH="$PATH" HOME="$HOME" timeout -k 2 "$forge_s" forge spend --since "$since" --json 2>/dev/null < /dev/null \
+  | timeout -k 2 "$((forge_s + 3))" head -c $((ANSWER_MAX + 1)) > "$tmp/answer"
+st=("${PIPESTATUS[@]}"); frc=${st[0]} hrc=${st[1]}
+case $hrc in
+  0) ;;
+  124|137) check_emit "$NAME" fail "a writer outlived forge or forge timed out (no end of its output within $((forge_s + 3)) s), at $(check_now)" "$NEXT" ;;
+  *) check_emit "$NAME" fail "forge spend answer could not be stored (exit $hrc), at $(check_now)" "$NEXT" ;;
+esac
+size=$(stat -c %s -- "$tmp/answer" 2>/dev/null) || size=0
 [ "$size" -le "$ANSWER_MAX" ] || check_emit "$NAME" fail "forge spend answer over 8 MiB, at $(check_now)" "$NEXT"
 case $frc in
   0) ;;
   124|137) check_emit "$NAME" fail "forge spend timed out ($forge_s s), at $(check_now)" "$NEXT" ;;
   *) check_emit "$NAME" fail "forge spend failed (exit $frc), at $(check_now)" "$NEXT" ;;
 esac
-[ "$(tr -d '\000' < "$snap" | wc -c)" = "$size" ] || check_emit "$NAME" fail "forge spend answer holds a NUL byte, at $(check_now)" "$NEXT"
+# every read of the answer is bounded, and running out of time is a fail (never the service's own 120 s)
+if ! nonul=$(timeout -k 2 "$read_s" tr -d '\000' < "$tmp/answer" | wc -c); then
+  check_emit "$NAME" fail "forge spend answer not read within $read_s s, at $(check_now)" "$NEXT"
+fi
+[ "$nonul" = "$size" ] || check_emit "$NAME" fail "forge spend answer holds a NUL byte, at $(check_now)" "$NEXT"
 
 # the decision uses the clock once the answer is in, not the one read before forge ran (xreview #219 r4.2): forge may
 # take up to its deadline, and expiry or burn-out can fall inside that. An acquisition that crosses a UTC day is not
@@ -156,7 +142,8 @@ win=()
 for k in 3 2 1; do d=$(date -u -d "@$((now - k * DAY))" +%F); [[ "$d" < "$since" ]] || win+=("$d"); done
 wjson=$(jq -n -c '$ARGS.positional' --args "${win[@]}")
 
-r=$(jq -r -s --arg since "$since" --arg today "$today" --arg expday "$expday" --argjson win "$wjson" --argjson aliases "$aliases" \
+# shellcheck disable=SC2016  # a jq program behind timeout: its $names are jq's
+r=$(timeout -k 2 "$read_s" jq -r -s --arg since "$since" --arg today "$today" --arg expday "$expday" --argjson win "$wjson" --argjson aliases "$aliases" \
   --argjson total "$total" --argjson now "$now" --argjson exp "$exp" --argjson target "$target" '
   def day: . as $d | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
     and (try (strptime("%Y-%m-%d") | mktime | strftime("%Y-%m-%d") == $d) catch false);
@@ -205,7 +192,12 @@ r=$(jq -r -s --arg since "$since" --arg today "$today" --arg expday "$expday" --
         end
         end
     end
-  end' "$snap" 2>/dev/null) || r=$'BAD\tforge spend answer is not one JSON object'
+  end' "$tmp/answer" 2>/dev/null); jrc=$?
+case $jrc in
+  0) ;;
+  124|137) check_emit "$NAME" fail "forge spend answer not read within $read_s s, at $(check_now)" "$NEXT" ;;
+  *) r=$'BAD\tforge spend answer is not one JSON object' ;;
+esac
 IFS=$'\t' read -r rok spent left tday rate burnout goal goalrate unspent <<<"$r"
 [ "$rok" = OK ] || check_emit "$NAME" fail "${spent:-forge spend answer not read}, at $(check_now)" "$NEXT"
 

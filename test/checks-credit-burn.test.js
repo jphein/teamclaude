@@ -478,3 +478,17 @@ test('credit-burn: a stalled read of the answer (the NUL test, the reading) is a
   }
 });
 
+// xreview #219 r5.3: the service's timeout is not a bound the check leans on: the worst case of every bound in the
+// script (conf, forge and its pipe, the two reads, each with its 2 s KILL grace) stays under TimeoutStartSec
+test('credit-burn: every bound together stays under the unit\'s TimeoutStartSec, so a stall is published, never killed', () => {
+  const src = readFileSync(join(C, 'credit-burn.sh'), 'utf8');
+  const unit = readFileSync(join(C, 'systemd', 'teamclaude-check-credit-burn.service'), 'utf8');
+  const num = (re, text = src) => { const m = text.match(re); assert.ok(m, String(re)); return Number(m[1]); };
+  const conf = num(/^CONF_S=(\d+)/m), forge = num(/^forge_s=\$\{CHECK_FORGE_TIMEOUT:-(\d+)\}/m), read = num(/^read_s=\$\{CHECK_READ_TIMEOUT:-(\d+)\}/m);
+  assert.match(src, /timeout -k 2 "\$CONF_S" bash -c/);
+  assert.match(src, /timeout -k 2 "\$forge_s" forge spend/);
+  assert.match(src, /\| timeout -k 2 "\$\(\(forge_s \+ 3\)\)" head -c/);
+  assert.equal((src.match(/timeout -k 2 "\$read_s" /g) ?? []).length, 2, 'two bounded reads of the answer');
+  const worst = (conf + 2) + (forge + 3 + 2) + 2 * (read + 2);
+  assert.ok(worst < num(/^TimeoutStartSec=(\d+)$/m, unit), `worst case ${worst} s`);
+});

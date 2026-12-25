@@ -617,3 +617,48 @@ esac`;
   assert.deepEqual(readdirSync(on), [], 'left persistently enabled');
   assert.deepEqual(readdirSync(rt), [t], 'its runtime enablement is gone');
 });
+
+// xreview #219 r3.3: no unit file in ~/.config/systemd/user is not proof a timer was never enabled: systemd can load
+// and runtime-enable it from $XDG_RUNTIME_DIR/systemd/user (or another search path), so is-enabled is always asked.
+// The fake: on.d holds persistent enablement, rt.d runtime enablement; a unit in neither is not-found (systemd 259
+// answers that on stdout, exit 4).
+function runtimeOnly(h) {
+  const on = join(h, 'on.d'), rt = join(h, 'rt.d'); mkdirSync(on); mkdirSync(rt);
+  const body = `case "$2" in
+enable) shift 2; d='${on}'; for u in "$@"; do case $u in --runtime) d='${rt}' ;; --*) ;; *) : > "$d/$u" ;; esac; done; [ "$d" = '${rt}' ] && exit 0; exit 1 ;;
+disable) shift 2; for u in "$@"; do case $u in --*) ;; *) rm -f '${on}'/"$u" '${rt}'/"$u" ;; esac; done; exit 0 ;;
+is-enabled) if [ -e '${on}'/"$3" ]; then echo enabled; exit 0; fi; if [ -e '${rt}'/"$3" ]; then echo enabled-runtime; exit 0; fi; echo not-found; exit 4 ;;
+esac`;
+  return { on, rt, body };
+}
+
+test('install: a timer that exists only in the runtime unit dir keeps its runtime enablement through a failed install', () => {
+  const h = fresh(); const repo = repoAt(payload());
+  const e = runtimeOnly(h); const t = 'teamclaude-check-pool-quota.timer'; writeFileSync(join(e.rt, t), '');
+  assert.equal(existsSync(join(h, '.config', 'systemd', 'user', t)), false, 'no unit file in the config dir');
+  const r = installWith(repo, h, e.body);
+  assert.notEqual(r.status, 0, r.stderr);
+  assert.deepEqual(readdirSync(e.on), [], 'left persistently enabled');
+  assert.deepEqual(readdirSync(e.rt), [t], 'its runtime enablement is gone (or a not-found timer was runtime-enabled)');
+  // the runtime enablement goes back after the rollback's reload, once the unit files are the previous ones
+  const log = readFileSync(join(h, 'systemctl.log'), 'utf8').trim().split('\n');
+  const reload = log.lastIndexOf('--user daemon-reload'); const back = log.lastIndexOf(`--user enable --runtime ${t}`);
+  assert.ok(reload >= 0 && back > reload, log.join('\n'));
+});
+
+test('install: a timer with no unit file whose enablement cannot be read refuses before anything is changed', () => {
+  const h = fresh();
+  const r = installWith(repoAt(payload()), h, `[ "$2" = is-enabled ] && { echo ''; exit 1; }\n[ "$2" = show ] && exit 1`);
+  assert.equal(r.status, 6, r.stderr);
+  assert.match(r.stderr, /cannot read whether teamclaude-check-pool-quota\.timer is enabled.*nothing installed/s, r.stderr);
+  assert.doesNotMatch(readFileSync(join(h, 'systemctl.log'), 'utf8'), /--user (stop|enable|disable|daemon-reload)/);
+});
+
+test('install: an older systemd that prints nothing for a missing unit is read through its load state (not-found: off)', () => {
+  const h = fresh(); const e = enablement(h);
+  const body = `[ "$2" = is-enabled ] && [ ! -e '${join(h, 'enabled.d')}'/"$3" ] && exit 1\n[ "$2" = show ] && { echo not-found; exit 0; }\n${e.body}`;
+  const r = installWith(repoAt(payload()), h, body);
+  assert.notEqual(r.status, 0, r.stderr);
+  assert.deepEqual(e.list(), [], 'a timer it newly enabled stays enabled');
+  assert.match(readFileSync(join(h, 'systemctl.log'), 'utf8'), /^--user show -p LoadState --value teamclaude-check-pool-quota\.timer$/m);
+});

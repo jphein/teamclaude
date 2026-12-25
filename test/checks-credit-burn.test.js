@@ -5,9 +5,10 @@
 // from a fixture and logs each call, so the real ledger is never read.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, chmodSync, readFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { writeFileSync, chmodSync, readFileSync, existsSync, mkdirSync, readdirSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { C, fresh, run, LINE } from '../test-helpers/checks-harness.js';
+import { spawnSync, execFileSync } from 'node:child_process';
+import { C, fresh, run, LINE, BASE_ENV } from '../test-helpers/checks-harness.js';
 
 // read per test, so a missing conf fails each test by name rather than the whole file at import
 const conf = () => JSON.parse(readFileSync(join(C, 'credit-burn.json'), 'utf8'));
@@ -355,4 +356,49 @@ test('credit-burn: what forge can write to disk is bounded near the 8 MiB limit,
   const wrote = Number(readFileSync(marker, 'utf8'));
   // above the limit, so the marker read forge's answer file and not something empty
   assert.ok(wrote > 8 * 1024 * 1024 && wrote <= 8 * 1024 * 1024 + 1024, `forge wrote ${wrote} bytes`);
+});
+
+// xreview #219 r3.1: the check under a 1 GiB address-space cap and a 20 s deadline, with a forge that only logs: an
+// unbounded conf read is cut by the cap or the deadline (never the host), and the refusal has to name the conf
+function capped(env) {
+  const d = fresh(); const bin = join(d, 'bin'); mkdirSync(bin); const log = join(d, 'forge-calls');
+  writeFileSync(join(bin, 'forge'), `#!/bin/bash\nprintf '%s\\n' "$*" >> '${log}'\nexit 9\n`); chmodSync(join(bin, 'forge'), 0o755);
+  const started = Date.now();
+  const r = spawnSync('bash', ['-c', 'ulimit -v 1048576; exec bash "$0"', join(C, 'credit-burn.sh')],
+    { env: { ...BASE_ENV, PATH: `${bin}:${SYS_PATH}`, CHECK_NOW: String(at(NOW)), ...env }, encoding: 'utf8', timeout: 20_000 });
+  return { ...r, line: (r.stdout ?? '').trim(), took: Date.now() - started, calls: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [] };
+}
+
+test('credit-burn: a conf that is a FIFO with no writer, /dev/zero, a link to a FIFO or over 64 KiB is a fresh fail within the deadline, over the last ok', () => {
+  const state = fresh(); const d = fresh();
+  const rich = spend([row('2026-12-10', 'jobs', 500)]);
+  const fifo = join(d, 'fifo'); execFileSync('mkfifo', [fifo]);
+  const link = join(d, 'link.json'); symlinkSync(fifo, link);
+  // a conf in shape, padded past the size cap with JSON whitespace: only the cap refuses it
+  const big = join(d, 'big.json'); writeFileSync(big, JSON.stringify(conf()) + ' '.repeat(70 * 1024));
+  for (const [what, path, re] of [['a FIFO', fifo, /bad conf fifo: not a regular file, at /],
+    ['/dev/zero', '/dev/zero', /bad conf zero: not a regular file, at /],
+    ['a link to a FIFO', link, /bad conf link\.json: not a regular file, at /],
+    ['over 64 KiB', big, /bad conf big\.json: over 64 KiB, at /]]) {
+    assert.match(check(rich, { env: { CHECK_STATE_DIR: state } }).line, /^CHECK credit-burn ok /, `${what}: the ok before`);
+    const r = capped({ CHECK_STATE_DIR: state, CHECK_CREDIT_CONF: path });
+    assert.ok(r.took < 15_000, `${what}: took ${r.took} ms`);
+    fails(r, re, what);
+    assert.deepEqual(r.calls, [], `${what}: forge was asked`);
+    assert.equal(readFileSync(join(state, 'credit-burn.line'), 'utf8').trim(), r.line, `${what}: the published line is not this fail`);
+  }
+});
+
+// xreview #219 r3.2: a child forge leaves behind still holds the answer file open for writing, so the size, NUL and
+// JSON checks must all judge ONE copy taken after forge's deadline. This child appends JSON whitespace in 16-byte
+// writes, before and after forge's exit: any copy of it is a valid answer, while two reads of the live file see
+// different sizes.
+test('credit-burn: a detached child that keeps appending to the answer after forge exits: every check judges one snapshot', () => {
+  const d = fresh(); const pidf = join(d, 'pid'); const state = fresh();
+  const rich = spend([row('2026-12-10', 'jobs', 500)]);
+  // forge waits until the child is mid-stream, then exits: about one 16-byte write a millisecond, for 2 s after it
+  const r = check(rich, { after: `setsid bash -c 'end=$((SECONDS + 3)); while [ $SECONDS -lt $end ]; do printf "%16s" " "; sleep 0.001; done' &\necho $! > '${pidf}'\nsleep 0.3\n`, env: { CHECK_STATE_DIR: state } });
+  try { process.kill(Number(readFileSync(pidf, 'utf8'))); } catch { /* already gone */ }
+  assert.match(r.line, /^CHECK credit-burn ok /, r.line);
+  assert.deepEqual(readdirSync(state).filter((f) => f.startsWith('.')), [], 'a temporary file was left behind');
 });

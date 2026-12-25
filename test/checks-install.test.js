@@ -685,6 +685,17 @@ test('install: a drop-in beside an installed unit refuses before any enable, res
   assert.doesNotMatch(readFileSync(join(h, 'systemctl.log'), 'utf8'), /^--user enable/m, 'enabled before the check');
 });
 
+// the reviewer's second case: a service drop-in that replaces ExecStart with an old script
+test('install: a drop-in beside an installed service refuses too', () => {
+  const h = fresh();
+  const dd = join(h, '.config', 'systemd', 'user', 'teamclaude-check-credit-burn.service.d'); mkdirSync(dd, { recursive: true });
+  writeFileSync(join(dd, 'old.conf'), '[Service]\nExecStart=\nExecStart=/bin/true\n');
+  const r = installWith(repoAt(payload()), h, '');
+  assert.equal(r.status, 8, r.stderr);
+  assert.match(r.stderr, /teamclaude-check-credit-burn\.service has a drop-in this install does not manage: .*credit-burn\.service\.d\/old\.conf/, r.stderr);
+  assert.doesNotMatch(readFileSync(join(h, 'systemctl.log'), 'utf8'), /^--user enable/m);
+});
+
 test('install: a unit that loads from anywhere but the file just installed (masked, or a higher search path) refuses', () => {
   const h = fresh();
   const r = installWith(repoAt(payload()), h, `[ "$2" = show ] && [ "$4" = FragmentPath ] && { echo FragmentPath=/dev/null; echo DropInPaths=; exit 0; }`);

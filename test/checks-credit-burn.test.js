@@ -473,7 +473,9 @@ test('credit-burn: a child left in forge\'s group that closed its stdout is a wr
   assert.equal(alive, false, 'the group child was left running');
 });
 
-test('credit-burn: when fuser cannot tell (exit 2), the reading fails', () => {
+test('credit-burn: when fuser or pgrep cannot tell (exit 2: a pgrep without -r, say), the reading fails', () => {
   const rich = spend([row('2026-12-10', 'jobs', 500)]);
-  fails(check(rich, { tools: { fuser: '#!/bin/sh\nexit 2\n' } }), /could not tell whether a writer outlived forge \(fuser exit 2\)/, 'fuser exit 2');
+  for (const tool of ['fuser', 'pgrep']) {
+    fails(check(rich, { tools: { [tool]: '#!/bin/sh\nexit 2\n' } }), new RegExp(`could not tell whether a writer outlived forge \\(${tool} exit 2\\)`), `${tool} exit 2`);
+  }
 });

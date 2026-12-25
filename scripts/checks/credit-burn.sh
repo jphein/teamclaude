@@ -107,11 +107,12 @@ when() { TZ=$tz date -d "@$1" '+%F %H:%M %Z'; }
 wait "$fpid"; frc=$?
 # the answer is finished when its writers are, not when forge exits (xreview #219 r4.1). A process left in forge's
 # group (a zombie is not one), or one still holding the answer open (it may have left the group with setsid), is a
-# writer that outlived forge: each is killed and the reading fails. fuser exits 1 when no process holds the file (and
-# on a usage error, so its argument is an absolute path and nothing else); any other answer but 0 means it could not
-# tell, a fail as well.
+# writer that outlived forge: each is killed and the reading fails. pgrep exits 1 when the group is empty; fuser exits
+# 1 when no process holds the file (and on a usage error, so its argument is an absolute path and nothing else). Any
+# other answer from either but 0 means it could not tell (a pgrep without -r, a missing tool), a fail as well.
+group=$(pgrep -g "$fpid" -r D,I,R,S,T,t,W 2>/dev/null); grc=$?
 holders=$(fuser "$tmp/answer" 2>/dev/null); hrc=$?
-mapfile -t writers < <({ pgrep -g "$fpid" -r D,I,R,S,T,t,W 2>/dev/null; tr -s ' \t' '\n' <<<"$holders"; } | grep -Ex '[0-9]+' | sort -un)
+mapfile -t writers < <(tr -s ' \t' '\n' <<<"$group $holders" | grep -Ex '[0-9]+' | sort -un)
 if [ ${#writers[@]} -gt 0 ]; then
   kill -KILL -- "-$fpid" "${writers[@]}" 2>/dev/null
   # wait (up to 2 s) until each is gone or a zombie, so none is left running when the line is out
@@ -122,6 +123,7 @@ if [ ${#writers[@]} -gt 0 ]; then
   done
   check_emit "$NAME" fail "a writer outlived forge (${#writers[@]} process(es), killed), at $(check_now)" "$NEXT"
 fi
+[ "$grc" -le 1 ] || check_emit "$NAME" fail "could not tell whether a writer outlived forge (pgrep exit $grc), at $(check_now)" "$NEXT"
 [ "$hrc" -le 1 ] || check_emit "$NAME" fail "could not tell whether a writer outlived forge (fuser exit $hrc), at $(check_now)" "$NEXT"
 # ONE copy, taken once, after forge and every writer are gone (xreview #219 r3.2): the size, the NUL test and the
 # reading all judge this copy, which only the check writes; at most one byte over the limit is copied, which is enough

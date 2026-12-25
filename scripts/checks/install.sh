@@ -225,6 +225,28 @@ for i in "${!dsts[@]}"; do
   fi
 done
 $SYSTEMCTL --user daemon-reload
+# what systemd runs is a unit's fragment plus its drop-ins (xreview #219 r4.3). Before anything is enabled, each unit
+# just installed must load from the file installed here and have no drop-in; otherwise the install is refused (exit 8)
+# and the previous files go back (cleanup). A masked unit loads from /dev/null, and one in a higher search path
+# (*.control, transient) from there.
+bad_units=()
+for f in "${dsts[@]}"; do
+  [ "${f%/*}" = "$units" ] || continue
+  u=${f##*/} frag='' drop=''
+  if ! shown=$($SYSTEMCTL --user show -p FragmentPath -p DropInPaths "$u"); then
+    bad_units+=("$u: systemd did not say where it loads from"); continue
+  fi
+  while IFS='=' read -r k v; do
+    case $k in FragmentPath) frag=$v ;; DropInPaths) drop=$v ;; esac
+  done <<<"$shown"
+  [ "$frag" = "$f" ] || bad_units+=("$u loads from ${frag:-nowhere}, not $f")
+  [ -z "${drop//[[:space:]]/}" ] || bad_units+=("$u has a drop-in this install does not manage: ${drop% }")
+done
+if [ ${#bad_units[@]} -gt 0 ]; then
+  for b in "${bad_units[@]}"; do echo "install.sh: $b" >&2; done
+  echo "install.sh: refused before any timer was enabled: remove the drop-in (or the other unit), then install again" >&2
+  exit 8
+fi
 enabling=1
 $SYSTEMCTL --user enable --now "${timers[@]}"
 finished=1

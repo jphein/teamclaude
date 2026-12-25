@@ -16,7 +16,8 @@
 # with any other field, or with another today, is not read.
 # The line always carries spent, left, today's spend, the rate, the projected date and the daily target (left / days
 # to expiry minus margin_days). Nothing forge prints on its own is published.
-# Inputs (tests): CHECK_NOW (epoch seconds), CHECK_CREDIT_CONF (default: credit-burn.json beside this script),
+# Inputs (tests): CHECK_NOW (epoch seconds), CHECK_NOW_AFTER (epoch seconds: the clock once forge is done; read only
+# with CHECK_NOW, which defaults it), CHECK_CREDIT_CONF (default: credit-burn.json beside this script),
 # CHECK_FORGE_TIMEOUT (seconds, 1..60; only shortens).
 set -uo pipefail
 here=$(dirname "$0")
@@ -38,6 +39,8 @@ sdir=${CHECK_STATE_DIR:-$HOME/.local/state/checks}
 tmp=; trap '[ -z "$tmp" ] || rm -rf -- "$tmp"' EXIT
 mkdir -p "$sdir" 2>/dev/null && tmp=$(mktemp -d "$sdir/.$NAME.XXXXXX") \
   || check_emit "$NAME" fail "no temporary directory for forge's answer, at $(check_now)" "$NEXT"
+# an absolute path: fuser (psmisc) takes no `--` and would read a leading dash as an option
+case $tmp in /*) ;; *) tmp=$PWD/$tmp ;; esac
 
 # the conf: a regular file (after links), at most CONF_MAX bytes, read within CONF_S seconds into a copy only this
 # check writes; every field in shape, or nothing is asked (xreview #219 r3.1: a FIFO with no writer would block the
@@ -94,15 +97,35 @@ when() { TZ=$tz date -d "@$1" '+%F %H:%M %Z'; }
 # the reading: forge with only PATH and HOME (as models-feed runs it), bounded in time and in bytes. A failed or cut
 # transport is never a zero; the bytes forge prints are not published. It writes to a file, not a pipe: a child it
 # leaves behind cannot hold the check past forge's own deadline, and the bytes judged are the bytes printed (a shell
-# variable drops NULs).
+# variable drops NULs). forge leads its own process group: a background subshell is never a group leader, so setsid
+# does not fork and the group's id is $!.
 (
   ulimit -c 0
   ulimit -f $((ANSWER_MAX / 1024 + 1)) || exit 125
-  exec env -i PATH="$PATH" HOME="$HOME" timeout -k 5 "$forge_s" forge spend --since "$since" --json > "$tmp/answer" 2>/dev/null
-); frc=$?
-# ONE copy, taken once, after forge's deadline (xreview #219 r3.2): a child forge left behind may still hold the answer
-# open for writing, so the size, the NUL test and the reading all judge this copy, which only the check writes; at
-# most one byte over the limit is copied, which is enough to refuse it
+  exec setsid env -i PATH="$PATH" HOME="$HOME" timeout -k 5 "$forge_s" forge spend --since "$since" --json > "$tmp/answer" 2>/dev/null < /dev/null
+) & fpid=$!
+wait "$fpid"; frc=$?
+# the answer is finished when its writers are, not when forge exits (xreview #219 r4.1). A process left in forge's
+# group (a zombie is not one), or one still holding the answer open (it may have left the group with setsid), is a
+# writer that outlived forge: each is killed and the reading fails. fuser exits 1 when no process holds the file (and
+# on a usage error, so its argument is an absolute path and nothing else); any other answer but 0 means it could not
+# tell, a fail as well.
+holders=$(fuser "$tmp/answer" 2>/dev/null); hrc=$?
+mapfile -t writers < <({ pgrep -g "$fpid" -r D,I,R,S,T,t,W 2>/dev/null; tr -s ' \t' '\n' <<<"$holders"; } | grep -Ex '[0-9]+' | sort -un)
+if [ ${#writers[@]} -gt 0 ]; then
+  kill -KILL -- "-$fpid" "${writers[@]}" 2>/dev/null
+  # wait (up to 2 s) until each is gone or a zombie, so none is left running when the line is out
+  for _ in $(seq 20); do
+    live=0
+    for p in "${writers[@]}"; do st=; read -r _ _ st _ < "/proc/$p/stat" 2>/dev/null && [ "$st" != Z ] && live=1; done
+    [ "$live" = 0 ] && break; sleep 0.1
+  done
+  check_emit "$NAME" fail "a writer outlived forge (${#writers[@]} process(es), killed), at $(check_now)" "$NEXT"
+fi
+[ "$hrc" -le 1 ] || check_emit "$NAME" fail "could not tell whether a writer outlived forge (fuser exit $hrc), at $(check_now)" "$NEXT"
+# ONE copy, taken once, after forge and every writer are gone (xreview #219 r3.2): the size, the NUL test and the
+# reading all judge this copy, which only the check writes; at most one byte over the limit is copied, which is enough
+# to refuse it
 snap=$(mktemp "$tmp/snap.XXXXXX") || check_emit "$NAME" fail "no temporary file for forge's answer, at $(check_now)" "$NEXT"
 if ! head -c $((ANSWER_MAX + 1)) -- "$tmp/answer" > "$snap" 2>/dev/null; then
   check_emit "$NAME" fail "forge spend answer could not be copied, at $(check_now)" "$NEXT"
@@ -115,6 +138,16 @@ case $frc in
   *) check_emit "$NAME" fail "forge spend failed (exit $frc), at $(check_now)" "$NEXT" ;;
 esac
 [ "$(tr -d '\000' < "$snap" | wc -c)" = "$size" ] || check_emit "$NAME" fail "forge spend answer holds a NUL byte, at $(check_now)" "$NEXT"
+
+# the decision uses the clock once the answer is in, not the one read before forge ran (xreview #219 r4.2): forge may
+# take up to its deadline, and expiry or burn-out can fall inside that. An acquisition that crosses a UTC day is not
+# judged (its days and its rate were read against another day), nor one over which the clock went back.
+if [ -n "${CHECK_NOW:-}" ]; then now2=${CHECK_NOW_AFTER:-$now}; else now2=$(date +%s); fi
+[[ "$now2" =~ ^(0|[1-9][0-9]{0,11})$ ]] || check_emit "$NAME" fail "bad CHECK_NOW_AFTER, at $(check_now)" "$NEXT"
+[ "$now2" -ge "$now" ] || check_emit "$NAME" fail "the clock went back during acquisition, at $(check_now)" "$NEXT"
+day0=$(date -u -d "@$now" +%F)
+[ "$(date -u -d "@$now2" +%F)" = "$day0" ] || check_emit "$NAME" fail "acquisition crossed a UTC day (began $day0), at $(check_now)" "$NEXT"
+now=$now2
 
 # the last 3 complete UTC days, none before the grant
 win=()

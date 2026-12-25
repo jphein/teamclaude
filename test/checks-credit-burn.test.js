@@ -35,6 +35,8 @@ function check(answer, o = {}) {
     writeFileSync(join(bin, 'forge'), `#!/bin/bash\nprintf '%s\\n' "$*" >> '${log}'\n[ "$*" = "spend --since ${o.since ?? conf().since} --json" ] || exit 9\ncat '${fx}'\n${o.hang ? `sleep ${o.hang}\n` : ''}${o.after ?? ''}exit ${o.exit ?? 0}\n`);
     chmodSync(join(bin, 'forge'), 0o755);
   }
+  // o.tools: more stand-ins on PATH ahead of the system's (name -> script)
+  for (const [n, body] of Object.entries(o.tools ?? {})) { writeFileSync(join(bin, n), body); chmodSync(join(bin, n), 0o755); }
   const r = run('credit-burn.sh', { PATH: `${bin}:${SYS_PATH}`, CHECK_NOW: String(at(o.now ?? NOW)), ...o.env });
   const calls = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [];
   return { ...r, calls };
@@ -345,8 +347,9 @@ test('credit-burn: a forge that exits 0 and leaves a detached child on its stdou
   const started = Date.now();
   const r = check(rich, { after: `setsid sleep 60 &\necho $! > '${pidf}'\n`, env: { CHECK_STATE_DIR: state } });
   const took = Date.now() - started;
-  const pid = Number(readFileSync(pidf, 'utf8')); let alive = true;
-  try { process.kill(pid, 0); } catch { alive = false; }
+  // running: in /proc and not a zombie (a killed orphan is a zombie until its new parent reaps it)
+  const pid = Number(readFileSync(pidf, 'utf8')); let alive = false;
+  try { alive = readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '')[0] !== 'Z'; } catch { /* gone */ }
   if (alive) process.kill(pid);
   assert.ok(took < 20_000, `held for ${took} ms`);
   fails(r, /a writer outlived forge/, 'setsid child on stdout');
@@ -410,12 +413,14 @@ test('credit-burn: a detached child that keeps appending to the answer after for
 
 // mutant M5 (round 3) read the live answer with jq and stayed green: a child's timing cannot pin it, so the source
 // does. The live answer file is named twice, as forge's stdout and as the one copy's source; every check judges $snap.
-test('credit-burn: only forge\'s redirect and the one copy name the live answer; the checks name the snapshot', () => {
+test('credit-burn: only forge\'s redirect, the writers\' check and the one copy name the live answer; the checks name the snapshot', () => {
   const src = readFileSync(join(C, 'credit-burn.sh'), 'utf8');
   const uses = src.split('\n').filter((l) => l.includes('"$tmp/answer"') && !l.trim().startsWith('#'));
-  assert.equal(uses.length, 2, uses.join('\n'));
-  assert.match(uses[0], /forge spend --since .* > "\$tmp\/answer" 2>\/dev\/null$/);
-  assert.match(uses[1], /head -c \$\(\(ANSWER_MAX \+ 1\)\) -- "\$tmp\/answer" > "\$snap"/);
+  assert.equal(uses.length, 3, uses.join('\n'));
+  assert.match(uses[0], /forge spend --since .* > "\$tmp\/answer" 2>\/dev\/null < \/dev\/null$/);
+  assert.match(uses[1], /^holders=\$\(fuser "\$tmp\/answer" 2>\/dev\/null\); hrc=\$\?$/);
+  assert.match(src, /^case \$tmp in \/\*\) ;; \*\) tmp=\$PWD\/\$tmp ;; esac$/m);
+  assert.match(uses[2], /head -c \$\(\(ANSWER_MAX \+ 1\)\) -- "\$tmp\/answer" > "\$snap"/);
   assert.match(src, /stat -c %s -- "\$snap"/);
   assert.match(src, /tr -d '\\000' < "\$snap"/);
   assert.match(src, /end' "\$snap" 2>\/dev\/null\) \|\| r=/);
@@ -453,4 +458,22 @@ test('credit-burn: an acquisition that crosses a UTC day, a clock that went back
     assert.match(check(rich, { now }).line, /^CHECK credit-burn ok /, `${what}: the control`);
     fails(check(rich, { now, env: { CHECK_NOW_AFTER: after } }), re, what);
   }
+});
+
+// the group half of r4.1: a child that stays in forge's group but closed forge's stdout holds no fd on the answer
+// (fuser cannot see it) and could still reopen and write it by path; it is a writer that outlived forge
+test('credit-burn: a child left in forge\'s group that closed its stdout is a writer that outlived forge: killed, a fail', () => {
+  const d = fresh(); const pidf = join(d, 'pid');
+  const rich = spend([row('2026-12-10', 'jobs', 500)]);
+  const r = check(rich, { after: `( exec >/dev/null; exec sleep 30 ) &\necho $! > '${pidf}'\n` });
+  const pid = Number(readFileSync(pidf, 'utf8')); let alive = false;
+  try { alive = readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '')[0] !== 'Z'; } catch { /* gone */ }
+  if (alive) process.kill(pid);
+  fails(r, /a writer outlived forge \(1 process\(es\), killed\)/, 'group child without stdout');
+  assert.equal(alive, false, 'the group child was left running');
+});
+
+test('credit-burn: when fuser cannot tell (exit 2), the reading fails', () => {
+  const rich = spend([row('2026-12-10', 'jobs', 500)]);
+  fails(check(rich, { tools: { fuser: '#!/bin/sh\nexit 2\n' } }), /could not tell whether a writer outlived forge \(fuser exit 2\)/, 'fuser exit 2');
 });

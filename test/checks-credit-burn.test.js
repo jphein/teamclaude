@@ -524,7 +524,9 @@ test('credit-burn: at the shipped deadline, with the state lock held, a jq that 
     const started = Date.now();
     const r = spawnSync('bash', [join(C, 'credit-burn.sh')], { env: { ...BASE_ENV, PATH: `${bin}:${SYS_PATH}`, CHECK_NOW: String(at(NOW)), CHECK_STATE_DIR: state }, encoding: 'utf8', timeout: (limit + 10) * 1000 });
     const took = (Date.now() - started) / 1000;
-    assert.ok(took < limit - 2, `took ${took} s of the unit's ${limit} s`);
+    // observed: the deadline plus the fallback's 2 s lock wait; the worst case adds what this run did not need: the
+    // deadline's KILL grace (2 s) and the rest of the fallback's bound (5 + 1 - 2 s). All of it under the unit's limit.
+    assert.ok(took + 2 + 4 < limit, `took ${took} s; with the worst case's 6 s more it reaches the unit's ${limit} s`);
     assert.match(r.stdout.trim(), /^CHECK credit-burn fail · credit-burn did not finish within its \d+ s deadline/, r.stdout);
     assert.match(r.stderr, /could not be written to .*credit-burn\.line/, `the held lock is not named: ${r.stderr}`);
     assert.equal(r.status, 1, 'a fail that could not reach the state directory exits 1');

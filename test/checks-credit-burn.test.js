@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, chmodSync, readFileSync, existsSync, mkdirSync, readdirSync, symlinkSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawnSync, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { C, fresh, run, LINE, BASE_ENV } from '../test-helpers/checks-harness.js';
 
 // read per test, so a missing conf fails each test by name rather than the whole file at import
@@ -497,20 +497,28 @@ test('credit-burn: a stall in any step (realpath, the conf jq, the window jq, wc
   }
 });
 
-// the reviewer's reproduction at the shipped numbers: a jq that sleeps on the conf, no CHECK_DEADLINE, and the fail
-// must be published (stdout and the state line) before the unit's TimeoutStartSec would kill the check
-test('credit-burn: at the shipped deadline a jq that sleeps on the conf still gets a published fail before the unit kills it', () => {
+// the reviewer's reproduction at the shipped numbers, at the worst: a jq that sleeps on the conf, no CHECK_DEADLINE,
+// and the state directory's lock held by another run, so the publish waits its full 30 s for it. The fail line must
+// still be out (stdout, the journal) before the unit's TimeoutStartSec would kill the check: the deadline, its KILL
+// grace and the publish's own wait all fit under the unit's limit
+test('credit-burn: at the shipped deadline, with the state lock held, a jq that sleeps on the conf still gets its fail line out before the unit kills it', () => {
   const unit = readFileSync(join(C, 'systemd', 'teamclaude-check-credit-burn.service'), 'utf8');
   const limit = Number(unit.match(/^TimeoutStartSec=(\d+)$/m)[1]);
   const d = fresh(); const bin = join(d, 'bin'); mkdirSync(bin); const state = fresh();
   writeFileSync(join(bin, 'forge'), '#!/bin/sh\nexit 9\n'); chmodSync(join(bin, 'forge'), 0o755);
   writeFileSync(join(bin, 'jq'), '#!/bin/sh\nfor a; do :; done\ncase $a in */conf) sleep 600 ;; esac\nexec /usr/bin/jq "$@"\n'); chmodSync(join(bin, 'jq'), 0o755);
-  const started = Date.now();
-  const r = spawnSync('bash', [join(C, 'credit-burn.sh')], { env: { ...BASE_ENV, PATH: `${bin}:${SYS_PATH}`, CHECK_NOW: String(at(NOW)), CHECK_STATE_DIR: state }, encoding: 'utf8', timeout: (limit + 10) * 1000 });
-  const took = (Date.now() - started) / 1000;
-  assert.ok(took < limit - 2, `took ${took} s of the unit's ${limit} s`);
-  assert.match(r.stdout.trim(), /^CHECK credit-burn fail · credit-burn did not finish within its \d+ s deadline/, r.stdout);
-  assert.match(readFileSync(join(state, 'credit-burn.line'), 'utf8'), /^CHECK credit-burn fail /);
+  const holder = spawn('flock', [state, 'sleep', String(limit + 30)], { stdio: 'ignore' });
+  try {
+    let held = false;
+    for (let i = 0; i < 50 && !held; i++) { held = spawnSync('flock', ['-n', state, 'true']).status !== 0; if (!held) spawnSync('sleep', ['0.1']); }
+    assert.ok(held, 'the state lock was not taken');
+    const started = Date.now();
+    const r = spawnSync('bash', [join(C, 'credit-burn.sh')], { env: { ...BASE_ENV, PATH: `${bin}:${SYS_PATH}`, CHECK_NOW: String(at(NOW)), CHECK_STATE_DIR: state }, encoding: 'utf8', timeout: (limit + 10) * 1000 });
+    const took = (Date.now() - started) / 1000;
+    assert.ok(took < limit - 2, `took ${took} s of the unit's ${limit} s`);
+    assert.match(r.stdout.trim(), /^CHECK credit-burn fail · credit-burn did not finish within its \d+ s deadline/, r.stdout);
+    assert.match(r.stderr, /stayed locked for 30 s/, `the publish did not wait for the lock: ${r.stderr}`);
+  } finally { holder.kill('SIGKILL'); }
 });
 
 // when the state directory cannot take a publish, the line still goes to stdout (the journal) at once

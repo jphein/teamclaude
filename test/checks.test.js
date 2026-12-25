@@ -696,20 +696,29 @@ function summary(files, now = Math.floor(Date.now() / 1000)) {
 }
 
 test('summary: silent when every check is ok and fresh', () => {
-  const r = summary({ 'pool-quota': ['CHECK pool-quota ok · x · y', 5], 'proxy-wrapper': ['CHECK proxy-wrapper ok · x · y', 5], 'forge-keys': ['CHECK forge-keys ok · x · y', 600], 'fable-use': ['CHECK fable-use ok · x · y', 600], 'resets-banked': ['CHECK resets-banked ok · x · y', 600], 'security-scan': ['CHECK security-scan ok · x · y', 600], 'usage-ledger': ['CHECK usage-ledger ok · x · y', 20], 'master-red': ['CHECK master-red ok · x · y', 60], 'gate-host-disk': ['CHECK gate-host-disk ok · x · y', 60] });
+  const r = summary({ 'pool-quota': ['CHECK pool-quota ok · x · y', 5], 'proxy-wrapper': ['CHECK proxy-wrapper ok · x · y', 5], 'forge-keys': ['CHECK forge-keys ok · x · y', 600], 'fable-use': ['CHECK fable-use ok · x · y', 600], 'resets-banked': ['CHECK resets-banked ok · x · y', 600], 'security-scan': ['CHECK security-scan ok · x · y', 600], 'usage-ledger': ['CHECK usage-ledger ok · x · y', 20], 'master-red': ['CHECK master-red ok · x · y', 60], 'gate-host-disk': ['CHECK gate-host-disk ok · x · y', 60], 'credit-burn': ['CHECK credit-burn ok · x · y', 600] });
   assert.equal(r.status, 0); assert.equal(r.stdout, '');
 });
 
 test('summary: gate-host-disk runs hourly: a result older than 120 min is stale, a missing one is named', () => {
   const ok = (n) => [`CHECK ${n} ok · x · y`, 5];
-  const all = Object.fromEntries(['pool-quota', 'proxy-wrapper', 'forge-keys', 'fable-use', 'resets-banked', 'security-scan', 'usage-ledger', 'master-red'].map((n) => [n, ok(n)]));
+  const all = Object.fromEntries(['pool-quota', 'proxy-wrapper', 'forge-keys', 'fable-use', 'resets-banked', 'security-scan', 'usage-ledger', 'master-red', 'credit-burn'].map((n) => [n, ok(n)]));
   assert.match(summary({ ...all, 'gate-host-disk': ['CHECK gate-host-disk ok · x · y', 121] }).stdout.trim(), /^CHECK gate-host-disk warn · last result is 121 min old \(max 120\)/);
   assert.match(summary(all).stdout.trim(), /^CHECK gate-host-disk warn · no result yet/);
   assert.equal(summary({ ...all, 'gate-host-disk': ['CHECK gate-host-disk warn · gpu1 19.0G free · y', 30] }).stdout.trim(), 'CHECK gate-host-disk warn · gpu1 19.0G free · y');
 });
 
+test('summary: credit-burn runs daily: a result older than 2880 min is stale, a missing one is named, a fail is printed', () => {
+  const ok = (n) => [`CHECK ${n} ok · x · y`, 5];
+  const all = Object.fromEntries(['pool-quota', 'proxy-wrapper', 'forge-keys', 'fable-use', 'resets-banked', 'security-scan', 'usage-ledger', 'master-red', 'gate-host-disk'].map((n) => [n, ok(n)]));
+  assert.match(summary({ ...all, 'credit-burn': ['CHECK credit-burn ok · x · y', 2881] }).stdout.trim(), /^CHECK credit-burn warn · last result is 2881 min old \(max 2880\)/);
+  assert.equal(summary({ ...all, 'credit-burn': ['CHECK credit-burn ok · x · y', 2880] }).stdout, '');
+  assert.match(summary(all).stdout.trim(), /^CHECK credit-burn warn · no result yet/);
+  assert.equal(summary({ ...all, 'credit-burn': ['CHECK credit-burn fail · $418.48 left · y', 30] }).stdout.trim(), 'CHECK credit-burn fail · $418.48 left · y');
+});
+
 test('summary: a malformed or multi-line result is a warn, never silence', () => {
-  const r = summary({ 'pool-quota': ['CHECK pool-quota ok garbage', 5], 'proxy-wrapper': ['CHECK proxy-wrapper ok · x · y\nCHECK proxy-wrapper fail · z · y', 5], 'forge-keys': ['CHECK forge-keys ok · x · y', 5], 'fable-use': ['CHECK fable-use ok · x · y', 5], 'resets-banked': ['CHECK resets-banked ok · x · y', 5], 'security-scan': ['CHECK security-scan ok · x · y', 5], 'usage-ledger': ['CHECK usage-ledger ok · x · y', 5], 'master-red': ['CHECK master-red ok · x · y', 5], 'gate-host-disk': ['CHECK gate-host-disk ok · x · y', 5] });
+  const r = summary({ 'pool-quota': ['CHECK pool-quota ok garbage', 5], 'proxy-wrapper': ['CHECK proxy-wrapper ok · x · y\nCHECK proxy-wrapper fail · z · y', 5], 'forge-keys': ['CHECK forge-keys ok · x · y', 5], 'fable-use': ['CHECK fable-use ok · x · y', 5], 'resets-banked': ['CHECK resets-banked ok · x · y', 5], 'security-scan': ['CHECK security-scan ok · x · y', 5], 'usage-ledger': ['CHECK usage-ledger ok · x · y', 5], 'master-red': ['CHECK master-red ok · x · y', 5], 'gate-host-disk': ['CHECK gate-host-disk ok · x · y', 5], 'credit-burn': ['CHECK credit-burn ok · x · y', 5] });
   const lines = r.stdout.trim().split('\n');
   assert.equal(lines.length, 2);
   assert.match(lines[0], /^CHECK pool-quota warn · last result is malformed/);

@@ -88,10 +88,12 @@ cleanup() {
       $SYSTEMCTL --user disable "${was_off[@]}" 2>/dev/null \
         || echo "install.sh: ROLLBACK INCOMPLETE: timers may stay enabled. Run: systemctl --user disable ${was_off[*]}" >&2
     fi
+    # `enable` made the runtime-enabled ones persistent: take that back now, while the new unit files are in place, and
+    # put their runtime enablement back once the previous files are (below)
+    rt_back=0
     if [ "$enabling" = 1 ] && [ ${#was_runtime[@]} -gt 0 ]; then
-      # `enable` made these persistent: put each back to enabled for this boot only
-      { $SYSTEMCTL --user disable "${was_runtime[@]}" 2>/dev/null && $SYSTEMCTL --user enable --runtime "${was_runtime[@]}" 2>/dev/null; } \
-        || echo "install.sh: ROLLBACK INCOMPLETE: timers may not be runtime-enabled as before. Run: systemctl --user disable ${was_runtime[*]}, then systemctl --user enable --runtime ${was_runtime[*]}" >&2
+      if $SYSTEMCTL --user disable "${was_runtime[@]}" 2>/dev/null; then rt_back=1
+      else echo "install.sh: ROLLBACK INCOMPLETE: timers may not be runtime-enabled as before. Run: systemctl --user disable ${was_runtime[*]}, then systemctl --user enable --runtime ${was_runtime[*]}" >&2; fi
     fi
     local start_ok=1
     if [ "$moved" -gt 0 ]; then
@@ -106,6 +108,12 @@ cleanup() {
         echo "install.sh: failed after publishing; the previous install is restored" >&2
         start_ok=1
       fi
+    fi
+    # a timer that was enabled for this boot only gets that back, after the reload, against the previous unit files (one
+    # that lives only in the runtime unit dir is loaded from there again)
+    if [ "$rt_back" = 1 ]; then
+      $SYSTEMCTL --user enable --runtime "${was_runtime[@]}" 2>/dev/null \
+        || echo "install.sh: ROLLBACK INCOMPLETE: timers may not be runtime-enabled as before. Run: systemctl --user enable --runtime ${was_runtime[*]}" >&2
     fi
     # then start only the timers that were running before this install, and say if that fails
     if [ "$start_ok" = 1 ] && [ ${#was_running[@]} -gt 0 ]; then
@@ -157,13 +165,16 @@ for t in "${timers[@]}"; do
     *) echo "install.sh: cannot read the state of $t (${st:-no answer}); nothing installed" >&2; exit 6 ;;
   esac
 done
-# and how each was enabled, so a rollback can put that back; no answer, or a state it cannot put back, refuses here
+# and how each was enabled, so a rollback can put that back; no answer, or a state it cannot put back, refuses here.
+# systemd is asked for every timer, unit file in $units or not (xreview #219 r3.3): one loaded from
+# $XDG_RUNTIME_DIR/systemd/user or another search path can be enabled, at runtime too. A unit systemd cannot find is
+# not-found (systemd 259 says so on stdout, exit 4; an older one prints nothing, so its load state is asked).
 for t in "${timers[@]}"; do
-  if [ ! -e "$units/$t" ]; then was_off+=("$t"); continue; fi
   st=$($SYSTEMCTL --user is-enabled "$t" 2>/dev/null) || true
+  if [ -z "$st" ] && [ "$($SYSTEMCTL --user show -p LoadState --value "$t" 2>/dev/null)" = not-found ]; then st=not-found; fi
   case $st in
     enabled) ;;
-    disabled) was_off+=("$t") ;;
+    disabled|not-found) was_off+=("$t") ;;
     enabled-runtime) was_runtime+=("$t") ;;
     '') echo "install.sh: cannot read whether $t is enabled (no answer); nothing installed" >&2; exit 6 ;;
     *) echo "install.sh: cannot keep the enablement of $t ($st) through a rollback; nothing installed" >&2; exit 6 ;;

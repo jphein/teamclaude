@@ -233,8 +233,8 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 ### credit-burn
 
 - **What it reads.** `forge spend --since <since> --json` (`forge.spend/v1`, one row per UTC day, key alias, provider and
-  model), run with only `PATH` and `HOME` (as `models-feed` runs it), bounded at 60 s (KILL 5 s later) and 8 MiB. Its answer goes to a file in a temporary directory under the check's state directory (removed on exit), not a pipe, so a child forge leaves behind cannot hold the check. The
-  credit's facts are pinned in `scripts/checks/credit-burn.json` beside the script: `total_usd`, `since`, `expires`
+  model), run with only `PATH` and `HOME` (as `models-feed` runs it), bounded at 60 s (KILL 5 s later) and 8 MiB. Its answer goes to a file in a temporary directory under the check's state directory (removed on exit), not a pipe, so a child forge leaves behind cannot hold the check. Such a child may still write to that file, so after forge's deadline the check copies at most 8 MiB + 1 byte of it once, into a file only the check writes, and the size limit, the NUL test and the reading all judge that one copy. The
+  credit's facts are pinned in `scripts/checks/credit-burn.json` beside the script (or `CHECK_CREDIT_CONF`), read the same way: a regular file after links, opened and checked again on its fd, at most 64 KiB, within 10 s; a FIFO, a device or anything larger is a `bad conf` fail before forge is asked: `total_usd`, `since`, `expires`
   (an instant with its offset), `margin_days`, `key_aliases` (`jobs`, `palace`: this CLI buckets Claude as provider
   "other", so the key alias is what says Claude) and `display_tz` (times on the line). The tests read the same file.
 - **The numbers.** Spent is the sum of the `key_aliases` rows from the grant up to, not including, the UTC day of expiry (that day straddles the instant, so none of it is counted); left is the total minus that (never

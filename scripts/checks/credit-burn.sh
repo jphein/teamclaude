@@ -24,6 +24,8 @@ here=$(dirname "$0")
 NAME=credit-burn
 NEXT="next run tomorrow 08:05 · owner teamclaude lane"
 ANSWER_MAX=8388608   # bytes of forge's answer read at most; 2026-12-24's answer was about 60 KiB
+CONF_MAX=65536       # bytes of the conf read at most; the shipped one is under 300
+CONF_S=10            # seconds the conf may take to read
 DAY=86400
 forge_s=${CHECK_FORGE_TIMEOUT:-60}
 [[ "$forge_s" =~ ^([1-9]|[1-5][0-9]|60)$ ]] || forge_s=60
@@ -31,10 +33,33 @@ now=${CHECK_NOW:-$(date +%s)}
 # no leading zero: $(( )) would read it as octal
 [[ "$now" =~ ^(0|[1-9][0-9]{0,11})$ ]] || check_emit "$NAME" fail "bad CHECK_NOW, at $(check_now)" "$NEXT"
 
-# the conf: every field in shape, or nothing is asked
+# a private directory for the copies the check judges (the conf's and forge's answer)
+sdir=${CHECK_STATE_DIR:-$HOME/.local/state/checks}
+tmp=; trap '[ -z "$tmp" ] || rm -rf -- "$tmp"' EXIT
+mkdir -p "$sdir" 2>/dev/null && tmp=$(mktemp -d "$sdir/.$NAME.XXXXXX") \
+  || check_emit "$NAME" fail "no temporary directory for forge's answer, at $(check_now)" "$NEXT"
+
+# the conf: a regular file (after links), at most CONF_MAX bytes, read within CONF_S seconds into a copy only this
+# check writes; every field in shape, or nothing is asked (xreview #219 r3.1: a FIFO with no writer would block the
+# read before any deadline starts, and /dev/zero never ends). The fd is opened and fstat'ed under the timeout, so a
+# file swapped for a FIFO after the test is cut there too.
 conf=${CHECK_CREDIT_CONF:-$here/credit-burn.json}
 cname=$(basename -- "$conf")
 today=$(date -u -d "@$now" +%F)
+rconf=$(realpath -e -- "$conf" 2>/dev/null) || rconf=
+[ -n "$rconf" ] || check_emit "$NAME" fail "bad conf $cname: unreadable or not JSON, at $(check_now)" "$NEXT"
+[ -f "$rconf" ] || check_emit "$NAME" fail "bad conf $cname: not a regular file, at $(check_now)" "$NEXT"
+# shellcheck disable=SC2016  # $1 and $2 are the child shell's arguments, expanded there
+timeout -k 2 "$CONF_S" bash -c 'exec 3< "$1" || exit 2
+  [ -f /proc/self/fd/3 ] || exit 9
+  exec head -c "$2" <&3' _ "$rconf" $((CONF_MAX + 1)) > "$tmp/conf" 2>/dev/null
+case $? in
+  0) ;;
+  9) check_emit "$NAME" fail "bad conf $cname: not a regular file, at $(check_now)" "$NEXT" ;;
+  124|137) check_emit "$NAME" fail "bad conf $cname: not read within $CONF_S s, at $(check_now)" "$NEXT" ;;
+  *) check_emit "$NAME" fail "bad conf $cname: unreadable or not JSON, at $(check_now)" "$NEXT" ;;
+esac
+[ "$(stat -c %s -- "$tmp/conf")" -le "$CONF_MAX" ] || check_emit "$NAME" fail "bad conf $cname: over 64 KiB, at $(check_now)" "$NEXT"
 c=$(jq -r -s --arg today "$today" '
   # a date on the calendar: it survives the round trip (strptime alone reads February 30 as March 2)
   def date: . as $d | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
@@ -55,7 +80,7 @@ c=$(jq -r -s --arg today "$today" '
     elif (.display_tz | type) != "string" or (.display_tz | test("^[A-Za-z_]+(/[A-Za-z_+-]+){0,2}$") | not) then "display_tz"
     else ["OK", .label, (.total_usd | tostring), .since, .expires, (.margin_days | tostring), (.key_aliases | tojson), .display_tz] | join("\t") end
   end
-' "$conf" 2>/dev/null) || c=
+' "$tmp/conf" 2>/dev/null) || c=
 IFS=$'\t' read -r cok label total since expires margin aliases tz <<<"$c"
 [ "$cok" = OK ] || check_emit "$NAME" fail "bad conf $cname: ${c:-unreadable or not JSON}, at $(check_now)" "$NEXT"
 # date -d is what refuses a day or hour that does not exist
@@ -70,23 +95,26 @@ when() { TZ=$tz date -d "@$1" '+%F %H:%M %Z'; }
 # transport is never a zero; the bytes forge prints are not published. It writes to a file, not a pipe: a child it
 # leaves behind cannot hold the check past forge's own deadline, and the bytes judged are the bytes printed (a shell
 # variable drops NULs).
-sdir=${CHECK_STATE_DIR:-$HOME/.local/state/checks}
-tmp=; trap '[ -z "$tmp" ] || rm -rf -- "$tmp"' EXIT
-mkdir -p "$sdir" 2>/dev/null && tmp=$(mktemp -d "$sdir/.$NAME.XXXXXX") \
-  || check_emit "$NAME" fail "no temporary directory for forge's answer, at $(check_now)" "$NEXT"
 (
   ulimit -c 0
   ulimit -f $((ANSWER_MAX / 1024 + 1)) || exit 125
   exec env -i PATH="$PATH" HOME="$HOME" timeout -k 5 "$forge_s" forge spend --since "$since" --json > "$tmp/answer" 2>/dev/null
 ); frc=$?
-size=$(stat -c %s -- "$tmp/answer" 2>/dev/null) || size=0
+# ONE copy, taken once, after forge's deadline (xreview #219 r3.2): a child forge left behind may still hold the answer
+# open for writing, so the size, the NUL test and the reading all judge this copy, which only the check writes; at
+# most one byte over the limit is copied, which is enough to refuse it
+snap=$(mktemp "$tmp/snap.XXXXXX") || check_emit "$NAME" fail "no temporary file for forge's answer, at $(check_now)" "$NEXT"
+if ! head -c $((ANSWER_MAX + 1)) -- "$tmp/answer" > "$snap" 2>/dev/null; then
+  check_emit "$NAME" fail "forge spend answer could not be copied, at $(check_now)" "$NEXT"
+fi
+size=$(stat -c %s -- "$snap" 2>/dev/null) || size=0
 [ "$size" -le "$ANSWER_MAX" ] || check_emit "$NAME" fail "forge spend answer over 8 MiB, at $(check_now)" "$NEXT"
 case $frc in
   0) ;;
   124|137) check_emit "$NAME" fail "forge spend timed out ($forge_s s), at $(check_now)" "$NEXT" ;;
   *) check_emit "$NAME" fail "forge spend failed (exit $frc), at $(check_now)" "$NEXT" ;;
 esac
-[ "$(tr -d '\000' < "$tmp/answer" | wc -c)" = "$size" ] || check_emit "$NAME" fail "forge spend answer holds a NUL byte, at $(check_now)" "$NEXT"
+[ "$(tr -d '\000' < "$snap" | wc -c)" = "$size" ] || check_emit "$NAME" fail "forge spend answer holds a NUL byte, at $(check_now)" "$NEXT"
 
 # the last 3 complete UTC days, none before the grant
 win=()
@@ -142,7 +170,7 @@ r=$(jq -r -s --arg since "$since" --arg today "$today" --arg expday "$expday" --
         end
         end
     end
-  end' "$tmp/answer" 2>/dev/null) || r=$'BAD\tforge spend answer is not one JSON object'
+  end' "$snap" 2>/dev/null) || r=$'BAD\tforge spend answer is not one JSON object'
 IFS=$'\t' read -r rok spent left tday rate burnout goal goalrate unspent <<<"$r"
 [ "$rok" = OK ] || check_emit "$NAME" fail "${spent:-forge spend answer not read}, at $(check_now)" "$NEXT"
 

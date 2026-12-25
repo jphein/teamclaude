@@ -5,8 +5,9 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=%h/.local/libexec/teamclaude-checks/credit-burn.sh
-# forge lives in ~/.local/bin. The check publishes within 111 s at most (its whole work under a 75 s deadline, the
-# publish under 34 s), so a stall is a fail the check publishes, never this timeout
+# forge lives in ~/.local/bin. The check publishes within 108 s on every path (the whole work and its publish under a
+# 100 s deadline, KILL 2 s later, then the outer layer's own fail publish under 5 s, KILL 1 s later), so a stall is a
+# fail the check publishes, never this timeout; the unit exits 1 when that fail could not reach the state directory
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 TimeoutStartSec=120
 Nice=10

@@ -16,65 +16,138 @@
 # with any other field, or with another today, is not read.
 # The line always carries spent, left, today's spend, the rate, the projected date and the daily target (left / days
 # to expiry minus margin_days). Nothing forge prints on its own is published.
-# Inputs (tests): CHECK_NOW (epoch seconds), CHECK_NOW_AFTER (epoch seconds: the clock once forge is done; read only
-# with CHECK_NOW, which defaults it), CHECK_CREDIT_CONF (default: credit-burn.json beside this script),
-# CHECK_FORGE_TIMEOUT (seconds, 1..60; only shortens), CHECK_READ_TIMEOUT (seconds, 1..10, each read of the answer;
-# only shortens), CHECK_DEADLINE (seconds, 1..75, the whole check; only shortens).
+# Inputs (tests; the unit sets none of them): CHECK_NOW (epoch seconds), CHECK_NOW_AFTER (epoch seconds: the clock
+# once forge is done), CHECK_NOW_FINAL (epoch seconds: the clock before the time-dependent arithmetic); the last two are
+# read only with CHECK_NOW and default to the one before. CHECK_CREDIT_CONF (default: credit-burn.json beside this
+# script), CHECK_FORGE_TIMEOUT (seconds, 1..60; only shortens), CHECK_READ_TIMEOUT (seconds, 1..10, each read of the
+# answer; only shortens), CHECK_DEADLINE (seconds, 1..100, the whole check; only shortens), CHECK_CREDIT_WORK (an
+# executable run as the work in place of this script's own, to drive the result channel), CHECK_STATE_DIR.
+#
+# Three layers (xreview #219 r6.1, #222 r1.1-4), one deadline:
+#   outer      (no argument; what the unit runs): shell builtins only, plus `timeout`, `kill`, `sleep` from the default
+#              PATH. It runs the supervisor under `timeout -k 2 <deadline>` (100 s) and waits. The supervisor exits 0
+#              only once its line is published AND read back from the state directory; any other end (the deadline,
+#              a crash, a result that could not be written, a TERM/INT/HUP to the outer layer) makes the outer layer
+#              print a fail line itself (builtins only) and try once to write it to the state directory, bounded by
+#              FALLBACK_S (5 s) with its own 2 s lock wait, then exit 1. The bound on every path: deadline 100 + KILL
+#              grace 2 + fallback 5 + its KILL grace 1 = 108 s, under the unit's TimeoutStartSec=120; a signal adds
+#              at most 2 s of waiting for the supervisor's process group to end.
+#   supervisor (__cb_supervise__): lib.sh, the state and work directories, the result file (opened on fd 5 and
+#              unlinked), the work, the one record it reads back, the publish. Everything it does is under the deadline.
+#   work       (__cb_work__): the reading. Its result is ONE record on fd 5, "status<TAB>fact<NL>", written with a
+#              checked printf (a failed write is exit 1). The supervisor accepts it only when the work exited 0, the
+#              read succeeded, the record ends in its newline, nothing follows it, and it is a status and a fact.
+# Outside the guarantee: SIGKILL of the outer layer (nothing can run after it; the supervisor then finishes or not on its
+# own, still under its deadline). When the state directory cannot take a line (unwritable, full, locked by another run
+# for longer than the lock waits, stalled), the fail line still goes to stdout (the journal), stderr says the state was
+# not updated, the unit exits 1 (so it shows as failed), and credit-burn.line keeps its last result until summary.sh
+# calls it stale (older than 2880 min).
 set -uo pipefail
-here=$(dirname "$0")
-. "$here/lib.sh"
 NAME=credit-burn
 NEXT="next run tomorrow 08:05 · owner teamclaude lane"
+DEADLINE_MAX=100     # seconds the whole check may take (CHECK_DEADLINE only shortens it)
+FALLBACK_S=5         # seconds the outer layer's own fail publish may take
+case ${1:-} in
+  __cb_supervise__|__cb_work__) ;;
+  *)
+    deadline=${CHECK_DEADLINE:-$DEADLINE_MAX}
+    { [[ "$deadline" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$deadline" -le "$DEADLINE_MAX" ]; } || deadline=$DEADLINE_MAX
+    sdir=${CHECK_STATE_DIR:-$HOME/.local/state/checks}
+    cpid=
+    fallback() { # fact: printed with builtins, then one bounded attempt at the state files
+      trap '' TERM INT HUP
+      local line="CHECK $NAME fail · $1 · $NEXT"
+      printf '%s\n' "$line"
+      # shellcheck disable=SC2016  # the child shell's arguments, expanded there
+      if ! command -p timeout -k 1 "$FALLBACK_S" "$BASH" -c 'PATH=/usr/bin:/bin
+        { flock -w 2 8 || exit 3
+          t=$(mktemp "$1/$2.line.XXXXXX") || exit 4
+          { printf "%s\n" "$3" > "$t" && mv -f "$t" "$1/$2.line"; } || { rm -f "$t"; exit 4; }
+          printf "%s %s\n" "$(date -Iseconds)" "$3" >> "$1/$2.log"
+        } 8<"$1"' _ "$sdir" "$NAME" "$line" 2>/dev/null; then
+        printf '%s\n' "credit-burn: this fail could not be written to $sdir/$NAME.line (unwritable, locked or stalled); the last result there stands until summary.sh calls it stale (2880 min)" >&2
+      fi
+      exit 1
+    }
+    # shellcheck disable=SC2329  # invoked from the traps below
+    stop() { # the signal's name: end the supervisor's process group (2 s, then KILL), then publish the fail
+      trap '' TERM INT HUP
+      if [ -n "$cpid" ]; then
+        kill -TERM -- "-$cpid" 2>/dev/null || kill -TERM "$cpid" 2>/dev/null
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 "$cpid" 2>/dev/null || break; command -p sleep 0.1; done
+        kill -KILL -- "-$cpid" 2>/dev/null; kill -KILL "$cpid" 2>/dev/null
+      fi
+      fallback "credit-burn was stopped by $1 before it published, at $(printf '%(%H:%M)T' -1)"
+    }
+    trap 'stop TERM' TERM; trap 'stop INT' INT; trap 'stop HUP' HUP
+    # in the background, so a trapped signal ends the wait at once
+    command -p timeout -k 2 "$deadline" "$BASH" "$0" __cb_supervise__ &
+    cpid=$!
+    wait "$cpid"; rc=$?
+    case $rc in
+      0) exit 0 ;;
+      124|137) fallback "credit-burn did not finish within its $deadline s deadline, at $(printf '%(%H:%M)T' -1)" ;;
+      3) fallback "credit-burn's line could not be written to $sdir/$NAME.line, at $(printf '%(%H:%M)T' -1)" ;;
+      *) fallback "credit-burn stopped without publishing (exit $rc), at $(printf '%(%H:%M)T' -1)" ;;
+    esac
+    ;;
+esac
+here=$(dirname "$0")
+. "$here/lib.sh"
+
+if [ "$1" = __cb_supervise__ ]; then
+  sdir=${CHECK_STATE_DIR:-$HOME/.local/state/checks}
+  work=''
+  trap '[ -z "$work" ] || rm -rf -- "$work"' EXIT
+  # the publish: check_emit on the system's tools, then the line read back; exit 0 only when it is there, else 3
+  publish() { # status fact
+    local got=''
+    [ -z "$work" ] || { rm -rf -- "$work"; work=''; }
+    # shellcheck disable=SC2030  # the system PATH for the publish only: the subshell is the point
+    ( PATH=/usr/local/bin:/usr/bin:/bin; check_emit "$NAME" "$1" "$2" "$NEXT" )
+    IFS= read -r got < "$sdir/$NAME.line" 2>/dev/null
+    [ "$got" = "CHECK $NAME $1 · $2 · $NEXT" ] && exit 0
+    exit 3
+  }
+  if ! { mkdir -p "$sdir" 2>/dev/null && work=$(mktemp -d "$sdir/.$NAME.XXXXXX") && resf=$(mktemp "$work/r.XXXXXX") \
+      && exec 5>"$resf" && rm -f -- "$resf"; }; then
+    publish fail "no private directory for the check's work under $sdir, at $(check_now)"
+  fi
+  if [ -n "${CHECK_CREDIT_WORK:-}" ]; then CB_WORK=$work "$CHECK_CREDIT_WORK" > /dev/null 2>&1; wrc=$?
+  else CB_WORK=$work "$BASH" "$0" __cb_work__ > /dev/null 2>&1; wrc=$?; fi
+  # the one record, read back through the fd (a fresh open of the unlinked file): at most 4096 bytes and its size
+  size=$(stat -L -c %s /proc/self/fd/5 2>/dev/null) || size=-1
+  rec=$(head -c 4097 /proc/self/fd/5 2>/dev/null && printf x) || rec=''
+  exec 5>&-
+  case $rec in
+    *x) rec=${rec%x} ;;
+    *) publish fail "the work's result could not be read back, at $(check_now)" ;;
+  esac
+  [ "$wrc" = 0 ] || publish fail "the work stopped (exit $wrc) without a whole result, at $(check_now)"
+  n=$(LC_ALL=C; printf '%s' "${#rec}")
+  [ "$n" = "$size" ] && [ "$size" -le 4096 ] || publish fail "the work's result is not one readable record ($size bytes), at $(check_now)"
+  [[ "$rec" == *$'\n' ]] || publish fail "the work's result was cut short (no end of record), at $(check_now)"
+  body=${rec%$'\n'}
+  [[ "$body" != *$'\n'* ]] || publish fail "the work's result holds more than one record, at $(check_now)"
+  st=${body%%$'\t'*} fact=${body#*$'\t'}
+  { [[ "$st" =~ ^(ok|warn|fail)$ ]] && [ "$fact" != "$body" ] && [ -n "$fact" ] && [[ "$fact" != *$'\t'* ]]; } \
+    || publish fail "the work's result is not a status and a fact, at $(check_now)"
+  publish "$st" "$fact"
+  # shellcheck disable=SC2317  # a guard: publish always exits
+  exit 3   # not reached: publish exits
+fi
+
+# the work (__cb_work__): its one result goes to the supervisor on fd 5, checked, never published from here
+check_emit() { printf '%s\t%s\n' "$2" "$3" >&5 || exit 1; exit 0; }
+{ : >&5; } 2>/dev/null || exit 2
 ANSWER_MAX=8388608   # bytes of forge's answer read at most; 2026-12-24's answer was about 60 KiB
 CONF_MAX=65536       # bytes of the conf read at most; the shipped one is under 300
 CONF_S=10            # seconds the conf may take to read
 DAY=86400
-DEADLINE_MAX=75      # seconds the whole check may take (CHECK_DEADLINE only shortens it)
-PUBLISH_S=34         # seconds kept for the publish: check_emit waits up to 30 s for the state lock
 forge_s=${CHECK_FORGE_TIMEOUT:-60}
 [[ "$forge_s" =~ ^([1-9]|[1-5][0-9]|60)$ ]] || forge_s=60
 read_s=${CHECK_READ_TIMEOUT:-10}
 [[ "$read_s" =~ ^([1-9]|10)$ ]] || read_s=10
-
-# ONE end-to-end deadline (xreview #219 r6.1). The script runs itself as the work (CREDIT_BURN_INNER=1) under
-# `timeout`, and only this outer part publishes: the work's result, or a fail when the work runs past the deadline or
-# stops without a result. Every step of the work is inside (the conf's realpath and jq, the window, forge, every read
-# of the answer), so no stall reaches the unit's TimeoutStartSec=120 and leaves the last result standing: deadline 75
-# + its KILL grace 2 + the publish PUBLISH_S 34 (check_emit's 30 s lock wait inside it) = 111 s.
-# A state directory that cannot take the publish: check_emit prints the line on stdout (the journal) before it touches
-# the state files, so the line is always out; credit-burn.line then keeps its last result until summary.sh calls it
-# stale (older than 2880 min).
-if [ -z "${CREDIT_BURN_INNER:-}" ]; then
-  deadline=${CHECK_DEADLINE:-$DEADLINE_MAX}
-  { [[ "$deadline" =~ ^[1-9][0-9]?$ ]] && [ "$deadline" -le "$DEADLINE_MAX" ]; } || deadline=$DEADLINE_MAX
-  sdir=${CHECK_STATE_DIR:-$HOME/.local/state/checks}
-  status=fail fact='' work='' res=''
-  trap '[ -z "$work" ] || rm -rf -- "$work"' EXIT
-  # the work's result comes back on fd 5, a file unlinked at once (nothing for a producer to find by listing)
-  if ! { mkdir -p "$sdir" 2>/dev/null && work=$(mktemp -d "$sdir/.$NAME.XXXXXX") && resf=$(mktemp "$work/r.XXXXXX") \
-      && exec 5>"$resf" && rm -f -- "$resf"; }; then
-    fact="no private directory for the check's work under $sdir, at $(check_now)"
-  else
-    CREDIT_BURN_INNER=1 CB_WORK=$work timeout -k 2 "$deadline" bash "$0" > /dev/null 2>&1; rc=$?
-    IFS= read -r res < /proc/self/fd/5
-    rst=${res%%$'\t'*} rfact=${res#*$'\t'}
-    if [ "$rc" = 0 ] && [[ "$rst" =~ ^(ok|warn|fail)$ ]] && [ "$rfact" != "$res" ] && [ -n "$rfact" ]; then
-      status=$rst fact=$rfact
-    elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
-      fact="credit-burn did not finish within its $deadline s deadline, at $(check_now)"
-    else
-      fact="credit-burn stopped without a result (exit $rc), at $(check_now)"
-    fi
-  fi
-  # the publish needs only the system's tools (no forge): a PATH of those, so nothing shadowing them on the unit's PATH
-  # can stall it; it is bounded by PUBLISH_S as well
-  # shellcheck disable=SC2016  # the child shell's arguments, expanded there
-  PATH=/usr/local/bin:/usr/bin:/bin timeout -k 2 "$PUBLISH_S" bash -c '. "$1/lib.sh"; check_emit "$2" "$3" "$4" "$5"' _ "$here" "$NAME" "$status" "$fact" "$NEXT"
-  exit 0
-fi
-
-# the work (CREDIT_BURN_INNER=1): its one result goes to the outer part on fd 5, never published from here
-check_emit() { printf '%s\t%s\n' "$2" "$3" >&5; exit 0; }
 tmp=${CB_WORK:-}
 [ -d "$tmp" ] || check_emit "$NAME" fail "no private directory for the check's work, at $(check_now)" "$NEXT"
 now=${CHECK_NOW:-$(date +%s)}
@@ -148,6 +221,7 @@ ulimit -c 0
 if ! { ans=$(mktemp "$tmp/a.XXXXXX") && exec 3>"$ans" && rm -f -- "$ans"; }; then
   check_emit "$NAME" fail "no private file for forge's answer, at $(check_now)" "$NEXT"
 fi
+# shellcheck disable=SC2031  # this is the work's own PATH; the publish's subshell PATH never reaches here
 env -i PATH="$PATH" HOME="$HOME" timeout -k 2 "$forge_s" forge spend --since "$since" --json 2>/dev/null < /dev/null 3>&- 5>&- \
   | timeout -k 2 "$((forge_s + 3))" head -c $((ANSWER_MAX + 1)) >&3
 st=("${PIPESTATUS[@]}"); frc=${st[0]} hrc=${st[1]}
@@ -186,7 +260,7 @@ wjson=$(jq -n -c '$ARGS.positional' --args "${win[@]}")
 
 # shellcheck disable=SC2016  # a jq program behind timeout: its $names are jq's
 r=$(timeout -k 2 "$read_s" jq -r -s --arg since "$since" --arg today "$today" --arg expday "$expday" --argjson win "$wjson" --argjson aliases "$aliases" \
-  --argjson total "$total" --argjson now "$now" --argjson exp "$exp" --argjson target "$target" '
+  --argjson total "$total" '
   def day: . as $d | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
     and (try (strptime("%Y-%m-%d") | mktime | strftime("%Y-%m-%d") == $d) catch false);
   def name: type == "string" and length > 0;
@@ -222,15 +296,7 @@ r=$(timeout -k 2 "$read_s" jq -r -s --arg since "$since" --arg today "$today" --
         | ($c | map(select(.day | IN($win[])) | .spend_usd) | add // 0) as $wsum
         | ($total - $spent | if . < 0 then 0 else . end) as $left
         | (if ($win | length) == 0 then null else $wsum / ($win | length) end) as $rate
-        # the projected burn-out instant, rounded up (a reading never lands earlier than it is)
-        | (if $left <= 0 then "spent" elif $rate == null then "unknown" elif $rate == 0 then "never"
-           else ($now + $left / $rate * 86400 | ceil) | if . > $now + 3650 * 86400 then "far" else . end end) as $out
-        | (if $left <= 0 or $now >= $exp then ["none", 0]
-           elif $target > $now then ["margin", $left / (($target - $now) / 86400)]
-           else ["expiry", $left / (($exp - $now) / 86400)] end) as $goal
-        | (if $rate == null or $rate == 0 or $now >= $exp then $left
-           else ($left - $rate * ($exp - $now) / 86400) | if . < 0 then 0 else . end end) as $unspent
-        | ["OK", $spent, $left, $tday, ($rate // "unknown"), $out, $goal[0], $goal[1], $unspent] | map(tostring) | join("\t")
+        | ["OK", $spent, $left, $tday, ($rate // "unknown")] | map(tostring) | join("\t")
         end
         end
     end
@@ -240,8 +306,30 @@ case $jrc in
   124|137) check_emit "$NAME" fail "forge spend answer not read within $read_s s, at $(check_now)" "$NEXT" ;;
   *) r=$'BAD\tforge spend answer is not one JSON object' ;;
 esac
-IFS=$'\t' read -r rok spent left tday rate burnout goal goalrate unspent <<<"$r"
+IFS=$'\t' read -r rok spent left tday rate <<<"$r"
 [ "$rok" = OK ] || check_emit "$NAME" fail "${spent:-forge spend answer not read}, at $(check_now)" "$NEXT"
+
+# the clock again, right before the time-dependent arithmetic (xreview #222 r1.5): the reading above may have taken
+# up to its bound, and expiry, the margin date or burn-out can fall inside it. The same rules as after acquisition.
+if [ -n "${CHECK_NOW:-}" ]; then now3=${CHECK_NOW_FINAL:-$now}; else now3=$(date +%s); fi
+[[ "$now3" =~ ^(0|[1-9][0-9]{0,11})$ ]] || check_emit "$NAME" fail "bad CHECK_NOW_FINAL, at $(check_now)" "$NEXT"
+[ "$now3" -ge "$now" ] || check_emit "$NAME" fail "the clock went back while the answer was read, at $(check_now)" "$NEXT"
+[ "$(date -u -d "@$now3" +%F)" = "$day0" ] || check_emit "$NAME" fail "the reading crossed a UTC day (began $day0), at $(check_now)" "$NEXT"
+now=$now3
+# shellcheck disable=SC2016  # a jq program behind timeout: its $names are jq's
+c=$(timeout -k 2 "$read_s" jq -n -r --argjson left "$left" --arg rate "$rate" --argjson now "$now" --argjson exp "$exp" --argjson target "$target" '
+  ($rate | if . == "unknown" then null else tonumber end) as $rate
+  # the projected burn-out instant, rounded up (a reading never lands earlier than it is)
+  | (if $left <= 0 then "spent" elif $rate == null then "unknown" elif $rate == 0 then "never"
+     else ($now + $left / $rate * 86400 | ceil) | if . > $now + 3650 * 86400 then "far" else . end end) as $out
+  | (if $left <= 0 or $now >= $exp then ["none", 0]
+     elif $target > $now then ["margin", $left / (($target - $now) / 86400)]
+     else ["expiry", $left / (($exp - $now) / 86400)] end) as $goal
+  | (if $rate == null or $rate == 0 or $now >= $exp then $left
+     else ($left - $rate * ($exp - $now) / 86400) | if . < 0 then 0 else . end end) as $unspent
+  | ["OK", $out, $goal[0], $goal[1], $unspent] | map(tostring) | join("\t")' 2>/dev/null) || c=
+IFS=$'\t' read -r cok burnout goal goalrate unspent <<<"$c"
+[ "$cok" = OK ] || check_emit "$NAME" fail "the projection could not be computed within $read_s s, at $(check_now)" "$NEXT"
 
 if [ "$rate" = unknown ]; then ratetxt="rate unknown (no complete UTC day since the grant yet)"
 else ratetxt="rate $(m "$rate")/day over ${win[0]:5}..${win[-1]:5} UTC"; fi
@@ -265,4 +353,15 @@ case $goal in
   expiry) goaltxt="target $(m "$goalrate")/day to burn out by expiry (the $margin-day margin date has passed)" ;;
   *) if [ "$burnout" = spent ]; then goaltxt="target $(m 0)/day (nothing left)"; else goaltxt="target $(m 0)/day (expired)"; fi ;;
 esac
-check_emit "$NAME" "$status" "$label: $(m "$spent") spent, $(m "$left") left of $(m "$total") (expires $(when "$exp")); today $(m "$tday"); $ratetxt; burns out $burn; $goaltxt, at $(check_now)" "$NEXT"
+# the last guard before the line (xreview #222 r1.5): judged at $now, so the line stands only if the clock has not
+# gone back, at most 2 s have passed, and no decision boundary (expiry, the margin date, the end of the UTC day) fell
+# in between; otherwise the decision is not trusted
+line="$label: $(m "$spent") spent, $(m "$left") left of $(m "$total") (expires $(when "$exp")); today $(m "$tday"); $ratetxt; burns out $burn; $goaltxt, at $(check_now)"
+eod=$(( $(date -u -d "$day0" +%s) + DAY ))
+if [ -n "${CHECK_NOW:-}" ]; then now4=$now; else now4=$(date +%s); fi
+for b in "$exp" "$target" "$eod"; do
+  if [ "$now4" -lt "$now" ] || [ "$((now4 - now))" -gt 2 ] || { [ "$b" -gt "$now" ] && [ "$b" -le "$now4" ]; }; then
+    check_emit "$NAME" fail "the judgement took $((now4 - now)) s or crossed a decision boundary (expiry, the margin date or a UTC day), so it is not published, at $(check_now)" "$NEXT"
+  fi
+done
+check_emit "$NAME" "$status" "$line" "$NEXT"

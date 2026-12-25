@@ -17,7 +17,8 @@
 # runway is named with its consumers like any other (the probe is told the level it warns at this run).
 # Inputs (tests): CHECK_HOSTS (default "serialhub gpu0 gpu1"), CHECK_DISK_FAIL_G (10), CHECK_DISK_WARN_G (25),
 # CHECK_DISK_DIRS (default below), CHECK_DISK_SSH (a command taking the host and the remote command, as ssh does),
-# CHECK_DISK_RUNWAY_H (3, 1 to 99), CHECK_DISK_NOW (the clock, epoch seconds; default date +%s).
+# CHECK_DISK_RUNWAY_H (3, 1 to 99), CHECK_DISK_NOW (the clock: epoch seconds, or @FILE to read the seconds from FILE at
+# every reading, so a test can move it while hosts are read; default date +%s, read again for each host).
 set -uo pipefail
 here=$(dirname "$0")
 . "$here/lib.sh"
@@ -46,7 +47,7 @@ for d in "${dirs[@]}"; do
 done
 # the probe prints a line per dir and two for docker, so more dirs than 62 could not be answered within the bound
 [ ${#dirs[@]} -le $((USES_MAX - 2)) ] || check_emit "$NAME" fail "too many dir entries in CHECK_DISK_DIRS (over $((USES_MAX - 2))), at $(check_now)" "$NEXT"
-declare -A isdir prev_t prev_f now_f inlist
+declare -A isdir prev_t prev_f now_f now_t inlist
 for h in "${hosts[@]}"; do inlist[$h]=1; done
 # The last readings (xreview #221 r1 #3-#6). The lock is taken before the read and held to after the write (fd 7 stays
 # open until the script exits), so two runs never interleave a read and a write; a run that cannot have it at once
@@ -65,8 +66,18 @@ if mkdir -p "$state_dir" 2>/dev/null && [ ! -L "$lock_file" ] && { [ ! -e "$lock
    && exec 7>>"$lock_file" 2>/dev/null && flock -n 7; then
   have_state=1
 fi
-NOW=${CHECK_DISK_NOW-$(date +%s)}
-[[ "$NOW" =~ ^[1-9][0-9]{0,11}$ ]] || check_emit "$NAME" fail "bad clock (no epoch seconds to rate a fall by), at $(check_now)" "$NEXT"
+# clock: epoch seconds, read for each host just before its probe (df is the probe's first read), so each reading
+# carries its own time and a slow host never lends its delay to the next one's rate (xreview #221 r3 #2)
+clock() {
+  local c
+  case ${CHECK_DISK_NOW-} in
+    @?*) c=$(head -c 32 -- "${CHECK_DISK_NOW#@}" 2>/dev/null | tr -d '\n') ;;
+    *) c=${CHECK_DISK_NOW-$(date +%s)} ;;
+  esac
+  [[ "$c" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+  printf '%s' "$c"
+}
+clock >/dev/null || check_emit "$NAME" fail "bad clock (no epoch seconds to rate a fall by), at $(check_now)" "$NEXT"
 declare -A occ
 if [ "$have_state" = 1 ] && [ -f "$free_file" ] && [ ! -L "$free_file" ]; then
   raw=$(head -c 16385 -- "$free_file" 2>/dev/null | tr '\000' '\001'; printf x); raw=${raw%x}
@@ -75,7 +86,7 @@ if [ "$have_state" = 1 ] && [ -f "$free_file" ] && [ ! -L "$free_file" ]; then
     last=$(( ${#S[@]} - 1 )) term=0
     [[ "$raw" == *$'\n' ]] && term=1
     for i in "${!S[@]}"; do
-      l=${S[i]} ph=${S[i]%% *}
+      l=${S[i]} ph=${S[i]#"${S[i]%%[![:space:]]*}"}; ph=${ph%%[[:space:]]*}   # the first field, by any whitespace (r3 #1)
       [ -n "$ph" ] && [ -n "${inlist[$ph]-}" ] || continue
       occ[$ph]=$(( ${occ[$ph]:-0} + 1 ))
       { [ "$i" -lt "$last" ] || [ "$term" = 1 ]; } || continue      # an unterminated last line is never read
@@ -87,10 +98,10 @@ if [ "$have_state" = 1 ] && [ -f "$free_file" ] && [ ! -L "$free_file" ]; then
 fi
 # falling HOST FREE_KB: the clause when the host fell since a reading in the window and would reach the fail floor
 # within RUNWAY_H hours at that rate; nothing otherwise (a host already under the floor fails without it)
-falling() {
+falling() { # host free_kb time
   local t0=${prev_t[$1]-} f0=${prev_f[$1]-} dt
   [ -n "$t0" ] || return 0
-  dt=$((NOW - t0))
+  dt=$(($3 - t0))
   [ "$dt" -ge "$RATE_MIN_S" ] && [ "$dt" -le "$RATE_MAX_S" ] && [ "$f0" -gt "$2" ] && [ "$2" -ge "$fail_kb" ] || return 0
   awk -v f0="$f0" -v f="$2" -v dt="$dt" -v fl="$fail_kb" -v rh="$RUNWAY_H" -v fg="$FAIL_G" 'BEGIN {
     rate = (f0 - f) / dt; left = (f - fl) / rate          # KiB a second; seconds to the floor
@@ -103,10 +114,10 @@ falling() {
 # (r1 #2): the warn line, or higher when the host's last reading says that a fall to below it would reach the floor
 # within the runway. At free f, dt after reading f0, with R the runway in seconds: (f - fl) * dt / (f0 - f) <= R
 # exactly when f <= (fl * dt + R * f0) / (dt + R); the integer after that is the probe's strict "under".
-thr_for() {
+thr_for() { # host time
   local t0=${prev_t[$1]-} f0=${prev_f[$1]-} dt
   [ -n "$t0" ] || { printf '%s' "$warn_kb"; return; }
-  dt=$((NOW - t0))
+  dt=$(($2 - t0))
   [ "$dt" -ge "$RATE_MIN_S" ] && [ "$dt" -le "$RATE_MAX_S" ] || { printf '%s' "$warn_kb"; return; }
   awk -v f0="$f0" -v dt="$dt" -v fl="$fail_kb" -v r="$((RUNWAY_H * 3600))" -v w="$warn_kb" 'BEGIN {
     t = int((fl * dt + r * f0) / (dt + r)) + 1; if (t > 999999999999999) t = 999999999999999
@@ -133,7 +144,8 @@ for h in "${hosts[@]}"; do
   # Row d200a7a2: at most ANSWER_MAX bytes and one more are read, so a host cannot make the CHECK buffer an endless
   # answer; the extra byte tells an answer that fits exactly from one that is longer. Longer is UNREAD, checked before
   # the transport's exit (cutting the read can end the transport with SIGPIPE), and nothing of it is shown.
-  thr=$(thr_for "$h")
+  th=$(clock) || check_emit "$NAME" fail "bad clock (no epoch seconds to rate a fall by), at $(check_now)" "$NEXT"
+  thr=$(thr_for "$h" "$th")
   [[ "$thr" =~ ^[0-9]{1,15}$ ]] || thr=$warn_kb
   out=$(probe "$h" "$thr" 2>/dev/null | head -c $((ANSWER_MAX + 1)) | tr '\000' '\001'; r=$?; printf x; exit "$r"); prc=$?
   out=${out%x}
@@ -178,7 +190,7 @@ for h in "${hosts[@]}"; do
     else odd=1; fi
   done
   [ "$odd" = 0 ] || { unread+=("$h UNREAD (answer not in the probe shape)"); continue; }
-  now_f[$h]=$free fall=$(falling "$h" "$free")
+  now_f[$h]=$free now_t[$h]=$th fall=$(falling "$h" "$free" "$th")
   for label in "${!sum[@]}"; do items+=("${sum[$label]}"$'\t'"$label"); done
   if [ "$free" -ge "$warn_kb" ] && [ -z "$fall" ]; then fine+=("$h $(gib "$free") free"); continue; fi
   note="$note$dirnote$noio"
@@ -199,8 +211,8 @@ if [ "$have_state" = 1 ] && [ ! -L "$free_file" ] && tmpf=$(mktemp "$state_dir/$
   declare -A put=()
   for h in "${hosts[@]}"; do
     [ -z "${put[$h]-}" ] || continue; put[$h]=1
-    if [ -n "${now_f[$h]-}" ] && ! { [ -n "${prev_t[$h]-}" ] && [ "${prev_t[$h]}" -gt "$NOW" ]; }; then
-      printf '%s %s %s\n' "$h" "$NOW" "${now_f[$h]}"
+    if [ -n "${now_f[$h]-}" ] && ! { [ -n "${prev_t[$h]-}" ] && [ "${prev_t[$h]}" -gt "${now_t[$h]}" ]; }; then
+      printf '%s %s %s\n' "$h" "${now_t[$h]}" "${now_f[$h]}"
     elif [ -n "${prev_t[$h]-}" ]; then printf '%s %s %s\n' "$h" "${prev_t[$h]}" "${prev_f[$h]}"; fi
   done > "$tmpf" && mv -f -T -- "$tmpf" "$free_file" || rm -f -- "$tmpf"   # -T: never into a dir a link names (r1 #4)
 fi

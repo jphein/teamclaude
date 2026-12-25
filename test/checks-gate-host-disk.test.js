@@ -793,8 +793,9 @@ test('RUNWAY: a host under 25 G names its fall after its consumers; one under th
 });
 test('RUNWAY: no rate from a reading under 10 min or over 3 h old, from the future, from a rise, or from a bad state line', () => {
   const low = { gpu0: { free: 28 * G } }; const high = { gpu0: { free: 40 * G } };
+  // from 100 G, any of these would warn if its reading were taken (xreview #221 r3 #3): ok proves it was not
   for (const dt of [599, 10801, -3600]) {
-    const [, b] = series([[T0, high], [T0 + dt, low]]);
+    const [, b] = series([[T0, { gpu0: { free: 100 * G } }], [T0 + dt, low]]);
     assert.match(b, /^CHECK gate-host-disk ok · gpu0 28\.0G free, at /, `${dt}: ${b}`);
   }
   for (const dt of [600, 10800]) {   // the window's ends are inside it
@@ -921,10 +922,32 @@ test('RUNWAY: a second occurrence of a host counts though malformed or untermina
   assert.equal(rated(`${good}gpu0 ${T0} ${40 * G}`), false, 'an unterminated duplicate');
   assert.equal(rated(`${good}gpu0 x y\n`), false, 'a malformed duplicate');
   assert.equal(rated(`${good}gpu0\n`), false, 'a bare duplicate name');
+  assert.equal(rated(`${good}gpu0\tjunk\n`), false, 'a tab-separated duplicate');
+  assert.equal(rated(`${good} gpu0 ${T0} ${40 * G}\n`), false, 'a duplicate after leading whitespace');
   const pad = (n) => { const unit = `zz ${T0} 1\n`; let t = unit.repeat(Math.floor((n - 1) / unit.length)); t += 'z'.repeat(n - t.length - 1) + '\n'; return t; };
   const exact = good + pad(16384 - good.length);
   assert.equal(Buffer.byteLength(exact), 16384);
   assert.equal(rated(exact), true, 'exactly 16 KiB is read');
   assert.equal(rated(`${exact}x`), false, 'one byte over 16 KiB: nothing of it is read');
   assert.equal(rated(`${exact}${good}`), false, 'a duplicate past 16 KiB cannot hide');
+});
+
+// xreview #221 r3 #2: each host's reading carries the time it was taken, not the run's start
+test('RUNWAY: each reading is stamped when its host is read: a slow host before it never changes the next one\'s rate', () => {
+  const state = fresh(); const clk = join(state, 'clock');
+  writeFileSync(join(state, 'gate-host-disk.free'), `a ${T0} ${40 * G}\nb ${T0} ${40 * G}\n`);
+  writeFileSync(clk, `${T0 + 3000}\n`);
+  const f = fleet({ a: { free: 40 * G }, b: { free: 33 * G } });
+  // host a's probe takes 10 minutes: the clock moves on while it is read
+  const slow = join(f.d, 'slow-ssh');
+  writeFileSync(slow, `#!/bin/bash\n[ "$1" = a ] && echo ${T0 + 3600} > '${clk}'\nexec '${f.ssh}' "$@"\n`, { mode: 0o755 });
+  const r = check(f, { CHECK_STATE_DIR: state, CHECK_DISK_SSH: slow, CHECK_DISK_NOW: `@${clk}` });
+  // b fell 7 G in 3600 s (7.0 G/h, the floor 3.3 h away): ok. Stamped at the run's start it would be 8.4 G/h and warn
+  assert.match(r.line, /^CHECK gate-host-disk ok · a 40\.0G free; b 33\.0G free, at /, r.line);
+  assert.equal(readFileSync(join(state, 'gate-host-disk.free'), 'utf8'), `a ${T0 + 3000} ${40 * G}\nb ${T0 + 3600} ${33 * G}\n`);
+  // a clock file that does not hold epoch seconds is a bad clock, before any ssh
+  writeFileSync(clk, 'soon\n');
+  const g = fleet({ a: { free: 40 * G } });
+  assert.match(check(g, { CHECK_STATE_DIR: fresh(), CHECK_DISK_NOW: `@${clk}` }).line, /^CHECK gate-host-disk fail · bad clock/);
+  assert.deepEqual(sshCalls(g), [], 'ssh ran');
 });

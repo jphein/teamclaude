@@ -217,7 +217,9 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
   unread keeps its last line. The file is read and written under `gate-host-disk.free.lock`, held from before the
   read to after the write: a run that cannot have it at once (another run in flight) rates nothing and writes
   nothing. The lock path must be absent or a regular file (a FIFO there would block the open itself); the clock is
-  read after the lock is had, and a stored reading stamped later than this run's clock is kept, never replaced by an
+  read after the lock is had and again for each host just before its probe (df is the probe's first read), so each
+  reading carries its own time and a slow host never lends its delay to the next one's rate; a stored reading
+  stamped later than the new one is kept, never replaced by an
   older one. The next run takes a rate only from a reading 10 min to
   3 h old that was higher than now. If the host would reach the fail floor within `CHECK_DISK_RUNWAY_H` hours
   (default 3, 1 to 99, its end included) at that rate, it warns, even above 25 G, with
@@ -226,13 +228,13 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
   reading gives), so a host that warns by its runway is named with its consumers like any other. A host already under
   the floor fails as before, without the clause. No rate, never a guessed one, from: a reading under 10 min or over
   3 h old, one from the future, a rise, a line that is not three plain fields for a listed host, a host named more
-  than once (any line whose first field is that host counts, malformed or unterminated too), a NUL (made a visible
+  than once (any line whose first whitespace-separated field is that host counts, malformed or unterminated too), a NUL (made a visible
   byte before bash reads it), an unterminated last line, a file over 16 KiB (read whole or not at all), or a state
   path that is a symlink (left as it is: never read, never written through, never replaced; the new file is renamed
   with `mv -T`, so never moved into a dir a link names).
   The file is replaced by a rename, so a failed write only costs the next run its rate. The state dir is the
   account's own (as for every `.line` file): the lock and the checks guard against overlapping runs and a damaged
-  file, not against another writer with the same account. `CHECK_DISK_NOW` (epoch seconds) is the clock for tests; a bad clock or runway value
+  file, not against another writer with the same account. `CHECK_DISK_NOW` (epoch seconds, or `@FILE` read at every reading) is the clock for tests; a bad clock or runway value
   fails before any ssh.
 - **UNREAD.** The answer is taken as bytes: a NUL becomes a visible byte before bash reads it (bash drops NULs,
   and the digits around one would join), and trailing lines are kept, so a NUL or a blank line anywhere breaks the

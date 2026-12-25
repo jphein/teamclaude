@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyRequestListener } from '../src/server.js';
 
@@ -26,6 +27,8 @@ async function listen(handler) {
 
 // Records what reached upstream, the body included: registration and session
 // creation are POSTs, and relayStream pipes their body rather than buffering it.
+// The case's tag (x-test-case, sent by through()) is recorded too: see the stray case at the end.
+const TAG = 'x-test-case';
 function recordingUpstream() {
   const seen = [];
   return listen(async (req, res) => {
@@ -35,6 +38,8 @@ function recordingUpstream() {
       method: req.method,
       url: req.url,
       authorization: req.headers.authorization || null,
+      tag: req.headers[TAG] || null,
+      userAgent: req.headers['user-agent'] || null,
       body: Buffer.concat(chunks).toString('utf8'),
     });
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -42,17 +47,26 @@ function recordingUpstream() {
   }).then(r => ({ ...r, seen }));
 }
 
-async function through(accountManager, method, path, body, options = {}) {
-  const { server: upstream, port, seen } = await recordingUpstream();
+// `seen` holds only the requests that carry this case's tag, i.e. that came through this case's proxy; anything else
+// that reached the stub is in `strays` and is printed, so a stray names its sender (method, path, user agent) in the
+// run's log. `stray: true` sends one such outside request first (the stray case).
+async function through(accountManager, method, path, body, { stray = false, ...options } = {}) {
+  const { server: upstream, port, seen: all } = await recordingUpstream();
   const listener = createProxyRequestListener({ ...options, accountManager, upstream: `http://127.0.0.1:${port}` });
   const { server: proxy, port: proxyPort } = await listen(listener);
+  const tag = randomUUID();
   try {
+    if (stray) await (await fetch(`http://127.0.0.1:${port}/stray-from-another-process`, { method: 'POST', body: '{}' })).text();
     const res = await fetch(`http://127.0.0.1:${proxyPort}${path}`, {
       method,
-      headers: { authorization: 'Bearer client-own-token', ...(body && { 'content-type': 'application/json' }) },
+      headers: { authorization: 'Bearer client-own-token', [TAG]: tag, ...(body && { 'content-type': 'application/json' }) },
       body,
     });
-    return { status: res.status, text: await res.text(), seen };
+    const text = await res.text();
+    const seen = all.filter(r => r.tag === tag);
+    const strays = all.filter(r => r.tag !== tag);
+    for (const s of strays) console.log(`stray request at the stub for ${method} ${path}: ${s.method} ${s.url} ua=${s.userAgent}`);
+    return { status: res.status, text, seen, strays };
   } finally {
     proxy.closeAllConnections?.(); proxy.close();
     upstream.close();

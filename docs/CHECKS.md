@@ -369,4 +369,7 @@ systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-
 5. Add tests in `test/checks.test.js`, and show one red perturbation per guard. A CHECK whose tests run for more
    than about 15 s gets its own `test/checks-<name>.test.js` (like install, forge-models and security-scan), with
    the shared harness from `test-helpers/checks-harness.js`. Each test file must stay well inside the runner's
-   120 s per-file timeout under load.
+   120 s per-file timeout under load: under half of it, measured alone on a loaded test host. A file past that is
+   split by theme, as security-scan is (`checks-security-scan.test.js` for the probes, the VM and the rows,
+   `checks-security-scan-upstream.test.js` for upstream commits, dependency PRs and compose diffs, both on
+   `test-helpers/security-scan-harness.js`).

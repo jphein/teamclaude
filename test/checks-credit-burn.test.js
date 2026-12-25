@@ -402,3 +402,16 @@ test('credit-burn: a detached child that keeps appending to the answer after for
   assert.match(r.line, /^CHECK credit-burn ok /, r.line);
   assert.deepEqual(readdirSync(state).filter((f) => f.startsWith('.')), [], 'a temporary file was left behind');
 });
+
+// mutant M5 (round 3) read the live answer with jq and stayed green: a child's timing cannot pin it, so the source
+// does. The live answer file is named twice, as forge's stdout and as the one copy's source; every check judges $snap.
+test('credit-burn: only forge\'s redirect and the one copy name the live answer; the checks name the snapshot', () => {
+  const src = readFileSync(join(C, 'credit-burn.sh'), 'utf8');
+  const uses = src.split('\n').filter((l) => l.includes('"$tmp/answer"') && !l.trim().startsWith('#'));
+  assert.equal(uses.length, 2, uses.join('\n'));
+  assert.match(uses[0], /forge spend --since .* > "\$tmp\/answer" 2>\/dev\/null$/);
+  assert.match(uses[1], /head -c \$\(\(ANSWER_MAX \+ 1\)\) -- "\$tmp\/answer" > "\$snap"/);
+  assert.match(src, /stat -c %s -- "\$snap"/);
+  assert.match(src, /tr -d '\\000' < "\$snap"/);
+  assert.match(src, /end' "\$snap" 2>\/dev\/null\) \|\| r=/);
+});

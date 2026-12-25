@@ -341,29 +341,36 @@ test('credit-burn: a CHECK_NOW with a leading zero is a fresh fail over the last
 
 // xreview #219 r4.1: a child still holding forge's stdout (even one that left forge's process group with setsid) is a
 // writer that outlived forge: the answer is not known to be finished, so it is killed and the reading fails, at once
-test('credit-burn: a forge that exits 0 and leaves a detached child on its stdout is a fail, killed, and never holds the check', () => {
+// xreview #219 r5.1-3: forge's stdout is a pipe the check's own head reads; a child that left forge's group and kept
+// stdout keeps the pipe from its end, so the read deadline (forge's + 3 s) ends it as a fail. Nothing is hunted.
+test('credit-burn: a forge that exits 0 and leaves a detached child on its stdout is a fail at the read deadline', () => {
   const d = fresh(); const pidf = join(d, 'pid'); const state = fresh();
   const rich = spend([row('2026-12-10', 'jobs', 500)]);
   const started = Date.now();
-  const r = check(rich, { after: `setsid sleep 60 &\necho $! > '${pidf}'\n`, env: { CHECK_STATE_DIR: state } });
+  const r = check(rich, { after: `setsid sleep 30 &\necho $! > '${pidf}'\n`, env: { CHECK_STATE_DIR: state, CHECK_FORGE_TIMEOUT: '2' } });
   const took = Date.now() - started;
-  // running: in /proc and not a zombie (a killed orphan is a zombie until its new parent reaps it)
-  const pid = Number(readFileSync(pidf, 'utf8')); let alive = false;
-  try { alive = readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '')[0] !== 'Z'; } catch { /* gone */ }
-  if (alive) process.kill(pid);
-  assert.ok(took < 20_000, `held for ${took} ms`);
-  fails(r, /a writer outlived forge/, 'setsid child on stdout');
-  assert.equal(alive, false, 'the writer was left running');
+  try { process.kill(Number(readFileSync(pidf, 'utf8'))); } catch { /* gone */ }
+  assert.ok(took < 15_000, `held for ${took} ms`);
+  fails(r, /a writer outlived forge or forge timed out \(no end of its output within 5 s\)/, 'setsid child on stdout');
   assert.deepEqual(readdirSync(state).filter((f) => f.startsWith('.')), [], 'a temporary directory was left behind');
 });
 
-test('credit-burn: what forge can write to disk is bounded near the 8 MiB limit, not by its own appetite', () => {
-  const marker = join(fresh(), 'size');
-  const r = check(spend([]), { after: `head -c 20000000 /dev/zero 2>/dev/null\nstat -L -c %s /proc/$$/fd/1 > '${marker}'\n` });
+test('credit-burn: forge writes to a pipe, never a file, and an answer over 8 MiB is a fail', () => {
+  const marker = join(fresh(), 'fd1');
+  const r = check(spend([]), { after: `readlink /proc/$$/fd/1 > '${marker}'\nhead -c 20000000 /dev/zero 2>/dev/null\n` });
   fails(r, /forge spend answer over 8 MiB/, 'a 20 MB answer');
-  const wrote = Number(readFileSync(marker, 'utf8'));
-  // above the limit, so the marker read forge's answer file and not something empty
-  assert.ok(wrote > 8 * 1024 * 1024 && wrote <= 8 * 1024 * 1024 + 1024, `forge wrote ${wrote} bytes`);
+  assert.match(readFileSync(marker, 'utf8'), /^pipe:/, 'forge was given a path');
+});
+
+// xreview #219 r5.3: with a path, a child could swap the answer for a FIFO and stall the check's read; forge has none
+test('credit-burn: a forge that tries to swap its answer for a FIFO finds only a pipe: the reading is ok and not held', () => {
+  const marker = join(fresh(), 'fd1');
+  const rich = spend([row('2026-12-10', 'jobs', 500)]);
+  const started = Date.now();
+  const r = check(rich, { after: `p=$(readlink /proc/$$/fd/1)\necho "$p" > '${marker}'\ncase $p in /*) rm -f "$p" && mkfifo "$p" ;; esac\n` });
+  assert.ok(Date.now() - started < 20_000, 'held');
+  assert.match(readFileSync(marker, 'utf8'), /^pipe:/, 'forge was given a path');
+  assert.match(r.line, /^CHECK credit-burn ok /, r.line);
 });
 
 // xreview #219 r3.1: the check under a 1 GiB address-space cap and a 20 s deadline, with a forge that only logs: an
@@ -405,36 +412,23 @@ test('credit-burn: a detached child that keeps appending to the answer after for
   const d = fresh(); const pidf = join(d, 'pid'); const state = fresh();
   const rich = spend([row('2026-12-10', 'jobs', 500)]);
   // forge waits until the child is mid-stream, then exits: about one 16-byte write a millisecond, for 2 s after it
-  const r = check(rich, { after: `setsid bash -c 'end=$((SECONDS + 3)); while [ $SECONDS -lt $end ]; do printf "%16s" " "; sleep 0.001; done' &\necho $! > '${pidf}'\nsleep 0.3\n`, env: { CHECK_STATE_DIR: state } });
+  const r = check(rich, { after: `setsid bash -c 'end=$((SECONDS + 10)); while [ $SECONDS -lt $end ]; do printf "%16s" " "; sleep 0.001; done' &\necho $! > '${pidf}'\nsleep 0.3\n`, env: { CHECK_STATE_DIR: state, CHECK_FORGE_TIMEOUT: '2' } });
   try { process.kill(Number(readFileSync(pidf, 'utf8'))); } catch { /* already gone */ }
-  fails(r, /a writer outlived forge/, 'appending child');
+  fails(r, /a writer outlived forge or forge timed out/, 'appending child');
   assert.deepEqual(readdirSync(state).filter((f) => f.startsWith('.')), [], 'a temporary file was left behind');
 });
 
-// mutant M5 (round 3) read the live answer with jq and stayed green: a child's timing cannot pin it, so the source
-// does. The live answer file is named twice, as forge's stdout and as the one copy's source; every check judges $snap.
-test('credit-burn: only forge\'s redirect, the writers\' check and the one copy name the live answer; the checks name the snapshot', () => {
-  const src = readFileSync(join(C, 'credit-burn.sh'), 'utf8');
-  const uses = src.split('\n').filter((l) => l.includes('"$tmp/answer"') && !l.trim().startsWith('#'));
-  assert.equal(uses.length, 3, uses.join('\n'));
-  assert.match(uses[0], /forge spend --since .* > "\$tmp\/answer" 2>\/dev\/null < \/dev\/null$/);
-  assert.match(uses[1], /^holders=\$\(fuser "\$tmp\/answer" 2>\/dev\/null\); hrc=\$\?$/);
-  assert.match(src, /^case \$tmp in \/\*\) ;; \*\) tmp=\$PWD\/\$tmp ;; esac$/m);
-  assert.match(uses[2], /head -c \$\(\(ANSWER_MAX \+ 1\)\) -- "\$tmp\/answer" > "\$snap"/);
-  assert.match(src, /stat -c %s -- "\$snap"/);
-  assert.match(src, /tr -d '\\000' < "\$snap"/);
-  assert.match(src, /end' "\$snap" 2>\/dev\/null\) \|\| r=/);
-});
 
 // xreview #219 r4.1 (the reviewer's case): forge prints a complete-looking answer, leaves a child in its process group
 // that appends a second document a second later, and exits 0. A snapshot at forge's exit reads the first document
-// (ok); the producer's answer is malformed. Any process left in forge's group fails the reading.
+// (ok); the producer's answer is malformed. Through the pipe the check reads to the end of every writer's output, so
+// it reads both documents and refuses them.
 test('credit-burn: a child left in forge\'s process group that appends a second document after forge exits 0 is a fail', () => {
   const rich = spend([row('2026-12-10', 'jobs', 500)]);
   const started = Date.now();
   const r = check(rich, { after: `( sleep 1; printf '{"ok":true}\\n' ) &\n` });
   assert.ok(Date.now() - started < 20_000, 'held');
-  fails(r, /a writer outlived forge/, 'second document');
+  fails(r, /forge spend answer is not one JSON object/, 'second document');
 });
 
 // xreview #219 r4.2: the decision uses the clock after acquisition. CHECK_NOW_AFTER (only with CHECK_NOW) stands in
@@ -462,20 +456,25 @@ test('credit-burn: an acquisition that crosses a UTC day, a clock that went back
 
 // the group half of r4.1: a child that stays in forge's group but closed forge's stdout holds no fd on the answer
 // (fuser cannot see it) and could still reopen and write it by path; it is a writer that outlived forge
-test('credit-burn: a child left in forge\'s group that closed its stdout is a writer that outlived forge: killed, a fail', () => {
+// a child that closed forge's stdout holds neither the pipe nor any path to the answer: it cannot change what is read
+test('credit-burn: a child left in forge\'s group that closed its stdout cannot reach the answer: the reading is ok', () => {
   const d = fresh(); const pidf = join(d, 'pid');
   const rich = spend([row('2026-12-10', 'jobs', 500)]);
   const r = check(rich, { after: `( exec >/dev/null; exec sleep 30 ) &\necho $! > '${pidf}'\n` });
-  const pid = Number(readFileSync(pidf, 'utf8')); let alive = false;
-  try { alive = readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '')[0] !== 'Z'; } catch { /* gone */ }
-  if (alive) process.kill(pid);
-  fails(r, /a writer outlived forge \(1 process\(es\), killed\)/, 'group child without stdout');
-  assert.equal(alive, false, 'the group child was left running');
+  try { process.kill(Number(readFileSync(pidf, 'utf8'))); } catch { /* gone */ }
+  assert.match(r.line, /^CHECK credit-burn ok /, r.line);
 });
 
-test('credit-burn: when fuser or pgrep cannot tell (exit 2: a pgrep without -r, say), the reading fails', () => {
+// xreview #219 r5.3: every bounded step that runs out of time publishes a fail (never the service's own 120 s)
+test('credit-burn: a stalled read of the answer (the NUL test, the reading) is a fail within CHECK_READ_TIMEOUT', () => {
   const rich = spend([row('2026-12-10', 'jobs', 500)]);
-  for (const tool of ['fuser', 'pgrep']) {
-    fails(check(rich, { tools: { [tool]: '#!/bin/sh\nexit 2\n' } }), new RegExp(`could not tell whether a writer outlived forge \\(${tool} exit 2\\)`), `${tool} exit 2`);
+  for (const [tool, body] of [
+    ['tr', '#!/bin/sh\n[ "$1" = -d ] && sleep 30\nexec /usr/bin/tr "$@"\n'],
+    ['jq', '#!/bin/sh\nfor a; do :; done\ncase $a in */answer) sleep 30 ;; esac\nexec /usr/bin/jq "$@"\n']]) {
+    const started = Date.now();
+    const r = check(rich, { tools: { [tool]: body }, env: { CHECK_READ_TIMEOUT: '1' } });
+    assert.ok(Date.now() - started < 15_000, `${tool}: held`);
+    fails(r, /forge spend answer not read within 1 s/, `${tool} stalled`);
   }
 });
+

@@ -26,7 +26,7 @@ const payload = (omit = []) => {
 };
 // the fakes answer `show -p FragmentPath -p DropInPaths <unit>` the way systemd does: the unit file in the config dir,
 // and every <unit>.d/*.conf beside it as a drop-in
-const SHOW = `[ "$2" = show ] && [ "$4" = FragmentPath ] && { for u; do :; done; d="$HOME/.config/systemd/user"; echo "FragmentPath=$d/$u"; printf 'DropInPaths='; for f in "$d/$u.d"/*.conf; do [ -e "$f" ] && printf '%s ' "$f"; done; echo; exit 0; }`;
+const SHOW = `[ "$2" = show ] && [ "$4" = FragmentPath ] && { for u; do :; done; d="$HOME/.config/systemd/user"; echo "FragmentPath=$d/$u"; printf 'DropInPaths='; for f in "$d/$u.d"/*.conf "$d/\${u##*.}.d"/*.conf; do [ -e "$f" ] && printf '%s ' "$f"; done; echo; exit 0; }`;
 function install(repo, h) {
   const fake = join(fresh(), 'systemctl'); writeFileSync(fake, `#!/bin/sh\necho "$@" >> '${join(h, 'systemctl.log')}'\n${SHOW}\n[ "$2" = is-active ] && { echo inactive; exit 3; }\n[ "$2" = is-enabled ] && echo enabled\nexit 0\n`); chmodSync(fake, 0o755);
   return spawnSync('bash', [join(repo.dir, 'scripts', 'checks', 'install.sh'), repo.head], { cwd: repo.dir, env: { PATH: process.env.PATH, HOME: h, CHECK_SYSTEMCTL: fake }, encoding: 'utf8' });
@@ -703,3 +703,58 @@ test('install: a unit that loads from anywhere but the file just installed (mask
   assert.match(r.stderr, /teamclaude-check-[a-z-]+\.(service|timer) loads from \/dev\/null, not .*\.config\/systemd\/user/, r.stderr);
   assert.doesNotMatch(readFileSync(join(h, 'systemctl.log'), 'utf8'), /^--user enable/m);
 });
+
+// xreview #219 r5.5: both requested keys must come back; a missing DropInPaths is not "no drop-ins"
+test('install: a show answer without the DropInPaths key refuses (unknown is not clean)', () => {
+  const h = fresh();
+  const r = installWith(repoAt(payload()), h, `[ "$2" = show ] && [ "$4" = FragmentPath ] && { for u; do :; done; echo "FragmentPath=$HOME/.config/systemd/user/$u"; exit 0; }`);
+  assert.equal(r.status, 8, r.stderr);
+  assert.match(r.stderr, /teamclaude-check-[a-z-]+\.(service|timer): systemd did not report DropInPaths/, r.stderr);
+  assert.doesNotMatch(readFileSync(join(h, 'systemctl.log'), 'utf8'), /^--user enable/m);
+});
+
+test('install: a type-level drop-in (timer.d/*.conf, applying to every timer) refuses', () => {
+  const h = fresh();
+  const dd = join(h, '.config', 'systemd', 'user', 'timer.d'); mkdirSync(dd, { recursive: true });
+  writeFileSync(join(dd, 'all.conf'), '[Timer]\nRandomizedDelaySec=1d\n');
+  const r = installWith(repoAt(payload()), h, '');
+  assert.equal(r.status, 8, r.stderr);
+  assert.match(r.stderr, /teamclaude-check-credit-burn\.timer has a drop-in this install does not manage: .*\/timer\.d\/all\.conf/, r.stderr);
+  assert.doesNotMatch(readFileSync(join(h, 'systemctl.log'), 'utf8'), /^--user enable/m);
+});
+
+// xreview #219 r5.4: a failed install's runtime enablement goes back only once the previous files are restored AND
+// reloaded; otherwise nothing is runtime-enabled, the backups and staging are kept, and the path is named.
+// Each case: a previous install, a runtime-enabled timer, then an install whose `enable --now` fails (exit 1).
+function failedRuntimeInstall(extraBody, extraEnv = {}) {
+  const h = fresh();
+  assert.equal(install(repoAt(payload()), h).status, 0, 'the previous install');
+  const e = runtimeOnly(h); const t = 'teamclaude-check-pool-quota.timer'; writeFileSync(join(e.rt, t), '');
+  rmSync(join(h, 'systemctl.log'));
+  const changed = payload(); changed['scripts/claude-wrapper.sh'] = NEW_WRAPPER + '\n# changed\n';
+  const r = installWith(repoAt(changed), h, `${extraBody(h)}\n${e.body}`, extraEnv);
+  const log = readFileSync(join(h, 'systemctl.log'), 'utf8');
+  const lib = join(h, '.local/libexec/teamclaude-checks');
+  const kept = readdirSync(lib).filter((f) => f.startsWith('.rollback-') || f.startsWith('.stage.'));
+  return { h, r, log, lib, kept };
+}
+for (const [what, body, env, re] of [
+  ['the restore fails', () => '', 'cp', /ROLLBACK INCOMPLETE: could not restore/],
+  ['the rollback reload fails', (h) => `[ "$2" = daemon-reload ] && { [ -e '${join(h, 'reloaded')}' ] && exit 1; : > '${join(h, 'reloaded')}'; }`, null, /ROLLBACK INCOMPLETE: previous files restored but systemd did not reload them/],
+  ['quiescence fails', (h) => `[ "$2" = enable ] && : > '${join(h, 'armed')}'\n[ "$2" = is-active ] && [ -e '${join(h, 'armed')}' ] && case "$3" in *.timer) echo active; exit 0 ;; esac`, null, /ROLLBACK INCOMPLETE: a timer or check is still active/]]) {
+  test(`install: when ${what} in a failed install's rollback, no timer is runtime-enabled and the backups are kept and named`, () => {
+    let extraEnv = {};
+    if (env === 'cp') {
+      const bin = fresh(); writeFileSync(join(bin, 'cp'), '#!/bin/sh\ncase "$2" in */old/*) exit 1 ;; esac\nexec /bin/cp "$@"\n'); chmodSync(join(bin, 'cp'), 0o755);
+      extraEnv = { PATH: `${bin}:${process.env.PATH}` };
+    }
+    const { r, log, lib, kept } = failedRuntimeInstall(body, extraEnv);
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, re, r.stderr);
+    assert.doesNotMatch(log, /^--user enable --runtime/m, log);
+    assert.equal(kept.length, 1, `backups kept: ${kept.join(' ')}`);
+    const dir = kept[0].startsWith('.rollback-') ? join(lib, kept[0]) : join(lib, kept[0], 'old');
+    assert.ok(existsSync(join(dir, 'MANIFEST')), 'no MANIFEST beside the backups');
+    assert.ok(r.stderr.includes(join(lib, kept[0])), `the kept path is not named: ${r.stderr}`);
+  });
+}

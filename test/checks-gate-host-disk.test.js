@@ -765,9 +765,17 @@ test('DISK: a 20 MB answer is cut at the cap, never buffered whole', () => {
 // (<state>/gate-host-disk.free) and names a fall that would reach the fail floor within CHECK_DISK_RUNWAY_H hours
 // (default 3). A host above the warn line that falls that fast warns.
 const T0 = 1798200000;
+// a reading as the check keeps it: one "<host> <time> <free KiB>" line per host (the format the state-content tests
+// below pin by running the check). A run whose only effect is to leave a reading is replaced by writing it: the tests
+// spend their runs on the readings they assert (the parallel suite's time budget, Sen 12-25).
+const seed = (state, t, spec) => writeFileSync(join(state, 'gate-host-disk.free'),
+  Object.entries(spec).map(([h, s]) => `${h} ${t} ${Math.round(s.free)}\n`).join(''));
+// series: step 0 leaves the reading (written, its line is never asserted); each later step runs the check
 const series = (steps, env = {}) => {
   const state = fresh();
-  return steps.map(([t, spec]) => check(fleet(spec), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(t), CHECK_DISK_DIRS: '~/.cache', ...env }).line);
+  const [[t0, spec0], ...rest] = steps;
+  seed(state, t0, spec0);
+  return [null, ...rest.map(([t, spec]) => check(fleet(spec), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(t), CHECK_DISK_DIRS: '~/.cache', ...env }).line)];
 };
 test('RUNWAY: a host above 25 G falling to the 10 G floor within 3 h warns, named with its consumers, rate and time left', () => {
   const state = fresh();
@@ -779,7 +787,7 @@ test('RUNWAY: a host above 25 G falling to the 10 G floor within 3 h warns, name
   assert.match(b.line, /^CHECK gate-host-disk warn · gpu0 28\.0G free: ~\/\.cache 3\.0G, falling 12\.0G\/h \(10G floor in about 1h30m\), at /, b.line);
   // the control: a slow fall (1 G/h, the floor 29 h away) stays ok, says nothing of it, and reads no consumer
   const s2 = fresh();
-  check(fleet({ gpu0: { free: 40 * G } }), { CHECK_STATE_DIR: s2, CHECK_DISK_NOW: String(T0), CHECK_DISK_DIRS: '~/.cache' });
+  seed(s2, T0, { gpu0: { free: 40 * G } });
   const g = fleet({ gpu0: { free: 39 * G, du: { '~/.cache': 3 * G } } });
   const c = check(g, { CHECK_STATE_DIR: s2, CHECK_DISK_NOW: String(T0 + 3600), CHECK_DISK_DIRS: '~/.cache' }).line;
   assert.match(c, /^CHECK gate-host-disk ok · gpu0 39\.0G free, at /, c);
@@ -804,16 +812,17 @@ test('RUNWAY: no rate from a reading under 10 min or over 3 h old, from the futu
   }
   const [, up] = series([[T0, low], [T0 + 3600, high]]);
   assert.match(up, /^CHECK gate-host-disk ok · gpu0 40\.0G free, at /, up);
+  const lowFleet = fleet(low);
   for (const bad of ['gpu0 1798200000', 'gpu0 x 41943040', '-o 1798200000 41943040', 'other 1798200000 99999999999', `gpu0 ${T0} 4194304000000000`]) {
     const state = fresh();
     writeFileSync(join(state, 'gate-host-disk.free'), `${bad}\n`);
-    const r = check(fleet(low), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 3600) });
+    const r = check(lowFleet, { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 3600) });
     assert.match(r.line, /^CHECK gate-host-disk ok · gpu0 28\.0G free, at /, `${bad}: ${r.line}`);
   }
   // the control for the bad lines: a good one gives the rate
   const state = fresh();
   writeFileSync(join(state, 'gate-host-disk.free'), `gpu0 ${T0} ${40 * G}\n`);
-  assert.match(check(fleet(low), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 3600) }).line, /falling 12\.0G\/h/);
+  assert.match(check(lowFleet, { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 3600) }).line, /falling 12\.0G\/h/);
 });
 test('RUNWAY: an unread host keeps its last reading; the state holds one line per host, a link is never followed', () => {
   const [, mid, c] = series([[T0, { gpu0: { free: 40 * G }, gpu1: { free: 50 * G } }], [T0 + 1800, { gpu0: { down: true }, gpu1: { free: 50 * G } }],
@@ -858,11 +867,11 @@ test('RUNWAY: exactly at the floor is a warn with 0 min left; a fall of a few Ki
   assert.match(tiny, /falling <0\.1G\/h \(10G floor in about 0 min\)/, tiny);
 });
 test('RUNWAY: a host named twice, a NUL, or an unterminated line in the state gives no rate', () => {
-  const low = { gpu0: { free: 28 * G } };
+  const lowFleet = fleet({ gpu0: { free: 28 * G } });
   for (const body of [`gpu0 ${T0} ${40 * G}\ngpu0 ${T0} ${40 * G}\n`, `gpu0 ${T0} 41943\u0000040\n`, `gpu0 ${T0} ${40 * G}`]) {
     const state = fresh();
     writeFileSync(join(state, 'gate-host-disk.free'), body);
-    const r = check(fleet(low), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 3600) });
+    const r = check(lowFleet, { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 3600) });
     assert.match(r.line, /^CHECK gate-host-disk ok · gpu0 28\.0G free, at /, `${JSON.stringify(body)}: ${r.line}`);
   }
 });
@@ -905,18 +914,18 @@ test('RUNWAY: a lock path that is a FIFO is refused before it is opened: the run
 });
 test('RUNWAY: a run whose clock is behind the stored reading keeps the newer reading', () => {
   const state = fresh();
-  check(fleet({ gpu0: { free: 28 * G } }), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 3600) });
+  seed(state, T0 + 3600, { gpu0: { free: 28 * G } });
   const r = check(fleet({ gpu0: { free: 35 * G } }), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 1800) });
   assert.match(r.line, /^CHECK gate-host-disk ok · gpu0 35\.0G free, at /, r.line);
   assert.equal(readFileSync(join(state, 'gate-host-disk.free'), 'utf8'), `gpu0 ${T0 + 3600} ${28 * G}\n`);
 });
 test('RUNWAY: a second occurrence of a host counts though malformed or unterminated; the state is read whole up to 16 KiB or not at all', () => {
-  const low = { gpu0: { free: 28 * G } };
+  const lowFleet = fleet({ gpu0: { free: 28 * G } });
   const good = `gpu0 ${T0} ${40 * G}\n`;
   const rated = (body) => {
     const state = fresh();
     writeFileSync(join(state, 'gate-host-disk.free'), body);
-    return /falling 12\.0G\/h/.test(check(fleet(low), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 3600) }).line);
+    return /falling 12\.0G\/h/.test(check(lowFleet, { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 3600) }).line);
   };
   assert.equal(rated(good), true, 'the control: one good line rates');
   assert.equal(rated(`${good}gpu0 ${T0} ${40 * G}`), false, 'an unterminated duplicate');

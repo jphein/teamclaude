@@ -9,9 +9,12 @@
 #   warn: a host falling fast enough to reach the fail floor within CHECK_DISK_RUNWAY_H hours (3), whatever its level
 # The runway (Flow 20e1c2e9: gpu0 went 20.8 G -> 14.2 G free in 33 min under a wave of gates, and the hourly level said
 # only "under 25G" twice): each host's last reading is kept in <state>/gate-host-disk.free, one `<host> <epoch> <KiB>`
-# line per host (an unread host keeps its old line). A rate comes only from a reading 10 min to 3 h old that was
-# higher; a reading from the future, a rise, a malformed line, or a state path that is a symlink gives no rate, never a
-# guessed one. The clause names the rate and the time left: ", falling 12.0G/h (10G floor in about 1h30m)".
+# line per host (an unread host keeps its old line), read and written under <state>/gate-host-disk.free.lock: a run
+# that cannot have that lock at once rates nothing and writes nothing (overlapping runs never lose a newer reading).
+# A rate comes only from a reading 10 min to 3 h old that was higher; a reading from the future, a rise, a malformed,
+# unterminated or duplicated line, a NUL, or a state path that is a symlink gives no rate, never a guessed one. The
+# clause names the rate and the time left: ", falling 12.0G/h (10G floor in about 1h30m)"; a host that warns by its
+# runway is named with its consumers like any other (the probe is told the level it warns at this run).
 # Inputs (tests): CHECK_HOSTS (default "serialhub gpu0 gpu1"), CHECK_DISK_FAIL_G (10), CHECK_DISK_WARN_G (25),
 # CHECK_DISK_DIRS (default below), CHECK_DISK_SSH (a command taking the host and the remote command, as ssh does),
 # CHECK_DISK_RUNWAY_H (3, 1 to 99), CHECK_DISK_NOW (the clock, epoch seconds; default date +%s).
@@ -47,16 +50,25 @@ done
 [ ${#dirs[@]} -le $((USES_MAX - 2)) ] || check_emit "$NAME" fail "too many dir entries in CHECK_DISK_DIRS (over $((USES_MAX - 2))), at $(check_now)" "$NEXT"
 declare -A isdir prev_t prev_f now_f inlist
 for h in "${hosts[@]}"; do inlist[$h]=1; done
-# the last readings: a regular file only (never through a symlink), one valid line per listed host, the rest ignored
+# The last readings (xreview #221 r1 #3-#6). The lock is taken before the read and held to after the write (fd 7 stays
+# open until the script exits), so two runs never interleave a read and a write; a run that cannot have it at once
+# neither rates nor writes. The file: a regular file only (never through a symlink), at most 16 KiB read, a NUL made a
+# visible \001 (bash would drop it and join the digits around it), an unterminated last line never read (a cut can
+# leave a shorter number that still parses), one line per listed host: a host named twice is ambiguous, no rate.
 state_dir=${CHECK_STATE_DIR:-$HOME/.local/state/checks}
-free_file=$state_dir/$NAME.free
-if [ -f "$free_file" ] && [ ! -L "$free_file" ]; then
+free_file=$state_dir/$NAME.free lock_file=$state_dir/$NAME.free.lock have_state=0
+if mkdir -p "$state_dir" 2>/dev/null && [ ! -L "$lock_file" ] && exec 7>>"$lock_file" 2>/dev/null && flock -n 7; then
+  have_state=1
+fi
+declare -A seen_state
+if [ "$have_state" = 1 ] && [ -f "$free_file" ] && [ ! -L "$free_file" ]; then
   while IFS= read -r l; do
     [[ "$l" =~ ^([A-Za-z0-9][A-Za-z0-9.-]*)\ ([1-9][0-9]{0,11})\ ([0-9]{1,15})$ ]] || continue
     ph=${BASH_REMATCH[1]} pt=${BASH_REMATCH[2]} pf=$((10#${BASH_REMATCH[3]}))
     [ -n "${inlist[$ph]-}" ] || continue
-    prev_t[$ph]=$pt prev_f[$ph]=$pf
-  done < <(head -n 256 -- "$free_file" 2>/dev/null)
+    if [ -n "${seen_state[$ph]-}" ]; then unset "prev_t[$ph]" "prev_f[$ph]"; continue; fi
+    seen_state[$ph]=1 prev_t[$ph]=$pt prev_f[$ph]=$pf
+  done < <(head -c 16384 -- "$free_file" 2>/dev/null | tr '\000' '\001')
 fi
 # falling HOST FREE_KB: the clause when the host fell since a reading in the window and would reach the fail floor
 # within RUNWAY_H hours at that rate; nothing otherwise (a host already under the floor fails without it)
@@ -67,16 +79,31 @@ falling() {
   [ "$dt" -ge "$RATE_MIN_S" ] && [ "$dt" -le "$RATE_MAX_S" ] && [ "$f0" -gt "$2" ] && [ "$2" -ge "$fail_kb" ] || return 0
   awk -v f0="$f0" -v f="$2" -v dt="$dt" -v fl="$fail_kb" -v rh="$RUNWAY_H" -v fg="$FAIL_G" 'BEGIN {
     rate = (f0 - f) / dt; left = (f - fl) / rate          # KiB a second; seconds to the floor
-    if (left >= rh * 3600) exit 0
+    if (left > rh * 3600) exit 0                          # within the runway: its end included (r1 #1)
     m = int(left / 60); t = (m < 60) ? sprintf("%d min", m) : sprintf("%dh%02dm", int(m / 60), m % 60)
-    printf ", falling %.1fG/h (%sG floor in about %s)", rate * 3600 / 1048576, fg, t }'
+    g = rate * 3600 / 1048576; gs = (g < 0.05) ? "<0.1" : sprintf("%.1f", g)   # a real fall never reads 0.0 (r1 #7)
+    printf ", falling %sG/h (%sG floor in about %s)", gs, fg, t }'
+}
+# thr_for HOST: the level under which this host warns this run, told to the probe so it reads consumers exactly then
+# (r1 #2): the warn line, or higher when the host's last reading says that a fall to below it would reach the floor
+# within the runway. At free f, dt after reading f0, with R the runway in seconds: (f - fl) * dt / (f0 - f) <= R
+# exactly when f <= (fl * dt + R * f0) / (dt + R); the integer after that is the probe's strict "under".
+thr_for() {
+  local t0=${prev_t[$1]-} f0=${prev_f[$1]-} dt
+  [ -n "$t0" ] || { printf '%s' "$warn_kb"; return; }
+  dt=$((NOW - t0))
+  [ "$dt" -ge "$RATE_MIN_S" ] && [ "$dt" -le "$RATE_MAX_S" ] || { printf '%s' "$warn_kb"; return; }
+  awk -v f0="$f0" -v dt="$dt" -v fl="$fail_kb" -v r="$((RUNWAY_H * 3600))" -v w="$warn_kb" 'BEGIN {
+    t = int((fl * dt + r * f0) / (dt + r)) + 1; if (t > 999999999999999) t = 999999999999999
+    if (t < w) t = w; printf "%.0f", t }'
 }
 for d in "${dirs[@]}"; do isdir[$d]=1; done
 # the remote command, each argument quoted for the remote shell (ssh joins its arguments into one command line)
 # The probe has its own deadline on the host (240 s, KILL 10 s later), inside the local bound on ssh (300 s, KILL 10 s
 # later), so a hung remote read ends on the host as well as here.
-remote="timeout -k 10 240 bash -s --$(printf ' %q' "$warn_kb" "${dirs[@]}")"
-probe() {
+probe() { # host level: the probe reads consumers only under level
+  local remote
+  remote="timeout -k 10 240 bash -s --$(printf ' %q' "$2" "${dirs[@]}")"
   if [ -n "${CHECK_DISK_SSH:-}" ]; then $CHECK_DISK_SSH "$1" "$remote" < "$here/gate-host-disk-probe.sh"
   else timeout -k 10 300 ssh -o BatchMode=yes -o ConnectTimeout=8 -- "$1" "$remote" < "$here/gate-host-disk-probe.sh"; fi
 }
@@ -91,7 +118,9 @@ for h in "${hosts[@]}"; do
   # Row d200a7a2: at most ANSWER_MAX bytes and one more are read, so a host cannot make the CHECK buffer an endless
   # answer; the extra byte tells an answer that fits exactly from one that is longer. Longer is UNREAD, checked before
   # the transport's exit (cutting the read can end the transport with SIGPIPE), and nothing of it is shown.
-  out=$(probe "$h" 2>/dev/null | head -c $((ANSWER_MAX + 1)) | tr '\000' '\001'; r=$?; printf x; exit "$r"); prc=$?
+  thr=$(thr_for "$h")
+  [[ "$thr" =~ ^[0-9]{1,15}$ ]] || thr=$warn_kb
+  out=$(probe "$h" "$thr" 2>/dev/null | head -c $((ANSWER_MAX + 1)) | tr '\000' '\001'; r=$?; printf x; exit "$r"); prc=$?
   out=${out%x}
   if [ "$(printf '%s' "$out" | wc -c)" -gt "$ANSWER_MAX" ]; then unread+=("$h UNREAD (answer over 64 KiB)"); continue; fi
   # xreview #212 r1: the transport first. A timeout (124, or 137 after the KILL), ssh's own failure (255) or any other
@@ -111,7 +140,7 @@ for h in "${hosts[@]}"; do
   n=${#L[@]} items=() note="" odd=0 noio="" dirnote=""   # per host: an unread host's notes stay with it (r8)
   sum=() uses=0
   [ "$n" -ge 2 ] && [ "${L[n-1]}" = end ] && [[ "$out" == *$'\n'end$'\n' ]] || odd=1   # end, terminated, last
-  [ "$free" -lt "$warn_kb" ] || [ "$n" = 2 ] || odd=1
+  [ "$free" -lt "$thr" ] || [ "$n" = 2 ] || odd=1
   m=$((n >= 2 ? n - 2 : 0))
   for l in "${L[@]:1:m}"; do
     if [[ "$l" =~ ^use\ ([0-9]{1,15})\ ([A-Za-z0-9\ ._/~:@+-]{1,120})$ ]]; then
@@ -136,10 +165,7 @@ for h in "${hosts[@]}"; do
   [ "$odd" = 0 ] || { unread+=("$h UNREAD (answer not in the probe shape)"); continue; }
   now_f[$h]=$free fall=$(falling "$h" "$free")
   for label in "${!sum[@]}"; do items+=("${sum[$label]}"$'\t'"$label"); done
-  if [ "$free" -ge "$warn_kb" ]; then
-    if [ -n "$fall" ]; then warned+=("$h $(gib "$free") free$fall"); else fine+=("$h $(gib "$free") free"); fi
-    continue
-  fi
+  if [ "$free" -ge "$warn_kb" ] && [ -z "$fall" ]; then fine+=("$h $(gib "$free") free"); continue; fi
   note="$note$dirnote$noio"
   top=""
   if [ ${#items[@]} -gt 0 ]; then
@@ -148,18 +174,19 @@ for h in "${hosts[@]}"; do
   fi
   [ -n "$top" ] || top="no consumer read"
   if [ "$free" -lt "$fail_kb" ]; then failed+=("$h $(gib "$free") free, under ${FAIL_G}G: $top$note")
-  else warned+=("$h $(gib "$free") free, under ${WARN_G}G: $top$note$fall"); fi
+  elif [ "$free" -lt "$warn_kb" ]; then warned+=("$h $(gib "$free") free, under ${WARN_G}G: $top$note$fall")
+  else warned+=("$h $(gib "$free") free: $top$note$fall"); fi
 done
 
 # keep this run's readings (an unread host keeps its last one) for the next run's rate: a new file renamed into place,
 # never written through a symlink; a failed write only costs the next run its rate
-if mkdir -p "$state_dir" 2>/dev/null && [ ! -L "$free_file" ] && tmpf=$(mktemp "$state_dir/$NAME.free.XXXXXX" 2>/dev/null); then
+if [ "$have_state" = 1 ] && [ ! -L "$free_file" ] && tmpf=$(mktemp "$state_dir/$NAME.free.XXXXXX" 2>/dev/null); then
   declare -A put=()
   for h in "${hosts[@]}"; do
     [ -z "${put[$h]-}" ] || continue; put[$h]=1
     if [ -n "${now_f[$h]-}" ]; then printf '%s %s %s\n' "$h" "$NOW" "${now_f[$h]}"
     elif [ -n "${prev_t[$h]-}" ]; then printf '%s %s %s\n' "$h" "${prev_t[$h]}" "${prev_f[$h]}"; fi
-  done > "$tmpf" && mv -f -- "$tmpf" "$free_file" || rm -f -- "$tmpf"
+  done > "$tmpf" && mv -f -T -- "$tmpf" "$free_file" || rm -f -- "$tmpf"   # -T: never into a dir a link names (r1 #4)
 fi
 
 if [ ${#failed[@]} -gt 0 ] || [ ${#unread[@]} = ${#hosts[@]} ]; then status=fail

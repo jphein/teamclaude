@@ -410,12 +410,17 @@ test('a publish cut at any rename leaves the served set old or nothing, and the 
   const { rename, readdir, writeFile } = await import('node:fs/promises');
   const dir = join(caCertPath(), '..');
   const hosts = ['api.anthropic.com', TEST_HOST];
+  // The start states are built from chains made once here, not once per cut: a cut's cost is the publishes it
+  // makes, and every iteration still starts from the same state on disk (timing margin, rows 7afa7dc9/f6a560e6).
+  const plainShort = generateCertChain(hosts, { leafDays: 5 });
+  const made = generateCertChain(hosts);
+  const published = { caCertPem: made.caCertPem, leafCertPem: made.leafCertPem, leafKeyPem: String(made.leafKeyPem) };
+  const short = generateCertChain(hosts, { leafDays: 5 });
   const starts = {
     'a fresh dir': async () => {},
-    'plain files due for renewal': async () => { await storeChain(generateCertChain(hosts, { leafDays: 5 })); },
+    'plain files due for renewal': async () => { await storeChain(plainShort); },
     'a published chain due for renewal': async () => {
-      await ensureCerts('api.anthropic.com');
-      const short = generateCertChain(hosts, { leafDays: 5 });
+      await _publishChain(published);
       const gen = (await readFile(join(dir, 'teamclaude-mitm.current'), 'utf8')).trim();
       for (const [n, body] of [['teamclaude-ca.pem', short.caCertPem], ['teamclaude-leaf.pem', short.leafCertPem], ['teamclaude-leaf.key', short.leafKeyPem]]) {
         await writeFile(join(dir, gen, n), body); await writeFile(join(dir, n), body);
@@ -761,11 +766,14 @@ test('two processes publishing at once leave the pointer on a whole generation, 
   try {
     const mitm = JSON.stringify(new URL('../src/mitm.js', import.meta.url).href);
     const x509 = JSON.stringify(new URL('../src/x509.js', import.meta.url).href);
-    // Each child makes its chains first, says "ready", and publishes them all on "go", so both publish at the same
-    // time; each fsync waits a few random ms, as a slow disk does, which is what lets unlocked publishes interleave.
+    // Each child makes its chains first, says "ready", and publishes on "go", so both publish at the same time; each
+    // fsync waits a few random ms, as a slow disk does, which is what lets unlocked publishes interleave. A child
+    // makes two chains and alternates them over its 12 publishes: a mix needs chains that differ between the two
+    // publishers (and between one child's consecutive publishes), not 12 fresh ones each (timing margin, row 7afa7dc9).
     const script = `const { _publishChain, _setChainFsync } = await import(${mitm}); const { generateCertChain } = await import(${x509});
-      const chains = Array.from({ length: 12 }, () => { const c = generateCertChain(['api.anthropic.com', 'teamclaude.test']);
+      const two = Array.from({ length: 2 }, () => { const c = generateCertChain(['api.anthropic.com', 'teamclaude.test']);
         return { caCertPem: c.caCertPem, leafCertPem: c.leafCertPem, leafKeyPem: String(c.leafKeyPem) }; });
+      const chains = Array.from({ length: 12 }, (_, i) => two[i % 2]);
       _setChainFsync(async (fh) => { await new Promise((r) => setTimeout(r, Math.random() * 6)); return fh.sync(); });
       process.stdout.write('ready\\n');
       await new Promise((r) => process.stdin.once('data', r));

@@ -216,16 +216,20 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
   `gate-host-disk.free` in the state dir, one `<host> <epoch seconds> <KiB free>` line per listed host; a host left
   unread keeps its last line. The file is read and written under `gate-host-disk.free.lock`, held from before the
   read to after the write: a run that cannot have it at once (another run in flight) rates nothing and writes
-  nothing, so an older run never overwrites a newer reading. The next run takes a rate only from a reading 10 min to
+  nothing. The lock path must be absent or a regular file (a FIFO there would block the open itself); the clock is
+  read after the lock is had, and a stored reading stamped later than this run's clock is kept, never replaced by an
+  older one. The next run takes a rate only from a reading 10 min to
   3 h old that was higher than now. If the host would reach the fail floor within `CHECK_DISK_RUNWAY_H` hours
   (default 3, 1 to 99, its end included) at that rate, it warns, even above 25 G, with
   `, falling 12.0G/h (10G floor in about 1h30m)` after its consumers; a fall under 0.05 G/h reads `<0.1G/h`, never
   0.0. The probe is told the level under which the host warns this run (the warn line, or the higher level its last
   reading gives), so a host that warns by its runway is named with its consumers like any other. A host already under
   the floor fails as before, without the clause. No rate, never a guessed one, from: a reading under 10 min or over
-  3 h old, one from the future, a rise, a line that is not three plain fields for a listed host, a host named twice,
-  a NUL (made a visible byte before bash reads it), an unterminated last line, more than the first 16 KiB, or a state
-  path that is a symlink (never read; the new file is renamed with `mv -T`, so never moved into a dir a link names).
+  3 h old, one from the future, a rise, a line that is not three plain fields for a listed host, a host named more
+  than once (any line whose first field is that host counts, malformed or unterminated too), a NUL (made a visible
+  byte before bash reads it), an unterminated last line, a file over 16 KiB (read whole or not at all), or a state
+  path that is a symlink (left as it is: never read, never written through, never replaced; the new file is renamed
+  with `mv -T`, so never moved into a dir a link names).
   The file is replaced by a rename, so a failed write only costs the next run its rate. The state dir is the
   account's own (as for every `.line` file): the lock and the checks guard against overlapping runs and a damaged
   file, not against another writer with the same account. `CHECK_DISK_NOW` (epoch seconds) is the clock for tests; a bad clock or runway value

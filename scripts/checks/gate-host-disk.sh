@@ -32,8 +32,6 @@ FAIL_G=${CHECK_DISK_FAIL_G:-10} WARN_G=${CHECK_DISK_WARN_G:-25}
 fail_kb=$((FAIL_G * 1048576)) warn_kb=$((WARN_G * 1048576))
 RUNWAY_H=${CHECK_DISK_RUNWAY_H:-3}
 [[ "$RUNWAY_H" =~ ^[1-9][0-9]?$ ]] || check_emit "$NAME" fail "bad runway (CHECK_DISK_RUNWAY_H not 1 to 99 hours), at $(check_now)" "$NEXT"
-NOW=${CHECK_DISK_NOW-$(date +%s)}
-[[ "$NOW" =~ ^[1-9][0-9]{0,11}$ ]] || check_emit "$NAME" fail "bad clock (no epoch seconds to rate a fall by), at $(check_now)" "$NEXT"
 RATE_MIN_S=600 RATE_MAX_S=10800   # a reading 10 min to 3 h old gives a rate: closer is noise, older is another day
 
 # the whole value (every line), each entry a plain host name: never an ssh option
@@ -57,18 +55,35 @@ for h in "${hosts[@]}"; do inlist[$h]=1; done
 # leave a shorter number that still parses), one line per listed host: a host named twice is ambiguous, no rate.
 state_dir=${CHECK_STATE_DIR:-$HOME/.local/state/checks}
 free_file=$state_dir/$NAME.free lock_file=$state_dir/$NAME.free.lock have_state=0
-if mkdir -p "$state_dir" 2>/dev/null && [ ! -L "$lock_file" ] && exec 7>>"$lock_file" 2>/dev/null && flock -n 7; then
+# xreview #221 r2: the lock path must be absent or a regular file before it is opened (a FIFO would block the open
+# itself, before the non-blocking flock); the clock is read after the lock, so a run that took its time before the
+# lock never stamps an older reading over a newer one, and no host's stamp is ever moved back when the state is kept.
+# The file is read whole or not at all: over 16 KiB it is ignored (a cap that cut a record or hid a second one could
+# otherwise leave a reading that should not count). A listed host's name as the first field of any line, valid or
+# not, terminated or not, counts as an occurrence; a host named more than once is ambiguous, no rate.
+if mkdir -p "$state_dir" 2>/dev/null && [ ! -L "$lock_file" ] && { [ ! -e "$lock_file" ] || [ -f "$lock_file" ]; } \
+   && exec 7>>"$lock_file" 2>/dev/null && flock -n 7; then
   have_state=1
 fi
-declare -A seen_state
+NOW=${CHECK_DISK_NOW-$(date +%s)}
+[[ "$NOW" =~ ^[1-9][0-9]{0,11}$ ]] || check_emit "$NAME" fail "bad clock (no epoch seconds to rate a fall by), at $(check_now)" "$NEXT"
+declare -A occ
 if [ "$have_state" = 1 ] && [ -f "$free_file" ] && [ ! -L "$free_file" ]; then
-  while IFS= read -r l; do
-    [[ "$l" =~ ^([A-Za-z0-9][A-Za-z0-9.-]*)\ ([1-9][0-9]{0,11})\ ([0-9]{1,15})$ ]] || continue
-    ph=${BASH_REMATCH[1]} pt=${BASH_REMATCH[2]} pf=$((10#${BASH_REMATCH[3]}))
-    [ -n "${inlist[$ph]-}" ] || continue
-    if [ -n "${seen_state[$ph]-}" ]; then unset "prev_t[$ph]" "prev_f[$ph]"; continue; fi
-    seen_state[$ph]=1 prev_t[$ph]=$pt prev_f[$ph]=$pf
-  done < <(head -c 16384 -- "$free_file" 2>/dev/null | tr '\000' '\001')
+  raw=$(head -c 16385 -- "$free_file" 2>/dev/null | tr '\000' '\001'; printf x); raw=${raw%x}
+  if [ -n "$raw" ] && [ "$(printf '%s' "$raw" | wc -c)" -le 16384 ]; then
+    mapfile -t S < <(printf '%s' "$raw")
+    last=$(( ${#S[@]} - 1 )) term=0
+    [[ "$raw" == *$'\n' ]] && term=1
+    for i in "${!S[@]}"; do
+      l=${S[i]} ph=${S[i]%% *}
+      [ -n "$ph" ] && [ -n "${inlist[$ph]-}" ] || continue
+      occ[$ph]=$(( ${occ[$ph]:-0} + 1 ))
+      { [ "$i" -lt "$last" ] || [ "$term" = 1 ]; } || continue      # an unterminated last line is never read
+      [[ "$l" =~ ^([A-Za-z0-9][A-Za-z0-9.-]*)\ ([1-9][0-9]{0,11})\ ([0-9]{1,15})$ ]] || continue
+      prev_t[$ph]=${BASH_REMATCH[2]} prev_f[$ph]=$((10#${BASH_REMATCH[3]}))
+    done
+    for ph in "${!occ[@]}"; do [ "${occ[$ph]}" = 1 ] || unset "prev_t[$ph]" "prev_f[$ph]"; done
+  fi
 fi
 # falling HOST FREE_KB: the clause when the host fell since a reading in the window and would reach the fail floor
 # within RUNWAY_H hours at that rate; nothing otherwise (a host already under the floor fails without it)
@@ -184,7 +199,8 @@ if [ "$have_state" = 1 ] && [ ! -L "$free_file" ] && tmpf=$(mktemp "$state_dir/$
   declare -A put=()
   for h in "${hosts[@]}"; do
     [ -z "${put[$h]-}" ] || continue; put[$h]=1
-    if [ -n "${now_f[$h]-}" ]; then printf '%s %s %s\n' "$h" "$NOW" "${now_f[$h]}"
+    if [ -n "${now_f[$h]-}" ] && ! { [ -n "${prev_t[$h]-}" ] && [ "${prev_t[$h]}" -gt "$NOW" ]; }; then
+      printf '%s %s %s\n' "$h" "$NOW" "${now_f[$h]}"
     elif [ -n "${prev_t[$h]-}" ]; then printf '%s %s %s\n' "$h" "${prev_t[$h]}" "${prev_f[$h]}"; fi
   done > "$tmpf" && mv -f -T -- "$tmpf" "$free_file" || rm -f -- "$tmpf"   # -T: never into a dir a link names (r1 #4)
 fi

@@ -4,7 +4,7 @@
 // (CHECK_DISK_SSH) that runs the real probe script locally with a per-host PATH of fake df, docker and du.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync, readdirSync, symlinkSync } from 'node:fs';
+import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync, readdirSync, symlinkSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fresh, run, LINE } from '../test-helpers/checks-harness.js';
@@ -865,7 +865,7 @@ test('RUNWAY: a host named twice, a NUL, or an unterminated line in the state gi
     assert.match(r.line, /^CHECK gate-host-disk ok · gpu0 28\.0G free, at /, `${JSON.stringify(body)}: ${r.line}`);
   }
 });
-test('RUNWAY: a run that cannot have the state lock rates nothing and writes nothing; a link at the state path is replaced, never followed into a dir', () => {
+test('RUNWAY: a run that cannot have the state lock rates nothing and writes nothing; a link at the state path is left as it is, never followed into a dir', () => {
   const state = fresh();
   const before = `gpu0 ${T0} ${40 * G}\n`;
   writeFileSync(join(state, 'gate-host-disk.free'), before);
@@ -885,8 +885,46 @@ test('RUNWAY: a run that cannot have the state lock rates nothing and writes not
   symlinkSync(other, join(s2, 'gate-host-disk.free'));
   check(fleet({ gpu0: { free: 28 * G } }), { CHECK_STATE_DIR: s2, CHECK_DISK_NOW: String(T0) });
   assert.deepEqual(readdirSync(other), [], 'the state was written into the linked dir');
+  assert.equal(readlinkSync(join(s2, 'gate-host-disk.free')), other, 'the link was replaced or removed');
 });
 test('RUNWAY: a fail elsewhere outranks a runway warn, and both are named', () => {
   const [, b] = series([[T0, { gpu0: { free: 40 * G }, gpu1: { free: 5 * G } }], [T0 + 3600, { gpu0: { free: 28 * G }, gpu1: { free: 5 * G } }]]);
   assert.match(b, /^CHECK gate-host-disk fail · gpu1 5\.0G free, under 10G: no consumer read; gpu0 28\.0G free: no consumer read, falling 12\.0G\/h/, b);
+});
+
+// xreview #221 r2
+test('RUNWAY: a lock path that is a FIFO is refused before it is opened: the run ends, rates nothing, writes nothing', () => {
+  const state = fresh();
+  writeFileSync(join(state, 'gate-host-disk.free'), `gpu0 ${T0} ${40 * G}\n`);
+  assert.equal(spawnSync('mkfifo', [join(state, 'gate-host-disk.free.lock')]).status, 0);
+  const r = check(fleet({ gpu0: { free: 28 * G } }), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 3600) });
+  assert.equal(r.signal, null, 'the run hung on the FIFO');
+  assert.match(r.line, /^CHECK gate-host-disk ok · gpu0 28\.0G free, at /, r.line);
+  assert.equal(readFileSync(join(state, 'gate-host-disk.free'), 'utf8'), `gpu0 ${T0} ${40 * G}\n`);
+});
+test('RUNWAY: a run whose clock is behind the stored reading keeps the newer reading', () => {
+  const state = fresh();
+  check(fleet({ gpu0: { free: 28 * G } }), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 3600) });
+  const r = check(fleet({ gpu0: { free: 35 * G } }), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 1800) });
+  assert.match(r.line, /^CHECK gate-host-disk ok · gpu0 35\.0G free, at /, r.line);
+  assert.equal(readFileSync(join(state, 'gate-host-disk.free'), 'utf8'), `gpu0 ${T0 + 3600} ${28 * G}\n`);
+});
+test('RUNWAY: a second occurrence of a host counts though malformed or unterminated; the state is read whole up to 16 KiB or not at all', () => {
+  const low = { gpu0: { free: 28 * G } };
+  const good = `gpu0 ${T0} ${40 * G}\n`;
+  const rated = (body) => {
+    const state = fresh();
+    writeFileSync(join(state, 'gate-host-disk.free'), body);
+    return /falling 12\.0G\/h/.test(check(fleet(low), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(T0 + 3600) }).line);
+  };
+  assert.equal(rated(good), true, 'the control: one good line rates');
+  assert.equal(rated(`${good}gpu0 ${T0} ${40 * G}`), false, 'an unterminated duplicate');
+  assert.equal(rated(`${good}gpu0 x y\n`), false, 'a malformed duplicate');
+  assert.equal(rated(`${good}gpu0\n`), false, 'a bare duplicate name');
+  const pad = (n) => { const unit = `zz ${T0} 1\n`; let t = unit.repeat(Math.floor((n - 1) / unit.length)); t += 'z'.repeat(n - t.length - 1) + '\n'; return t; };
+  const exact = good + pad(16384 - good.length);
+  assert.equal(Buffer.byteLength(exact), 16384);
+  assert.equal(rated(exact), true, 'exactly 16 KiB is read');
+  assert.equal(rated(`${exact}x`), false, 'one byte over 16 KiB: nothing of it is read');
+  assert.equal(rated(`${exact}${good}`), false, 'a duplicate past 16 KiB cannot hide');
 });

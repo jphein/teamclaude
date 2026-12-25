@@ -40,8 +40,11 @@ function check(answer, o = {}) {
   const env = { PATH: `${bin}:${SYS_PATH}`, CHECK_NOW: String(at(o.now ?? NOW)), ...o.env };
   let r;
   if (o.kill) {
+    // the signal comes from a wrapper shell, so its output after the signal is still read (spawnSync's own timeout
+    // stops reading); job control on, so the check does not start with SIGINT ignored as a background job would
     const state = env.CHECK_STATE_DIR ?? fresh();
-    const x = spawnSync('bash', [join(C, 'credit-burn.sh')], { env: { ...BASE_ENV, CHECK_STATE_DIR: state, ...env }, encoding: 'utf8', timeout: o.kill.ms, killSignal: o.kill.signal });
+    const x = spawnSync('bash', ['-c', 'set -m; bash "$1" & p=$!; sleep "$2"; kill -s "$3" "$p"; wait "$p"', '_', join(C, 'credit-burn.sh'), String(o.kill.ms / 1000), o.kill.signal.slice(3)],
+      { env: { ...BASE_ENV, CHECK_STATE_DIR: state, ...env }, encoding: 'utf8', timeout: 60_000 });
     r = { ...x, state, line: x.stdout.trim() };
   } else r = run('credit-burn.sh', env);
   const calls = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [];

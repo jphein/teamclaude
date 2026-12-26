@@ -77,7 +77,9 @@ test('while draining, a new request is turned away with a retryable 503 and neve
     const res = await r.send();
     assert.equal(res.status, 503);
     assert.equal(res.headers.get('retry-after'), '2');
-    assert.equal((await res.json()).error.type, 'overloaded_error');
+    // Not `overloaded_error`: Claude Code moves a conversation to its fallbackModel after a few of those,
+    // and a draining or restarting proxy is no reason to change model (upstream 18b2508).
+    assert.equal((await res.json()).error.type, 'api_error');
     assert.equal(r.am.accounts[0].usage.totalRequests, 0, 'never dispatched');
   } finally { r.close(); }
 });

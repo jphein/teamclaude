@@ -133,7 +133,9 @@ function assertDraining503(res, { h2 = false } = {}) {
   if (h2) assert.equal(res.headers.connection, undefined, 'HTTP/2 forbids Connection');
   else assert.equal(res.headers.connection, 'close');
   const body = JSON.parse(res.text);
-  assert.equal(body.error.type, 'overloaded_error');
+  // Not `overloaded_error`: Claude Code moves a conversation to its fallbackModel after a few of those,
+  // and a draining or restarting proxy is no reason to change model (upstream 18b2508).
+  assert.equal(body.error.type, 'api_error');
   assert.equal(body.error.details.error_code, 'draining');
 }
 

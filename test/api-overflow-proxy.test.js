@@ -1,0 +1,303 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { AccountManager } from '../src/account-manager.js';
+import { createProxyServer } from '../src/server.js';
+
+// API-key overflow through the real proxy: when no Claude seat can serve, the request goes to the
+// Anthropic API on the overflow key (here a stub API on loopback, reached through the code hook
+// apiOverflowOrigin; configuration cannot move it). The key in these tests is an obvious fake that
+// matches no real key pattern.
+const FAKE_KEY = 'fake-overflow-key-for-tests-only';
+
+function listen(server) {
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+}
+
+function keyFile(mode = 0o600, content = `${FAKE_KEY}\n`) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-overflow-'));
+  const file = path.join(dir, 'api.key');
+  fs.writeFileSync(file, content, { mode });
+  fs.chmodSync(file, mode);
+  return { dir, file };
+}
+
+async function setup({ exhausted = true, overflow = undefined, apiMode = 'json', apiStatus = 200, failover = null, keyMode = 0o600, keyPath = undefined, seatStatus = 200, seatRetryAfter = '3600', accounts = null } = {}) {
+  const kf = keyFile(keyMode);
+  const apiSeen = []; const seatSeen = []; const localSeen = []; const elsewhereSeen = [];
+  const elsewhere = http.createServer((req, res) => { elsewhereSeen.push({ url: req.url, headers: req.headers }); req.resume(); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"type":"message","content":[]}'); });
+  const ep = await listen(elsewhere);
+  const api = http.createServer((req, res) => {
+    let raw = ''; req.on('data', (c) => { raw += c; }); req.on('end', () => {
+      apiSeen.push({ url: req.url, method: req.method, headers: req.headers, body: raw });
+      if (apiMode === 'redirect') { res.writeHead(307, { location: 'http://127.0.0.1:' + ep + '/v1/messages' }); res.end(); return; }
+      if (apiStatus !== 200) {
+        res.writeHead(apiStatus, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ type: 'error', error: { type: apiStatus === 404 ? 'not_found_error' : 'invalid_request_error', message: `model: ${JSON.parse(raw).model}` } }));
+        return;
+      }
+      if (apiMode === 'sse') {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'request-id': 'req_api_1' });
+        res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'm1', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [], usage: { input_tokens: 120, output_tokens: 1, cache_read_input_tokens: 30 } } })}\n\n`);
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'from the api' } })}\n\n`);
+        res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 42 } })}\n\n`);
+        res.end(`event: message_stop\ndata: {"type":"message_stop"}\n\n`);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'request-id': 'req_api_1' });
+      res.end(JSON.stringify({ id: 'm1', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'from the api' }], usage: { input_tokens: 100, output_tokens: 7 } }));
+    });
+  });
+  const seat = http.createServer((req, res) => {
+    let raw = ''; req.on('data', (c) => { raw += c; }); req.on('end', () => {
+      let msg; try { msg = JSON.parse(raw); } catch { msg = null; }
+      if (!msg) { res.writeHead(400, { 'content-type': 'application/json' }); res.end('{}'); return; }
+      seatSeen.push({ url: req.url, headers: req.headers });
+      res.writeHead(seatStatus, { 'content-type': 'application/json', ...(seatStatus === 429 ? { 'retry-after': seatRetryAfter } : {}) });
+      res.end(JSON.stringify({ id: 's1', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'from a seat' }], usage: { input_tokens: 10, output_tokens: 3 } }));
+    });
+  });
+  const local = http.createServer((req, res) => {
+    let raw = ''; req.on('data', (c) => { raw += c; }); req.on('end', () => {
+      if (req.url === '/tokenize') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ tokens: [1, 2, 3] })); return; }
+      localSeen.push(raw);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'l1', type: 'message', role: 'assistant', model: 'local', content: [{ type: 'text', text: 'local' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+  });
+  const [ap, sp, lp] = [await listen(api), await listen(seat), await listen(local)];
+  const am = new AccountManager(accounts ?? [{ name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }], 0.98);
+  if (exhausted) { am.accounts[0].quota.unified5h = 1; am.accounts[0].quota.unified5hReset = Date.now() + 3 * 3600_000; am.accounts[0].probing = false; }
+  am._nextProbeAt = Date.now() + 3600_000;
+  const ov = overflow === undefined ? { enabled: true, keyFile: keyPath ?? kf.file } : overflow;
+  const config = {
+    proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${sp}`,
+    ...(ov ? { overflow: ov } : {}),
+    ...(failover ? { failover: { enabled: true, url: `http://127.0.0.1:${lp}`, afterSeconds: 0, standInClients: ['(shared key)'], ...failover } } : {}),
+  };
+  const logs = []; const orig = console.log; const origErr = console.error;
+  console.log = (...a) => { logs.push(a.join(' ')); };
+  console.error = (...a) => { logs.push(a.join(' ')); };
+  const proxy = createProxyServer(am, config, { apiOverflowOrigin: `http://127.0.0.1:${ap}` });
+  const port = await listen(proxy);
+  return {
+    am, apiSeen, seatSeen, localSeen, elsewhereSeen, logs, kf,
+    post: (body = MSG, headers = {}) => fetch(`http://127.0.0.1:${port}/v1/messages?beta=true`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': 'k', authorization: 'Bearer client-oauth-token', 'anthropic-version': '2023-06-01', 'anthropic-beta': 'oauth-2025-04-20,some-beta-flag', cookie: 'c=1', ...headers },
+      body: JSON.stringify(body),
+    }),
+    quota: () => fetch(`http://127.0.0.1:${port}/teamclaude/quota`, { headers: { 'x-api-key': 'k' } }).then((r) => r.json()),
+    close() { console.log = orig; console.error = origErr; proxy.close(); api.close(); seat.close(); local.close(); elsewhere.close(); fs.rmSync(kf.dir, { recursive: true, force: true }); },
+  };
+}
+const MSG = { model: 'claude-opus-5-5', max_tokens: 20, messages: [{ role: 'user', content: 'hi' }] };
+
+function noKeyInLogs(t) {
+  assert.ok(!t.logs.some((l) => l.includes(FAKE_KEY)), 'the key never reaches a log line');
+}
+
+test('pool walled: the request goes to the API with x-api-key and no OAuth, and is counted as api', async () => {
+  const t = await setup();
+  try {
+    const res = await t.post();
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-teamclaude-overflow'), 'api');
+    assert.equal(body.content[0].text, 'from the api');
+    assert.equal(t.seatSeen.length, 0, 'no seat was asked');
+    assert.equal(t.apiSeen.length, 1);
+    const h = t.apiSeen[0].headers;
+    assert.equal(h['x-api-key'], FAKE_KEY, 'the overflow key, not the client\'s proxy key');
+    assert.equal(h.authorization, undefined, 'no OAuth bearer on the API path');
+    assert.equal(h.cookie, undefined);
+    assert.equal(h['anthropic-beta'], 'some-beta-flag', 'the OAuth beta flag is taken out, the rest kept');
+    assert.equal(t.apiSeen[0].url, '/v1/messages?beta=true');
+    assert.equal(JSON.parse(t.apiSeen[0].body).model, 'claude-opus-5-5', 'the model name passes through');
+    const q = await t.quota();
+    assert.equal(q.overflow.enabled, true);
+    assert.equal(q.overflow.key_file_ok, true);
+    assert.equal(q.overflow.since_start.api.requests, 1);
+    assert.equal(q.overflow.since_start.api.input_tokens, 100);
+    assert.equal(q.overflow.since_start.api.output_tokens, 7);
+    assert.equal(q.overflow.today.api.requests, 1);
+    assert.equal(q.overflow.since_start.pool.requests, 0);
+    assert.equal(q.overflow.since_start.api_share, 1);
+    assert.ok(t.logs.some((l) => /API OVERFLOW: no Claude seat can serve/.test(l)), t.logs.join('\n'));
+    noKeyInLogs(t);
+  } finally { t.close(); }
+});
+
+test('a seat free: served by the pool, the API never asked, counted as pool', async () => {
+  const t = await setup({ exhausted: false });
+  try {
+    const res = await t.post();
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.content[0].text, 'from a seat');
+    assert.equal(res.headers.get('x-teamclaude-overflow'), null);
+    assert.equal(t.apiSeen.length, 0);
+    assert.equal(t.seatSeen.length, 1);
+    const q = await t.quota();
+    assert.equal(q.overflow.since_start.pool.requests, 1);
+    assert.equal(q.overflow.since_start.pool.input_tokens, 10);
+    assert.equal(q.overflow.since_start.api.requests, 0);
+  } finally { t.close(); }
+});
+
+test('per request: walled goes to the API; the moment a seat serves, the next request goes to the pool', async () => {
+  const t = await setup();
+  try {
+    assert.equal((await (await t.post()).json()).content[0].text, 'from the api');
+    t.am.accounts[0].quota.unified5h = 0.1;
+    assert.equal((await (await t.post()).json()).content[0].text, 'from a seat');
+    assert.equal(t.apiSeen.length, 1);
+    assert.equal(t.seatSeen.length, 1);
+  } finally { t.close(); }
+});
+
+test('no key file: a clear log line, no crash, the usual 429; the API never asked', async () => {
+  const t = await setup({ keyPath: '/nonexistent-dir-for-tests/api.key' });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.equal(res.status, 429);
+    assert.equal(t.apiSeen.length, 0);
+    assert.ok(t.logs.some((l) => /API overflow refused: overflow\.keyFile \/nonexistent-dir-for-tests\/api\.key cannot be read \(ENOENT\)/.test(l)), t.logs.join('\n'));
+    const q = await t.quota();
+    assert.equal(q.overflow.key_file_ok, false);
+    assert.match(q.overflow.last_refusal, /ENOENT/);
+  } finally { t.close(); }
+});
+
+test('a key file others can read is refused, naming the mode, never the key', async () => {
+  const t = await setup({ keyMode: 0o644 });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.equal(res.status, 429);
+    assert.equal(t.apiSeen.length, 0);
+    assert.ok(t.logs.some((l) => /readable by others \(mode 644/.test(l)), t.logs.join('\n'));
+    noKeyInLogs(t);
+  } finally { t.close(); }
+});
+
+test('a 4xx about this request (a model the key cannot use) is relayed as it came, not held or turned into 429', async () => {
+  for (const status of [400, 404]) {
+    const t = await setup({ apiStatus: status });
+    try {
+      const res = await t.post({ ...MSG, model: 'claude-not-on-this-key' });
+      const body = await res.json();
+      assert.equal(res.status, status);
+      assert.match(body.error.message, /claude-not-on-this-key/);
+      assert.equal(res.headers.get('x-teamclaude-overflow'), 'api');
+      const q = await t.quota();
+      assert.equal(q.overflow.since_start.api.requests, 0, 'an error is not counted as served');
+    } finally { t.close(); }
+  }
+});
+
+test('the API failing (401, 429, 503) is not relayed: the usual 429 goes out', async () => {
+  for (const status of [401, 429, 503]) {
+    const t = await setup({ apiStatus: status });
+    try {
+      const res = await t.post();
+      await res.text();
+      assert.equal(res.status, 429, `API ${status}`);
+      assert.equal(res.headers.get('x-teamclaude-overflow'), null);
+      assert.ok(t.logs.some((l) => new RegExp(`API overflow: the API answered ${status}`).test(l)), t.logs.join('\n'));
+    } finally { t.close(); }
+  }
+});
+
+test('order: the API before the local stand-in; the stand-in only when the API cannot answer', async () => {
+  const a = await setup({ failover: {} });
+  try {
+    const res = await a.post();
+    assert.equal((await res.json()).content[0].text, 'from the api');
+    assert.equal(a.localSeen.length, 0, 'the stand-in was not asked');
+  } finally { a.close(); }
+  const b = await setup({ failover: {}, apiStatus: 503 });
+  try {
+    const res = await b.post();
+    await res.text();
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-teamclaude-failover') != null, true, 'the stand-in answered');
+    assert.equal(b.apiSeen.length, 1);
+    assert.equal(b.localSeen.length, 1);
+  } finally { b.close(); }
+});
+
+test('streamed: the event stream is relayed and its usage counted (message_start input, message_delta output)', async () => {
+  const t = await setup({ apiMode: 'sse' });
+  try {
+    const res = await t.post({ ...MSG, stream: true });
+    const text = await res.text();
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /text\/event-stream/);
+    assert.match(text, /from the api/);
+    assert.match(text, /message_stop/);
+    const q = await t.quota();
+    assert.equal(q.overflow.since_start.api.input_tokens, 120);
+    assert.equal(q.overflow.since_start.api.cache_read_input_tokens, 30);
+    assert.equal(q.overflow.since_start.api.output_tokens, 42);
+  } finally { t.close(); }
+});
+
+test('off unless configured: no overflow block, the usual 429 and nothing sent to the API', async () => {
+  const t = await setup({ overflow: null });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.equal(res.status, 429);
+    assert.equal(t.apiSeen.length, 0);
+    assert.equal((await t.quota()).overflow.enabled, false);
+  } finally { t.close(); }
+});
+
+test('per-client: a client outside overflow.clients gets the usual 429', async () => {
+  const kf = keyFile();
+  try {
+    const u = await setup({ overflow: { enabled: true, keyFile: kf.file, clients: ['some-lane'] } });
+    try {
+      const res = await u.post();
+      await res.text();
+      assert.equal(res.status, 429);
+      assert.equal(u.apiSeen.length, 0);
+    } finally { u.close(); }
+    const x = await setup({ overflow: { enabled: true, keyFile: kf.file, excludeClients: ['(shared key)'] } });
+    try {
+      const res = await x.post();
+      await res.text();
+      assert.equal(res.status, 429);
+      assert.equal(x.apiSeen.length, 0);
+    } finally { x.close(); }
+  } finally { fs.rmSync(kf.dir, { recursive: true, force: true }); }
+});
+
+test('a redirect from the API is not followed: the key goes nowhere else, the usual 429 goes out', async () => {
+  const t = await setup({ apiMode: 'redirect' });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.equal(res.status, 429);
+    assert.equal(t.elsewhereSeen.length, 0, 'nothing reached the redirect target');
+    assert.ok(t.logs.some((l) => /API overflow: the API could not be reached/.test(l)), t.logs.join('\n'));
+    noKeyInLogs(t);
+  } finally { t.close(); }
+});
+
+test('a seat answering 429 with a long retry-after: the same request goes to the API, not back to the client as 429', async () => {
+  const t = await setup({ exhausted: false, seatStatus: 429 });
+  try {
+    const res = await t.post();
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.content[0].text, 'from the api');
+    assert.ok(t.seatSeen.length >= 1, 'the seat was asked first');
+    assert.equal(t.apiSeen.length, 1);
+  } finally { t.close(); }
+});

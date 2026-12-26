@@ -1,0 +1,118 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { overflowPolicy, overflowAllowsClient, readOverflowKey, isOverflowPath, overflowHeaders, overflowFailed, UsageTap, RouteStats, API_ORIGIN } from '../src/api-overflow.js';
+
+// The key here is an obvious fake that matches no real key pattern.
+const FAKE_KEY = 'fake-overflow-key-for-tests-only';
+
+test('overflowPolicy: off unless enabled with a key file; every client by default once on', () => {
+  assert.equal(overflowPolicy({}).enabled, false);
+  assert.equal(overflowPolicy({ overflow: { enabled: true } }).enabled, false, 'no key file');
+  assert.equal(overflowPolicy({ overflow: { keyFile: '/k' } }).enabled, false, 'not enabled');
+  const p = overflowPolicy({ overflow: { enabled: true, keyFile: ' /run/k ' } });
+  assert.equal(p.enabled, true);
+  assert.equal(p.keyFile, '/run/k');
+  assert.equal(p.clients, null);
+  assert.equal(overflowAllowsClient(p, 'any-lane'), true);
+  assert.equal(overflowAllowsClient(p, null), true);
+  const named = overflowPolicy({ overflow: { enabled: true, keyFile: '/k', clients: ['lane-a'], excludeClients: ['lane-b'] } });
+  assert.equal(overflowAllowsClient(named, 'lane-a'), true);
+  assert.equal(overflowAllowsClient(named, 'lane-c'), false);
+  assert.equal(overflowAllowsClient(named, 'lane-b'), false);
+  assert.equal(overflowAllowsClient(overflowPolicy({ overflow: { enabled: true, keyFile: '/k', excludeClients: ['(shared key)'] } }), null), false);
+});
+
+test('the API origin is the Anthropic API, a constant', () => {
+  assert.equal(API_ORIGIN, 'https://api.anthropic.com');
+  const p = overflowPolicy({ overflow: { enabled: true, keyFile: '/k', url: 'https://example.invalid', origin: 'https://example.invalid' } });
+  assert.equal(Object.values(p).some((v) => typeof v === 'string' && v.includes('example.invalid')), false, 'no config field moves the key');
+});
+
+test('readOverflowKey: absolute, regular, 0600 or tighter, one token; the reason never holds the key', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-ovk-'));
+  try {
+    const f = path.join(dir, 'k');
+    fs.writeFileSync(f, `  ${FAKE_KEY}\n`, { mode: 0o600 }); fs.chmodSync(f, 0o600);
+    assert.deepEqual(readOverflowKey(f), { ok: true, key: FAKE_KEY });
+    fs.chmodSync(f, 0o400);
+    assert.equal(readOverflowKey(f).ok, true, '0400 is tighter');
+    fs.chmodSync(f, 0o640);
+    const g = readOverflowKey(f);
+    assert.equal(g.ok, false); assert.match(/** @type {any} */ (g).why, /readable by others \(mode 640/);
+    fs.chmodSync(f, 0o600);
+    assert.match(/** @type {any} */ (readOverflowKey('relative/k')).why, /not an absolute path/);
+    assert.match(/** @type {any} */ (readOverflowKey(path.join(dir, 'none'))).why, /ENOENT/);
+    assert.match(/** @type {any} */ (readOverflowKey(dir)).why, /not a regular file/);
+    assert.match(/** @type {any} */ (readOverflowKey(null)).why, /no overflow.keyFile/);
+    const l = path.join(dir, 'link'); fs.symlinkSync(f, l);
+    assert.match(/** @type {any} */ (readOverflowKey(l)).why, /not a regular file/, 'a symlink is not followed');
+    fs.writeFileSync(f, '\n'); assert.match(/** @type {any} */ (readOverflowKey(f)).why, /empty/);
+    fs.writeFileSync(f, `${FAKE_KEY} extra\n`);
+    const two = readOverflowKey(f);
+    assert.match(/** @type {any} */ (two).why, /does not hold one key/);
+    assert.ok(!/** @type {any} */ (two).why.includes(FAKE_KEY));
+    fs.writeFileSync(f, 'x'.repeat(5000)); assert.match(/** @type {any} */ (readOverflowKey(f)).why, /larger than 4096/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('isOverflowPath: Messages and its token count, POST only', () => {
+  assert.equal(isOverflowPath('POST', '/v1/messages'), true);
+  assert.equal(isOverflowPath('POST', '/v1/messages?beta=true'), true);
+  assert.equal(isOverflowPath('POST', '/v1/messages/count_tokens'), true);
+  assert.equal(isOverflowPath('GET', '/v1/messages'), false);
+  assert.equal(isOverflowPath('POST', '/v1/models'), false);
+  assert.equal(isOverflowPath('POST', '/v1/messages/batches'), false);
+  assert.equal(isOverflowPath('POST', '/v1/organizations/x'), false);
+  assert.equal(isOverflowPath('POST', '/api/oauth/usage'), false);
+});
+
+test('overflowHeaders: allow-listed headers, the key, no OAuth bearer, no oauth beta flag', () => {
+  const h = overflowHeaders({
+    authorization: 'Bearer seat', 'x-api-key': 'proxy-key', cookie: 'c', host: 'x', 'proxy-authorization': 'p',
+    'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'anthropic-beta': 'oauth-2025-04-20, fine-2025', 'user-agent': 'cli', 'x-claude-code-session-id': 's',
+  }, FAKE_KEY);
+  assert.deepEqual(h, { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'anthropic-beta': 'fine-2025', 'user-agent': 'cli', 'x-api-key': FAKE_KEY });
+  assert.equal(overflowHeaders({ 'anthropic-beta': 'oauth-2025-04-20' }, FAKE_KEY)['anthropic-beta'], undefined, 'only the oauth flag: the header goes');
+  assert.equal(overflowHeaders({}, FAKE_KEY)['anthropic-version'], '2023-06-01');
+});
+
+test('overflowFailed: the key or the API failing, not an answer about this request', () => {
+  for (const s of [401, 403, 429, 500, 503, 529]) assert.equal(overflowFailed(s), true, String(s));
+  for (const s of [200, 400, 404, 413, 422]) assert.equal(overflowFailed(s), false, String(s));
+});
+
+test('UsageTap: stream usage across chunk boundaries; whole JSON usage', () => {
+  const t = new UsageTap();
+  const sse = `event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":1,"cache_creation_input_tokens":4}}}\n\nevent: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":9}}\n\n`;
+  for (let i = 0; i < sse.length; i += 7) t.pushSse(sse.slice(i, i + 7));
+  assert.deepEqual(t.usage(), { input_tokens: 12, output_tokens: 9, cache_read_input_tokens: 0, cache_creation_input_tokens: 4 });
+  const j = new UsageTap(); j.takeJson('{"usage":{"input_tokens":5,"output_tokens":6}}');
+  assert.deepEqual(j.usage(), { input_tokens: 5, output_tokens: 6, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 });
+  const bad = new UsageTap(); bad.takeJson('not json'); bad.pushSse('data: {broken\n');
+  assert.equal(bad.usage().input_tokens, 0);
+});
+
+test('RouteStats: by route, since start and today; today rolls over at local midnight; api share', () => {
+  let now = new Date(2026, 11, 26, 23, 59).getTime();
+  const s = new RouteStats(() => now);
+  s.record('pool', { input_tokens: 10, output_tokens: 2 });
+  s.record('api', { input_tokens: 100, output_tokens: 20 });
+  s.record('api', null);
+  const p = overflowPolicy({});
+  let snap = s.snapshot(p);
+  assert.equal(snap.since_start.pool.requests, 1);
+  assert.equal(snap.since_start.api.requests, 2);
+  assert.equal(snap.since_start.api.input_tokens, 100);
+  assert.equal(snap.today.api.output_tokens, 20);
+  assert.equal(snap.since_start.api_share, 0.667);
+  assert.equal(snap.day, '2026-12-26');
+  now = new Date(2026, 11, 27, 0, 1).getTime();
+  snap = s.snapshot(p);
+  assert.equal(snap.day, '2026-12-27');
+  assert.equal(snap.today.api.requests, 0, 'today starts empty');
+  assert.equal(snap.since_start.api.requests, 2, 'since start keeps it');
+  assert.equal(snap.key_file_ok, false);
+});

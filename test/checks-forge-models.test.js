@@ -361,6 +361,21 @@ test('forge-models collect: no paid probe: Nebius (and every paid gateway route)
   assert.ok(r.hits.some((h) => h.startsWith('/nebius')), 'the free catalog list is still read');
 });
 
+test('forge-models collect: one inference call per vendor provider; a second is refused before any request, a free list is not counted', async () => {
+  const vaultList = [{ type: 1, name: 'k', login: { password: 'PW-SECRET-2', uris: [] } }];
+  const row = (base, id, provider, probe) => ({ id, label: id, provider, modality: ['llm'], policy: 'vendor-direct', vault: 'k', instrument: 'x',
+    probe: { url: `${base}/vendor/${id}`, header: 'Authorization', scheme: 'Bearer ', ...probe } });
+  const post = { expect: 'choices', body: { model: 'm', max_tokens: 2 } };
+  const vendors = (base) => [row(base, 'pa', 'Paid Co', post), row(base, 'pb', 'paid co', post), row(base, 'pc', 'Other Co', post),
+    row(base, 'list', 'Paid Co', { expect: 'transcripts', allowEmpty: true })];
+  const r = await fmCollect({ deployments: DEPLOYS, vendors, vaultList });
+  const real = (h) => h.authorization === 'Bearer testkey123';
+  assert.deepEqual(r.hits.filter((h) => h.startsWith('/vendor/pb')), [], 'the second call to the same provider (any case) is never sent');
+  assert.equal(r.vendorHeaders.filter((h) => h.method === 'POST' && real(h)).length, 2, 'one inference call each for two providers');
+  assert.ok(r.hits.some((h) => h.startsWith('/vendor/list')), 'a free list from the same provider is still read');
+  assert.equal(r.direct.models.find((m) => m.name === 'pb').error, 'second paid call');
+});
+
 test('forge-models: an Azure route the gateway still enables fails; a paid route left unprobed is noted, not dead', () => {
   const paid = { ok: false, error: 'not probed: paid' }, off = { ok: false, error: 'not probed: azure off' };
   const probes = { 'local/katana-qwen35-9b': { ok: true }, 'nebius/glm-5.3': paid };

@@ -163,6 +163,28 @@ test('security-scan [stub npm]: npm audit reads master\'s committed package-lock
   assert.match(r.line, /^CHECK security-scan ok · .*npm audit 0 critical 0 high 0 moderate 0 low \(fail at high\+, warn at moderate\+\);/, r.line);
 });
 
+test('security-scan [stub npm]: npm audit cut off by its timeout (exit 124) is asked ONCE more; a second timeout is still blind', () => {
+  // 2026-12-19 06:43: the registry call hung past the 120 s timeout once (exit 124) and the whole CHECK read fail;
+  // run again by hand a minute later it answered in about 1 s. A timeout is retried once; any other exit is not.
+  const clean = `printf '%s' '{"metadata":{"vulnerabilities":{"critical":0,"high":0,"moderate":0,"low":0,"total":0}}}'`;
+  const run = (body) => { // body may use N, the absolute path of the stub's call log (one line per audit call)
+    const n = join(fresh(), 'calls');
+    const npm = `[ "$1" = audit ] || exit 9; N='${n}'; echo x >> "$N"; ${body}`;
+    const r = scan(scanFixtures({ 'audit.json': null }), { env: { PATH: stubs(fresh(), { npm }) } });
+    let calls = 0; try { calls = readFileSync(n, 'utf8').split('\n').filter(Boolean).length; } catch { /* never called */ }
+    return { r, calls };
+  };
+  let { r, calls } = run(`[ "$(wc -l < "$N")" -gt 1 ] && { ${clean}; exit 0; }; exit 124`);
+  assert.equal(calls, 2, 'one timeout, then one more ask');
+  assert.match(r.line, /^CHECK security-scan ok · .*npm audit 0 critical 0 high 0 moderate 0 low \(fail at high\+, warn at moderate\+\);/, r.line);
+  ({ r, calls } = run('exit 124'));
+  assert.equal(calls, 2, 'two timeouts: asked twice, never a third time');
+  assert.match(r.line, /^CHECK security-scan fail · .*npm audit could not be read \(exit 124\)/, r.line);
+  ({ r, calls } = run('echo "npm ERR! network"; exit 7'));
+  assert.equal(calls, 1, 'any other exit is not retried');
+  assert.match(r.line, /npm audit could not be read \(exit 7\)/, r.line);
+});
+
 test('security-scan [stub npm]: the audit thresholds are settings the line names; an advisory at a threshold warns or fails; a bad threshold is blind', () => {
   const lowOnly = AUDIT({ low: 1, total: 1 }, 1);
   let r = scan(scanFixtures({ 'audit.json': lowOnly }));

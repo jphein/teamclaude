@@ -546,6 +546,14 @@ test('r3 #4: a refused body is read bounded at both endpoints: an endless one is
   assert.deepEqual(await readRefreshErrorBody({ body: new globalThis.Response('{"error":"invalid_grant"}').body }), { text: '{"error":"invalid_grant"}', line: null });
 });
 
+test('readRefreshErrorBody: a body whose getReader throws (locked stream) is unreadable, not thrown', async () => {
+  const locked = new ReadableStream();
+  locked.getReader();
+  assert.deepEqual(await readRefreshErrorBody({ body: locked }), { text: null, line: '(body unreadable after 0 bytes, not shown)' });
+  const throwing = { getReader() { throw new TypeError('boom'); } };
+  assert.deepEqual(await readRefreshErrorBody({ body: throwing }), { text: null, line: '(body unreadable after 0 bytes, not shown)' });
+});
+
 // r4: a fixed list of known hosts is shown as it is, by exact whole-run
 // equality only; everything else of 16+ is still masked, and a held token is
 // still cut beside one.

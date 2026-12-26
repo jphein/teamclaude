@@ -10,10 +10,11 @@
 //   warn: a source could not be read (named), or a desktop host is asleep
 // No paid call (the owner's order, 2026-12-26 09:28: "stop using azure completely and check to make sure we have nothing
 // spending money after 0 credit"): nothing here touches Azure (no az login, no Foundry, no Azure Speech; a vendor
-// probe to an Azure or Microsoft host is refused). A gateway route is answer-probed only when its provider is in
-// the config's probeProviders (default: local, the fleet's own hosts); a paid provider still on credit may be
-// listed there with `one: true`, which probes its first enabled model only. Every other route is listed as "not
-// probed (paid)", never counted dead. A vendor probe with a body (an inference call) is allowed once per provider;
+// probe to an Azure or Microsoft cloud host, or to an IP literal not configured local, is refused). A gateway route
+// is answer-probed only when its provider is in the config's probeProviders (default: local, the fleet's own hosts); a
+// paid provider still on credit may be listed there with `one: true`, which probes its first enabled model once, with
+// no retry. Every other route is listed as "not probed (paid)", never counted dead. A paid call (that one gateway
+// probe, or a vendor probe with a body) is allowed once per provider and host per run, one count across both paths;
 // a GET probe is a free authenticated list. Claude probes run with a scrubbed environment through the seat proxy
 // only, and the proxy's own per-client counter must rise by one per probe (proof they went through the seats).
 // Only fixed words reach the CHECK line and direct.json (r1.2): never a provider's or a tool's text.
@@ -138,31 +139,59 @@ export function idShapeOf(v) {
   return Object.keys(ID_SHAPES).find((k) => ID_SHAPES[k].test(v)) ?? null;
 }
 const VENDOR_ERRORS = /^(http [0-9]{1,3}|bad answer|no answer|key not read|bad probe spec|vault locked|accepts a bad key|azure off|second paid call)$/;
-// Azure is off (2026-12-26): any Azure or Microsoft cloud host, whatever the config says
-const AZURE_HOST = /(^|\.)(azure\.com|azure\.net|microsoft\.com|microsoftonline\.com|windows\.net|azure-api\.net|azureedge\.net)$/i;
-export function azureHost(url) { try { return AZURE_HOST.test(new URL(url).hostname); } catch { return false; } }
+// Azure is off (2026-12-26): a host under any of these Azure or Microsoft cloud suffixes is refused (#231 r1 B1). The host
+// is normalised first: WHATWG URL parsing lowercases it, maps IDN to punycode and fullwidth forms to ASCII and decodes
+// %2e; then trailing dots go (a fully qualified name's root dot, which TLS accepts). It is a string test with no DNS
+// step, so a custom domain CNAMEd to Azure is not seen (docs/CHECKS.md).
+const AZURE_SUFFIXES = ['azure.com', 'azure.net', 'azure.us', 'azure.cn', 'microsoft.com', 'microsoftonline.com', 'windows.net', 'azure-api.net',
+  'azureedge.net', 'azurewebsites.net', 'azurefd.net', 'cloudapp.net', 'trafficmanager.net', 'azurecontainerapps.io', 'msappproxy.net',
+  'microsofttranslator.com'];
+export const normHost = (h) => String(h ?? '').toLowerCase().replace(/\.+$/, '');
+const azureName = (h) => { const x = normHost(h); return AZURE_SUFFIXES.some((d) => x === d || x.endsWith(`.${d}`)); };
+export function azureHost(url) { try { return azureName(new URL(url).hostname); } catch { return false; } }
+// an address literal (IPv4 as WHATWG prints it, after it reads hex, octal and single-number forms; or [IPv6])
+const ipLiteral = (h) => /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(h) || /^\[[0-9a-f:.]+\]$/i.test(h);
+// loopback, RFC 1918, link-local, or an IPv6 loopback, ULA or link-local address
+function privateIp(h) {
+  if (h.startsWith('[')) { const v = h.slice(1, -1).toLowerCase(); return v === '::1' || /^f[cd][0-9a-f]{0,2}:/.test(v) || /^fe[89ab][0-9a-f]?:/.test(v); }
+  const [a, b] = h.split('.').map(Number);
+  return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+}
+// an Azure route on the gateway: a provider that names Azure, Foundry or Microsoft, or a LiteLLM azure/ or azure_ai/ upstream
+// (a model id like nebius/microsoft/Phi-4 on another provider is not one)
+export function azureRoute(m) { return /azure|foundry|microsoft/i.test(String(m?.provider ?? '')) || /^azure(_ai)?\//i.test(String(m?.upstream ?? '')); }
+// One paid call per provider per run, across the gateway and the vendors (#231 r1 B2). A call holds keys: the provider
+// id, normalised, and for a vendor the probe's host (with its port). It is sent only when none of its keys is taken.
+export const paidKey = (x) => String(x ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+function paidCap() {
+  const used = new Set();
+  return (keys) => { if (keys.some((k) => used.has(k))) return false; for (const k of keys) used.add(k); return true; };
+}
 // a vendor probe from the repo's config: https only, a plain header name, a known scheme, a fixed shape to expect,
-// a vault key (the only credential), never an Azure host
+// a vault key (the only credential), never an Azure host, and an IP literal only when it is private and set `local: true`
 export function vendorSpec(p) {
   let u;
   try { u = new URL(p?.url); } catch { return null; }
   const testHttp = !!process.env.CHECK_FM_URLS && u.protocol === 'http:' && u.hostname === '127.0.0.1';   // the tests' local server only
-  if ((u.protocol !== 'https:' && !testHttp) || u.username || u.password || AZURE_HOST.test(u.hostname)) return null;
+  const host = normHost(u.hostname);
+  if ((u.protocol !== 'https:' && !testHttp) || u.username || u.password || azureName(host)) return null;
+  if (ipLiteral(host) ? !(testHttp || (p.local === true && privateIp(host))) : p.local === true) return null;
   if (!/^[A-Za-z][A-Za-z0-9-]{0,39}$/.test(p.header || '') || !['', 'Bearer ', 'Key '].includes(p.scheme ?? '')) return null;
   if (!/^(array|[a-z_]{1,20})$/.test(p.expect || '')) return null;
   if (p.body !== undefined && (typeof p.body !== 'object' || p.body === null)) return null;
   if ((p.auth ?? 'vault') !== 'vault') return null;
-  return { url: u.href, header: p.header, scheme: p.scheme ?? '', expect: p.expect, allowEmpty: p.allowEmpty === true, body: p.body };
+  return { url: u.href, host: host + (u.port ? `:${u.port}` : ''), header: p.header, scheme: p.scheme ?? '', expect: p.expect, allowEmpty: p.allowEmpty === true, body: p.body };
 }
 // Which gateway providers get answer-probes (2026-12-26: no paid call). Config `probeProviders`: {<provider>: {why, one}};
-// `one: true` probes only the first enabled model by name (a paid provider still on credit). Azure can never be listed.
+// `one: true` probes only the first enabled model by name, once, no retry (a paid provider still on credit). No Azure,
+// Foundry or Microsoft provider can be listed.
 // Absent = local only. A bad entry probes nothing and is named as a config error (fail).
 export function probePolicy(cfg) {
   const raw = cfg?.probeProviders === undefined ? { local: { why: "the fleet's own hosts", one: false } } : cfg.probeProviders;
   const map = new Map(), bad = [];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { map, bad: ['probeProviders'] };
   for (const [prov, x] of Object.entries(raw)) {
-    if (!/^[a-z0-9][a-z0-9-]{0,19}$/.test(prov) || prov === 'azure' || CLAUDE_RE.test(prov) || !x || typeof x !== 'object'
+    if (!/^[a-z0-9][a-z0-9-]{0,19}$/.test(prov) || azureRoute({ provider: prov }) || CLAUDE_RE.test(prov) || !x || typeof x !== 'object'
       || typeof x.why !== 'string' || !x.why.trim() || (x.one !== undefined && typeof x.one !== 'boolean')) { bad.push(`probeProviders.${safeId(prov)}`); continue; }
     map.set(prov, { one: x.one === true });
   }
@@ -319,20 +348,21 @@ export async function collect() {
   const reg = json(show.stdout);
   inp.registry = registryRows(show.status, reg);
   inp.gatewayProbes = {};
-  const policy = probePolicy(CFG).map, oneDone = new Set();
+  const policy = probePolicy(CFG).map, takePaid = paidCap();   // one paid count for the whole run, gateway and vendors
   for (const m of (inp.registry || []).filter((x) => x.enabled).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
-    if (m.provider === 'azure' || /^azure\//.test(m.upstream)) { inp.gatewayProbes[m.name] = { ok: false, error: 'not probed: azure off' }; continue; }
+    if (azureRoute(m)) { inp.gatewayProbes[m.name] = { ok: false, error: 'not probed: azure off' }; continue; }
     if (CLAUDE_RE.test(`${m.name} ${m.upstream}`)) { inp.gatewayProbes[m.name] = { ok: false, error: 'not probed: claude' }; continue; }
     const pol = policy.get(m.provider);
-    if (!pol || (pol.one && oneDone.has(m.provider))) { inp.gatewayProbes[m.name] = { ok: false, error: pol ? 'not probed: one per provider' : 'not probed: paid' }; continue; }
-    if (pol.one) oneDone.add(m.provider);
+    if (!pol) { inp.gatewayProbes[m.name] = { ok: false, error: 'not probed: paid' }; continue; }
+    if (pol.one && !takePaid([`p:${paidKey(m.provider)}`])) { inp.gatewayProbes[m.name] = { ok: false, error: 'not probed: one per provider' }; continue; }
     let p = null;
     // one retry: a single upstream error is not a dead model; rate_limited gets three, waited out (RATE_WAIT)
     // Each answer decides the next step (lead ruling on #119 round 1): rate_limited waits and tries again, up to
     // four attempts; a transient first failure (upstream, a timeout, or no recognisable answer) gets the one
     // retry; any other answer (auth, not_found, bad_request, budget, ...) is final, and so is any non-429
-    // answer after a 429.
-    for (let i = 0, last = null; i < 4; i++) {
+    // answer after a 429. A paid provider on credit (one: true) gets exactly one attempt: a retry after a timeout or an
+    // upstream error can bill twice (#231 r1 B2).
+    for (let i = 0, last = null; i < (pol.one ? 1 : 4); i++) {
       if (i) {
         if (last === 'rate_limited') await sleep(RATE_WAIT * i);
         else if (i === 1 && TRANSIENT(last)) await sleep(PACE * 3);
@@ -342,7 +372,7 @@ export async function collect() {
       await sleep(PACE);   // the forge-probe key allows 20 requests a minute
       if (p?.ok) break;
       // a non-429 after a 429 needs no break of its own: from the second attempt on, only rate_limited continues
-      last =p?.error === 'rate_limited' ? 'rate_limited' : String(p?.error ?? 'no answer');
+      last = p?.error === 'rate_limited' ? 'rate_limited' : String(p?.error ?? 'no answer');
     }
     inp.gatewayProbes[m.name] = { ok: !!p?.ok, error: p?.ok ? null : (GATEWAY_ERRORS.has(p?.error) ? p.error : 'no answer') };
   }
@@ -404,17 +434,13 @@ export async function collect() {
         idShape: idShapeOf(i.login.password) }));   // the shape's name only; the value stays here
   }
   inp.vendorProbes = {};
-  const paidDone = new Set();   // an inference probe (a body) once per provider; a GET list is free
+  // an inference probe (a body) takes the run's paid count for its provider and its host; a GET list is free
   for (const v of CFG.vendors || []) {
     if (!v.probe) continue;
-    if (azureHost(v.probe.url) || (v.probe.auth ?? 'vault') !== 'vault') { inp.vendorProbes[v.id] = { ok: false, error: 'azure off' }; continue; }
+    if (azureHost(v.probe.url) || v.probe.auth === 'entra') { inp.vendorProbes[v.id] = { ok: false, error: 'azure off' }; continue; }
     const spec = vendorSpec(v.probe);
     if (!spec) { inp.vendorProbes[v.id] = { ok: false, error: 'bad probe spec' }; continue; }
-    if (spec.body) {
-      const prov = String(v.provider ?? v.id).toLowerCase();
-      if (paidDone.has(prov)) { inp.vendorProbes[v.id] = { ok: false, error: 'second paid call' }; continue; }
-      paidDone.add(prov);
-    }
+    if (spec.body && !takePaid([`h:${spec.host}`, `p:${paidKey(v.provider ?? v.id)}`])) { inp.vendorProbes[v.id] = { ok: false, error: 'second paid call' }; continue; }
     if (!unlocked) { inp.vendorProbes[v.id] = { ok: false, error: 'vault locked' }; continue; }
     const k = vault(v.vault);
     if (!k) { inp.vendorProbes[v.id] = { ok: false, error: 'key not read' }; continue; }
@@ -531,7 +557,7 @@ export function judge(cfg, inp, nowMs) {
   for (const m of enabled) {
     const p = inp.gatewayProbes?.[m.name];
     // Azure is off (2026-12-26): an Azure route still enabled at the gateway can spend; it fails until the gateway turns it off
-    if (m.provider === 'azure' || /^azure\//.test(m.upstream)) { azureOn.push(safeId(m.name)); continue; }
+    if (azureRoute(m)) { azureOn.push(safeId(m.name)); continue; }
     if (p?.ok) continue;
     if (p?.error === 'not probed: paid' || p?.error === 'not probed: one per provider') {
       const k = safeId(m.provider); paidSkipped.set(k, (paidSkipped.get(k) || 0) + 1); continue;

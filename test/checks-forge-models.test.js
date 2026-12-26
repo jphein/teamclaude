@@ -596,6 +596,8 @@ test('forge-models collect: vendor keys go in the configured header only, never 
       probe: { url: `${base}/vendor-401`, header: 'Authorization', scheme: 'Bearer ', expect: 'choices', body: { model: 'm', max_tokens: 2 } } },
     { id: 'fd', label: 'FD', provider: 'Azure AI Foundry', modality: ['llm'], policy: 'foundry-first-party', instrument: 'x',
       probe: { url: `${base}/vendor/entra`, header: 'Authorization', scheme: 'Bearer ', expect: 'transcripts', allowEmpty: true, auth: 'entra' } },
+    { id: 'ot', label: 'OT', provider: 'Other Auth', modality: ['llm'], policy: 'vendor-direct', vault: 'assemblyai-api-key', instrument: 'x',
+      probe: { url: `${base}/vendor/other-auth`, header: 'Authorization', scheme: 'Bearer ', expect: 'transcripts', allowEmpty: true, auth: 'other' } },
   ];
   const r = await fmCollect({ deployments: DEPLOYS, vendors, vaultList });
   const real = (h) => /(^| )(Bearer |Key )?(testkey123|tokentokentokentokentoken0123)$/.test(String(h.authorization ?? h['x-api-key'] ?? ''));
@@ -608,6 +610,9 @@ test('forge-models collect: vendor keys go in the configured header only, never 
   assert.doesNotMatch(r.calls, /^az /m);
   const fd = r.direct.models.find((m) => m.name === 'fd');
   assert.equal(fd.error, 'azure off');
+  // #231 r1 Q6: a non-vault auth that is not Entra is a bad spec, not an Azure row; nothing is sent either way
+  assert.equal(r.direct.models.find((m) => m.name === 'ot').error, 'bad probe spec');
+  assert.deepEqual(r.hits.filter((h) => h.startsWith('/vendor/other-auth')), []);
   assert.doesNotMatch(r.calls, /testkey123|PW-SECRET/);
   assert.match(r.calls, /bw list items --nointeraction/);
   assert.match(r.out, /nv \(http 401\)/);

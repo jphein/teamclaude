@@ -1,5 +1,5 @@
 {
-  "_about": "CHECK forge-models (docs/CHECKS.md): what the Forge must list besides the gateway registry, and how each provider's catalog maps to a listed row. Inventory 2026-11-17 05:0x, every row probed live (JP 05:03 via Sen: 'Make sure the forge has comprehensive of all available models'). Vendors: JP 07:43 via Sen (plan-chat 2414): 'The forge is missing assembly ai?' -- every AI vendor the vault holds a key for, probed with one free authenticated call; the vault scan fails on an AI-vendor item that is neither listed nor accounted for.",
+  "_about": "CHECK forge-models (docs/CHECKS.md): what the Forge must list besides the gateway registry, and how each provider's catalog maps to a listed row. Inventory 2026-11-17 05:0x, every row probed live (JP 05:03 via Sen: 'Make sure the forge has comprehensive of all available models'). Vendors: JP 07:43 via Sen (plan-chat 2414): 'The forge is missing assembly ai?' -- every AI vendor the vault holds a key for, probed with one free authenticated call; the vault scan fails on an AI-vendor item that is neither listed nor accounted for. 2026-12-26 (the owner's order, 09:28: \"stop using azure completely ... nothing spending money after 0 credit\"): no Azure call of any kind; answer-probes only for probeProviders (local) and at most one inference call per vendor still on credit.",
   "claude": [
     {
       "id": "claude-opus-5-6",
@@ -87,56 +87,6 @@
       "group": "overflow"
     }
   ],
-  "speech": [
-    {
-      "id": "en-US-Ava:DragonHDLatestNeural",
-      "label": "Ava, Dragon HD",
-      "kind": "tts",
-      "policy": "recorded-voice"
-    },
-    {
-      "id": "en-US-AvaNeural",
-      "label": "Ava, neural (fast)",
-      "kind": "tts",
-      "policy": "first-party"
-    },
-    {
-      "id": "azure-stt-en-US",
-      "label": "Azure speech to text (en-US)",
-      "kind": "asr",
-      "policy": "first-party"
-    }
-  ],
-  "speechRegions": {
-    "tts": "eastus",
-    "stt": "westus"
-  },
-  "foundryDirect": [
-    {
-      "deployment": "gpt-audio-mini",
-      "label": "gpt-audio-mini (speech in and out)",
-      "kind": "audio"
-    },
-    {
-      "deployment": "gpt-image-1.5",
-      "label": "gpt-image-1.5",
-      "kind": "image"
-    }
-  ],
-  "foundryExpect": {
-    "gpt-6.1-sol": "gpt-6.1-sol",
-    "gpt-5.5-1": "gpt-5.5",
-    "gpt-5.4-pro": "gpt-5.4-pro",
-    "gpt-5.4-pro-1": "gpt-5.4-pro",
-    "gpt-5.4-mini-1": "gpt-5.4-mini",
-    "gpt-5.4-nano-1": "gpt-5.4-nano",
-    "gpt-5.3-chat": "gpt-chat-latest",
-    "gpt-5.3-codex": "gpt-5.3-codex",
-    "gpt-5.3-codex-1": "gpt-5.3-codex",
-    "text-embedding-3-small": "text-embedding-3-small",
-    "gpt-audio-mini": "gpt-audio-mini",
-    "gpt-image-1.5": "gpt-image-1.5"
-  },
   "local": [
     {
       "id": "nomic-embed-text-v1.5",
@@ -178,14 +128,7 @@
     "qwen3.5:9b-q4_K_M": "katana"
   },
   "vault": {
-    "nebius": "Nebius Token Factory API key (palace)",
-    "speech": "Azure Speech westus (speech-to-cli)"
-  },
-  "foundryBlockedModels": {
-    "third-party (Black Forest Labs)": [
-      "FLUX-1.1-pro",
-      "FLUX.1-Kontext-pro"
-    ]
+    "nebius": "Nebius Token Factory API key (palace)"
   },
   "vendors": [
     {
@@ -318,61 +261,8 @@
       "policy": "vendor-direct",
       "vault": "nvidia build api key (nightshift-palace-nemotron-2)",
       "instrument": "two output tokens from nemotron-3-nano-omni-30b-a3b-reasoning (2026-12-15: nemotron-3.5-bolt-e4b, still in /v1/models, answers 400 to a valid key)",
-      "probe": {
-        "url": "https://integrate.api.nvidia.com/v1/chat/completions",
-        "header": "Authorization",
-        "scheme": "Bearer ",
-        "expect": "choices",
-        "body": {
-          "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-          "max_tokens": 2,
-          "messages": [
-            {
-              "role": "user",
-              "content": "Say ok."
-            }
-          ]
-        }
-      }
-    },
-    {
-      "id": "azure-speech-westus2",
-      "label": "Azure Speech westus2 (oracle)",
-      "provider": "Azure Speech",
-      "modality": [
-        "tts",
-        "stt"
-      ],
-      "tier": "credit (Sponsorship)",
-      "policy": "first-party",
-      "vault": "Azure Speech westus2 (oracle, clawcode-resource)",
-      "instrument": "list voices (read only)",
-      "probe": {
-        "url": "https://westus2.tts.speech.microsoft.com/cognitiveservices/voices/list",
-        "header": "Ocp-Apim-Subscription-Key",
-        "scheme": "",
-        "expect": "array"
-      }
-    },
-    {
-      "id": "foundry-inner-auth",
-      "label": "Foundry inner-auth-resource: o3-deep-research",
-      "provider": "Azure AI Foundry",
-      "modality": [
-        "llm"
-      ],
-      "tier": "credit (Sponsorship)",
-      "policy": "foundry-first-party",
-      "instrument": "deployments read with the az login's Entra token; no inference: deep research runs minutes",
-      "note": "Also deploys DeepSeek-V3.2 (third-party, blocked: Foundry is first-party only).",
-      "probe": {
-        "url": "https://inner-auth-resource.cognitiveservices.azure.com/openai/deployments?api-version=2022-12-01",
-        "header": "Authorization",
-        "scheme": "Bearer ",
-        "expect": "data",
-        "allowEmpty": true,
-        "auth": "entra"
-      }
+      "probe": null,
+      "why": "one paid call per provider (2026-12-26): the palace key's probe is the NVIDIA call"
     },
     {
       "id": "ibm-bob",
@@ -465,7 +355,8 @@
       "^teamclaude[ -]": "teamclaude proxy credentials (Claude goes through teamclaude only)",
       "^(DEAD|RETIRED|BACKUP)\\b": "retired key",
       "\\(DEAD key": "retired key",
-      "^llama-server b60 key. ": "local server key (b60, one item per consumer since the fg#89 switch 2026-12-21; the servers are listed through the gateway)"
+      "^llama-server b60 key. ": "local server key (b60, one item per consumer since the fg#89 switch 2026-12-21; the servers are listed through the gateway)",
+      "azure|foundry|cognitive": "Azure is off (2026-12-26): its keys are kept and never called"
     },
     "_identifiers": "Items that hold an identifier, not a credential, by exact name, each with the shape its value must have (ID_SHAPES in forge-models.mjs). A listed item holding anything else still fails. Source: forge-gateway deploy/palace-ids.sh and check-env.sh (Sen 2026-12-17).",
     "identifiers": {
@@ -549,7 +440,7 @@
     },
     {
       "vendor": "OpenAI API",
-      "status": "web login only; OpenAI models are served through Foundry"
+      "status": "web login only; Foundry (Azure) is off since 2026-12-26"
     },
     {
       "vendor": "Anthropic API (direct)",
@@ -591,5 +482,11 @@
       "vendor": "Cloudflare AI Gateway (techempower ai gateway)",
       "status": "endpoint URLs only, no key stored"
     }
-  ]
+  ],
+  "probeProviders": {
+    "local": {
+      "why": "the fleet's own hosts (ollama, llama-server): no bill per call",
+      "one": false
+    }
+  }
 }

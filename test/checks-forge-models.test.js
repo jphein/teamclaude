@@ -12,39 +12,24 @@ import { C, fresh, run, LINE } from '../test-helpers/checks-harness.js';
 const FM_NOW = Date.parse('2026-11-17T12:50:00Z');
 const FM_CFG = {
   claude: [{ id: 'claude-opus-5-5', label: 'Opus 5.5', group: 'main' }, { id: 'claude-fable-5-2', label: 'Fable 5.2', group: 'main' }],
-  speech: [{ id: 'en-US-Ava:DragonHDLatestNeural', label: 'Ava, Dragon HD', kind: 'tts', policy: 'recorded-voice' }, { id: 'azure-stt-en-US', label: 'STT', kind: 'asr', policy: 'first-party' }],
-  speechRegions: { tts: 'eastus', stt: 'westus' },
-  foundryDirect: [{ deployment: 'gpt-image-1.5', label: 'gpt-image-1.5', kind: 'image' }],
-  foundryExpect: { 'gpt-6.1-sol': 'gpt-6.1-sol', 'gpt-5.4-pro': 'gpt-5.4-pro', 'gpt-5.4-pro-1': 'gpt-5.4-pro', 'gpt-image-1.5': 'gpt-image-1.5' },
-  foundryBlockedModels: { 'third-party': ['FLUX-1.1-pro'] },
   local: [{ id: 'nomic-embed-text-v1.5', label: 'nomic', kind: 'embedding', host: 'familiar', health: 'http://127.0.0.1:1/' }, { id: 'openwakeword', label: 'oww', kind: 'wake', host: 'familiar', wyoming: 1 }],
   feedStems: { katana: 'local/katana-qwen35-9b', 'familiar-piper-cori': null },
   localUnits: { 'wyoming-piper': 'familiar-piper-cori', 'ollama-embed': 'nomic-embed-text-v1.5', 'wyoming-openwakeword': 'openwakeword' },
   katanaTags: { 'qwen3.5:9b-q4_K_M': 'katana' },
-  vault: { nebius: 'x', speech: 'y' },
+  vault: { nebius: 'x' },
 };
 const fmIn = (over = {}) => {
   const ts = new Date(FM_NOW - 60_000).toISOString();
   return {
     registry: [
       { name: 'local/katana-qwen35-9b', provider: 'local', enabled: true, mode: 'chat', upstream: '' },
-      { name: 'foundry/gpt-6.1-sol', provider: 'azure', enabled: true, mode: 'chat', upstream: 'azure/gpt-6.1-sol' },
-      { name: 'foundry/gpt-5.4-pro', provider: 'azure', enabled: true, mode: 'responses', upstream: 'azure/gpt-5.4-pro' },
       { name: 'nebius/glm-5.3', provider: 'nebius', enabled: true, mode: 'chat', upstream: 'nebius/zai-org/GLM-5.3' },
     ],
-    gatewayProbes: { 'local/katana-qwen35-9b': { ok: true }, 'foundry/gpt-6.1-sol': { ok: true }, 'foundry/gpt-5.4-pro': { ok: true }, 'nebius/glm-5.3': { ok: true } },
+    gatewayProbes: { 'local/katana-qwen35-9b': { ok: true }, 'nebius/glm-5.3': { ok: true } },
     feed: { katana: { state: 'idle', ts }, 'familiar-piper-cori': { state: 'idle', ts } },
     claudeCatalog: ['claude-opus-5-5', 'claude-fable-5-2'],
     claudeProbes: { 'claude-opus-5-5': { ok: true, served: ['claude-opus-5-5'], seen: true }, 'claude-fable-5-2': { ok: true, served: ['claude-fable-5-2'], seen: true } },
-    foundryProbes: { 'gpt-image-1.5': { ok: true } },
-    foundry: [
-      { id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', status: 'succeeded' }, { id: 'gpt-5.4-pro', model: 'gpt-5.4-pro', status: 'succeeded' },
-      { id: 'gpt-5.4-pro-1', model: 'gpt-5.4-pro', status: 'succeeded' }, { id: 'gpt-image-1.5', model: 'gpt-image-1.5', status: 'succeeded' },
-      { id: 'claude-opus-5-5', model: 'claude-opus-5-5', status: 'succeeded' }, { id: 'FLUX-1.1-pro', model: 'FLUX-1.1-pro', status: 'succeeded' },
-      { id: 'sora-2', model: 'sora-2', status: 'failed' },
-    ],
     nebius: ['zai-org/GLM-5.3'],
-    speech: { 'en-US-Ava:DragonHDLatestNeural': { ok: true }, 'azure-stt-en-US': { ok: true } },
     units: ['wyoming-piper', 'ollama-embed', 'wyoming-openwakeword', 'teamclaude-check-pool-quota', 'realm-forge-feed', 'sshd'],
     katanaTags: ['qwen3.5:9b-q4_K_M'],
     embedHealth: true,
@@ -62,22 +47,21 @@ function fm(inputs, extra = {}, cfg = FM_CFG) {
   return { ...r, direct: existsSync(out) ? JSON.parse(readFileSync(out, 'utf8')) : null };
 }
 
-test('forge-models: everything listed and answering is ok; blocked Foundry deployments are counted, a failed one ignored', () => {
+test('forge-models: everything listed and answering is ok', () => {
   const r = fm(fmIn());
   assert.match(r.line, LINE);
-  assert.match(r.line, /^CHECK forge-models ok · 12 listed \(4 gateway, 1 host-feed voices, 7 direct\); every listed model answered; blocked on Foundry: 1 Claude, 1 third-party, at /);
+  assert.match(r.line, /^CHECK forge-models ok · 7 listed \(2 gateway, 1 host-feed voices, 4 direct\); every listed model answered, at /);
   assert.equal(r.direct.schema, 'forge.direct/v1');
   assert.deepEqual(r.direct.models.map((m) => [m.name, m.route, m.reachable]), [
-    ['claude-opus-5-5', 'teamclaude', true], ['claude-fable-5-2', 'teamclaude', true], ['en-US-Ava:DragonHDLatestNeural', 'azure-speech', true],
-    ['azure-stt-en-US', 'azure-speech', true], ['gpt-image-1.5', 'foundry-direct', true], ['nomic-embed-text-v1.5', 'local', true], ['openwakeword', 'local', true]]);
-  assert.deepEqual(r.direct.blocked, { foundry_claude: 1, foundry_third_party: 1 });
+    ['claude-opus-5-5', 'teamclaude', true], ['claude-fable-5-2', 'teamclaude', true], ['nomic-embed-text-v1.5', 'local', true], ['openwakeword', 'local', true]]);
+  assert.equal(r.direct.blocked, undefined, 'no Foundry count: Foundry is not read');
 });
 
 test('forge-models: a reachable model that is not listed fails, named by source', () => {
   const i = fmIn({ claudeCatalog: ['claude-opus-5-5', 'claude-fable-5-2', 'claude-opus-6'], nebius: ['zai-org/GLM-5.3', 'zai-org/GLM-6'],
-    foundry: [...fmIn().foundry, { id: 'gpt-7', model: 'gpt-7', status: 'succeeded' }], units: [...fmIn().units, 'whisper-large'], katanaTags: ['qwen3.5:9b-q4_K_M', 'llama4:8b'] });
+    units: [...fmIn().units, 'whisper-large'], katanaTags: ['qwen3.5:9b-q4_K_M', 'llama4:8b'] });
   const r = fm(i);
-  assert.match(r.line, /^CHECK forge-models fail · .*reachable but unlisted: claude:claude-opus-6, foundry:gpt-7 \(gpt-7\), nebius:zai-org\/GLM-6, unit:whisper-large, katana:llama4:8b/);
+  assert.match(r.line, /^CHECK forge-models fail · .*reachable but unlisted: claude:claude-opus-6, nebius:zai-org\/GLM-6, unit:whisper-large, katana:llama4:8b/);
 });
 
 // Row 1d742c98 (ubox0-93 2026-11-24 12:0x; the lead's ruling on #102, comment 7149024330): a registry row
@@ -87,13 +71,13 @@ test('forge-models: a reachable model that is not listed fails, named by source'
 // No reason at all: still unlisted (fail).
 test('forge-models: a disabled registry row with a reason code accounts for its upstream: warn, the code printed', () => {
   const i = fmIn({ nebius: ['zai-org/GLM-5.3', 'deepseek-ai/DeepSeek-V4.1-Flash-1017-fast'],
-    foundry: [...fmIn().foundry, { id: 'gpt-7', model: 'gpt-7', status: 'succeeded' }],
     registry: [...fmIn().registry,
       { name: 'nebius/deepseek-v4.1-flash-fast', provider: 'nebius', enabled: false, disabledReason: 'no-published-price', mode: 'chat', upstream: 'nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017-fast' },
       { name: 'foundry/gpt-7', provider: 'azure', enabled: false, disabledReason: 'policy', mode: 'chat', upstream: 'azure/gpt-7' }] });
   const r = fm(i);
-  assert.match(r.line, /^CHECK forge-models warn · 12 listed \(4 gateway, /, 'a disabled row is not counted as listed');
-  assert.match(r.line, /; unlisted on purpose: foundry:gpt-7 \(policy\), nebius:deepseek-ai\/DeepSeek-V4\.1-Flash-1017-fast \(no-published-price\)/);
+  assert.match(r.line, /^CHECK forge-models warn · 7 listed \(2 gateway, /, 'a disabled row is not counted as listed');
+  assert.match(r.line, /; unlisted on purpose: nebius:deepseek-ai\/DeepSeek-V4\.1-Flash-1017-fast \(no-published-price\)/);
+  assert.doesNotMatch(r.line, /Azure is off/, 'a disabled Azure row spends nothing');
   assert.doesNotMatch(r.line, /reachable but unlisted/);
 });
 
@@ -185,11 +169,6 @@ test('forge-models: reasonCode prints each code in the vocabulary exactly, and "
   ]) assert.equal(reasonCode(other), 'reason not shown', JSON.stringify(other));
 });
 
-test('forge-models: a duplicate Foundry deployment of a listed model is covered, not unlisted', () => {
-  const r = fm(fmIn());
-  assert.doesNotMatch(r.line, /gpt-5\.4-pro-1/);
-});
-
 test('forge-models: a listed model that does not answer, or answers as another model, fails', () => {
   const r = fm(fmIn({ gatewayProbes: { ...fmIn().gatewayProbes, 'nebius/glm-5.3': { ok: false, error: 'upstream' } },
     claudeProbes: { ...fmIn().claudeProbes, 'claude-fable-5-2': { ok: true, served: ['claude-opus-5-5'], seen: true } }, embedHealth: false }));
@@ -202,22 +181,15 @@ test('forge-models: a model that left the seat catalog fails', () => {
   assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: claude-fable-5-2 \(left the seat catalog\)/);
 });
 
-test('forge-models: a registered or direct Foundry deployment that now serves another model is drift (fail)', () => {
-  const foundry = fmIn().foundry.map((d) => (d.id === 'gpt-6.1-sol' ? { ...d, model: 'claude-sonnet-5-5' } : d.id === 'gpt-image-1.5' ? { ...d, model: 'FLUX-2' } : d));
-  const r = fm(fmIn({ foundry }));
-  assert.match(r.line, /^CHECK forge-models fail · .*deployment drift: foundry:gpt-6\.1-sol now serves claude-sonnet-5-5, foundry:gpt-image-1\.5 now serves FLUX-2/);
-});
-
 test('forge-models: katana asleep warns and its failed gateway probe is not counted dead', () => {
   const r = fm(fmIn({ feed: { ...fmIn().feed, katana: { state: 'asleep', ts: new Date(FM_NOW - 60_000).toISOString() } },
     gatewayProbes: { ...fmIn().gatewayProbes, 'local/katana-qwen35-9b': { ok: false, error: 'timeout_or_unreachable' } }, katanaTags: null }));
-  assert.match(r.line, /^CHECK forge-models warn · .*none of the models probed failed; asleep: katana;/);
+  assert.match(r.line, /^CHECK forge-models warn · .*none of the models probed failed; asleep: katana, at /);
 });
 
-test('forge-models: an unreadable source (vault locked, az, stale feed) warns and is named, never ok', () => {
-  const r = fm(fmIn({ nebius: null, speech: null, foundry: null, feed: { katana: { state: 'idle', ts: '2026-11-16T00:00:00Z' }, 'familiar-piper-cori': null } }));
-  assert.match(r.line, /^CHECK forge-models warn · .*not read: host feed katana, host feed familiar-piper-cori, Foundry deployments, Nebius catalog \(vault locked\?\), Azure Speech \(vault locked\?\)/);
-  assert.equal(r.direct.models.find((m) => m.name === 'azure-stt-en-US').error, 'not read');
+test('forge-models: an unreadable source (vault locked, stale feed) warns and is named, never ok', () => {
+  const r = fm(fmIn({ nebius: null, feed: { katana: { state: 'idle', ts: '2026-11-16T00:00:00Z' }, 'familiar-piper-cori': null } }));
+  assert.match(r.line, /^CHECK forge-models warn · .*not read: host feed katana, host feed familiar-piper-cori, Nebius catalog \(vault locked\?\), at /);
 });
 
 test('forge-models: unreadable inputs or a crash is a fail line (exit 0)', () => {
@@ -234,16 +206,6 @@ test('forge-models: a missing Claude probe fails; katana tags unread (katana awa
   assert.match(r.line, /^CHECK forge-models warn · .*none of the models probed failed; not read: katana tags/);
 });
 
-test('forge-models: a duplicate deployment that serves another model is unlisted, not covered', () => {
-  const foundry = fmIn().foundry.map((d) => (d.id === 'gpt-5.4-pro-1' ? { ...d, model: 'gpt-7' } : d));
-  assert.match(fm(fmIn({ foundry })).line, /reachable but unlisted: foundry:gpt-5\.4-pro-1 \(gpt-7\)/);
-});
-
-test('forge-models: a third-party model is blocked by what it serves, whatever the deployment is called', () => {
-  const foundry = [...fmIn().foundry.filter((d) => d.id !== 'FLUX-1.1-pro'), { id: 'my-images', model: 'FLUX-1.1-pro', status: 'succeeded' }];
-  assert.match(fm(fmIn({ foundry })).line, /^CHECK forge-models ok · .*blocked on Foundry: 1 Claude, 1 third-party/);
-});
-
 test('forge-models: a Claude probe not seen at the seat proxy, or with no proof at all, fails; verdict and row agree (r2.2)', () => {
   for (const seen of [false, null, undefined]) {
     const r = fm(fmIn({ claudeProbes: { ...fmIn().claudeProbes, 'claude-opus-5-5': { ok: true, served: ['claude-opus-5-5'], seen } } }));
@@ -252,26 +214,19 @@ test('forge-models: a Claude probe not seen at the seat proxy, or with no proof 
   }
 });
 
-test('forge-models: a media deployment that does not answer its probe fails and is not published reachable (r2.4)', () => {
-  const r = fm(fmIn({ foundryProbes: { 'gpt-image-1.5': { ok: false, error: 'http 429' } } }));
-  assert.match(r.line, /^CHECK forge-models fail · .*foundry:gpt-image-1\.5 \(http 429\)/);
-  assert.equal(r.direct.models.find((m) => m.name === 'gpt-image-1.5').error, 'http 429');
-  assert.match(fm(fmIn({ foundryProbes: {} })).line, /foundry:gpt-image-1\.5 \(not probed\)/);
-});
-
 test('forge-models: a key-shaped provider id never reaches the line or the page (r2.3)', () => {
   const canary = 'skCANARY0123456789abcdefXYZ';
   const r = fm(fmIn({ claudeCatalog: ['claude-opus-5-5', 'claude-fable-5-2', `Bearer sk-${canary}`], nebius: ['zai-org/GLM-5.3', canary],
-    foundry: [...fmIn().foundry, { id: `dep-${canary}`, model: `m-${canary}`, status: 'succeeded' }], units: [...fmIn().units, `llama-${canary}`],
+    units: [...fmIn().units, `llama-${canary}`],
     katanaTags: ['qwen3.5:9b-q4_K_M', `qwen-${canary}`],
     claudeProbes: { ...fmIn().claudeProbes, 'claude-fable-5-2': { ok: true, served: [canary.toLowerCase()], seen: true } } }));
   assert.doesNotMatch(r.line, /CANARY|canary/);
   assert.doesNotMatch(JSON.stringify(r.direct), /CANARY|canary/);
   assert.match(r.line, /claude:\(unrecognized id\)/);
-  // r3.1: a registry name and an Azure upstream, failing and drifting
+  // r3.1: a registry name and an Azure upstream (now: an enabled Azure route, named by its route name only)
   const reg = [...fmIn().registry, { name: `sk-${canary}`, provider: 'nebius', enabled: true, mode: 'chat', upstream: 'nebius/x' },
     { name: 'foundry/x', provider: 'azure', enabled: true, mode: 'chat', upstream: `azure/${canary}` }];
-  const r2 = fm(fmIn({ registry: reg, foundry: [...fmIn().foundry, { id: canary, model: 'claude-x', status: 'succeeded' }] }));
+  const r2 = fm(fmIn({ registry: reg }));
   assert.doesNotMatch(r2.line, /CANARY|canary/);
   assert.match(r2.line, /\(unrecognized id\) \(not probed\)/);
 });
@@ -309,81 +264,8 @@ test('forge-models: direct.json is not written through a symlinked parent, and a
   assert.equal(JSON.parse(readFileSync(join(d2, 'forge', 'direct.json'), 'utf8')).schema, 'forge.direct/v1');
 });
 
-// a real 32×32 RGB PNG, built here (signature, IHDR, IDAT, IEND, each with its CRC); options build CRC-correct
-// malformed ones for the negatives
-async function fmPng({ w = 32, h = 32, color = 2, extra = null, iend = Buffer.alloc(0), plte = [] } = {}) {
-  const { deflateSync, crc32 } = await import('node:zlib');
-  const chunk = (type, data) => { const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
-    const td = Buffer.concat([Buffer.from(type, 'latin1'), data]); const c = Buffer.alloc(4); c.writeUInt32BE(crc32(td)); return Buffer.concat([len, td, c]); };
-  const ch = { 2: 3, 3: 1 }[color];
-  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = color;
-  const raw = Buffer.alloc(h * (1 + w * ch), 0x40); for (let y = 0; y < h; y++) raw[y * (1 + w * ch)] = 0;
-  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), ...(extra ? [chunk(extra, Buffer.alloc(4))] : []), ...plte.map((n) => chunk('PLTE', Buffer.alloc(n, 9))),
-    chunk('IDAT', deflateSync(raw)), chunk('IEND', iend)]);
-}
-
-test('forge-models: isImage decodes a real PNG and refuses signature-only or broken ones (r7.1)', async () => {
-  const { isImage } = await import(join(C, 'forge-models.mjs'));
-  const good = await fmPng();
-  assert.equal(isImage(good), true);
-  assert.equal(isImage(await fmPng({ plte: [48] })), true);   // a valid optional palette (16 entries)
-  const flip = (i) => { const b = Buffer.from(good); b[i] ^= 0xff; return b; };
-  const bad = [
-    Buffer.concat([good.subarray(0, 8), Buffer.from([0, 0, 0, 13]), Buffer.from('IHDR', 'latin1'), Buffer.alloc(2000, 5)]),   // the round-6 fixture
-    good.subarray(0, good.length - 12),                       // no IEND
-    flip(20),                                                 // IHDR damaged: CRC fails
-    flip(good.length - 20),                                   // IDAT damaged
-    Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(2000, 1), Buffer.from([0xff, 0xd9])]),   // a JPEG-shaped blob
-    Buffer.concat([Buffer.from('RIFF\0\0\0\0WEBP', 'latin1'), Buffer.alloc(2000, 1)]),                   // a WebP-shaped blob
-    await fmPng({ w: 4, h: 4 }),                              // too small to be an answer
-    await fmPng({ color: 3 }),                                // indexed, CRC-correct, no PLTE (r8.2)
-    await fmPng({ iend: Buffer.from('x') }),                  // non-empty IEND (r8.2)
-    await fmPng({ extra: 'ZZZZ' }),                           // an unknown critical chunk (r8.2)
-    await fmPng({ plte: [4] }),                               // PLTE not a multiple of 3 (r9.2)
-    await fmPng({ plte: [48, 48] }),                          // two PLTEs (r9.2)
-    await fmPng({ plte: [771] }),                             // more than 256 entries (r9.2)
-  ];
-  for (const [i, b] of bad.entries()) assert.equal(isImage(b), false, `case ${i}`);
-});
-
-// a real 16 kHz mono 16-bit PCM WAV of 0.2 s
-function fmWav({ rate = 16000, seconds = 0.2 } = {}) {
-  const data = Buffer.alloc(Math.round(rate * seconds) * 2, 3);
-  const h = Buffer.alloc(44);
-  h.write('RIFF', 0, 'latin1'); h.writeUInt32LE(36 + data.length, 4); h.write('WAVE', 8, 'latin1');
-  h.write('fmt ', 12, 'latin1'); h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22); h.writeUInt32LE(rate, 24);
-  h.writeUInt32LE(rate * 2, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34); h.write('data', 36, 'latin1'); h.writeUInt32LE(data.length, 40);
-  return Buffer.concat([h, data]);
-}
-
-test('forge-models: playableWav accepts a real PCM WAV and refuses broken ones (r4.1)', async () => {
-  const { playableWav } = await import(join(C, 'forge-models.mjs'));
-  assert.equal(playableWav(fmWav()), true);
-  // a streamed WAV as gpt-audio-mini sends it: RIFF and data sizes 0xFFFFFFFF, 24 kHz mono 16-bit
-  const streamed = fmWav({ rate: 24000 }); streamed.writeUInt32LE(0xffffffff, 4); streamed.writeUInt32LE(0xffffffff, 40);
-  assert.equal(playableWav(streamed), true);
-  const halfStream = fmWav(); halfStream.writeUInt32LE(0xffffffff, 40);   // data streamed but RIFF sized: inconsistent
-  assert.equal(playableWav(halfStream), false);
-  // r8.3: a finite, misaligned data size inside a streamed container (the extra byte makes it fit, so misalignment is the only fault)
-  const oddInStream = Buffer.concat([fmWav(), Buffer.from([0])]); oddInStream.writeUInt32LE(0xffffffff, 4); oddInStream.writeUInt32LE(6401, 40);
-  assert.equal(playableWav(oddInStream), false);
-  const bad = [
-    Buffer.concat([Buffer.from('RIFF\0\0\0\0WAVE', 'latin1'), Buffer.alloc(3000, 1)]),   // the round-3 fixture: no size, no chunks
-    fmWav({ seconds: 0.01 }),                                                               // too short to be an answer
-    (() => { const b = fmWav(); b.writeUInt16LE(3, 20); return b; })(),                    // not PCM
-    (() => { const b = fmWav(); b.writeUInt32LE(9_999_999, 40); return b; })(),            // data larger than the file
-    (() => { const b = fmWav(); b.write('junk', 12, 'latin1'); return b; })(),             // no fmt chunk
-    (() => { const b = fmWav(); b.writeUInt32LE(36, 4); return b; })(),                   // RIFF ends before the audio (r5.1)
-    (() => { const b = fmWav(); b.writeUInt32LE(0, 28); return b; })(),                    // byte rate 0 (r5.2)
-    (() => { const b = fmWav(); b.writeUInt16LE(0, 32); return b; })(),                    // block align 0 (r5.2)
-    (() => { const b = fmWav(); b.writeUInt32LE(b.readUInt32LE(40) - 1, 40); return b; })(), // a partial block (r6)
-    Buffer.alloc(0),
-  ];
-  for (const [i, b] of bad.entries()) assert.equal(playableWav(b), false, `case ${i}`);
-});
-
 // ---------- forge-models collect(): fake binaries and a local HTTP server (r1.7)
-async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = true, regions = { tts: 'eastus', stt: 'westus' }, gatewayError = null, foundryStatus = 200, audio = null, image = null, wyomingPort = null, tts = null, ca = true, extraEnv = {}, vendors = null, vaultList = null, probe = null, liveSeats = 1, anthRow = false, credits = null, scan = null } = {}) {
+async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = true, regions = { tts: 'eastus', stt: 'westus' }, gatewayError = null, foundryStatus = 200, audio = null, image = null, wyomingPort = null, tts = null, ca = true, extraEnv = {}, vendors = null, vaultList = null, probe = null, liveSeats = 1, anthRow = false, credits = null, scan = null, probeProviders = undefined, azureRow = false } = {}) {
   const d = fresh(); const bin = join(d, 'bin'); const log = join(d, 'calls.log'); const counter = join(d, 'counter');
   chmodSync(d, 0o700); mkdirSync(bin); writeFileSync(log, ''); writeFileSync(counter, '0');
   mkdirSync(join(d, 'forge', 'hosts'), { recursive: true, mode: 0o700 }); chmodSync(join(d, 'forge'), 0o700);
@@ -399,7 +281,6 @@ async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = tr
   else if (ca === 'symlink') { writeFileSync(join(d, 'other.pem'), pem); symlinkSync(join(d, 'other.pem'), caPath); }
   else if (ca === 'open-dir') { writeFileSync(caPath, pem, { mode: 0o644 }); chmodSync(join(d, '.config'), 0o777); }
   const hits = [], vendorHeaders = [], stolen = [], vendorDrops = { n: 0 };
-  const png = await fmPng();
   const thief = createServer((q, s) => { stolen.push(q.headers); s.end('{"models":[{"id":"x"}]}'); });
   await new Promise((r) => thief.listen(0, '127.0.0.1', r));
   const redirectTo = `http://127.0.0.1:${thief.address().port}`;
@@ -409,15 +290,8 @@ async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = tr
     let b = '';
     q.on('data', (c) => { b += c; });
     q.on('end', () => {
-      if (q.url.startsWith('/foundry/openai/v1/images')) return s.end(image ?? JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }));
-      if (q.url.startsWith('/foundry/openai/deployments/')) {
-        const wav = fmWav().toString('base64');
-        return s.end(audio ?? JSON.stringify({ choices: [{ message: { audio: { data: wav } } }] }));
-      }
-      if (q.url.startsWith('/foundry')) { s.statusCode = foundryStatus; return s.end(JSON.stringify({ data: deployments })); }
+      if (/^\/(foundry|tts|stt)/.test(q.url)) { s.statusCode = 410; return s.end(); }   // Azure tripwires: never called
       if (q.url.startsWith('/nebius')) return s.end(JSON.stringify({ data: [{ id: 'zai-org/GLM-5.3' }] }));
-      if (q.url.startsWith('/tts')) return s.end(tts ?? fmWav());
-      if (q.url.startsWith('/stt')) return s.end(JSON.stringify({ RecognitionStatus: 'Success', DisplayText: 'The forge is lit.' }));
       if (q.url.startsWith('/katana')) return s.end(JSON.stringify({ models: [{ name: 'qwen3.5:9b-q4_K_M' }] }));
       if (q.url.startsWith('/health')) return s.end('{"status":"ok"}');
       const sent = Object.values(q.headers).join(' ');
@@ -438,7 +312,7 @@ async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = tr
   const sh = (name, body) => { writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> '${log}'\n${body}\n`); chmodSync(join(bin, name), 0o755); };
   const registry = { ok: true, models: [
     { name: 'local/lab-qwen-9b', provider: 'local', enabled: true, upstream: '' },
-    { name: 'foundry/gpt-6.1-sol', provider: 'azure', enabled: true, upstream: 'azure/gpt-6.1-sol' },
+    ...(azureRow ? [{ name: 'foundry/gpt-6.1-sol', provider: 'azure', enabled: true, upstream: 'azure/gpt-6.1-sol' }] : []),
     { name: 'nebius/glm-5.3', provider: 'nebius', enabled: true, upstream: 'nebius/zai-org/GLM-5.3' },
     ...(anthRow ? [{ name: 'anthropic/claude-opus-5-5', provider: 'anthropic', enabled: true, upstream: 'anthropic/claude-opus-5-5' }] : []) ] };
   if (credits) credits(d);
@@ -455,9 +329,9 @@ for a; do case "$prev" in --model) m=$a;; esac; prev=$a; done; echo "{\\"is_erro
   sh('curl', `case "$*" in *model_selector*) echo '{"model_selector_config":[{"models":[{"id":"claude-opus-5-5"},{"id":"claude-fable-5-2"}]}]}';; *quota*) ${liveSeats === null ? 'exit 22' : `echo '{"live_seats":${liveSeats}}'`};; *status*) echo "{\\"clients\\":{\\"forge-check\\":{\\"requests\\":$(cat '${counter}')}}}";; *) exit 22;; esac`);
   sh('systemctl', `echo "wyoming-piper.service loaded active running x"`);
   sh('docker', `echo wyoming-openwakeword`);
-  const cfg = { ...FM_CFG, speechRegions: regions, local: [{ ...FM_CFG.local[0], health: `${base}/health` }, { ...FM_CFG.local[1], wyoming: wyomingPort ?? FM_CFG.local[1].wyoming }],
-    foundryDirect: [...FM_CFG.foundryDirect, ...(deployments.some((x) => x.id === 'gpt-audio-mini') ? [{ deployment: 'gpt-audio-mini', label: 'audio', kind: 'audio' }] : [])],
-    foundryExpect: { ...FM_CFG.foundryExpect, 'gpt-audio-mini': 'gpt-audio-mini' },
+  // the Foundry, Speech and Azure routes above stay on the fake server as tripwires: a hit on one is an Azure call
+  const cfg = { ...FM_CFG, local: [{ ...FM_CFG.local[0], health: `${base}/health` }, { ...FM_CFG.local[1], wyoming: wyomingPort ?? FM_CFG.local[1].wyoming }],
+    ...(probeProviders !== undefined ? { probeProviders } : {}),
     ...(vendors ? { vendors: vendors(base), vendorScan: scan ?? { patterns: ['assemblyai', 'deepgram'], accountedPatterns: {}, accountedNames: {} } } : {}) };
   writeFileSync(join(d, 'cfg.json'), JSON.stringify(cfg));
   const urls = { foundryApi: `${base}/foundry/list`, foundryBase: `${base}/foundry`, nebius: `${base}/nebius`, tts: `${base}/tts`, stt: `${base}/stt`, katana: `${base}/katana`, status: 'http://127.0.0.1:3456/teamclaude/status' };
@@ -474,7 +348,7 @@ const DEPLOYS = [{ id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', status: 'succeeded' 
 test('forge-models collect: Azure off: no az, no Foundry, Speech or Entra request', async () => {
   const vendors = (base) => [{ id: 'fd', label: 'FD', provider: 'Azure AI Foundry', modality: ['llm'], policy: 'foundry-first-party', instrument: 'x',
     probe: { url: `${base}/vendor/entra`, header: 'Authorization', scheme: 'Bearer ', expect: 'transcripts', allowEmpty: true, auth: 'entra' } }];
-  const r = await fmCollect({ deployments: DEPLOYS, vendors, vaultList: [] });
+  const r = await fmCollect({ deployments: DEPLOYS, vendors, vaultList: [], azureRow: true });
   assert.doesNotMatch(r.calls, /^az /m, 'no az invocation');
   assert.deepEqual(r.hits.filter((h) => /^\/(foundry|tts|stt|vendor\/entra)/.test(h)), [], 'no Foundry, Speech or Entra request');
   assert.doesNotMatch(r.calls, /forge probe foundry\//);
@@ -490,10 +364,12 @@ test('forge-models collect: no paid probe: Nebius (and every paid gateway route)
 test('forge-models: an Azure route the gateway still enables fails; a paid route left unprobed is noted, not dead', () => {
   const paid = { ok: false, error: 'not probed: paid' }, off = { ok: false, error: 'not probed: azure off' };
   const probes = { 'local/katana-qwen35-9b': { ok: true }, 'nebius/glm-5.3': paid };
-  const r = fm(fmIn({ gatewayProbes: { ...probes, 'foundry/gpt-6.1-sol': off, 'foundry/gpt-5.4-pro': off } }));
+  const az = [{ name: 'foundry/gpt-6.1-sol', provider: 'azure', enabled: true, mode: 'chat', upstream: 'azure/gpt-6.1-sol' },
+    { name: 'foundry/gpt-5.4-pro', provider: 'azure', enabled: true, mode: 'responses', upstream: 'azure/gpt-5.4-pro' }];
+  const r = fm(fmIn({ registry: [...fmIn().registry, ...az], gatewayProbes: { ...probes, 'foundry/gpt-6.1-sol': off, 'foundry/gpt-5.4-pro': off } }));
   assert.match(r.line, /^CHECK forge-models fail · .*Azure is off \(2026-12-26\) but the gateway enables: foundry\/gpt-6\.1-sol, foundry\/gpt-5\.4-pro/);
   assert.doesNotMatch(r.line, /nebius\/glm-5\.3 \(/);
-  const noAz = fmIn({ registry: fmIn().registry.filter((m) => m.provider !== 'azure'), gatewayProbes: probes });
+  const noAz = fmIn({ gatewayProbes: probes });
   const ok = fm(noAz);
   assert.match(ok.line, /^CHECK forge-models ok · .*not probed \(paid, no free call\): nebius 1/);
   assert.doesNotMatch(ok.line + JSON.stringify(ok.direct), /Foundry|azure-speech|foundry-direct/);
@@ -504,22 +380,10 @@ test('forge-models: the check names no Azure endpoint and runs no az', () => {
   assert.doesNotMatch(src, /cognitiveservices\.azure\.com|speech\.microsoft\.com|run\('az'|foundry\.conf/);
 });
 
-test('forge-models collect: a Foundry deployment that drifted to Claude is never probed, and fails as drift', async () => {
-  const r = await fmCollect({ deployments: [{ id: 'gpt-6.1-sol', model: 'claude-opus-5-5', status: 'succeeded' }, DEPLOYS[1]] });
-  assert.doesNotMatch(r.calls, /forge probe foundry\/gpt-6\.1-sol/);
-  assert.match(r.calls, /forge probe nebius\/glm-5\.3/);
-  assert.match(r.out, /^fail\t.*deployment drift: foundry:gpt-6\.1-sol now serves claude-opus-5-5/);
-});
-
-test('forge-models collect: Foundry deployments unread means no Foundry route is probed', async () => {
-  const r = await fmCollect({ deployments: DEPLOYS, foundryStatus: 500 });
-  assert.doesNotMatch(r.calls, /forge probe foundry\//);
-  assert.match(r.out, /not read: .*Foundry deployments/);
-});
-
 test('forge-models collect: a healthy run probes every route and Claude model through the seat proxy', async () => {
   const r = await fmCollect({ deployments: DEPLOYS });
-  assert.match(r.calls, /forge probe foundry\/gpt-6\.1-sol/);
+  assert.match(r.calls, /forge probe local\/lab-qwen-9b/);
+  assert.doesNotMatch(r.calls, /forge probe nebius\//, 'a paid route is not probed');
   assert.match(r.calls, /claude -p --settings .*forge-check\.settings\.json .*--model claude-opus-5-5/);
   assert.match(r.calls, /bw get password x --nointeraction/);
   assert.doesNotMatch(r.out, /not seen at the seat proxy/);
@@ -529,18 +393,13 @@ test('forge-models collect: a locked vault is never asked for a secret, and its 
   const r = await fmCollect({ deployments: DEPLOYS, bwStatus: 'locked' });
   assert.match(r.calls, /bw status --nointeraction/);
   assert.doesNotMatch(r.calls, /bw (get|unlock|login)/);
-  assert.match(r.out, /not read: .*Nebius catalog \(vault locked\?\), Azure Speech \(vault locked\?\)/);
+  assert.match(r.out, /not read: .*Nebius catalog \(vault locked\?\)/);
+  assert.doesNotMatch(r.out, /Azure Speech/);
 });
 
 test('forge-models collect: Claude probes that do not show at the proxy under forge-check fail', async () => {
   const r = await fmCollect({ deployments: DEPLOYS, claudeCounts: false });
   assert.match(r.out, /^fail\t.*claude-opus-5-5 \(not seen at the seat proxy\), claude-fable-5-2 \(not seen at the seat proxy\)/);
-});
-
-test('forge-models collect: a Speech region that is not a hostname label sends no request', async () => {
-  const r = await fmCollect({ deployments: DEPLOYS, regions: { tts: 'evil.example/x', stt: 'westus' } });
-  assert.equal(r.hits.some((h) => h.startsWith('/tts') || h.startsWith('/stt')), false);
-  assert.match(r.out, /not read: .*Azure Speech/);
 });
 
 test('forge-models collect: Claude probes carry the seat CA and none of the calling session (2026-11-17 timer run)', async () => {
@@ -564,7 +423,7 @@ test('forge-models collect: a seat CA that is missing or replaceable is named, a
 test('forge-models collect: a gateway error text is reduced to a fixed word', async () => {
   const r = await fmCollect({ deployments: DEPLOYS, gatewayError: 'Bearer sk-CANARY99' });
   assert.doesNotMatch(r.out, /CANARY/);
-  assert.match(r.out, /nebius\/glm-5\.3 \(no answer\)/);
+  assert.match(r.out, /local\/lab-qwen-9b \(no answer\)/);
 });
 
 // ---------- forge-models AI vendors (JP 07:43 via Sen, plan-chat 2414: "The forge is missing assembly ai?")
@@ -584,7 +443,7 @@ const fmV = (over = {}) => fmIn({ vaultItems: FM_VAULT, vendorProbes: { assembly
 
 test('forge-models vendors: every AI vault item accounted for and every vendor key answering is ok; AssemblyAI is the first row', () => {
   const r = fm(fmV(), {}, FM_VCFG);
-  assert.match(r.line, /^CHECK forge-models ok · 12 listed \(4 gateway, 1 host-feed voices, 7 direct\); 2 vendor keys \(1 probed\); every listed model answered/);
+  assert.match(r.line, /^CHECK forge-models ok · 7 listed \(2 gateway, 1 host-feed voices, 4 direct\); 2 vendor keys \(1 probed\); every listed model answered/);
   const [a, b] = r.direct.models;
   assert.deepEqual([a.name, a.route, a.reachable, a.vault, a.modality, a.policy], ['assemblyai', 'vendor', true, 'assemblyai-api-key', ['stt'], 'vendor-direct']);
   assert.deepEqual([b.name, b.reachable, b.instrument], ['ibm-bob', null, 'none']);
@@ -628,11 +487,11 @@ test('forge-models vendors: vendorSpec takes https only (no credentials in the U
   for (const bad of [{ url: 'http://api.example.com/x' }, { url: 'https://u:p@api.example.com/x' }, { url: 'file:///etc/passwd' }, { header: 'X\r\nInjected: 1' },
     { header: '' }, { scheme: 'Basic ' }, { expect: 'a.b' }, { expect: '' }, { body: 'raw' }, { url: 'not a url' }])
     assert.equal(vendorSpec({ ...ok, ...bad }), null, JSON.stringify(bad));
-  // the az login's Entra token: a Cognitive Services host only, as a bearer
-  const en = { url: 'https://inner-auth-resource.cognitiveservices.azure.com/openai/deployments', header: 'Authorization', scheme: 'Bearer ', expect: 'data', auth: 'entra' };
-  assert.equal(vendorSpec(en)?.auth, 'entra');
-  for (const bad of [{ url: 'https://api.example.com/x' }, { url: 'https://cognitiveservices.azure.com.evil.example/x' }, { header: 'api-key', scheme: '' }, { scheme: 'Key ' }, { auth: 'other' }])
-    assert.equal(vendorSpec({ ...en, ...bad }), null, JSON.stringify(bad));
+  // Azure is off (2026-12-26): no Entra token, and no Azure or Microsoft cloud host, whatever the key
+  for (const bad of [{ auth: 'entra' }, { auth: 'other' }, { url: 'https://inner-auth-resource.cognitiveservices.azure.com/openai/deployments' },
+    { url: 'https://eastus.tts.speech.microsoft.com/cognitiveservices/v1' }, { url: 'https://x.openai.azure.com/v1/models' }, { url: 'https://login.microsoftonline.com/x' }])
+    assert.equal(vendorSpec({ ...ok, ...bad }), null, JSON.stringify(bad));
+  assert.ok(vendorSpec({ ...ok, url: 'https://azure.com.example.org/v1/models' }), 'a lookalike name that is not an Azure host is judged as any other');
 });
 
 test('forge-models collect: vendor keys go in the configured header only, never argv; the vault list keeps names, not passwords', async () => {
@@ -652,12 +511,14 @@ test('forge-models collect: vendor keys go in the configured header only, never 
   const r = await fmCollect({ deployments: DEPLOYS, vendors, vaultList });
   const real = (h) => /(^| )(Bearer |Key )?(testkey123|tokentokentokentokentoken0123)$/.test(String(h.authorization ?? h['x-api-key'] ?? ''));
   assert.equal(r.vendorHeaders.filter(real)[0].authorization, 'testkey123');
-  assert.equal(r.vendorHeaders.filter((h) => !real(h)).length, 3, 'one invalid-credential control per vendor');
+  assert.equal(r.vendorHeaders.filter((h) => !real(h)).length, 2, 'one invalid-credential control per vendor called');
   assert.equal(r.vendorHeaders.filter((h) => h.method === 'POST' && real(h)).length, 1, 'a failed POST is never retried (r1.2)');
   assert.equal(r.vendorHeaders.find((h) => h.method === 'POST' && real(h)).authorization, 'Bearer testkey123');
-  assert.equal(r.vendorHeaders.filter((h) => h.authorization === 'Bearer tokentokentokentokentoken0123').length, 1);   // the Entra row, and only it
+  assert.equal(r.vendorHeaders.filter((h) => h.authorization === 'Bearer tokentokentokentokentoken0123').length, 0, 'no Entra token is sent');
+  assert.deepEqual(r.hits.filter((h) => h.startsWith('/vendor/entra')), [], 'the Entra row is never called');
+  assert.doesNotMatch(r.calls, /^az /m);
   const fd = r.direct.models.find((m) => m.name === 'fd');
-  assert.deepEqual([fd.reachable, fd.auth, fd.vault], [true, 'entra', undefined]);
+  assert.equal(fd.error, 'azure off');
   assert.doesNotMatch(r.calls, /testkey123|PW-SECRET/);
   assert.match(r.calls, /bw list items --nointeraction/);
   assert.match(r.out, /nv \(http 401\)/);
@@ -791,17 +652,6 @@ test('forge-models collect: one call counted twice cannot cover another that nev
 });
 
 
-test('forge-models collect: an empty or non-WAV audio answer, or a bad image answer, is not a reachable model (r3.2)', async () => {
-  const ok = await fmCollect({ deployments: [...DEPLOYS, { id: 'gpt-audio-mini', model: 'gpt-audio-mini', status: 'succeeded' }] });
-  assert.doesNotMatch(ok.out, /foundry:gpt-(audio-mini|image-1\.5) \(/);
-  for (const audio of [JSON.stringify({ choices: [{ message: { audio: { data: '' } } }] }), JSON.stringify({ choices: [{ message: { audio: { data: Buffer.alloc(3000).toString('base64') } } }] }), 'not json']) {
-    const r = await fmCollect({ deployments: [...DEPLOYS, { id: 'gpt-audio-mini', model: 'gpt-audio-mini', status: 'succeeded' }], audio });
-    assert.match(r.out, /^fail\t.*foundry:gpt-audio-mini \(bad answer\)/);
-  }
-  const r = await fmCollect({ deployments: [...DEPLOYS, { id: 'gpt-audio-mini', model: 'gpt-audio-mini', status: 'succeeded' }], image: JSON.stringify({ data: [{ b64_json: '' }] }) });
-  assert.match(r.out, /^fail\t.*foundry:gpt-image-1\.5 \(bad answer\)/);
-});
-
 
 // bounded twice (r5.3): fmCollect's child is killed after 60 s (its output is then not a verdict, so the
 // match fails), and the runner itself stops this test after 150 s
@@ -832,13 +682,6 @@ test('forge-models collect: a Wyoming peer that trickles bytes forever is cut of
   assert.equal(typeof r.out, 'string');
   assert.ok(Date.now() - t0 < 40_000, `took ${Date.now() - t0} ms`);
   assert.match(r.out, /^fail\t.*openwakeword \(no answer\)/);
-});
-
-test('forge-models collect: a 200 that is not an image, or a TTS 200 that is not the WAV asked for, is a bad answer (r6.2)', async () => {
-  const img = await fmCollect({ deployments: DEPLOYS, image: JSON.stringify({ data: [{ b64_json: Buffer.alloc(3000).toString('base64') }] }) });
-  assert.match(img.out, /^fail\t.*foundry:gpt-image-1\.5 \(bad answer\)/);
-  const tts = await fmCollect({ deployments: DEPLOYS, tts: Buffer.from('<html>' + 'x'.repeat(2000) + '</html>') });
-  assert.match(tts.out, /^fail\t.*en-US-Ava:DragonHDLatestNeural \(bad answer\)/);
 });
 
 
@@ -880,9 +723,9 @@ test('forge-models: under the STOP, a not_found Nebius model still fails (the id
   assert.match(r.line, /; expected while nebius STOP \(6c693fa3\/fg#94\) until 2026-11-30: nebius\/glm-5\.3 \(auth\), nebius\/hermes-4-405b \(auth\)/);
 });
 test('forge-models: the STOP covers only its provider and its named errors: an upstream error, or another provider, still fails', () => {
-  const r = fm(fmIn({ gatewayProbes: { ...fmIn().gatewayProbes, 'nebius/glm-5.3': { ok: false, error: 'upstream' }, 'foundry/gpt-6.1-sol': { ok: false, error: 'auth' } } }), {}, STOP());
+  const r = fm(fmIn({ gatewayProbes: { ...fmIn().gatewayProbes, 'nebius/glm-5.3': { ok: false, error: 'upstream' }, 'local/katana-qwen35-9b': { ok: false, error: 'auth' } } }), {}, STOP());
   assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: .*nebius\/glm-5\.3 \(upstream\)/);
-  assert.match(r.line, /didn't answer: .*foundry\/gpt-6\.1-sol \(auth\)/);
+  assert.match(r.line, /didn't answer: .*local\/katana-qwen35-9b \(auth\)/);
   assert.doesNotMatch(r.line, /expected while/);
 });
 test('forge-models: past its date the STOP expects nothing: the reds fail again and the line says it lapsed', () => {
@@ -952,15 +795,15 @@ test('forge-models: the shipped config accepts exactly the four Nebius ids gone 
 
 // A red accepted until a date stays on the line (warn) with its code, the date and its Flow row; past the date it
 // fails again. No acceptance runs longer than 31 days, so none becomes a silent standing exception.
-const RED = () => fmIn({ gatewayProbes: { ...fmIn().gatewayProbes, 'foundry/gpt-5.4-pro': { ok: false, error: 'auth' } } });
-const ACC = (until, over = {}) => ({ ...FM_CFG, accepted: [{ id: 'foundry/gpt-5.4-pro', until, code: 'upstream-deprecated', row: '1d742c98', ...over }] });
+const RED = () => fmIn({ gatewayProbes: { ...fmIn().gatewayProbes, 'nebius/glm-5.3': { ok: false, error: 'auth' } } });
+const ACC = (until, over = {}) => ({ ...FM_CFG, accepted: [{ id: 'nebius/glm-5.3', until, code: 'upstream-deprecated', row: '1d742c98', ...over }] });
 test('forge-models: a red accepted until a date warns, naming its code, date and row; past the date it fails again', () => {
   let r = fm(RED(), {}, ACC('2026-11-24T12:00:00-08:00'));
-  assert.match(r.line, /^CHECK forge-models warn · .*; accepted until a date: foundry\/gpt-5\.4-pro \(auth; upstream-deprecated until 2026-11-24, row 1d742c98\)/);
+  assert.match(r.line, /^CHECK forge-models warn · .*; accepted until a date: nebius\/glm-5\.3 \(auth; upstream-deprecated until 2026-11-24, row 1d742c98\)/);
   assert.doesNotMatch(r.line, /didn't answer|every listed model answered/);
   r = fm(RED(), {}, ACC('2026-11-17T04:00:00-08:00'));   // FM_NOW is 04:50 PST that day
-  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: foundry\/gpt-5\.4-pro \(auth\)/);
-  assert.match(r.line, /; acceptance expired: foundry\/gpt-5\.4-pro \(2026-11-17\)/);
+  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/glm-5\.3 \(auth\)/);
+  assert.match(r.line, /; acceptance expired: nebius\/glm-5\.3 \(2026-11-17\)/);
   assert.doesNotMatch(r.line, /accepted until a date/);
 });
 
@@ -970,37 +813,37 @@ test('forge-models: an acceptance past 31 days, or without a real date and time 
     '2026-11-31T12:00:00-08:00', '2026-02-29T12:00:00Z', '2026-11-24T24:00:00-08:00', '2026-11-24T12:60:00Z', '2026-11-24T12:00:60Z',
     '2026-11-24T12:00:00+15:00', '2026-11-24T12:00:00-08:60', '2026-00-10T12:00:00Z', '2026-11-00T12:00:00Z']) {
     const r = fm(RED(), {}, ACC(until));
-    assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: foundry\/gpt-5\.4-pro \(auth\)/, String(until));
+    assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/glm-5\.3 \(auth\)/, String(until));
     assert.match(r.line, /config: an acceptance needs an exact id, a real date with a time zone at most 31 days ahead, a reason code and a Flow row/, String(until));
     assert.doesNotMatch(r.line, /accepted until a date/, String(until));
   }
   const ok = fm(RED(), {}, ACC('2026-12-18T04:49:00-08:00'));   // just inside 31 days
-  assert.match(ok.line, /^CHECK forge-models warn · .*accepted until a date: foundry\/gpt-5\.4-pro/);
+  assert.match(ok.line, /^CHECK forge-models warn · .*accepted until a date: nebius\/glm-5\.3/);
   const noSeconds = fm(RED(), {}, ACC('2026-11-24T12:00Z'));   // seconds are optional
-  assert.match(noSeconds.line, /^CHECK forge-models warn · .*accepted until a date: foundry\/gpt-5\.4-pro \(auth; upstream-deprecated until 2026-11-24/);
+  assert.match(noSeconds.line, /^CHECK forge-models warn · .*accepted until a date: nebius\/glm-5\.3 \(auth; upstream-deprecated until 2026-11-24/);
   const edge = fm(RED(), {}, ACC('2026-11-30T23:59:59+14:00'));   // the month's last real day, the widest real offset
-  assert.match(edge.line, /^CHECK forge-models warn · .*accepted until a date: foundry\/gpt-5\.4-pro \(auth; upstream-deprecated until 2026-11-30, row 1d742c98\)/);
+  assert.match(edge.line, /^CHECK forge-models warn · .*accepted until a date: nebius\/glm-5\.3 \(auth; upstream-deprecated until 2026-11-30, row 1d742c98\)/);
 });
 
 test('forge-models: an acceptance matches the exact id only, and needs a code from the vocabulary and a Flow row, else it is a config error', () => {
-  let r = fm(RED(), {}, ACC('2026-11-24T12:00:00-08:00', { id: 'foundry/gpt-5.4' }));
-  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: foundry\/gpt-5\.4-pro \(auth\)/, 'a prefix is not the id');
+  let r = fm(RED(), {}, ACC('2026-11-24T12:00:00-08:00', { id: 'nebius/glm-5' }));
+  assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/glm-5\.3 \(auth\)/, 'a prefix is not the id');
   // round 1, defect 1: a missing or invalid code or row accepts nothing (it used to print "reason not shown" and still accept)
   for (const over of [{ code: 'see sk-abcdefghijklmnop1234' }, { code: undefined }, { code: 'Cost' }, { code: 7 },
     { row: 'https://x.example/1' }, { row: undefined }, { row: '1D742C98' }, { row: '1d742c9' }, { row: 0x1d742c98 }, { id: 7 }, { id: '' }]) {
     r = fm(RED(), {}, ACC('2026-11-24T12:00:00-08:00', over));
-    assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: foundry\/gpt-5\.4-pro \(auth\)/, JSON.stringify(over));
+    assert.match(r.line, /^CHECK forge-models fail · .*didn't answer: nebius\/glm-5\.3 \(auth\)/, JSON.stringify(over));
     assert.match(r.line, /config: an acceptance needs an exact id, a real date/, JSON.stringify(over));
     assert.doesNotMatch(r.line, /accepted until a date|sk-abc|example/, JSON.stringify(over));
   }
   // a bad entry does not spoil a good one beside it: the good one still accepts, and the line fails on the bad one
-  r = fm(RED(), {}, { ...FM_CFG, accepted: [{ id: 'foundry/gpt-5.4-pro', until: '2026-11-24T12:00:00-08:00', code: 'cost', row: '1d742c98' }, { id: 'x', until: 'soon' }] });
-  assert.match(r.line, /^CHECK forge-models fail · .*accepted until a date: foundry\/gpt-5\.4-pro \(auth; cost until 2026-11-24, row 1d742c98\)/);
+  r = fm(RED(), {}, { ...FM_CFG, accepted: [{ id: 'nebius/glm-5.3', until: '2026-11-24T12:00:00-08:00', code: 'cost', row: '1d742c98' }, { id: 'x', until: 'soon' }] });
+  assert.match(r.line, /^CHECK forge-models fail · .*accepted until a date: nebius\/glm-5\.3 \(auth; cost until 2026-11-24, row 1d742c98\)/);
   // xreview 7328659171 (#119 round 2): each bad entry is named by the config path, its index and its id
-  r = fm(RED(), {}, { ...FM_CFG, accepted: [{ id: 'x', until: 'soon' }, { id: 'foundry/gpt-5.4-pro', until: '2026-11-24T12:00:00-08:00', code: 'cost', row: '1d742c98' },
+  r = fm(RED(), {}, { ...FM_CFG, accepted: [{ id: 'x', until: 'soon' }, { id: 'nebius/glm-5.3', until: '2026-11-24T12:00:00-08:00', code: 'cost', row: '1d742c98' },
     { id: 'nebius/m', until: '2026-11-24T12:00:00-08:00', code: 'cost' }, { until: '2026-11-24T12:00:00-08:00' }, { id: 'sk-abcdefghijklmnopqrstuvwxyz123456', until: 'x' }] });
   // every bad entry, never "+N more", the path once
-  assert.match(r.line, /; config: an acceptance needs an exact id, a real date with a time zone at most 31 days ahead, a reason code and a Flow row, in [^ ;]*\/cfg\.json: accepted\[0\] \(id x\), accepted\[2\] \(id nebius\/m\), accepted\[3\] \(no id\), accepted\[4\] \(id \(unrecognized id\)\);/);
+  assert.match(r.line, /; config: an acceptance needs an exact id, a real date with a time zone at most 31 days ahead, a reason code and a Flow row, in [^ ;]*\/cfg\.json: accepted\[0\] \(id x\), accepted\[2\] \(id nebius\/m\), accepted\[3\] \(no id\), accepted\[4\] \(id \(unrecognized id\)\)(;|, at )/);
   assert.doesNotMatch(r.line, /accepted\[1\]|sk-abc/, 'the valid entry is not named; a credential-shaped id is not printed');
   // an acceptance with nothing red to accept says nothing and changes nothing
   r = fm(fmIn(), {}, ACC('2026-11-24T12:00:00-08:00'));
@@ -1015,27 +858,27 @@ const tries = (calls, model) => calls.split('\n').filter((l) => l === `forge pro
 test('forge-models collect: a probe answered rate_limited is waited out and retried up to three more times', async () => {
   const flaky = (d) => `f='${d}/n-'$(printf %s "$2" | tr / _); n=$(cat "$f" 2>/dev/null || echo 0); echo $((n+1)) > "$f"; [ "$n" -lt 3 ] && echo '{"ok":false,"error":"rate_limited"}' || echo '{"ok":true}'`;
   let r = await fmCollect({ deployments: DEPLOYS, probe: flaky });
-  assert.equal(tries(r.calls, 'nebius/glm-5.3'), 4);
+  assert.equal(tries(r.calls, 'local/lab-qwen-9b'), 4);
   assert.doesNotMatch(r.out, /rate_limited/);
   r = await fmCollect({ deployments: DEPLOYS, gatewayError: 'rate_limited' });
-  assert.equal(tries(r.calls, 'nebius/glm-5.3'), 4, 'never more than four');
-  assert.match(r.out, /^fail\t.*nebius\/glm-5\.3 \(rate_limited\)/);
+  assert.equal(tries(r.calls, 'local/lab-qwen-9b'), 4, 'never more than four');
+  assert.match(r.out, /^fail\t.*local\/lab-qwen-9b \(rate_limited\)/);
   // round 1, defect 2: a definite answer ends the retries; auth gets one attempt, and a non-429 after a 429 stops
   for (const definite of ['auth', 'not_found', 'bad_request', 'budget_exceeded']) {
     r = await fmCollect({ deployments: DEPLOYS, gatewayError: definite });
-    assert.equal(tries(r.calls, 'nebius/glm-5.3'), 1, `${definite}: one attempt`);
+    assert.equal(tries(r.calls, 'local/lab-qwen-9b'), 1, `${definite}: one attempt`);
   }
   const thenAuth = (d) => `f='${d}/n-'$(printf %s "$2" | tr / _); n=$(cat "$f" 2>/dev/null || echo 0); echo $((n+1)) > "$f"; [ "$n" -lt 1 ] && echo '{"ok":false,"error":"rate_limited"}' || echo '{"ok":false,"error":"auth"}'`;
   r = await fmCollect({ deployments: DEPLOYS, probe: thenAuth });
-  assert.equal(tries(r.calls, 'nebius/glm-5.3'), 2, 'rate_limited, then auth: stop at the auth');
-  assert.match(r.out, /nebius\/glm-5\.3 \(auth\)/);
+  assert.equal(tries(r.calls, 'local/lab-qwen-9b'), 2, 'rate_limited, then auth: stop at the auth');
+  assert.match(r.out, /local\/lab-qwen-9b \(auth\)/);
   const thenUpstream = (d) => `f='${d}/n-'$(printf %s "$2" | tr / _); n=$(cat "$f" 2>/dev/null || echo 0); echo $((n+1)) > "$f"; [ "$n" -lt 1 ] && echo '{"ok":false,"error":"rate_limited"}' || echo '{"ok":false,"error":"upstream"}'`;
   r = await fmCollect({ deployments: DEPLOYS, probe: thenUpstream });
-  assert.equal(tries(r.calls, 'nebius/glm-5.3'), 2, 'rate_limited, then any other answer: stop');
+  assert.equal(tries(r.calls, 'local/lab-qwen-9b'), 2, 'rate_limited, then any other answer: stop');
   // a transient first failure keeps the one retry the check always had (a single upstream error is not a dead model)
   for (const transient of ['upstream', 'timeout_or_unreachable', 'Bearer sk-CANARY99']) {
     r = await fmCollect({ deployments: DEPLOYS, gatewayError: transient });
-    assert.equal(tries(r.calls, 'nebius/glm-5.3'), 2, `${transient}: one retry`);
+    assert.equal(tries(r.calls, 'local/lab-qwen-9b'), 2, `${transient}: one retry`);
   }
 });
 

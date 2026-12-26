@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -57,7 +57,7 @@ function runServer(configPath) {
 test('server exits cleanly when configured port is already in use', async () => {
   const occupied = http.createServer((_req, res) => res.end('ok'));
   const port = await listen(occupied);
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-'));
+  const dir = await tmpDir('teamclaude-');
   const configPath = join(dir, 'config.json');
   await writeFile(configPath, JSON.stringify({
     proxy: { port, apiKey: 'tc-test' },

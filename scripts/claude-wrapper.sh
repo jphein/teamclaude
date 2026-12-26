@@ -42,7 +42,7 @@ if [ -n "$TEAMCLAUDE_BYPASS" ]; then
 elif timeout 2 bash -c ': </dev/tcp/127.0.0.1/"$1"' _ "$PORT" 2>/dev/null; then
   P=http://127.0.0.1:$PORT
   export HTTPS_PROXY=$P HTTP_PROXY=$P https_proxy=$P http_proxy=$P
-  export NO_PROXY='localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.jphe.in,.realm.watch,.local,familiar,disks,ubox0,nodered,game,katana,gatekeeper' no_proxy='localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.jphe.in,.realm.watch,.local,familiar,disks,ubox0,nodered,game,katana,gatekeeper'
+  export NO_PROXY='localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.jphe.in,.realm.watch,.local,.lan,familiar,disks,ubox0,nodered,game,katana,gatekeeper' no_proxy='localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.jphe.in,.realm.watch,.local,.lan,familiar,disks,ubox0,nodered,game,katana,gatekeeper'
   export NODE_EXTRA_CA_CERTS="$HOME/.config/teamclaude-ca.pem"
   unset ANTHROPIC_BASE_URL
 elif [ "$TEAMCLAUDE_ALLOW_DIRECT" = 1 ]; then

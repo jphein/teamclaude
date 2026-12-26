@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // The tests set the legacy variable names (TEAMCLAUDE_CONFIG, ...) and envVar
 // prefers the renamed ones, so a developer's exported TEAMROUTER_CONFIG used to
@@ -41,7 +41,7 @@ test('the isolation drops every TEAMROUTER_* variable and leaves the legacy ones
 // runner itself with a TEAMROUTER_* variable exported, and read what the probe
 // saw from inside its own test process.
 test('a test file run by npm test sees no TEAMROUTER_* variable and keeps the legacy one', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'teamclaude-isolation-probe-'));
+  const dir = tmpDirSync('teamclaude-isolation-probe-');
   const probe = join(dir, 'probe.test.js');
   const out = join(dir, 'seen.json');
   writeFileSync(probe, [

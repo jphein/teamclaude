@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { readFile, writeFile, rm } from 'node:fs/promises';
 import { existsSync, writeFileSync, chmodSync, statSync, readdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { aliasLine, rcPathForShell, teamclaudeRef, installAlias, uninstallAlias } from '../src/alias.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 test('aliasLine uses the right syntax per shell (explicit ref)', () => {
   assert.equal(aliasLine('bash', 'teamclaude'), "alias claude='teamclaude run --'");
@@ -29,7 +29,7 @@ test("aliasLine survives a ' in the embedded path, in bash and in fish", () => {
 // The proof is the shell: define the alias, run it, and see the script at the
 // awkward path receive the arguments.
 test('an alias with a quote and a space in the path runs the script under bash', async () => {
-  const dir = await mkdtemp(join(tmpdir(), "tc-o'brien has space-"));
+  const dir = await tmpDir("tc-o'brien has space-");
   try {
     const script = join(dir, 'index.js');
     writeFileSync(script, '#!/bin/sh\nprintf "%s|" "$@"\n', { mode: 0o755 });
@@ -45,7 +45,7 @@ test('an alias with a quote and a space in the path runs the script under bash',
 });
 
 test('teamclaudeRef escapes what the shell reads inside double quotes', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-path-'));
+  const dir = await tmpDir('tc-path-');
   const prev = { PATH: process.env.PATH, argv1: process.argv[1] };
   try {
     process.env.PATH = dir; // no teamclaude on PATH → embed argv[1]
@@ -61,7 +61,7 @@ test('teamclaudeRef escapes what the shell reads inside double quotes', async ()
 // The rc file is replaced by rename, so a crash mid-write cannot leave a
 // truncated .bashrc — and the file keeps its mode.
 test('install and uninstall replace the rc file whole, keeping its mode', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-alias-'));
+  const dir = await tmpDir('tc-alias-');
   const rcPath = join(dir, '.bashrc');
   await writeFile(rcPath, 'export FOO=1\n');
   chmodSync(rcPath, 0o600);
@@ -82,7 +82,7 @@ test('install and uninstall replace the rc file whole, keeping its mode', async 
 });
 
 test('teamclaudeRef returns the bare command when it is on PATH', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-path-'));
+  const dir = await tmpDir('tc-path-');
   const prev = process.env.PATH;
   try {
     const bin = join(dir, 'teamclaude');
@@ -97,7 +97,7 @@ test('teamclaudeRef returns the bare command when it is on PATH', async () => {
 });
 
 test('teamclaudeRef falls back to a quoted absolute path when not on PATH', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-path-'));
+  const dir = await tmpDir('tc-path-');
   const prev = process.env.PATH;
   try {
     process.env.PATH = dir; // empty dir → no teamclaude
@@ -129,7 +129,7 @@ test('rcPathForShell maps shells to their rc files', () => {
 });
 
 test('install adds the alias, is idempotent, and uninstall removes it cleanly', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-alias-'));
+  const dir = await tmpDir('tc-alias-');
   const rcPath = join(dir, '.bashrc');
   await writeFile(rcPath, '# existing user content\nexport FOO=1\n');
   try {
@@ -156,7 +156,7 @@ test('install adds the alias, is idempotent, and uninstall removes it cleanly', 
 });
 
 test('uninstall removes our block even if the embedded path differs', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-alias-'));
+  const dir = await tmpDir('tc-alias-');
   const rcPath = join(dir, '.bashrc');
   // Simulate a previously-installed alias with an absolute path that no longer
   // matches what teamclaudeRef() would compute now.
@@ -173,7 +173,7 @@ test('uninstall removes our block even if the embedded path differs', async () =
 });
 
 test('uninstall of a dedicated fish drop-file removes the file when empty', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-alias-'));
+  const dir = await tmpDir('tc-alias-');
   const rcPath = join(dir, 'teamclaude.fish');
   try {
     installAlias({ shell: 'fish', rcPath });

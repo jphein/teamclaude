@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // `teamclaude import` (and `login`) load the config, spend a while on the
 // network — a browser flow can take minutes — and then save. A running server
@@ -52,7 +52,7 @@ function runCli(configPath, cliArgs) {
 }
 
 test('import saves onto a fresh read of the config, not the copy it loaded', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-import-'));
+  const dir = await tmpDir('teamclaude-import-');
   const configPath = join(dir, 'config.json');
 
   let connects = 0;

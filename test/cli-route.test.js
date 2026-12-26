@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // `teamclaude route` shares the module-level dispatch with every other command:
 // the switch awaits the command body, so anything the body references must be
@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
 async function writeConfig() {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-route-'));
+  const dir = await tmpDir('teamclaude-route-');
   const path = join(dir, 'config.json');
   await writeFile(path, JSON.stringify({
     proxy: { port: 3456, apiKey: 'tc-test' },

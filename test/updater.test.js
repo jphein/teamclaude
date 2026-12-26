@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   compareVersions, installKind, fetchLatestVersion, checkForUpdate, runUpdate, autoUpdate, isReleaseVersion,
   resolveVersionLabel, updateAvailableFromCache, updateCommandFor, PKG_NAME,
 } from '../src/updater.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // ── compareVersions ─────────────────────────────────────────
 
@@ -23,7 +23,7 @@ test('compareVersions orders x.y.z numerically and ignores pre-release', () => {
 // ── installKind ──────────────────────────────────────────────
 
 test('installKind detects a git checkout by a .git dir', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-git-'));
+  const dir = tmpDirSync('tc-git-');
   mkdirSync(join(dir, '.git'));
   try {
     assert.equal(await installKind({ root: dir, globalRoot: () => '/usr/lib/node_modules' }), 'git');
@@ -78,7 +78,7 @@ test('fetchLatestVersion returns null on a non-ok response or a throw', async ()
 // ── checkForUpdate (throttle + compare) ──────────────────────
 
 function tmpCache() {
-  return join(mkdtempSync(join(tmpdir(), 'tc-upd-')), 'update-check.json');
+  return join(tmpDirSync('tc-upd-'), 'update-check.json');
 }
 
 test('checkForUpdate fetches when uncached and reports an available update', async () => {
@@ -189,7 +189,7 @@ test('runUpdate spawns nothing for a version that is not a release version', asy
 
 /** A package root that is not a git checkout, so autoUpdate gets past its first check. */
 function nonGitRoot() {
-  return mkdtempSync(join(tmpdir(), 'tc-root-'));
+  return tmpDirSync('tc-root-');
 }
 
 test('autoUpdate skips a malformed registry version with a log line and installs nothing', async () => {
@@ -266,7 +266,7 @@ test('autoUpdate never runs as root, and says so once', async () => {
 // ── resolveVersionLabel ──────────────────────────────────────
 
 function labelRoot({ git = false, version = null } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-label-'));
+  const dir = tmpDirSync('tc-label-');
   if (git) mkdirSync(join(dir, '.git'));
   if (version) writeFileSync(join(dir, 'package.json'), JSON.stringify({ version }));
   return dir;

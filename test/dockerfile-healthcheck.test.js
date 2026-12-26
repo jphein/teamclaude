@@ -6,11 +6,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync, mkdtempSync, writeFileSync, symlinkSync, existsSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, symlinkSync, existsSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 const DOCKERFILE = join(dirname(fileURLToPath(import.meta.url)), '..', 'Dockerfile');
 
@@ -59,7 +59,7 @@ async function statusServer() {
 
 /** A temp dir plus two servers: `cfg` (a config may name it) and `def` (the rewritten default). */
 async function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-f36-'));
+  const dir = tmpDirSync('tc-f36-');
   const cfg = await statusServer();
   const def = await statusServer();
   return {

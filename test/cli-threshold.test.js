@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // `teamclaude threshold` drives the real CLI as a subprocess against a throwaway
 // TEAMCLAUDE_CONFIG, so the user's real config is never touched. The port here
@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
 async function writeConfig(switchThreshold) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-threshold-'));
+  const dir = await tmpDir('teamclaude-threshold-');
   const path = join(dir, 'config.json');
   const config = {
     proxy: { port: 3, apiKey: 'tc-test' },

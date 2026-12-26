@@ -1,15 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // Neither AccountManager nor createProxyServer reads this path themselves (only
 // src/config.js and src/index.js's CLI entry do), so this test never touches the
 // real config either way. Set it anyway, before importing, as defense in depth
 // against a future import gaining a module-load-time config read.
-const TMP = mkdtempSync(join(tmpdir(), 'tc-dns-'));
+const TMP = tmpDirSync('tc-dns-');
 process.env.TEAMCLAUDE_CONFIG = join(TMP, 'config.json');
 
 const { AccountManager } = await import('../src/account-manager.js');

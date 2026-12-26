@@ -7,11 +7,11 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn, execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, writeFile, readFile, chmod } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isLocalAddress, judgeListeners, listenerUids } from '../src/loopback-peer.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 const HEAD = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode';
@@ -164,7 +164,7 @@ function runCli(configPath, cliArgs, extraEnv = {}) {
 }
 
 async function writeTestConfig(port, extra = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-f23-'));
+  const dir = await tmpDir('teamclaude-f23-');
   const configPath = join(dir, 'config.json');
   await writeFile(configPath, JSON.stringify({
     proxy: { port, host: '127.0.0.1', apiKey: 'tc-f23-key' }, upstream: 'https://api.anthropic.com',

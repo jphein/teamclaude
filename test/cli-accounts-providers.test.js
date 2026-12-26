@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // Fork (W2f): upstream imports this from test-helpers/env.js, which arrives with 607ecd2 (W2d)
 // and e921834 (W3); inlined until then, same body.
@@ -60,7 +60,7 @@ async function refusingProxy(t) {
 
 async function runCli(t, accounts, cliArgs, extraConfig = {}) {
   const proxy = await refusingProxy(t);
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-accounts-'));
+  const dir = await tmpDir('teamclaude-accounts-');
   const configPath = join(dir, 'config.json');
   await writeFile(configPath, JSON.stringify({ upstreamProxy: proxy.url, accounts, ...extraConfig }));
   const child = spawn(process.execPath, [cliPath, ...cliArgs], {

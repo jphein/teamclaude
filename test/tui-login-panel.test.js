@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { TUI, displayWidth } from '../src/tui.js';
+import { TUI, displayWidth, paintSgr } from '../src/tui.js';
 import { clipboardSequence } from '../src/osc.js';
 
 // The login panel: what `l` opens once an account is picked. The sign-in may be
@@ -97,6 +97,8 @@ test('login panel: the full URL is drawn from the left edge, one link across its
   assert.match(stripAnsi(withoutLinks(painted)), /Open the OpenAI sign-in page:/);
   const links = [...painted.matchAll(OSC8)];
   assert.ok(links.length > 1, 'the URL takes more than one row at 80 columns');
+  // the link text is painted (underline, cyan): its paint marks come off with the rest (xreview PR 201 r3 #4)
+  assert.ok(!painted.includes(paintSgr(0).slice(0, -'\x1b[0m'.length)), 'no paint mark in the frame, the link included');
   assert.equal(new Set(links.map(m => m[1])).size, 1, 'one id joins the pieces into one link');
   assert.match(links[0][1], /^id=/);
   assert.ok(links.every(m => m[2] === URL_), 'every piece opens the whole URL');

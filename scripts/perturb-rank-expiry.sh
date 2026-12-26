@@ -73,11 +73,19 @@ run "R7 best-available picker drops the tie key" "$A" \
 run "R8 even picker drops the tie key" "$A" \
   "        || (sameLoad && sessions === bestSessions && inFlight === bestInFlight && pressure === bestPressure && reset === bestReset && tie < bestTie)) {" "        || false) {"
 run "R9 refresh nearest: a dated seat is not first" "$A" \
-  "    if (cancel != null && this._rankingReset(account, model) === cancel) return 0;" "    void 0;"
+  "      if (cancel <= bound) return 0;" "      void 0;"
 run "R10 refresh nearest: a past date still sorts first" "$A" \
-  "    if (cancel != null && this._rankingReset(account, model) === cancel) return 0;" "    if (typeof account.cancelAt === 'number') return 0;"
+  "    const cancel = this._liveCancelAt(account, now);" "    const cancel = typeof account.cancelAt === 'number' ? account.cancelAt : null;"
 run "R18 refresh nearest: a date after the weekly reset still sorts first" "$A" \
-  "    if (cancel != null && this._rankingReset(account, model) === cancel) return 0;" "    if (cancel != null) return 0;"
+  "      const bound = typeof reset === 'number' && reset > now ? reset : now + ASSUMED_RESET_WITHIN_MS;" "      const bound = Infinity;"
+run "R25 refresh nearest: a clockless seat assumes no reset within the week" "$A" \
+  "      const bound = typeof reset === 'number' && reset > now ? reset : now + ASSUMED_RESET_WITHIN_MS;" "      const bound = typeof reset === 'number' && reset > now ? reset : Infinity;"
+run "R26 a date that does not exist rolls over" "$C" \
+  "  if (day.getUTCFullYear() !== y || day.getUTCMonth() !== mo - 1 || day.getUTCDate() !== d) return null;" "  void 0;"
+run "R27 a time out of range is read" "$C" \
+  "  if (h > 23 || mi > 59 || sec > 59 || oh > 23 || om > 59) return null;" "  void 0;"
+run "R28 an empty cancelAt warns" "$C" \
+  "  if (raw == null || raw === '' || parseCancelAt(raw) != null) { warnedRaw.delete(account); return; }" "  if (raw == null || parseCancelAt(raw) != null) { warnedRaw.delete(account); return; }"
 run "R19 a passed date is used (the seat starves)" "$A" \
   "    if (cancel > now) return cancel;" "    return cancel;"
 run "R20 no warning for a passed date" "$A" \

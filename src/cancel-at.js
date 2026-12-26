@@ -12,7 +12,14 @@
  */
 export function parseCancelAt(v) {
   if (typeof v !== 'string') return null;
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/.test(v)) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|[+-](\d{2}):(\d{2}))$/.exec(v);
+  if (!m) return null;
+  // Date.parse rolls a date that does not exist over (2027-02-30 becomes 03-02): the date part
+  // must come back from a UTC round trip as given, and each time field must be in range.
+  const [y, mo, d, h, mi, sec, oh, om] = m.slice(1).map((x) => (x === undefined ? 0 : Number(x)));
+  const day = new Date(Date.UTC(y, mo - 1, d));
+  if (day.getUTCFullYear() !== y || day.getUTCMonth() !== mo - 1 || day.getUTCDate() !== d) return null;
+  if (h > 23 || mi > 59 || sec > 59 || oh > 23 || om > 59) return null;
   const ms = Date.parse(v);
   return Number.isFinite(ms) ? ms : null;
 }
@@ -28,7 +35,8 @@ const warnedRaw = new WeakMap();
  * @param {unknown} name @param {unknown} raw the configured value
  */
 export function noteCancelAt(account, name, raw) {
-  if (raw == null || parseCancelAt(raw) != null) { warnedRaw.delete(account); return; }
+  // An empty string is absent (a cleared field), not a malformed date: no warning.
+  if (raw == null || raw === '' || parseCancelAt(raw) != null) { warnedRaw.delete(account); return; }
   const shown = typeof raw === 'string' ? raw : JSON.stringify(raw);
   if (warnedRaw.get(account) === shown) return;
   warnedRaw.set(account, shown);

@@ -14,6 +14,8 @@ import { parseCancelAt, noteCancelAt } from './cancel-at.js';
 
 /** Accounts already warned about a passed cancelAt: one line per account. */
 const cancelPassedWarned = new WeakSet();
+/** With no weekly reset known, refresh "nearest" assumes one within this long (a week, the longest window). */
+const ASSUMED_RESET_WITHIN_MS = 7 * 24 * 3600_000;
 
 export { parseCancelAt };
 import { BurnRateLearner, ConcurrencyLearner, scoreCandidate } from './adaptive-distribution.js';
@@ -4122,11 +4124,17 @@ export class AccountManager {
   _refreshKey(account, now, model = null) {
     if (!this.expiryRouting?.enabled || this.expiryRouting.refresh !== 'nearest') return 0;
     // A seat whose cancellation date is its effective expiry (ahead of now, and
-    // before its governing weekly reset or with none known) burns first: there
-    // is no later to save it for, so it sorts ahead of every running window. A
-    // date after the reset binds nothing, and the seat sorts as if undated.
+    // before its governing weekly reset) burns first: there is no later to save
+    // it for, so it sorts ahead of every running window. A date after the reset
+    // binds nothing, and the seat sorts as if undated. With no reset known, one
+    // is assumed within a week (the longest window), so only a date inside the
+    // next 7 days governs.
     const cancel = this._liveCancelAt(account, now);
-    if (cancel != null && this._rankingReset(account, model) === cancel) return 0;
+    if (cancel != null) {
+      const reset = this._governingWindow(account, model).resetAt;
+      const bound = typeof reset === 'number' && reset > now ? reset : now + ASSUMED_RESET_WITHIN_MS;
+      if (cancel <= bound) return 0;
+    }
     const reset = account.quota?.unified5hReset;
     return reset != null && reset > now ? reset : Infinity;
   }

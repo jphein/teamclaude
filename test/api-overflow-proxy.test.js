@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { AccountManager } from '../src/account-manager.js';
-import { createProxyServer } from '../src/server.js';
+import { createProxyServer, liveSeatsFor } from '../src/server.js';
 
 // API-key overflow through the real proxy: when no Claude seat can serve, the request goes to the
 // Anthropic API on the overflow key (here a stub API on loopback, reached through the code hook
@@ -724,3 +724,28 @@ test('an API that refuses the connection is not counted: the usual path answers 
   } finally { t.close(); }
 });
 
+const ADVISED = { ...MSG, tools: [{ type: 'advisor_20260301', name: 'advisor', model: 'claude-fable-5' }] };
+
+test('a seat stopped only by the advisor family cap is not a wall, unless overflow.includeCapped (round 3 B4)', async () => {
+  for (const includeCapped of [false, true]) {
+    const kf = keyFile();
+    const t = await setup({ exhausted: false, overflow: { enabled: true, keyFile: kf.file, dailyUsdCap: 100, includeCapped } });
+    t.am._familyCapExceeded = (_acct, model) => (model === 'claude-fable-5' ? 'usage' : null);
+    try {
+      assert.equal(t.am.unavailableReason(t.am.accounts[0], 'claude-opus-5-5', 'claude-fable-5'), 'advisor-capped', 'the fixture: stopped by the advisor cap alone');
+      await (await t.post(ADVISED)).text();
+      assert.equal(t.apiSeen.length, includeCapped ? 1 : 0, includeCapped ? 'includeCapped: the overflow serves' : 'an operator cap is a decision, not a wall: the key is not spent');
+    } finally { t.close(); fs.rmSync(kf.dir, { recursive: true, force: true }); }
+  }
+});
+
+test('liveSeatsFor counts an advisor-capped seat with quota left as live; a spent one stays a wall (round 3 B4)', () => {
+  const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }], 0.98);
+  am._nextProbeAt = Date.now() + 3600_000;
+  am._familyCapExceeded = (_acct, model) => (model === 'claude-fable-5' ? 'usage' : null);
+  assert.equal(liveSeatsFor(am, 'claude-opus-5-5', 'claude-fable-5', null, false), 1, 'advisor-capped alone: live');
+  assert.equal(liveSeatsFor(am, 'claude-opus-5-5', 'claude-fable-5', null, true), 0, 'caps are walls (includeCapped): not live');
+  Object.assign(am.accounts[0].quota, { unified5h: 1, unified5hReset: Date.now() + 3 * 3600_000 });
+  am.accounts[0].probing = false;
+  assert.equal(liveSeatsFor(am, 'claude-opus-5-5', 'claude-fable-5', null, false), 0, 'advisor-capped and spent: a wall');
+});

@@ -506,33 +506,41 @@ test('credit-burn: a stall in any step (realpath, the conf jq, the window jq, wc
   }
 });
 
-// the reviewer's reproduction at the shipped numbers, at the worst: a jq that sleeps on the conf, no CHECK_DEADLINE,
-// and the state directory's lock held by another run, so the publish waits its full 30 s for it. The fail line must
-// still be out (stdout, the journal) before the unit's TimeoutStartSec would kill the check: the deadline, its KILL
-// grace and the publish's own wait all fit under the unit's limit
+// the reviewer's reproduction at the shipped numbers, at the worst: a jq that sleeps on the conf and the state
+// directory's lock held by another run, so the publish waits out its own bound for it. The fail line must still be out
+// (stdout, the journal) before the unit's TimeoutStartSec would kill the check: the deadline, its KILL grace and the
+// publish's own wait all fit under the unit's limit. The run takes an injected 4 s deadline: at the shipped 100 s one
+// test took 102 s of the runner's 120 s per-file limit, and its file was cancelled at any load. What the run adds to its
+// deadline (the fallback's lock wait) does not depend on the deadline, so the shipped run's time is that overhead plus
+// DEADLINE_MAX, both read from what ships.
 test('credit-burn: at the shipped deadline, with the state lock held, a jq that sleeps on the conf still gets its fail line out before the unit kills it', () => {
   const unit = readFileSync(join(C, 'systemd', 'teamclaude-check-credit-burn.service'), 'utf8');
   const limit = Number(unit.match(/^TimeoutStartSec=(\d+)$/m)[1]);
+  const max = Number(readFileSync(join(C, 'credit-burn.sh'), 'utf8').match(/^DEADLINE_MAX=(\d+)\b/m)[1]);
+  const deadline = 4;
+  assert.ok(deadline < max, `the injected deadline (${deadline} s) must be one the check honours: under DEADLINE_MAX (${max} s)`);
   const d = fresh(); const bin = join(d, 'bin'); mkdirSync(bin); const state = fresh();
   writeFileSync(join(bin, 'forge'), '#!/bin/sh\nexit 9\n'); chmodSync(join(bin, 'forge'), 0o755);
   writeFileSync(join(bin, 'jq'), '#!/bin/sh\nfor a; do :; done\ncase $a in */conf) sleep 600 ;; esac\nexec /usr/bin/jq "$@"\n'); chmodSync(join(bin, 'jq'), 0o755);
-  const holder = spawn('flock', [state, 'sleep', String(limit + 30)], { stdio: 'ignore' });
+  const holder = spawn('flock', [state, 'sleep', '120'], { stdio: 'ignore' });
   try {
     let held = false;
     for (let i = 0; i < 50 && !held; i++) { held = spawnSync('flock', ['-n', state, 'true']).status !== 0; if (!held) spawnSync('sleep', ['0.1']); }
     assert.ok(held, 'the state lock was not taken');
     const started = Date.now();
-    const r = spawnSync('bash', [join(C, 'credit-burn.sh')], { env: { ...BASE_ENV, PATH: `${bin}:${SYS_PATH}`, CHECK_NOW: String(at(NOW)), CHECK_STATE_DIR: state }, encoding: 'utf8', timeout: (limit + 10) * 1000 });
+    const r = spawnSync('bash', [join(C, 'credit-burn.sh')], { env: { ...BASE_ENV, PATH: `${bin}:${SYS_PATH}`, CHECK_NOW: String(at(NOW)), CHECK_STATE_DIR: state, CHECK_DEADLINE: String(deadline) }, encoding: 'utf8', timeout: 60_000 });
     const took = (Date.now() - started) / 1000;
-    // observed: the deadline plus the fallback's 2 s lock wait; the worst case adds what this run did not need: the
-    // deadline's KILL grace (2 s) and the rest of the fallback's bound (5 + 1 - 2 s). All of it under the unit's limit.
-    assert.ok(took + 2 + 4 < limit, `took ${took} s; with the worst case's 6 s more it reaches the unit's ${limit} s`);
+    assert.match(r.stdout.trim(), new RegExp(`^CHECK credit-burn fail · credit-burn did not finish within its ${deadline} s deadline`), r.stdout);
+    assert.match(r.stderr, /could not be written to .*credit-burn\.line/, `the held lock is not named: ${r.stderr}`);
+    assert.equal(r.status, 1, 'a fail that could not reach the state directory exits 1');
+    // observed: the deadline plus the fallback's 2 s lock wait; at the shipped deadline that is (took - deadline) + max.
+    // The worst case adds what this run did not need: the deadline's KILL grace (2 s) and the rest of the fallback's
+    // bound (5 + 1 - 2 s). All of it under the unit's limit.
+    const shipped = took - deadline + max;
+    assert.ok(shipped + 2 + 4 < limit, `at the shipped ${max} s deadline this run takes ${shipped} s; with the worst case's 6 s more it reaches the unit's ${limit} s`);
     // the runner cancels a whole test FILE at 120 s (scripts/run-tests.mjs --test-timeout=120000): one test may take
     // only a small part of that, or the file is cancelled at any load
     assert.ok(took < 30, `took ${took} s: one test may take a small part of the runner's 120 s per-file limit, never most of it`);
-    assert.match(r.stdout.trim(), /^CHECK credit-burn fail · credit-burn did not finish within its \d+ s deadline/, r.stdout);
-    assert.match(r.stderr, /could not be written to .*credit-burn\.line/, `the held lock is not named: ${r.stderr}`);
-    assert.equal(r.status, 1, 'a fail that could not reach the state directory exits 1');
   } finally { holder.kill('SIGKILL'); }
 });
 

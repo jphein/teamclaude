@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 import { overflowPolicy, overflowAllowsModel, overflowFailure, defaultOverflowKeyFile, OVERFLOW_KEY_NAME, overflowAllowsClient, readOverflowKey, isOverflowPath, overflowHeaders, overflowFailed, UsageTap, RouteStats, API_ORIGIN } from '../src/api-overflow.js';
 import { overflowText } from '../src/dashboard.js';
 import * as AO from '../src/api-overflow.js';
@@ -51,7 +51,7 @@ test('the API origin is the Anthropic API, a constant', () => {
 });
 
 test('readOverflowKey: absolute, regular, 0600 or tighter, one token; the reason never holds the key', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-ovk-'));
+  const dir = tmpDirSync('tc-ovk-');
   try {
     const f = path.join(dir, 'k');
     fs.writeFileSync(f, `  ${FAKE_KEY}\n`, { mode: 0o600 }); fs.chmodSync(f, 0o600);
@@ -177,7 +177,7 @@ test('overflowPolicy: dailyUsdCap, includeCapped and models; a bad cap is no cap
 });
 
 test('readOverflowKey reads through one descriptor that refuses a symlink', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-ofk-'));
+  const dir = tmpDirSync('tc-ofk-');
   try {
     const real = path.join(dir, 'real.key'); fs.writeFileSync(real, FAKE_KEY, { mode: 0o600 });
     const link = path.join(dir, 'link.key'); fs.symlinkSync(real, link);

@@ -5,8 +5,8 @@ import http from 'node:http';
 import net from 'node:net';
 import tls from 'node:tls';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 import { once } from 'node:events';
 import { generateCertChain } from '../src/x509.js';
 import { createConnectHandler } from '../src/mitm.js';
@@ -41,7 +41,7 @@ function connectThroughProxy(proxyPort, target, caCertPem, alpn) {
 }
 
 async function setup() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-overflow-mitm-'));
+  const dir = tmpDirSync('tc-overflow-mitm-');
   const keyFile = path.join(dir, 'api.key');
   fs.writeFileSync(keyFile, `${FAKE_KEY}\n`, { mode: 0o600 });
   const apiSeen = []; const seatSeen = [];

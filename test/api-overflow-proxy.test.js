@@ -2,8 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 import zlib from 'node:zlib';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, liveSeatsFor } from '../src/server.js';
@@ -19,7 +19,7 @@ function listen(server) {
 }
 
 function keyFile(mode = 0o600, content = `${FAKE_KEY}\n`) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-overflow-'));
+  const dir = tmpDirSync('tc-overflow-');
   const file = path.join(dir, 'api.key');
   fs.writeFileSync(file, content, { mode });
   fs.chmodSync(file, mode);

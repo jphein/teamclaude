@@ -179,6 +179,21 @@ run "H1 a gateway budget refusal is relayed" "$L" \
 run "H2 a 422 body is not read" "$S" \
   '  if (r.status === 400 || r.status === 402 || r.status === 422 || r.status === 429) errText = await readBounded(r, 64 * 1024, ctx.signal || AbortSignal.timeout(30_000)).catch(() => null);' \
   '  if (r.status === 400 || r.status === 402) errText = await readBounded(r, 64 * 1024, ctx.signal || AbortSignal.timeout(30_000)).catch(() => null);'
+# round 3 B3: a request the client drops before the API's headers is counted; a refused connection is not
+run "R1 a drop before the headers is not counted" "$S" \
+  '    if (ctx.signal?.aborted) {' '    if (false) {'
+run "R2 a refused connection is counted as a drop" "$S" \
+  '    if (ctx.signal?.aborted) {' '    if (true) {'
+run "R3 a drop before the headers is not billed" "$S" \
+  "      ctx.route = 'api'; ctx.account = '(api overflow)'; ctx.apiBilled = true;" "      ctx.route = 'api'; ctx.account = '(api overflow)';"
+run "R4 a drop before the headers counts no tokens" "$S" \
+  '      ctx.onTokens?.({ input_tokens: estimateInputTokens(body?.length ?? 0) });' '      void 0;'
+# round 3 B4: an advisor-capped seat is a cap, through the one shared list
+run "R5 advisor-capped is not an operator cap" "$A" \
+  "export const OPERATOR_CAP_REASONS = Object.freeze(new Set(['capped', 'spend-capped', 'advisor-capped']));" \
+  "export const OPERATOR_CAP_REASONS = Object.freeze(new Set(['capped', 'spend-capped']));"
+run "R6 liveSeatsFor keeps its own list" "$S" \
+  '    else if (!capsAreWalls && OPERATOR_CAP_REASONS.has(why)' "    else if (!capsAreWalls && (why === 'capped' || why === 'spend-capped')"
 
 echo "---"
 echo "mutants: $total, red: $red, survived or skipped: $bad"

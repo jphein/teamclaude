@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { overflowPolicy, overflowAllowsModel, overflowFailure, defaultOverflowKeyFile, OVERFLOW_KEY_NAME, overflowAllowsClient, readOverflowKey, isOverflowPath, overflowHeaders, overflowFailed, UsageTap, RouteStats, API_ORIGIN } from '../src/api-overflow.js';
 import { overflowText } from '../src/dashboard.js';
+import * as AO from '../src/api-overflow.js';
 
 // The key here is an obvious fake that matches no real key pattern.
 const FAKE_KEY = 'fake-overflow-key-for-tests-only';
@@ -184,4 +185,39 @@ test('readOverflowKey reads through one descriptor that refuses a symlink', () =
     assert.equal(r.ok, false);
     assert.match(/** @type {any} */ (r).why, /symlink|not a regular file/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('overflowFailure: LiteLLM budget_exceeded at 422 (and at 400 or 429) is credit; another 422 is not a failure', () => {
+  const budget = JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Budget has been exceeded!', litellm_error_type: 'budget_exceeded' } });
+  assert.deepEqual(overflowFailure(422, budget), { kind: 'credit' });
+  assert.deepEqual(overflowFailure(400, budget), { kind: 'credit' });
+  assert.deepEqual(overflowFailure(429, budget), { kind: 'credit' });
+  assert.equal(overflowFailure(422, JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'bad' } })), null);
+  assert.equal(overflowFailure(422, 'not json'), null);
+});
+
+test('overflowPolicy: baseUrl defaults to the API origin; a usable one is kept without its trailing slash; a bad one disables', () => {
+  const base = { overflow: { enabled: true, keyFile: '/x/k' } };
+  assert.equal(overflowPolicy(base).baseUrl, null);
+  assert.equal(overflowPolicy({ overflow: { ...base.overflow, baseUrl: 'http://10.0.0.1:4000/' } }).baseUrl, 'http://10.0.0.1:4000');
+  assert.equal(overflowPolicy({ overflow: { ...base.overflow, baseUrl: 'https://gw.example/llm/' } }).baseUrl, 'https://gw.example/llm');
+  for (const bad of ['ftp://h/', 'http://u:p@h/', 'nope', 'http://h/#x', 'http://h/?a=1', 42]) {
+    const p = overflowPolicy({ overflow: { ...base.overflow, baseUrl: bad } });
+    assert.equal(p.enabled, false, String(bad));
+    assert.match(p.disabledReason ?? '', /baseUrl/, String(bad));
+  }
+});
+
+test('overflowModelFor: exact ids, then globs; the [1m] tag ignored; Fable and Mythos never mapped; no map renames nothing', () => {
+  const overflowModelFor = /** @type {any} */ (AO).overflowModelFor;
+  const p = overflowPolicy({ overflow: { enabled: true, keyFile: '/x/k', modelMap: { 'claude-opus-5-5': 'exact-alias', 'claude-opus-*': 'claude-palace-opus', 'claude-*': 'catch-all', bad: 7 } } });
+  assert.equal(overflowModelFor(p, 'claude-opus-5-5'), 'exact-alias');
+  assert.equal(overflowModelFor(p, 'claude-opus-5-6[1m]'), 'claude-palace-opus');
+  assert.equal(overflowModelFor(p, 'claude-sonnet-5-6'), 'catch-all');
+  assert.equal(overflowModelFor(p, 'claude-fable-5-2'), null);
+  assert.equal(overflowModelFor(p, 'claude-mythos-5'), null);
+  assert.equal(overflowModelFor(p, null), null);
+  const none = overflowPolicy({ overflow: { enabled: true, keyFile: '/x/k' } });
+  assert.equal(none.modelMap, null);
+  assert.equal(overflowModelFor(none, 'claude-opus-5-5'), 'claude-opus-5-5');
 });

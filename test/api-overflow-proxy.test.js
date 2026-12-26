@@ -26,7 +26,7 @@ function keyFile(mode = 0o600, content = `${FAKE_KEY}\n`) {
   return { dir, file };
 }
 
-async function setup({ exhausted = true, overflow = undefined, apiMode = 'json', apiStatus = 200, apiError = null, failover = null, keyMode = 0o600, keyPath = undefined, seatStatus = 200, seatRetryAfter = '3600', accounts = null, extra = {}, capped = false, seatCap = null } = {}) {
+async function setup({ exhausted = true, overflow = undefined, apiMode = 'json', apiStatus = 200, apiError = null, failover = null, keyMode = 0o600, keyPath = undefined, seatStatus = 200, seatRetryAfter = '3600', accounts = null, extra = {}, capped = false, seatCap = null, viaBase = null, ovExtra = {} } = {}) {
   const kf = keyFile(keyMode);
   const apiSeen = []; const seatSeen = []; const localSeen = []; const elsewhereSeen = [];
   const elsewhere = http.createServer((req, res) => { elsewhereSeen.push({ url: req.url, headers: req.headers }); req.resume(); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"type":"message","content":[]}'); });
@@ -93,7 +93,9 @@ async function setup({ exhausted = true, overflow = undefined, apiMode = 'json',
   // Stopped only by the operator's own usage cap: under its quota, over its maxUsage.
   if (capped) { am.accounts[0].maxUsage = 0.5; Object.assign(am.accounts[0].quota, { unified5h: 0.6, unified5hReset: Date.now() + 3 * 3600_000, unified7d: 0.6, unified7dReset: Date.now() + 72 * 3600_000 }); am.accounts[0].probing = false; }
   am._nextProbeAt = Date.now() + 3600_000;
-  const ov = overflow === undefined ? { enabled: true, keyFile: keyPath ?? kf.file, dailyUsdCap: 100 } : overflow;
+  const ov = overflow === undefined ? { enabled: true, keyFile: keyPath ?? kf.file, dailyUsdCap: 100, ...ovExtra } : overflow;
+  // viaBase: the API stub is reached through overflow.baseUrl (its origin plus this path), with no test seam.
+  if (viaBase != null && ov) ov.baseUrl = `http://127.0.0.1:${ap}${viaBase}`;
   const config = {
     proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${sp}`,
     ...(ov ? { overflow: ov } : {}),
@@ -103,7 +105,7 @@ async function setup({ exhausted = true, overflow = undefined, apiMode = 'json',
   const logs = []; const orig = console.log; const origErr = console.error;
   console.log = (...a) => { logs.push(a.join(' ')); };
   console.error = (...a) => { logs.push(a.join(' ')); };
-  const proxy = createProxyServer(am, config, { apiOverflowOrigin: `http://127.0.0.1:${ap}` });
+  const proxy = createProxyServer(am, config, viaBase != null ? {} : { apiOverflowOrigin: `http://127.0.0.1:${ap}` });
   const port = await listen(proxy);
   return {
     am, apiSeen, seatSeen, localSeen, elsewhereSeen, logs, kf,
@@ -573,4 +575,105 @@ test('unavailableReason with ignoreCap sets the advisor family cap aside too', (
   am._familyCapExceeded = (_acct, model) => (model === 'claude-fable-5' ? 'usage' : null);
   assert.notEqual(am.unavailableReason(a, 'claude-opus-5-5', 'claude-fable-5'), null, 'the control: the advisor cap stops it');
   assert.equal(am.unavailableReason(a, 'claude-opus-5-5', 'claude-fable-5', { ignoreCap: true }), null);
+});
+
+const PALACE = { 'claude-haiku-*': 'claude-palace-haiku', 'claude-sonnet-*': 'claude-palace-sonnet', 'claude-opus-*': 'claude-palace-opus' };
+
+test('overflow.baseUrl sends the request to that base with the key as a Bearer token, never x-api-key', async () => {
+  const t = await setup({ viaBase: '' });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.equal(res.headers.get('x-teamclaude-overflow'), 'api');
+    assert.equal(t.apiSeen.length, 1);
+    assert.equal(t.apiSeen[0].url, '/v1/messages?beta=true');
+    assert.equal(t.apiSeen[0].headers.authorization, `Bearer ${FAKE_KEY}`);
+    assert.equal(t.apiSeen[0].headers['x-api-key'], undefined);
+  } finally { t.close(); }
+});
+
+test('overflow.baseUrl keeps its own path in front of the request path', async () => {
+  const t = await setup({ viaBase: '/gw/' });
+  try {
+    await (await t.post()).text();
+    assert.equal(t.apiSeen[0]?.url, '/gw/v1/messages?beta=true');
+  } finally { t.close(); }
+});
+
+test('an unusable overflow.baseUrl turns the overflow off: the pool answers, the key goes nowhere', async () => {
+  for (const baseUrl of ['ftp://127.0.0.1/', 'http://user:pw@127.0.0.1/', 'not a url', 'http://127.0.0.1/?q=1']) {
+    const t = await setup({ ovExtra: { baseUrl } });
+    try {
+      const res = await t.post();
+      await res.text();
+      assert.notEqual(res.headers.get('x-teamclaude-overflow'), 'api', baseUrl);
+      assert.equal(t.apiSeen.length, 0, baseUrl);
+      assert.equal(t.elsewhereSeen.length, 0, baseUrl);
+    } finally { t.close(); }
+  }
+});
+
+test('overflow.modelMap sends a mapped model as its alias', async () => {
+  const t = await setup({ ovExtra: { modelMap: PALACE } });
+  try {
+    for (const [model, alias] of [['claude-opus-5-5', 'claude-palace-opus'], ['claude-sonnet-5-6', 'claude-palace-sonnet'], ['claude-haiku-5-5', 'claude-palace-haiku'], ['claude-opus-5-6[1m]', 'claude-palace-opus']]) {
+      const res = await t.post({ ...MSG, model });
+      await res.text();
+      assert.equal(res.headers.get('x-teamclaude-overflow'), 'api', model);
+      assert.equal(JSON.parse(t.apiSeen.at(-1).body).model, alias, model);
+    }
+  } finally { t.close(); }
+});
+
+test('Fable and Mythos have no overflow under a modelMap, even under a catch-all glob: the pool error, api_asked 0', async () => {
+  for (const modelMap of [PALACE, { 'claude-*': 'claude-palace-opus' }]) {
+    const t = await setup({ ovExtra: { modelMap } });
+    try {
+      for (const model of ['claude-fable-5-2', 'claude-mythos-5-2', 'claude-fable-5']) {
+        const res = await t.post({ ...MSG, model });
+        await res.text();
+        assert.equal(res.status, 429, model);
+        assert.notEqual(res.headers.get('x-teamclaude-overflow'), 'api', model);
+      }
+      assert.equal(t.apiSeen.length, 0);
+    } finally { t.close(); }
+  }
+});
+
+test('an unmapped model under a modelMap gets the pool error; with no modelMap nothing is renamed', async () => {
+  const t = await setup({ ovExtra: { modelMap: { 'claude-opus-*': 'claude-palace-opus' } } });
+  try {
+    const res = await t.post({ ...MSG, model: 'claude-sonnet-5-6' });
+    await res.text();
+    assert.equal(res.status, 429);
+    assert.equal(t.apiSeen.length, 0);
+  } finally { t.close(); }
+  const u = await setup();
+  try {
+    await (await u.post()).text();
+    assert.equal(JSON.parse(u.apiSeen[0].body).model, 'claude-opus-5-5');
+  } finally { u.close(); }
+});
+
+test("LiteLLM's budget refusal (422, litellm_error_type budget_exceeded) is a failure: the usual path answers", async () => {
+  const apiError = { type: 'invalid_request_error', message: 'Budget has been exceeded! Current cost: 25.01, Max budget: 25.0', litellm_error_type: 'budget_exceeded' };
+  const t = await setup({ apiStatus: 422, apiError });
+  try {
+    const res = await t.post();
+    const text = await res.text();
+    assert.equal(res.status, 429, 'the pool error, not the gateway refusal');
+    assert.ok(!text.includes('Budget has been exceeded'));
+    const q = await t.quota();
+    assert.match(String(q.overflow.last_refusal ?? q.overflow.lastRefusal ?? ''), /out of credit/);
+  } finally { t.close(); }
+});
+
+test('a 422 that is not a budget refusal is the answer to this request and is relayed', async () => {
+  const t = await setup({ apiStatus: 422, apiError: { type: 'invalid_request_error', message: 'max_tokens: must be positive' } });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.equal(res.status, 422);
+    assert.equal(res.headers.get('x-teamclaude-overflow'), 'api');
+  } finally { t.close(); }
 });

@@ -34,7 +34,7 @@ import { applyAuthHeaders, upstreamFor, rewritesBody, defaultHeadersTimeoutFor, 
 import { tunnelTls } from './sx.js';
 import { createEgressGuard } from './egress-guard.js';
 import { isRoutingFailure, describeRouting } from './account-routing.js';
-import { safeLine } from './safe-text.js';
+import { safeLine, terminalLine } from './safe-text.js';
 import { upstreamErrorType, isJsonContentType } from './error-type.js';
 import { bodyBudget, holdFor, resolveBodyBudgetBytes } from './body-budget.js';
 import { forwardRefusal, guardedLookup, FORBIDDEN_FORWARD } from './forward-target.js';
@@ -2470,7 +2470,10 @@ export function describeConnectError(err) {
   // A wrapper with a non-aggregated cause (global fetch's TypeError('fetch
   // failed') around a single-address connect error) still says only 'fetch
   // failed' by itself; the cause's message is the reason.
-  return (own.length ? own : reasons(err?.cause)).join('; ') || err?.cause?.message || err?.message;
+  const text = (own.length ? own : reasons(err?.cause)).join('; ') || err?.cause?.message || err?.message;
+  // Only ever printed (console.error, the tunnel log), and the text can be a
+  // proxy's own CONNECT status line (Flow a25c397e F38): one line, no escapes.
+  return text == null ? text : terminalLine(text, { replacement: ' ' });
 }
 
 // Paths that must reach upstream with the client's own credential (never a

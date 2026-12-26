@@ -38,11 +38,11 @@ import { ensureCerts, clientCa, mitmHosts, rotateMitm, probeProxyListening } fro
 import { Prober, probeApplicable } from './prober.js';
 import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { ClaudeResetRedeemer } from './claude-resets.js';
-import { WindowLedger, ResetsProbe, seatRows } from './seat-resets.js';
+import { WindowLedger, ResetsProbe, seatRows, RESETS_PROBE_EVERY_MS } from './seat-resets.js';
 import { requestLedgerFrom } from './request-ledger.js';
 import { reportResetRuleAttempt, reportResetRuleFailure, quietRefusalCounts, quietRefusalsLine } from './reset-rule-audit.js';
 import { drain, drainMsFrom, DRAIN_MARKER } from './drain.js';
-import { ruleFor, atWall } from './reset-rules.js';
+import { ruleFor, atWall, outOfRotation, byEarliestExpiry } from './reset-rules.js';
 import { Warmer, warmApplicable } from './warmer.js';
 import { StaggerAnchors } from './warm-stagger.js';
 import { RoutingEvents } from './routing-events.js';
@@ -54,7 +54,7 @@ import { RemoteControl, createAttachSession } from './tui-remote.js';
 import { SxManager } from './sx.js';
 import { autoUpdate, checkForUpdate, currentVersion, resolveVersionLabel, runUpdate, installKind, updateAvailableFromCache, updateCommandFor, PKG_NAME } from './updater.js';
 import { renderStatus, formatPercent } from './status-renderer.js';
-import { sanitizeText, safeLine } from './safe-text.js';
+import { sanitizeText, safeLine, terminalLine } from './safe-text.js';
 import { statusLabel } from './error-type.js';
 import { modelLabel } from './model.js';
 import { ClientUsageTracker, UsageDimensionTracker } from './client-usage.js';
@@ -1026,7 +1026,7 @@ async function serverCommand() {
   const probeResetsQuietly = () => resetsProbe.probe().then(() => resetRulesAfterProbe()).catch((/** @type {any} */ e) => console.error(`[TeamClaude] Seat resets probe failed: ${e?.message || e}`));
   setTimeout(probeResetsQuietly, 60_000).unref?.();
   // every 30 min (Sen 2026-11-16, JP's reset strategy item 1): one zero-spend usage read per seat
-  setInterval(probeResetsQuietly, 30 * 60_000).unref?.();
+  setInterval(probeResetsQuietly, RESETS_PROBE_EVERY_MS).unref?.();
   const seatView = (/** @type {{ dryRun?: boolean }} */ { dryRun = false } = {}) => seatRows({
     accounts: accountManager.accounts,
     ledger: windowLedger,
@@ -1050,7 +1050,9 @@ async function serverCommand() {
     const fiveHourWall = accountManager.thresholdFor('unified5h', account);
     const servable5h = () => accountManager.getQuotaSummary()?.aggregate?.fiveHour?.servableRemaining ?? null;
     const pool5hRemaining = (account.quota?.unified5h ?? 0) >= atWall(fiveHourWall) ? servable5h() : null;
-    const pick = ruleFor(account, { now: Date.now(), kept, idleMs, pool5hRemaining, fiveHourWall });
+    // A seat parked at a threshold or rejected while the others serve gets no request; the probe pass
+    // reaches it, and the 'expiring' rule spends its next grant before it expires (reset-rules.js).
+    const pick = ruleFor(account, { now: Date.now(), kept, idleMs, pool5hRemaining, fiveHourWall, outOfRotation: outOfRotation(accountManager.unavailableReason(account, null)) });
     if (!pick) return;
     // The audit fields (Flow c72cd862): when the attempt began and the pool's live_seats then, from the same
     // function /teamclaude/quota reads. Taken before the live read and any spend; the decision above is unchanged.
@@ -1064,9 +1066,10 @@ async function serverCommand() {
     }).catch((/** @type {any} */ e) => reportResetRuleFailure({ ...audit, error: e }));
   };
   accountManager.onSeatRequest(({ account, idleMs }) => tryResetRule(account, idleMs));
-  // After each probe: the 5-hour rule only (idle 0 is never a work-block start, so the expiry rule waits
-  // for a real request).
-  resetRulesAfterProbe = () => { for (const a of accountManager.accounts) tryResetRule(a, 0); };
+  // After each probe: the 5-hour rule, and the 'expiring' rule for a seat out of rotation (idle 0 is never a
+  // work-block start, so the expiry rule waits for a real request). One attempt runs at a time, so the
+  // seats are tried earliest next-grant expiry first (xreview PR 200 r1 #2).
+  resetRulesAfterProbe = () => { for (const a of byEarliestExpiry(accountManager.accounts, (a) => resetsProbe.byName.get(a.name)?.kept)) tryResetRule(a, 0); };
   hooks.getQuotaExtra = () => ({ warmup: resolveWarmupConfig(config), stagger: stagger?.status() || { enabled: false }, seats: seatView() });
   /** @type {any} */ (hooks).getSeatResets = async (/** @type {{ probe?: boolean, dryRun?: boolean }} */ { probe = false, dryRun = false } = {}) => {
     if (probe) await resetsProbe.probe();
@@ -1541,7 +1544,7 @@ async function requireWorkingRouting(routing, upstreamUrl) {
     console.log(`Routing proxy OK: reached ${check.host} through ${describeRouting(routing)} in ${check.ms}ms`);
     return;
   }
-  console.error(`Routing proxy check failed: ${check.error}`);
+  console.error(`Routing proxy check failed: ${terminalLine(check.error, { replacement: ' ' })}`);
   console.error('Nothing was changed. Fix the proxy or the URL, or pass --no-check to skip this test.');
   process.exit(1);
 }
@@ -2120,7 +2123,7 @@ async function resetsCommand() {
     data = await res.json();
     if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
   } catch (/** @type {any} */ err) {
-    console.error(`Cannot read seat resets from the proxy at ${(await selfBaseUrl(config))}: ${err?.message || err}`);
+    console.error(`Cannot read seat resets from the proxy at ${(await selfBaseUrl(config))}: ${terminalLine(err?.message || err, { replacement: ' ' })}`);
     process.exit(1);
   }
   if (args.includes('--json')) { await writeStdout(`${JSON.stringify(data, null, 2)}\n`); return; }
@@ -2136,7 +2139,9 @@ async function resetsCommand() {
     const now = r.inWindow ? `in window to ${t(r.windowEndsAt)}` : `next ${t(r.nextWindowAt)} (${r.nextWindowBasis})`;
     lines.push(`  ${String(r.name).split('@')[0].padEnd(9)} resets: ${resets} · ${win} · ${now}${r.redeem ? ` · dry run: ${r.redeem.would ? 'WOULD redeem' : 'no'} (${r.redeem.reason})` : ''}`);
   }
-  await writeStdout(`${lines.join('\n')}\n`);
+  // Every string here is the proxy's answer (Flow a25c397e F40): each line
+  // through the line rule, so none drives the terminal or forges a line.
+  await writeStdout(`${lines.map(l => terminalLine(l, { replacement: ' ' })).join('\n')}\n`);
 }
 
 // `teamclaude resets redeem <seat> [--five-hour] [--break-hold] [--dry-run | --yes] [--json]`: spend ONE
@@ -2168,7 +2173,7 @@ async function resetsRedeemCommand(config) {
     data = await res.json();
     if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
   } catch (/** @type {any} */ err) {
-    console.error(`Cannot reach the proxy at ${(await selfBaseUrl(config))}: ${err?.message || err}. If a spend was sent, it may still have gone through: read \`teamclaude resets --probe\` before trying again.`);
+    console.error(`Cannot reach the proxy at ${(await selfBaseUrl(config))}: ${terminalLine(err?.message || err, { replacement: ' ' })}. If a spend was sent, it may still have gone through: read \`teamclaude resets --probe\` before trying again.`);
     process.exit(1);
   }
   if (args.includes('--json')) { await writeStdout(`${JSON.stringify(data, null, 2)}\n`); }
@@ -2177,7 +2182,9 @@ async function resetsRedeemCommand(config) {
     const head = data.redeemed ? `REDEEMED on ${data.account}: ${data.result}, ${data.resetsLeft ?? '?'} left, cleared ${(data.cleared || []).join(', ') || '?'}`
       : data.maybeSpent ? `UNKNOWN on ${data.account}: the reset MAY have been spent. Read \`teamclaude resets --probe\` before trying again (the fleet holds off 30 min)`
       : data.wouldRedeem ? `Dry run on ${data.account}: WOULD redeem (nothing spent)` : `Not redeemed${data.account ? ` on ${data.account}` : ''} (nothing spent)`;
-    await writeStdout(`${head}\n  ${data.reason}${data.holdBroken ? ' (hold broken by operator)' : ''}\n  weekly use ${pct(data.weeklyBefore)} → ${pct(data.weeklyAfter)}, 5h use ${pct(data.fiveHourBefore)} → ${pct(data.fiveHourAfter)}${data.grantId ? `, grant ${data.grantId}` : ''}\n`);
+    const out = [head, `  ${data.reason}${data.holdBroken ? ' (hold broken by operator)' : ''}`,
+      `  weekly use ${pct(data.weeklyBefore)} → ${pct(data.weeklyAfter)}, 5h use ${pct(data.fiveHourBefore)} → ${pct(data.fiveHourAfter)}${data.grantId ? `, grant ${data.grantId}` : ''}`];
+    await writeStdout(`${out.map(l => terminalLine(l, { replacement: ' ' })).join('\n')}\n`);
   }
   if (data.maybeSpent) process.exit(5);
   if (!data.redeemed && !data.wouldRedeem) process.exit(3);
@@ -3431,7 +3438,7 @@ async function routingCommand() {
       if (check.ok) {
         console.log(`Routing proxy OK: reached ${check.host} in ${check.ms}ms`);
       } else {
-        console.error(`Routing proxy check failed: ${check.error}`);
+        console.error(`Routing proxy check failed: ${terminalLine(check.error, { replacement: ' ' })}`);
         process.exit(1);
       }
     }

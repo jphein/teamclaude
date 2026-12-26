@@ -25,7 +25,7 @@
 // seven_day, seven_day_overage_included]`, `resets_left: 0`).
 
 import { randomUUID } from 'node:crypto';
-import { atWall } from './reset-rules.js';
+import { atWall, NEAR_EXPIRY_MS, outOfRotation } from './reset-rules.js';
 
 import { weeklyBucketForModel } from './model.js';
 import { USAGE_URL, OAUTH_USAGE_BETA, USAGE_USER_AGENT, normalizeUsagePayload } from './oauth.js';
@@ -39,16 +39,18 @@ const GRANT_ID = /^[a-z0-9_-]{1,40}$/;
 
 // After a spend that worked: long enough that one dry pool costs one reset,
 // short enough that a pool dry again tomorrow is asked again.
-const SUCCESS_HOLD_MS = 60 * 60 * 1000;
+export const SUCCESS_HOLD_MS = 60 * 60 * 1000;
 // After a verdict we never read: the grant may be spent, so nothing else is.
-const UNKNOWN_HOLD_MS = 30 * 60 * 1000;
+export const UNKNOWN_HOLD_MS = 30 * 60 * 1000;
 // After upstream said "nothing to do here" for this account.
-const DECLINED_COOLDOWN_MS = 30 * 60 * 1000;
+export const DECLINED_COOLDOWN_MS = 30 * 60 * 1000;
 // The verdicts the endpoint is known to give. Anything else (no `result`, a new word) over a 2xx is no
 // verdict we can read, so it is handled like a lost answer: the grant may be spent.
 const KNOWN_RESULTS = new Set(['reset', 'already_used', 'not_limited', 'cooldown', 'ineligible', 'unavailable']);
-// After an account turned out to hold nothing usable.
-const NOTHING_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+// After an account turned out to hold nothing usable. Longer than the 'expiring' rule's window
+// (reset-rules.js NEAR_EXPIRY_MS): a grant that turns usable inside it can expire unspent, an exception
+// written down there and pinned by test/reset-expiring.test.js; kept as approved.
+export const NOTHING_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 export const CLAUDE_REDEEM_BUDGET_MS = 15_000;
 // The operator's single-seat spend is not racing a waiting request: room for a token refresh, a
 // status read, the claim and the re-read.
@@ -733,7 +735,7 @@ export class ClaudeResetRedeemer {
    * reading costs at most one status read per cooldown.
    *
    * @param {Record<string, any>} account
-   * @param {'expiry'|'five-hour'} rule
+   * @param {'expiry'|'five-hour'|'expiring'} rule
    * @param {string} [why]
    * @param {{ pool5h?: () => number|null }} [opts] the pool's 5-hour remaining, re-read just before a
    *   'five-hour' claim (the fleet may have recovered during the live status read)
@@ -742,7 +744,7 @@ export class ClaudeResetRedeemer {
   async redeemByRule(account, rule, why = '', { pool5h = () => null } = {}) {
     const name = safeLine(account?.name, 64);
     if (this.config?.autoRedeemResets !== true) return { redeemed: false, account: name, reason: 'auto-redeem is switched off' };
-    if (rule !== 'expiry' && rule !== 'five-hour') return { redeemed: false, account: name, reason: 'unknown rule' };
+    if (rule !== 'expiry' && rule !== 'five-hour' && rule !== 'expiring') return { redeemed: false, account: name, reason: 'unknown rule' };
     if (!this._isClaude(account) || !account.orgUuid || account.disabled || account.autoRedeemReset === false) return { redeemed: false, account: name, reason: 'not a seat the rules may spend on' };
     if (this.inFlight) return { redeemed: false, account: name, reason: 'another reset attempt is in flight' };
     const now = this.now();
@@ -762,7 +764,7 @@ export class ClaudeResetRedeemer {
   /**
    * @param {Record<string, any>} account
    * @param {number} deadline
-   * @param {{ why?: string, dryRun?: boolean, rule?: 'expiry'|'five-hour'|null, auto?: boolean, model?: string|null, preRead?: { read?: any, error?: string }|null, pool5h?: () => number|null, observe?: { weeklyBefore: number|null, weeklyAfter: number|null, fiveHourBefore?: number|null, fiveHourAfter?: number|null, grantId?: string|null }|null }} [opts]
+   * @param {{ why?: string, dryRun?: boolean, rule?: 'expiry'|'five-hour'|'expiring'|null, auto?: boolean, model?: string|null, preRead?: { read?: any, error?: string }|null, pool5h?: () => number|null, observe?: { weeklyBefore: number|null, weeklyAfter: number|null, fiveHourBefore?: number|null, fiveHourAfter?: number|null, grantId?: string|null }|null }} [opts]
    *   `preRead`: the pool walk's fresh read of this account (`_sweep`), already applied; no second read.
    * @returns {Promise<ClaudeRedeemResult & { wouldRedeem?: boolean }>}
    */
@@ -837,6 +839,20 @@ export class ClaudeResetRedeemer {
           : !(status.exhausted.includes('five_hour') || (liveFive != null && liveFive >= this._fiveHourWall(account))) ? 'not at its 5-hour wall'
             : status.exhausted.some((/** @type {string} */ l) => l.startsWith('seven_day')) || liveWeekly == null || liveWeekly >= 0.7 ? 'its week has no room'
               : null;
+      if (no) { state.cooldownUntil = now + DECLINED_COOLDOWN_MS; return { redeemed: false, account: name, reason: no }; }
+    } else if (rule === 'expiring') {
+      // The rule's own trigger, re-checked live (reset-rules.js): the NEXT grant expires within
+      // NEAR_EXPIRY_MS, and it clears a window the seat is held on, by upstream (`exhausted`) or by the
+      // proxy's own switch thresholds on the live reading. No 60 % floor and no work-block start: the seat
+      // is out of rotation and the grant is lost otherwise. That it is still out of rotation is checked
+      // with the other automatic checks, after the reservation is saved.
+      const thr = (/** @type {string} */ b) => (typeof this.am.thresholdFor === 'function' ? this.am.thresholdFor(b, account) : WALL);
+      const held = new Set(status.exhausted);
+      if (liveFive != null && liveFive >= thr('unified5h')) held.add('five_hour');
+      if (liveWeekly != null && liveWeekly >= thr('unified7d')) held.add('seven_day');
+      const no = grant.endsAt == null || !(grant.endsAt - now <= NEAR_EXPIRY_MS) ? `its next reset does not expire within ${NEAR_EXPIRY_MS / 3_600_000} h`
+        : !grant.clears.some((/** @type {string} */ c) => held.has(c)) ? 'its next reset clears nothing it is held on'
+          : null;
       if (no) { state.cooldownUntil = now + DECLINED_COOLDOWN_MS; return { redeemed: false, account: name, reason: no }; }
     } else {
       if (!status.atLimit || !status.exhausted.length) {
@@ -921,6 +937,8 @@ export class ClaudeResetRedeemer {
       const verdict = typeof this.am.unavailableReason === 'function' ? this.am.unavailableReason(account, poolWalk ? model : null) : 'unknown';
       const clears = verdict === null ? !poolWalk : typeof verdict === 'string' && RESET_CLEARS_VERDICTS.has(verdict);
       if (!clears) return refuse(`a reset would not return it to service (${safeLine(String(verdict), 40)}); nothing spent`);
+      // The 'expiring' rule is only for a seat out of rotation: one back in service is judged by the others.
+      if (rule === 'expiring' && !outOfRotation(verdict)) return refuse('it is back in service; nothing spent');
     }
     // The pool walk asks the model's route again on its own: routes can change while the status read
     // is out, and the verdict above names `quota` ahead of `route`, so it cannot see that. `_routeAllows`

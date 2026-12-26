@@ -17,7 +17,7 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 
 // The fake claude prints its args and the proxy env it was handed.
 const fake = join(dir, 'fake-claude');
-writeFileSync(fake, '#!/bin/sh\necho "ARGC=$#"\nfor a in "$@"; do echo "ARG=[$a]"; done\necho "HTTPS_PROXY=${HTTPS_PROXY:-unset}"\necho "ALL_PROXY=${ALL_PROXY:-unset}"\necho "CA=${NODE_EXTRA_CA_CERTS:-unset}"\necho "BASE=${ANTHROPIC_BASE_URL:-unset}"\necho "MODEL=${ANTHROPIC_MODEL-unset}"\n');
+writeFileSync(fake, '#!/bin/sh\necho "ARGC=$#"\nfor a in "$@"; do echo "ARG=[$a]"; done\necho "HTTPS_PROXY=${HTTPS_PROXY:-unset}"\necho "ALL_PROXY=${ALL_PROXY:-unset}"\necho "CA=${NODE_EXTRA_CA_CERTS:-unset}"\necho "BASE=${ANTHROPIC_BASE_URL:-unset}"\necho "MODEL=${ANTHROPIC_MODEL-unset}"\necho "NOPROXY=${NO_PROXY-unset}"\necho "noproxy=${no_proxy-unset}"\n');
 chmodSync(fake, 0o755);
 
 const listen = () => new Promise((resolve) => {
@@ -52,6 +52,24 @@ test('proxy up: claude runs through it with the CA, ANTHROPIC_BASE_URL cleared, 
     assert.match(r.stdout, new RegExp(`^CA=${dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/\\.config/teamclaude-ca\\.pem$`, 'm'));
     assert.match(r.stdout, /^BASE=unset$/m);
     assert.equal(r.stderr, '');
+  } finally { await new Promise((res) => srv.close(res)); }
+});
+
+// Row 81431e0 (2026-12-25): a LAN name under .lan (familiar.lan) went through the proxy and read a 502/404 that
+// looked like the target's own. The bypass list carries the .lan suffix beside .local, in both spellings.
+test('proxy up: NO_PROXY and no_proxy are the same list, with the .lan and .local suffixes and the bare LAN names', async () => {
+  const srv = await listen();
+  try {
+    const { port } = srv.address();
+    const r = run(port);
+    assert.equal(r.status, 0, r.stderr);
+    const upper = r.stdout.match(/^NOPROXY=(.*)$/m)?.[1];
+    const lower = r.stdout.match(/^noproxy=(.*)$/m)?.[1];
+    assert.ok(upper && upper !== 'unset', r.stdout);
+    assert.equal(lower, upper);
+    const entries = upper.split(',');
+    for (const e of ['localhost', '127.0.0.1', '.local', '.lan', 'familiar']) assert.ok(entries.includes(e), `${e} missing from ${upper}`);
+    assert.ok(!entries.includes('*'), upper);
   } finally { await new Promise((res) => srv.close(res)); }
 });
 

@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // POST /teamclaude/threshold is what the dashboard's "Switch at __ %" control
 // sends, and the headless equivalent of `teamclaude threshold <1-100>`. Unlike
@@ -24,7 +24,7 @@ const ACCTS = [
 ];
 
 async function writeConfig(extra = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-http-threshold-'));
+  const dir = await tmpDir('teamclaude-http-threshold-');
   const path = join(dir, 'config.json');
   await writeFile(path, JSON.stringify({
     proxy: { port: 3, apiKey: 'tc-test' },

@@ -5,14 +5,14 @@ import http2 from 'node:http2';
 import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { createTlsListener } from '../src/tls-listener.js';
 import { allowLoopbackForward } from '../src/forward-target.js';
 import { generateCertChain } from '../src/x509.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // POST /teamclaude/drain and /teamclaude/undrain (upstream 96e1255, adapted): the operator drain.
 // While draining, a NEW request through the forwarding listener gets a 503 that takes nothing
@@ -29,7 +29,7 @@ const SCOPED_KEY = 'tc-scoped';
 // this file never touches the operator's own CA.
 let configDir;
 before(() => {
-  configDir = mkdtempSync(join(tmpdir(), 'teamclaude-drain-'));
+  configDir = tmpDirSync('teamclaude-drain-');
   process.env.TEAMCLAUDE_CONFIG = join(configDir, 'config.json');
 });
 after(() => { rmSync(configDir, { recursive: true, force: true }); });

@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // Same shape as cli-threshold.test.js: the real CLI against a throwaway
 // TEAMCLAUDE_CONFIG, on a port nothing listens on so the post-write reload
@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
 async function writeConfig(distributeSessions) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-distribute-'));
+  const dir = await tmpDir('teamclaude-distribute-');
   const path = join(dir, 'config.json');
   const config = {
     proxy: { port: 3, apiKey: 'tc-test' },

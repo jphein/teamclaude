@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import tls from 'node:tls';
 import { once } from 'node:events';
-import { mkdtempSync, renameSync, readFileSync, existsSync, readdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { renameSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
+import { tmpDir, tmpDirSync } from '../test-helpers/tmp.js';
 
 // Point cert storage at a temp dir before importing modules that read the path.
-const TMP = mkdtempSync(join(tmpdir(), 'tc-mitm-'));
+const TMP = tmpDirSync('tc-mitm-');
 process.env.TEAMCLAUDE_CONFIG = join(TMP, 'config.json');
 
 const { ensureCerts, clientCa, _setChainRename, _setChainFsync, _setChainTrace, _setChainLockWait, _setFlockBin, _chainLockHolderPid, _chainLockLost, _publishChain, caCertPath, TEST_HOST, leafCovers, chainShortfall, keyMatchesCert, parseConnectAuthority } = await import('../src/mitm.js');
@@ -504,8 +504,8 @@ async function chainSnapshot() {
 // flock that is not util-linux's (BusyBox's refuses -w and -E), each refuse a mint on an empty dir, a load that would
 // complete a cut publish and prune, and a rotation step's live write; nothing on disk changes.
 test('with no usable flock(1) nothing is published, completed or pruned', async () => {
-  const { mkdtemp, writeFile, chmod, rm, mkdir } = await import('node:fs/promises');
-  const bin = await mkdtemp(join(tmpdir(), 'tc-noflock-'));
+  const { writeFile, chmod, rm, mkdir } = await import('node:fs/promises');
+  const bin = await tmpDir('tc-noflock-');
   try {
     const busybox = join(bin, 'flock');
     await writeFile(busybox, '#!/bin/sh\necho "flock: unrecognized option: E" >&2\nexit 1\n');
@@ -535,7 +535,7 @@ test('with no usable flock(1) nothing is published, completed or pruned', async 
 // flock(2) needs only a readable descriptor, so the lock file is this user's alone: a lock file left world-readable is
 // narrowed to 0600 before it is used, and one that is a link is refused with the chain untouched.
 test('the lock file is 0600 and never followed through a link', async () => {
-  const { writeFile, chmod, stat, symlink, rm, mkdtemp } = await import('node:fs/promises');
+  const { writeFile, chmod, stat, symlink, rm } = await import('node:fs/promises');
   await clearChain();
   const lock = join(caCertPath(), '..', 'teamclaude-mitm.lock');
   await writeFile(lock, '');
@@ -543,7 +543,7 @@ test('the lock file is 0600 and never followed through a link', async () => {
   await ensureCerts('api.anthropic.com');
   assert.equal((await stat(lock)).mode & 0o777, 0o600, 'a world-readable lock file was used as it was');
   const before = await chainSnapshot();
-  const elsewhere = await mkdtemp(join(tmpdir(), 'tc-lock-link-'));
+  const elsewhere = await tmpDir('tc-lock-link-');
   try {
     await rm(lock);
     await symlink(join(elsewhere, 'target'), lock);
@@ -676,11 +676,11 @@ for (const where of ['at the fsync await after the temp is written', 'as the tem
 // The lead's round 7 ruling (2): the handshake has its own deadline. A flock(1) that never says it holds the lock (one
 // stopped before or after acquiring it) is killed after the wait plus the grace, and the publish refused unwritten.
 test('a flock(1) that never answers is killed after the handshake deadline and nothing is written', async () => {
-  const { mkdtemp, writeFile, chmod, rm } = await import('node:fs/promises');
+  const { writeFile, chmod, rm } = await import('node:fs/promises');
   await clearChain();
   await ensureCerts('api.anthropic.com');
   const before = await chainSnapshot();
-  const bin = await mkdtemp(join(tmpdir(), 'tc-mute-flock-'));
+  const bin = await tmpDir('tc-mute-flock-');
   try {
     const mute = join(bin, 'flock');
     await writeFile(mute, `#!/bin/sh\necho $$ > ${JSON.stringify(join(bin, 'pid'))}\nexec sleep 60\n`);
@@ -756,8 +756,8 @@ test('a holder killed mid-publish frees the lock; the next load serves the old c
 // rotation step. Under the chain lock the pointer always ends on a whole generation, the copies equal it, and at most
 // two generations remain; no lock is left behind.
 test('two processes publishing at once leave the pointer on a whole generation, the copies equal, two generations at most', async () => {
-  const { mkdtemp, readFile, readdir, rm } = await import('node:fs/promises');
-  const home = await mkdtemp(join(tmpdir(), 'tc-mitm-two-'));
+  const { readFile, readdir, rm } = await import('node:fs/promises');
+  const home = await tmpDir('tc-mitm-two-');
   try {
     const mitm = JSON.stringify(new URL('../src/mitm.js', import.meta.url).href);
     const x509 = JSON.stringify(new URL('../src/x509.js', import.meta.url).href);

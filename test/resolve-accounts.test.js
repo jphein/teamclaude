@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { resolveAccounts } from '../src/resolve-accounts.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 const HOUR = 3600_000;
 
@@ -15,7 +15,7 @@ async function credsFile(dir, name, data) {
 }
 
 async function withTmp(fn) {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-resolve-'));
+  const dir = await tmpDir('tc-resolve-');
   try {
     return await fn(dir);
   } finally {

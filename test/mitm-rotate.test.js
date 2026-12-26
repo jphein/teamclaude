@@ -2,17 +2,17 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { X509Certificate } from 'node:crypto';
 import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, readdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
 import tls from 'node:tls';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // MITM CA rotation (2026-10-27): Python >= 3.13 verifies in strict X.509 mode
 // and rejected the 2026-06 chain, which has no key identifiers. The rotation
 // mints a new chain beside the live one, lets every client trust both, and
 // switches only when told to.
 
-const home = mkdtempSync(join(tmpdir(), 'tc-rotate-home-'));
+const home = tmpDirSync('tc-rotate-home-');
 process.env.TEAMCLAUDE_CONFIG = join(home, 'teamclaude.json');
 after(() => rmSync(dirname(/** @type {string} */ (process.env.TEAMCLAUDE_CONFIG)), { recursive: true, force: true }));
 
@@ -150,7 +150,7 @@ async function pythonStrict(leafCertPem, leafKeyPem, caPem) {
  */
 function opensslChain({ keyIds }) {
   if (spawnSync('openssl', ['version']).status !== 0) return null;
-  const d = mkdtempSync(join(home, 'ossl-'));
+  const d = mkdtempSync(join(home, 'ossl-')); // tmp-cleanup: inside home (from tmpDirSync, removed with it)
   const run = (args) => {
     const r = spawnSync('openssl', args, { cwd: d, encoding: 'utf8' });
     if (r.status !== 0) throw new Error(`openssl ${args[0]} failed: ${r.stderr}`);

@@ -1,8 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { mkdtempSync, mkdirSync, rmSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, rmSync, existsSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -12,6 +11,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, createProxyRequestListener } from '../src/server.js';
 import { resolveSigil, gitEnv } from '../src/version-sigil.js';
 import { allowLoopbackForward } from '../src/forward-target.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // GET /api/version (realm-sigil; CHECK sigil-coverage, realmwatch #493, JP 2026-11-17 05:07).
 
@@ -53,7 +53,7 @@ function passesCoverage(text) {
 }
 
 function fakeRoot(git = true) {
-  const d = mkdtempSync(join(tmpdir(), 'tc-sigil-'));
+  const d = tmpDirSync('tc-sigil-');
   if (git) mkdirSync(join(d, '.git'));
   return d;
 }

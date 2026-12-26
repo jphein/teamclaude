@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
-import { TUI } from '../src/tui.js';
+import { TUI, unmarkPaint } from '../src/tui.js';
 
 // The activity view names each request's model, and with it the reasoning
 // effort the request asked for: `(claude-opus-5-5·xhigh)`. The effort is read
@@ -112,7 +112,7 @@ test('the effort suffix is grey on both rows', () => {
   tui.onRequestModel('r1', { model: 'claude-opus-5-5', effort: 'xhigh' });
   assert.ok(renderRaw(tui).includes(`claude-opus-5-5\x1b[0m${GREY}\x1b[2m)`), 'live row: dim model, grey suffix, dim close');
   tui.onRequestEnd('r1', { method: 'POST', path: '/v1/messages', account: 'a', status: 200, model: 'claude-opus-5-5', effort: 'xhigh' });
-  assert.ok(tui.log[0].msg.includes(`(claude-opus-5-5${GREY})`), 'finished line: plain model, grey suffix');
+  assert.ok(unmarkPaint(tui.log[0].msg).includes(`(claude-opus-5-5${GREY})`), 'finished line: plain model, grey suffix');
 });
 
 test('a hostile effort is drawn without its escapes and cut to length', () => {

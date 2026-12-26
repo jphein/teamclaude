@@ -2,13 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { closedPort } from '../test-helpers/spawn-server.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // `teamclaude switch` drives the real control endpoint, so these run the CLI
 // against a real proxy server rather than a stubbed one.
@@ -25,7 +25,7 @@ function listen(server) {
 }
 
 async function writeConfig(port) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-switch-'));
+  const dir = await tmpDir('teamclaude-switch-');
   const path = join(dir, 'config.json');
   await writeFile(path, JSON.stringify({
     proxy: { port, apiKey: 'tc-test' },
@@ -115,7 +115,7 @@ async function withDisabled(fn) {
   const am = new AccountManager(accts, 0.98);
   const proxy = createProxyServer(am, { proxy: { apiKey: 'tc-test' }, upstream: 'https://api.anthropic.com' }, {});
   const port = await listen(proxy);
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-switch-'));
+  const dir = await tmpDir('teamclaude-switch-');
   const path = join(dir, 'config.json');
   await writeFile(path, JSON.stringify({
     proxy: { port, apiKey: 'tc-test' }, upstream: 'https://api.anthropic.com',
@@ -158,7 +158,7 @@ test('an unexpected reply is reported as such, not as a down server', async () =
     res.end('<html>not teamclaude</html>');
   });
   const port = await listen(impostor);
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-switch-'));
+  const dir = await tmpDir('teamclaude-switch-');
   const path = join(dir, 'config.json');
   await writeFile(path, JSON.stringify({
     proxy: { port, apiKey: 'tc-test' }, upstream: 'https://api.anthropic.com',
@@ -189,7 +189,7 @@ test('a non-string error field does not print as [object Object]', async () => {
     res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'nope' } }));
   });
   const port = await listen(oldServer);
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-switch-'));
+  const dir = await tmpDir('teamclaude-switch-');
   const path = join(dir, 'config.json');
   await writeFile(path, JSON.stringify({
     proxy: { port, apiKey: 'tc-test' }, upstream: 'https://api.anthropic.com',

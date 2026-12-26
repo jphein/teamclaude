@@ -4,11 +4,11 @@ import http from 'node:http';
 import { EventEmitter } from 'node:events';
 import { ReadableStream } from 'node:stream/web';
 import { TextEncoder } from 'node:util';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readdirSync, rmSync } from 'node:fs';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, resolveLogLevel, resolveLogMaxBodyBytes, streamResponse } from '../src/server.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
+import { settledLog, slowRequestLogs } from '../test-helpers/request-log.js';
 
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -21,35 +21,15 @@ function makeAccounts() {
   );
 }
 
-// Read the single log file the proxy wrote for one request.
-// The request log is finished asynchronously after the client has its
-// response (a streamed body is closed when the relay ends), so a fixed sleep
-// races a slow runner — CI node 20 read an empty file once (PR #22). Poll
-// until the response section is there and the file has stopped growing.
-async function settledLog(dir, timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  let last = -1;
-  for (;;) {
-    const file = readdirSync(dir).find(f => f.endsWith('.log'));
-    const content = file ? readFileSync(join(dir, file), 'utf8') : '';
-    if (content.includes('=== RESPONSE') && content.length === last) return content;
-    last = content.length;
-    if (Date.now() > deadline) return readOnlyLog(dir);
-    await new Promise(r => setTimeout(r, 25));
-  }
-}
 
-function readOnlyLog(dir) {
-  const file = readdirSync(dir).find(f => f.endsWith('.log'));
-  assert.ok(file, 'a log file was written');
-  return readFileSync(join(dir, file), 'utf8');
-}
+// A loaded runner, made exact (Flow 26aca015: a fixed wait read the request log before it was written, 1 run in
+// 5,379 under the full suite): slowRequestLogs() in test-helpers/request-log.js.
 
 const REQ_MARKER = 'QQQREQUESTBODYQQQ';
 const RES_MARKER = 'ZZZRESPONSEBODYZZZ';
 
 test('logLevel "headers" logs both heads and neither body', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-loglevel-'));
+  const dir = tmpDirSync('tc-loglevel-');
   const upstream = http.createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ marker: RES_MARKER }));
@@ -82,7 +62,7 @@ test('logLevel "headers" logs both heads and neither body', { timeout: 20000 }, 
 // tail costs nothing — and the tail is where the newest message and the latest
 // tool result live.
 test('logMaxBodyBytes keeps the head and the tail of a complete body, drops the middle', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logcap-'));
+  const dir = tmpDirSync('tc-logcap-');
   const HEAD = 'HHHHEADHHH';
   const MID = 'MMMMIDMMM';
   const TAIL = 'TTTTAILTTT';
@@ -117,7 +97,7 @@ test('logMaxBodyBytes keeps the head and the tail of a complete body, drops the 
 // The streamed path cannot keep a tail: buffering one would break the property
 // that a request blocking mid-stream leaves its partial body readable on disk.
 test('logMaxBodyBytes truncates a streamed body from the head only', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logcap-sse-'));
+  const dir = tmpDirSync('tc-logcap-sse-');
   const TAIL = 'TTTTAILTTT';
   const upstream = http.createServer(async (_req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -150,7 +130,7 @@ test('logMaxBodyBytes truncates a streamed body from the head only', { timeout: 
 // Regression pin, not a red test: a config that sets only logDir keeps the
 // fidelity it has today.
 test('a config with only logDir still logs both bodies in full', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logdefault-'));
+  const dir = tmpDirSync('tc-logdefault-');
   const upstream = http.createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ marker: RES_MARKER }));
@@ -179,7 +159,7 @@ test('a config with only logDir still logs both bodies in full', { timeout: 2000
 });
 
 test('logLevel "off" leaves the directory empty', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logoff-'));
+  const dir = tmpDirSync('tc-logoff-');
   const upstream = http.createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ marker: RES_MARKER }));
@@ -212,7 +192,7 @@ test('resolveLogLevel accepts the three modes and falls back to body', () => {
 });
 
 test('logLevel "headers" writes no section for a streamed body', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-loghdr-sse-'));
+  const dir = tmpDirSync('tc-loghdr-sse-');
   const upstream = http.createServer(async (_req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write(`event: message_start\ndata: {"marker":"${RES_MARKER}"}\n\n`);
@@ -263,7 +243,7 @@ test('resolveLogMaxBodyBytes reads each input shape', () => {
 // note describing what the cap dropped would be lost on exactly the path where
 // a reader most needs to tell a capped body from a severed one.
 test('the truncation note survives a stream that dies mid-body', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logcap-abort-'));
+  const dir = tmpDirSync('tc-logcap-abort-');
   const upstream = http.createServer(async (_req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     for (let i = 0; i < 8; i++) res.write(`event: chunk\ndata: ${'x'.repeat(500)}\n\n`);
@@ -275,6 +255,7 @@ test('the truncation note survives a stream that dies mid-body', { timeout: 2000
     proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upPort}`, logDir: dir, logMaxBodyBytes: 512,
   });
   const proxyPort = await listen(proxy);
+  const restore = slowRequestLogs(1000);   // the log's first write waits a second; the request does not
   try {
     try {
       const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
@@ -282,12 +263,12 @@ test('the truncation note survives a stream that dies mid-body', { timeout: 2000
       });
       await res.text();
     } catch { /* the severed upstream reaches the client as a broken response */ }
-    await new Promise(r => setTimeout(r, 300));
-
-    const content = readOnlyLog(dir);
+    // poll until the log has settled (bounded: a log that never settles fails, named), never a fixed wait
+    const content = await settledLog(dir, 5000, { strict: true });
     assert.match(content, /=== RESPONSE BODY \(streamed\) ===/);
     assert.match(content, /truncated/, 'the note is written from the finally, not the success path');
   } finally {
+    restore();
     proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -295,7 +276,7 @@ test('the truncation note survives a stream that dies mid-body', { timeout: 2000
 // The cap applies to the request direction too, which is the headline case:
 // Claude Code re-sends the whole context on every turn.
 test('logMaxBodyBytes truncates the request body and still forwards it whole', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logcap-req-'));
+  const dir = tmpDirSync('tc-logcap-req-');
   const HEAD = 'HHHHEADHHH';
   const MID = 'MMMMIDMMM';
   const TAIL = 'TTTTAILTTT';
@@ -314,21 +295,23 @@ test('logMaxBodyBytes truncates the request body and still forwards it whole', {
     proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upPort}`, logDir: dir, logMaxBodyBytes: 4096,
   });
   const proxyPort = await listen(proxy);
+  const restore = slowRequestLogs(1000);   // the log's first write waits a second; the request does not
   try {
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: payload,
     });
     await res.text();
-    await new Promise(r => setTimeout(r, 150));
+    // poll until the log has settled (bounded: a log that never settles fails, named), never a fixed wait
+    const content = await settledLog(dir, 5000, { strict: true });
 
     assert.equal(received, payload, 'upstream still receives the whole request body');
-    const content = readOnlyLog(dir);
     assert.match(content, /=== REQUEST BODY ===/);
     assert.ok(content.includes(HEAD), 'head of the request body is kept');
     assert.ok(content.includes(TAIL), 'tail of the request body is kept');
     assert.ok(!content.includes(MID), 'middle of the request body is dropped');
     assert.match(content, /truncated/);
   } finally {
+    restore();
     proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -366,7 +349,7 @@ test('BodyWriter: a pretty-printed section writes at most PRETTY_OUTPUT_FACTOR x
  * @param {number} total
  */
 async function relayWithLog(t, contentType, total) {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-logdrain-'));
+  const dir = tmpDirSync('tc-logdrain-');
   const CHUNK = 64 * 1024;
   const chunk = Buffer.alloc(CHUNK, 0x61);
   const upstream = http.createServer((req, res) => {

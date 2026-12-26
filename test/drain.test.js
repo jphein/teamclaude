@@ -7,9 +7,10 @@ import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { drain, drainMsFrom, DEFAULT_DRAIN_SECONDS, DRAIN_MARKER, writeDrainMarker } from '../src/drain.js';
-import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, symlinkSync, lstatSync } from 'node:fs';
+import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, symlinkSync, lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -122,7 +123,7 @@ test('status reports openStreams per account (the restart gate counts it)', () =
 });
 
 test('drain marker: written before the listeners close, present during the drain, removed after', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-drain-'));
+  const dir = tmpDirSync('tc-drain-');
   const marker = join(dir, 'draining');
   try {
     let t = 0;
@@ -140,7 +141,7 @@ test('drain marker: written before the listeners close, present during the drain
 });
 
 test('drain marker: removed even when closing throws through the drain', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-drain-'));
+  const dir = tmpDirSync('tc-drain-');
   const marker = join(dir, 'draining');
   try {
     await assert.rejects(drain({ am: { get openStreams() { throw new Error('boom'); } }, drainMs: 10,
@@ -164,7 +165,7 @@ test('the shutdown drain passes the VM marker path the ubox0 watchdog reads', ()
 });
 
 test('drain marker: a planted symlink at the marker path is replaced, its target never written', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-drain-'));
+  const dir = tmpDirSync('tc-drain-');
   const victim = join(dir, 'victim');
   writeFileSync(victim, 'keep me');
   const marker = join(dir, 'draining');
@@ -180,7 +181,7 @@ test('drain marker: a planted symlink at the marker path is replaced, its target
 });
 
 test('drain marker: a write that fails leaves no marker or temp file, and says why unless the directory is missing', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-drain-'));
+  const dir = tmpDirSync('tc-drain-');
   const marker = join(dir, 'draining');
   try {
     mkdirSync(`${marker}.${process.pid}.tmp`); // the exclusive create fails: EEXIST

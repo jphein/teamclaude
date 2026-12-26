@@ -1,14 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, rm, chmod } from 'node:fs/promises';
+import { writeFile, rm, chmod } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pinNeedsKey } from '../src/claude-env.js';
 import { canTellLoopbackPeer } from '../src/loopback-peer.js';
 import { grantHolds } from '../src/mitm.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // Security scan 12-11 F27 (Flow fb71b862): a TC_ACCT pin under MITM rides in HTTPS_PROXY's userinfo, and that URL
 // outlives the command (the shell after `eval "$(teamclaude env)"`, everything `run` starts). proxy.apiKey goes in it
@@ -57,7 +57,7 @@ const KEY = 'pk-f27-proxy-key';
  * @param {{ proxy?: object, path?: string }} o
  */
 async function cli(args, { proxy = {}, path = '', pin = 'work' } = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-f27-'));
+  const dir = await tmpDir('teamclaude-f27-');
   const configPath = join(dir, 'config.json');
   await writeFile(configPath, JSON.stringify({
     proxy: { apiKey: KEY, ...proxy }, upstream: 'https://api.anthropic.com',
@@ -114,7 +114,7 @@ test('F27 env: no pin, no key, as before', async () => {
 
 // `run` with the proxy up: a listener of this user holds the port, and a fake claude prints the URL it was given.
 test('F27 run: claude gets a pin URL with no key when this user\'s proxy holds the loopback port', { skip: !OWNERS && 'no socket owners on this platform' }, async () => {
-  const bin = await mkdtemp(join(tmpdir(), 'teamclaude-f27-bin-'));
+  const bin = await tmpDir('teamclaude-f27-bin-');
   const srv = createServer((s) => s.destroy());
   await new Promise((r) => srv.listen(0, '127.0.0.1', () => r(undefined)));
   const { port } = /** @type {import('node:net').AddressInfo} */ (srv.address());

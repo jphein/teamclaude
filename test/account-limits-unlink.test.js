@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, readFile, chmod } from 'node:fs/promises';
+import { writeFile, readFile, chmod } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { atomicConfigUpdate } from '../src/config.js';
 import { mergeAccountsForSave, removedAccountIds, clearRemovedAccountIds } from '../src/account-pairing.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // The dashboard's per-card controls (JP 2026-11-01): an account's own 5h/7d
 // rotate-at limits, and Unlink. Both go through POST /teamclaude/account, and
@@ -24,7 +24,7 @@ const ACCTS = () => [
 ];
 
 async function withServer(fn, { accounts = ACCTS(), proxy = { apiKey: 'tc-test' }, hooks: extra = {} } = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-acct-limits-'));
+  const dir = await tmpDir('teamclaude-acct-limits-');
   const path = join(dir, 'config.json');
   await writeFile(path, JSON.stringify({ proxy, upstream: 'https://api.anthropic.com', accounts }));
   const previous = process.env.TEAMCLAUDE_CONFIG;

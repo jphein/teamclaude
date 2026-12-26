@@ -7,8 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
@@ -16,6 +15,7 @@ import { addressKey, decodeProcAddress, loopbackPeerIsUs, loopbackPeerUid, loopb
 import { allowLoopbackForward } from '../src/forward-target.js';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { loopbackSocket } from './helpers/loopback-socket.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 test('F15: addresses as /proc/net/tcp writes them decode to the form a socket reports', () => {
   assert.equal(decodeProcAddress('0100007F', 'LE'), addressKey('127.0.0.1'));
@@ -67,7 +67,7 @@ test('F15 r1: a closing, orphaned or TIME_WAIT end is never read as root\'s', ()
 });
 
 test('F15 r1: table reads are capped in size, on the thread pool too', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-f15-'));
+  const dir = tmpDirSync('tc-f15-');
   try {
     writeFileSync(join(dir, 'small'), 'x'.repeat(100));
     writeFileSync(join(dir, 'big'), 'x'.repeat(101));

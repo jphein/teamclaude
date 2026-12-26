@@ -1,15 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
 async function withConfig(fn) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-warmup-'));
+  const dir = await tmpDir('teamclaude-warmup-');
   const configPath = join(dir, 'config.json');
   await writeFile(configPath, JSON.stringify({
     proxy: { port: 0, apiKey: 'tc-test' },

@@ -3,6 +3,8 @@
 // switching to it. Pure/side-effect-free here so it can be unit-tested; the
 // caller owns the TTY gate and the interval.
 
+import { terminalLine } from './safe-text.js';
+
 const OSC_TITLE = '\x1b]0;'; // OSC 0 — set icon name + window title
 const BEL = '\x07';
 
@@ -33,6 +35,8 @@ export function formatTerminalTitle({ index = 0, total = 0, name = null } = {}) 
  * @param {string} title
  */
 export function titleSequence(title) {
-  const safe = String(title).replace(/[\x00-\x1f\x7f]/g, ' ').trimEnd();
+  // C0, DEL AND C1 (Flow a25c397e F42): a UTF-8 terminal may honour 0x9c as
+  // ST and 0x9b/0x9d as CSI/OSC, which would end the title early.
+  const safe = terminalLine(title, { replacement: ' ' }).trimEnd();
   return `${OSC_TITLE}${safe}${BEL}`;
 }

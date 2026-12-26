@@ -285,10 +285,14 @@ export class RemoteAccountManager {
     this.switchThresholds = status?.switchThresholds || null;
 
     const sessions = status?.sessions || {};
+    // Counts only (Flow a25c397e F24): the header draws them, and a string here
+    // came from whatever answered on the control port.
+    const count = (/** @type {unknown} */ v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
+    const perAccount = sessions.perAccount && typeof sessions.perAccount === 'object' ? sessions.perAccount : {};
     this.sessions = {
-      active: sessions.active || 0,
-      known: sessions.known || 0,
-      perAccount: sessions.perAccount || {},
+      active: count(sessions.active),
+      known: count(sessions.known),
+      perAccount: Object.fromEntries(Object.entries(perAccount).map(([k, v]) => [k, count(v)])),
       // Only when the server actually sent one: an older server sends no
       // `mode`, and carrying an explicit undefined would change the shape of a
       // payload the dashboard compares structurally.

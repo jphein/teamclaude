@@ -28,8 +28,8 @@ fi
 ONLY=
 [ "${1:-}" = --only ] && ONLY=$2
 T="test/api-overflow.test.js test/api-overflow-proxy.test.js test/api-prices.test.js"
-S=src/server.js; L=src/api-overflow.js; P=src/api-prices.js
-OUT=$(mktemp); trap 'rm -f "$OUT"; git checkout -q -- "$S" "$L" "$P"' EXIT
+S=src/server.js; L=src/api-overflow.js; P=src/api-prices.js; A=src/account-manager.js
+OUT=$(mktemp); trap 'rm -f "$OUT"; git checkout -q -- "$S" "$L" "$P" "$A"' EXIT
 BASE=0; bad=0; red=0; total=0
 t() {
   label=$1; shift
@@ -70,7 +70,7 @@ run "M6 a redirect is followed" "$S" \
   "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'error' });" \
   "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'follow' });"
 run "M7 an API answer is counted as pool" "$S" \
-  "          if (ctx.route === 'api') routeStats.record('api', ctx.tokens, ctx.model ?? null);" "          if (ctx.route === 'api') routeStats.record('pool', ctx.tokens, ctx.model ?? null);"
+  "          if (ctx.apiBilled) routeStats.record('api', ctx.tokens, ctx.model ?? null);" "          if (ctx.apiBilled) routeStats.record('pool', ctx.tokens, ctx.model ?? null);"
 run "M8 the client opt-in is ignored" "$S" \
   '  if (!isOverflowPath(req.method, req.url) || !overflowAllowsClient(p, ctx.client) || !overflowAllowsModel(p, ctx.model)) return false;' '  if (!isOverflowPath(req.method, req.url) || !overflowAllowsModel(p, ctx.model)) return false;'
 run "M9 the stand-in before the API" "$S" \
@@ -121,7 +121,7 @@ run "C4 API answers are not priced" "$L" \
 run "C5 /quota never says capped" "$L" \
   '      capped: cap != null && this.today.api.usd >= cap,' '      capped: false,'
 run "K1 an operator-capped seat is a wall" "$S" \
-  "    if (why == null || (!capsAreWalls && (why === 'capped' || why === 'spend-capped'))) live++;" '    if (why == null) live++;'
+  "    else if (!capsAreWalls && (why === 'capped' || why === 'spend-capped')" '    else if (false'
 run "K2 overflow.includeCapped is ignored" "$S" \
   '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, p.includeCapped) > 0) return false;' '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, false) > 0) return false;'
 run "D1 overflow.models is ignored" "$L" \
@@ -137,6 +137,19 @@ run "P2 a context tag hides the model" "$P" \
   "  const id = typeof model === 'string' ? model.replace(/\\[[^\\]]*\\]\$/, '').trim() : '';" "  const id = typeof model === 'string' ? model.trim() : '';"
 run "P3 an unlisted family member is priced as the dearest of all" "$P" \
   '  if (fam) return dearest(Object.entries(API_PRICES).filter(([k]) => k.startsWith(fam)).map(([, r]) => r));' '  void 0;'
+
+run "B1a a capped seat whose quota is spent counts as live (round 2 B1)" "$S" \
+  '      && am.unavailableReason(a, model || null, advisorModel || null, { ignoreCap: true }) == null) live++;' '      ) live++;'
+run "B1b ignoreCap does not set the cap aside" "$A" \
+  '    const cap = ignoreCap ? null : this.capExceeded(account, model);' '    const cap = this.capExceeded(account, model);'
+run "B1c ignoreCap keeps the advisor family cap" "$A" \
+  '      const advisorCap = ignoreCap ? null : this._familyCapExceeded(account, advisorModel);' '      const advisorCap = this._familyCapExceeded(account, advisorModel);'
+run "B2a an API answer counts only when delivered (round 2 B2)" "$S" \
+  "          if (ctx.apiBilled) routeStats.record('api', ctx.tokens, ctx.model ?? null);" "          if (ctx.apiBilled && ctx.delivered) routeStats.record('api', ctx.tokens, ctx.model ?? null);"
+run "B2b a stream that fails or is dropped mid-read is not settled" "$S" \
+  '    settleUsage(); // a 2xx cut midway, or dropped by the client (the request signal), was billed too' '    void 0;'
+run "B2c unknown usage counts 0" "$S" \
+  '      u.input_tokens = estimateInputTokens(body?.length ?? 0);' '      void 0;'
 
 echo "---"
 echo "mutants: $total, red: $red, survived or skipped: $bad"

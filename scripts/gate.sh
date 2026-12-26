@@ -32,7 +32,7 @@ step() {
   "$@"
   local status=$?
   if [ $status -ne 0 ]; then
-    [ -s "$log" ] && echo "gate: full TAP kept at $log" >&2
+    if [ -s "$log" ]; then echo "gate: full TAP kept at $log" >&2; else rm -f -- "$log"; fi   # an empty one tells nothing
     echo "gate: FAILED at $name (exit $status) on $head" >&2
     exit 1
   fi
@@ -43,13 +43,19 @@ step() {
 # that exits non-zero with no failing subtest, which the summary below cannot explain) can be read afterwards; the
 # FAILED line names it and stays the last line. It lives under the user cache dir, never /tmp (RAM on the gate
 # hosts), owner-only, and is removed on PASS; kept ones older than 14 days are pruned at the next run.
+# The dir must be the user's own real dir, and is closed to 0700 every run; the TAP gets a mktemp name (O_EXCL, 0600),
+# so nobody can plant a symlink at the next name (Flow 4778a789, #232 r1 N1). A kept TAP holds everything the failing
+# tests printed, any environment they dumped included, for up to 14 days, inside home backups (r1 N2): delete it once
+# read when that matters. An empty TAP (npm printed nothing) is not kept.
 tapdir=${XDG_CACHE_HOME:-$HOME/.cache}/teamclaude-gate
 (umask 077 && mkdir -p "$tapdir") || { echo "gate: cannot make $tapdir" >&2; exit 2; }
+if [ -L "$tapdir" ]; then echo "gate: $tapdir is a symlink: refused (the TAP goes only in a real dir of your own)" >&2; exit 2; fi
+if [ ! -d "$tapdir" ] || [ ! -O "$tapdir" ]; then echo "gate: $tapdir is not yours (or not a dir): refused" >&2; exit 2; fi
+chmod 700 "$tapdir" || { echo "gate: cannot close $tapdir to its owner" >&2; exit 2; }
 find "$tapdir" -maxdepth 1 -type f -name 'tap-*.log' -mtime +14 -delete 2>/dev/null
-log="$tapdir/tap-$head-$(date +%Y%m%d-%H%M%S)-$$.log"
-(umask 077 && : > "$log") || { echo "gate: cannot write $log" >&2; exit 2; }
+log=$(mktemp --suffix=.log "$tapdir/tap-$head-$(date +%Y%m%d-%H%M%S)-XXXXXX") || { echo "gate: cannot write a TAP in $tapdir" >&2; exit 2; }
 passed=0
-trap '[ "$passed" = 1 ] && rm -f "$log"' EXIT
+trap '{ [ "$passed" = 1 ] || [ ! -s "$log" ]; } && rm -f -- "$log"' EXIT
 tests() {
   npm test >"$log" 2>&1
   local status=$?

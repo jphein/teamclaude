@@ -103,9 +103,9 @@ run "R11 makeAccount never reads the date" "$A" \
 run "R12 status does not echo the date" "$A" \
   "        cancelAt: a.cancelAt != null ? new Date(a.cancelAt).toISOString() : null," "        cancelAt: null,"
 run "R13 a zone-less time is read" "$C" \
-  "  if (!/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(:\\d{2}(\\.\\d{1,9})?)?(Z|[+-]\\d{2}:\\d{2})\$/.test(v)) return null;" "  if (!/^\\d{4}-\\d{2}-\\d{2}/.test(v)) return null;"
-run "R14 an impossible date that fits the shape is read" "$C" \
-  "  return Number.isFinite(ms) ? ms : null;" "  return ms;"
+  "  const m = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.\\d{1,9})?)?(?:Z|[+-](\\d{2}):(\\d{2}))\$/.exec(v);" "  const m = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.\\d{1,9})?)?(?:Z|[+-](\\d{2}):(\\d{2}))?\$/.exec(v);"
+# R14 (Date.parse NaN not refused) retired: the UTC round trip and the range checks above it refuse every
+# shape-valid impossible date first, so no input reaches Date.parse as NaN (equivalent mutant).
 run "R15 the settings row accepts anything" "$ST" \
   "    check: (v) => (v == null || v === '' || parseCancelAt(v) != null ? null : 'must be an ISO 8601 instant with a time and a zone, e.g. 2027-01-15T08:00:00-08:00') }," "    check: () => null },"
 run "R16 a reload never applies the date" "$SY" \

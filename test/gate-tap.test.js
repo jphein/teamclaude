@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, utimesSync, existsSync } from 'node:fs';
+import { copyFileSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, utimesSync, existsSync, chmodSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { tmpDirSync } from '../test-helpers/tmp.js';
@@ -75,4 +75,52 @@ test('kept TAPs older than 14 days are pruned at the next run; newer ones stay',
   assert.equal(existsSync(old), false, 'a 15-day-old TAP is pruned');
   assert.equal(existsSync(recent), true, 'a 2-day-old TAP stays');
   assert.equal(existsSync(other), true, 'only tap-*.log files are touched');
+});
+
+// Flow 4778a789 (#232 r1 N1, nit): the TAP dir is the user's own and closed, and the TAP is made with a name no one can
+// guess (mktemp, O_EXCL, 0600), so a symlink planted at the next name cannot be followed; an empty TAP is not kept.
+function failingRepo(t, script) {
+  const d = repo(t, { testsPass: false });
+  writeFileSync(join(d, 't.js'), script);
+  writeFileSync(join(d, '.npmrc'), 'loglevel=silent\n');   // no npm banner: the TAP file stays 0 bytes
+  spawnSync('git', ['-C', d, 'add', '.npmrc'], { encoding: 'utf8' });
+  spawnSync('git', ['-C', d, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qam', 'y'], { encoding: 'utf8' });
+  return d;
+}
+
+test('an existing TAP dir that others can write is closed to its owner (0700) before any TAP is made', (t) => {
+  const d = repo(t, { testsPass: false }), cache = join(d, 'cache'), dir = join(cache, 'teamclaude-gate');
+  mkdirSync(dir, { recursive: true }); chmodSync(dir, 0o777);
+  const r = gate(d, cache);
+  assert.equal(r.status, 1, r.all);
+  assert.equal(statSync(dir).mode & 0o777, 0o700, `the dir is closed: ${r.all}`);
+  assert.equal(r.kept.length, 1, r.all);
+});
+
+test('a TAP dir that is a symlink is refused (exit 2, said), and nothing is written where it points', (t) => {
+  const d = repo(t, { testsPass: false }), cache = join(d, 'cache'), elsewhere = join(d, 'elsewhere');
+  mkdirSync(cache, { recursive: true }); mkdirSync(elsewhere);
+  symlinkSync(elsewhere, join(cache, 'teamclaude-gate'));
+  const r = gate(d, cache);
+  assert.equal(r.status, 2, r.all);
+  assert.match(r.stderr, /gate: .*teamclaude-gate.*(symlink|not yours)/, r.stderr);
+  assert.deepEqual(readdirSync(elsewhere), [], 'nothing written through the link');
+  assert.doesNotMatch(r.all, /── gate: tests/, 'no step ran');
+});
+
+test('the kept TAP has an unguessable name (mktemp), not the pid', (t) => {
+  const d = repo(t, { testsPass: false }), cache = join(d, 'cache');
+  const r = gate(d, cache);
+  assert.equal(r.kept.length, 1, r.all);
+  assert.match(r.kept[0], /^tap-[0-9a-f]+-\d{8}-\d{6}-[A-Za-z0-9]{6}\.log$/, r.kept[0]);
+  assert.ok(!r.kept[0].endsWith(`-${r.pid}.log`), `the name is not the gate's pid: ${r.kept[0]}`);
+});
+
+test('a failing gate whose npm test printed nothing keeps no TAP and names none', (t) => {
+  const d = failingRepo(t, 'process.exit(1);\n'), cache = join(d, 'cache');
+  const r = gate(d, cache);
+  assert.equal(r.status, 1, r.all);
+  assert.deepEqual(r.kept, [], `an empty TAP is not kept: ${r.all}`);
+  assert.doesNotMatch(r.stderr, /full TAP kept/, r.stderr);
+  assert.match(r.stderr.trimEnd().split('\n').pop(), /^gate: FAILED at tests /);
 });

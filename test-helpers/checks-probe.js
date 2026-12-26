@@ -1,6 +1,6 @@
 // The proxy-probe kit of the CHECK tests: a canned per-host probe for proxy-wrapper.sh (pw), and a HOME with a
 // wrapper and env.sh run through the real proxy-probe.sh against a local server (home, withServer, probe). Used by
-// test/checks.test.js and test/checks-install.test.js (row 52cff50c split).
+// test/checks.test.js, test/checks-install.test.js and test/checks-install-rollback.test.js (row 52cff50c split).
 import { spawnSync, execFile } from 'node:child_process';
 import { writeFileSync, readFileSync, chmodSync, mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';

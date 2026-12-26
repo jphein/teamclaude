@@ -34,7 +34,7 @@ How a run exits: always 0, whatever it found. A check reports, it never gates; `
 | `usage-ledger` | `teamclaude-check-usage-ledger.timer` | every 15 min (:02/:17/:32/:47) | The usage ledger itself: an answered sample in the last 15 minutes, and the gateway spend read in the last 2 hours | teamclaude lane | The sampler cannot vouch for itself: a stopped sampler writes nothing (Sen 2026-12-02: "fail when a sample is missed for 15 min"). |
 | `master-red` | `teamclaude-check-master-red.timer` | hourly at :35 | The default branch's newest commit and its check runs (GitHub), and the open Flow rows (`flow list --open --json`): green, red (which workflow and run, since when, which row owns it) or unmeasured | teamclaude lane | The date bomb of #99 kept master red with nobody's row on it (Sen 2026-11-24 06:4x): a red master is a Flow row within the hour (`test/README.md`). |
 | `request-pull` | `teamclaude-check-request-pull.timer` | every 5 min (:04/:09/…) | Copies the proxy's request ledger (one JSONL file per UTC day on the VM, `~/.config/teamclaude-requests/requests-<day>.jsonl`, written at each request's completion) to `~/Projects/plan.realm.watch/data/usage-ledger/requests/`: rsync mirrors the VM into a private staging directory, and a copy is replaced only, by an atomic rename, with a file that starts with exactly its bytes. Fail when the transfer fails or rsync is older than 3.4.0, warn when a VM file differs from its copy other than by growing (the copy is kept) or there is no day file | teamclaude lane | Sen 2026-12-10 (#120 r1 #7, row 6addc194): the 5-minute samples lose what happens between them and across a restart; the per-request log is the durable record, and the plan reads it on familiar. |
-| `gate-host-disk` | `teamclaude-check-gate-host-disk.timer` | hourly at :41 | Root (`/`) free space on the gate hosts (serialhub, gpu0, gpu1) over ssh: under 10 G fails, under 25 G warns. A host that warns or fails is named with its top three consumers. A host that does not answer is UNREAD (a warn, never ok); no host read at all is a fail | teamclaude lane | Sen 2026-12-22 (row e6539510): gpu1 reached 96 % used, 4.9 G free, before anyone looked. The consumers were containerd images (about 27 G of another lane's gate images), the build cache (8.3 G) and model files (21.9 G) |
+| `gate-host-disk` | `teamclaude-check-gate-host-disk.timer` | hourly at :41 | Root (`/`) free space on the gate hosts (serialhub, gpu0, gpu1) over ssh: under 10 G fails, under 25 G warns, and a host falling fast enough to reach the 10 G floor within 3 h warns at any level (its rate and the time left named). A host that warns or fails is named with its top three consumers. A host that does not answer is UNREAD (a warn, never ok); no host read at all is a fail | teamclaude lane | Sen 2026-12-22 (row e6539510): gpu1 reached 96 % used, 4.9 G free, before anyone looked. The consumers were containerd images (about 27 G of another lane's gate images), the build cache (8.3 G) and model files (21.9 G) |
 | `credit-burn` | `teamclaude-check-credit-burn.timer` | daily 08:05 (before the lead's 08:11 pass) | The $500 Anthropic Team API credit (`scripts/checks/credit-burn.json`: granted 2026-12-06, gone at 2027-01-06 15:52 PST, no rollover) burns out at least 7 days before it expires. It reads `forge spend --since 2026-12-06 --json`; Claude spend is the rows of the gateway's `jobs` and `palace` key aliases. The rate is the mean of the last 3 complete UTC days, and the projected burn-out is now + left / rate. ok: on or before expiry minus 7 days; warn: later, but by expiry; fail: after expiry, or never (a rate of 0), or a forge reading that is not a full one | teamclaude lane | Sen 2026-12-24 09:58 (Flow 262570f5 item 4): the credit had $418 left 13 days before it expired, burning about $19 a day, and nothing said so |
 
 ### forge-models
@@ -212,6 +212,31 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
     total (every counted consumer together) of 1 PB or more, a blank record anywhere in an answer, an answer
     whose last line is unterminated, a `system df` without its Build Cache row. The entries it did read are still named. A host without docker (gpu0
     on 2026-12-23) has no docker entries.
+- **The runway** (Flow 20e1c2e9, Sen; 2026-12-25 02:22-02:55 gpu0 went from 20.8 G to 14.2 G free under a wave of
+  gates, and an hourly level said only "under 25G" both times). Each run keeps every host's reading in
+  `gate-host-disk.free` in the state dir, one `<host> <epoch seconds> <KiB free>` line per listed host; a host left
+  unread keeps its last line. The file is read and written under `gate-host-disk.free.lock`, held from before the
+  read to after the write: a run that cannot have it at once (another run in flight) rates nothing and writes
+  nothing. The lock path must be absent or a regular file (a FIFO there would block the open itself); the clock is
+  read after the lock is had and again for each host just before its probe (df is the probe's first read), so each
+  reading carries its own time and a slow host never lends its delay to the next one's rate; a stored reading
+  stamped later than the new one is kept, never replaced by an
+  older one. The next run takes a rate only from a reading 10 min to
+  3 h old that was higher than now. If the host would reach the fail floor within `CHECK_DISK_RUNWAY_H` hours
+  (default 3, 1 to 99, its end included) at that rate, it warns, even above 25 G, with
+  `, falling 12.0G/h (10G floor in about 1h30m)` after its consumers; a fall under 0.05 G/h reads `<0.1G/h`, never
+  0.0. The probe is told the level under which the host warns this run (the warn line, or the higher level its last
+  reading gives), so a host that warns by its runway is named with its consumers like any other. A host already under
+  the floor fails as before, without the clause. No rate, never a guessed one, from: a reading under 10 min or over
+  3 h old, one from the future, a rise, a line that is not three plain fields for a listed host, a host named more
+  than once (any line whose first whitespace-separated field is that host counts, malformed or unterminated too), a NUL (made a visible
+  byte before bash reads it), an unterminated last line, a file over 16 KiB (read whole or not at all), or a state
+  path that is a symlink (left as it is: never read, never written through, never replaced; the new file is renamed
+  with `mv -T`, so never moved into a dir a link names).
+  The file is replaced by a rename, so a failed write only costs the next run its rate. The state dir is the
+  account's own (as for every `.line` file): the lock and the checks guard against overlapping runs and a damaged
+  file, not against another writer with the same account. `CHECK_DISK_NOW` (epoch seconds, or `@FILE` read at every reading) is the clock for tests; a bad clock or runway value
+  fails before any ssh.
 - **UNREAD.** The answer is taken as bytes: a NUL becomes a visible byte before bash reads it (bash drops NULs,
   and the digits around one would join), and trailing lines are kept, so a NUL or a blank line anywhere breaks the
   shape below. At most 64 KiB of an answer is read (and one byte more): a longer one is "UNREAD (answer over
@@ -402,4 +427,9 @@ systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-
 5. Add tests in `test/checks.test.js`, and show one red perturbation per guard. A CHECK whose tests run for more
    than about 15 s gets its own `test/checks-<name>.test.js` (like install, forge-models and security-scan), with
    the shared harness from `test-helpers/checks-harness.js`. Each test file must stay well inside the runner's
-   120 s per-file timeout under load.
+   120 s per-file timeout under load: under half of it, measured alone on a loaded test host. A file past that is
+   split by theme, as security-scan is (`checks-security-scan.test.js` for the probes, the VM and the rows,
+   `checks-security-scan-upstream.test.js` for upstream commits, dependency PRs and compose diffs, both on
+   `test-helpers/security-scan-harness.js`) and install is (`checks-install.test.js` for publishing, refusals and
+   restores, `checks-install-rollback.test.js` for rollback and signals during it, both on
+   `test-helpers/checks-install-harness.js`).

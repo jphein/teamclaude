@@ -6,10 +6,10 @@
 // counters exist. Neither is ever called plain "API credit".
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, utimesSync, existsSync, rmSync, statSync } from 'node:fs';
+import { writeFileSync, readFileSync, utimesSync, existsSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 import { fileURLToPath } from 'node:url';
 import { buildUsage, formatLine, readCredit, assignLabels } from '../scripts/usage-line.mjs';
 
@@ -30,7 +30,7 @@ const quota = (accounts) => ({
 });
 const CREDIT = 'CHECK forge-claude-credits warn · 20% left: Claude credit: $461.04 of $580.0 used, 11d 4h left · $118.96 of $580.0 left (LiteLLM: provider spend) at 07:10 · next 07:10 · owner x';
 
-function dir() { return mkdtempSync(join(tmpdir(), 'usage-line-')); }
+function dir() { return tmpDirSync('usage-line-'); }   // removed at exit too; each case also removes its own
 function noNames(text) { for (const n of NAMES) { assert.ok(!text.includes(n), `account name leaked: ${n}`); assert.ok(!text.includes(n.split('@')[0]), 'local part leaked'); } assert.ok(!text.includes('@'), 'an @ leaked'); }
 
 test('seats get seat1..N by first sight; the line and JSON carry no account name', () => {

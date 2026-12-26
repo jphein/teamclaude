@@ -28,6 +28,15 @@ function mgr(accts, er = {}) {
 const week = (a, used, hours) => Object.assign(a.quota, { unified7d: used, unified7dReset: Date.now() + hours * H });
 const iso = (/** @type {number} */ hours) => new Date(Date.now() + hours * H).toISOString();
 
+/** Run `fn` with console.log/warn/error captured; returns the lines. @param {() => any} fn */
+async function captured(fn) {
+  const lines = [];
+  const saved = [console.log, console.warn, console.error];
+  console.log = console.warn = console.error = (...a) => { lines.push(a.join(' ')); };
+  try { await fn(); } finally { [console.log, console.warn, console.error] = saved; }
+  return lines;
+}
+
 test('parseCancelAt: an ISO instant with a zone, else null', () => {
   const at = '2027-01-15T08:00:00-08:00';
   assert.equal(parseCancelAt(at), Date.parse(at));
@@ -84,13 +93,20 @@ test('equal effective expiry: the seat with more of its weekly window left is pi
   }
 });
 
-test('a past cancellation date is a known pressure of zero, never picked over a seat with headroom', () => {
-  const am = mgr([oauth('gone', { cancelAt: iso(-1) }), oauth('live')]);
-  const [gone, live] = am.accounts;
-  week(gone, 0.1, 30); week(live, 0.5, 90);
-  assert.equal(am._expiryPressure(gone, OPUS), 0);
-  assert.equal(am._pickBestAvailable(null, OPUS).name, 'live');
-  assert.equal(am._pickLeastLoadedEven(null, OPUS).name, 'live');
+test('a passed cancellation date is ignored, with one warning: a seat still serving ranks on its weekly reset', async () => {
+  let am; let gone; let twin;
+  const lines = await captured(() => {
+    am = mgr([oauth('gone', { cancelAt: iso(-1) }), oauth('live'), oauth('twin')]);
+    [gone, , twin] = am.accounts;
+    week(gone, 0.1, 30); week(am.accounts[1], 0.5, 90); week(twin, 0.1, 30);
+    for (let i = 0; i < 3; i++) { am._pickBestAvailable(null, OPUS); am._pickLeastLoadedEven(null, OPUS); }
+  });
+  assert.equal(am._expiryPressure(gone, OPUS), am._expiryPressure(twin, OPUS), 'the passed date moves nothing');
+  assert.equal(am._rankingReset(gone, OPUS), am._rankingReset(twin, OPUS));
+  assert.equal(am._cancelTieKey(gone, OPUS), 0, 'nor the tiebreak');
+  assert.notEqual(am._pickBestAvailable(null, OPUS).name, 'live', 'the 30 h weeks go before the 90 h one');
+  const warned = lines.filter((l) => /cancelAt/.test(l) && /passed/.test(l) && l.includes('"gone"'));
+  assert.equal(warned.length, 1, lines.join('\n'));
 });
 
 test('a date on a seat whose weekly reset is unknown makes its pressure known', () => {
@@ -109,9 +125,14 @@ test('refresh "nearest": a past date is no reason to sort first', () => {
   assert.equal(am._refreshKey(am.accounts[0], Date.now()), Infinity);
 });
 
-test('a malformed cancelAt is ignored at load and refused by the settings row', () => {
-  const am = mgr([oauth('x', { cancelAt: 'next tuesday' })]);
+test('a malformed cancelAt is ignored at load and refused by the settings row', async () => {
+  let am;
+  const lines = await captured(() => { am = mgr([oauth('x', { cancelAt: 'next tuesday' }), oauth('y', { cancelAt: '2027-01-05' }), oauth('z')]); });
   assert.equal(am.accounts[0].cancelAt, null);
+  assert.equal(am.accounts[1].cancelAt, null, 'a date with no time and zone is not read');
+  const warned = lines.filter((l) => /cancelAt/.test(l) && /ignor/.test(l));
+  assert.equal(warned.length, 2, lines.join('\n'));
+  assert.ok(warned[0].includes('"x"') && warned[1].includes('"y"'), 'each names its account');
   const row = ACCOUNT_FIELDS.find((f) => f.key === 'cancelAt');
   assert.ok(row, 'a settings row for cancelAt');
   assert.equal(typeof row.check, 'function');
@@ -162,4 +183,40 @@ test('a cancelAt edit on disk applies on reload, and removing it clears it', asy
   await syncAccountsFromDisk(cleared, cfg2, am);
   assert.equal(am.accounts[1].cancelAt, null);
   assert.equal('cancelAt' in cfg2.accounts[1], false, 'the config entry drops the key too');
+});
+
+test('refresh "nearest": a cancellation date after the weekly reset does not sort first', () => {
+  const am = mgr([oauth('running'), oauth('dated-late', { cancelAt: iso(200) })], { refresh: 'nearest' });
+  const [running, late] = am.accounts;
+  week(running, 0.3, 80); week(late, 0.3, 80);
+  Object.assign(running.quota, { unified5h: 0.4, unified5hReset: Date.now() + 0.5 * H });
+  assert.equal(am._refreshKey(late, Date.now(), OPUS), Infinity, 'the reset governs, so the date binds nothing');
+  assert.equal(am._pickBestAvailable(null, OPUS).name, 'running');
+  assert.equal(am._pickLeastLoadedEven(null, OPUS).name, 'running');
+  assert.equal(am._refreshPreempts(running, OPUS), false);
+});
+
+test('refresh "nearest": a cancellation date on a seat with no known weekly reset governs, so it sorts first', () => {
+  const am = mgr([oauth('clockless', { cancelAt: iso(200) })], { refresh: 'nearest' });
+  Object.assign(am.accounts[0].quota, { unified7d: 0.3 });
+  assert.equal(am._refreshKey(am.accounts[0], Date.now(), OPUS), 0);
+});
+
+test('a malformed cancelAt on reload warns once per account and value, and a good value clears it', async () => {
+  const am = mgr([oauth('a')]);
+  const { syncAccountsFromDisk } = await import('../src/sync-accounts.js');
+  const disk = (/** @type {any} */ v) => ({ accounts: [{ ...oauth('a'), id: am.accounts[0].id, ...(v === undefined ? {} : { cancelAt: v }) }] });
+  const cfg = () => ({ accounts: [{ ...oauth('a'), id: am.accounts[0].id }] });
+  const lines = await captured(async () => {
+    await syncAccountsFromDisk(disk('soon'), cfg(), am);
+    await syncAccountsFromDisk(disk('soon'), cfg(), am);
+  });
+  assert.equal(am.accounts[0].cancelAt, null);
+  assert.equal(lines.filter((l) => /cancelAt/.test(l) && /ignor/.test(l)).length, 1, lines.join('\n'));
+  const more = await captured(async () => {
+    await syncAccountsFromDisk(disk('later'), cfg(), am);
+    await syncAccountsFromDisk(disk('2027-01-05T00:00:00-08:00'), cfg(), am);
+  });
+  assert.equal(more.filter((l) => /cancelAt/.test(l) && /ignor/.test(l)).length, 1, 'a new bad value warns again');
+  assert.equal(am.accounts[0].cancelAt, Date.parse('2027-01-05T00:00:00-08:00'));
 });

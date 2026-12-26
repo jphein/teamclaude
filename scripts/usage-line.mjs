@@ -2,16 +2,19 @@
 // usage-line: the daily seat and API usage line, for the lead's 08:11 pass and the plan page. The owner asked on
 // 2026-12-26 07:34 to use up the seats and the API credit before several accounts are cancelled, so "used down" is
 // measured, not guessed: per seat, the share of its 5 h window and of its week used; for the pool, the same and the
-// live seats; then the API credit left.
+// live seats; then two money fields, each named for what it measures.
 //
 // Seats are labelled seat1..N by first sight. The label is kept in a state map keyed by a hash of the account name
 // (0600), so a label never moves when an account leaves and no account name is printed, written or kept in clear.
 // A bucket the proxy did not measure is "?" (never 0); a disabled seat is "off".
 //
-// API credit: the proxy cannot see it, and the organization cost endpoints need an Admin API key the fleet does not
-// hold. The gateway's credit check (CHECK forge-claude-credits, daily) accounts the prepaid credit from its own spend
-// log, so its result file is read when it is one line of the CHECK shape and under 26 h old; otherwise the line says
-// "API credit: not measurable (<reason>)". Its source is named on the line and in the file.
+// Money, two fields, neither called plain "API credit":
+//   forge gateway credit  the forge gateway's Anthropic provider budget in LiteLLM (the prepaid credit on the key the
+//                         gateway holds), read from its daily credit check (CHECK forge-claude-credits) when the
+//                         result file is one line of the CHECK shape and under 26 h old; otherwise not measurable.
+//   Anthropic API key spend  the key the proxy's API overflow uses. The organization cost endpoints need an Admin API
+//                         key the fleet does not hold, and the overflow has no counters of its own yet, so this is
+//                         "not measurable (...)" until those counters exist; then it reads them for the day.
 //
 // Output: one line on stdout, and the same with the parts as JSON in <out>/<local day>.json (directory 0750, file
 // 0640, written to a temporary file then renamed). Exit 0 always: a reporter must not fail its caller; an unreachable
@@ -29,6 +32,8 @@ import { fileURLToPath } from 'node:url';
 const HOME = homedir();
 const CREDIT_MAX_AGE_H = 26;   // the credit check runs daily: one run plus slack
 const MAX_BODY = 4 * 1024 * 1024;
+const GATEWAY_WHAT = 'the forge gateway Anthropic provider budget in LiteLLM (CHECK forge-claude-credits)';
+const KEY_SPEND_REASON = 'no Admin key; no overflow counters yet';
 
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 const pct = (u) => (isNum(u) ? Math.round(u * 100) : null);
@@ -55,7 +60,7 @@ export function assignLabels(state, names) {
 // {measurable:false, reason}.
 export function readCredit(path, now) {
   let st;
-  try { st = statSync(path); } catch { return { measurable: false, reason: 'no admin key held for the cost report, and no credit check result' }; }
+  try { st = statSync(path); } catch { return { measurable: false, reason: 'no credit check result' }; }
   const ageH = Math.floor((now - st.mtimeMs) / 3_600_000);
   if (ageH >= CREDIT_MAX_AGE_H) return { measurable: false, reason: `the credit check result is ${ageH} h old` };
   let text;
@@ -92,7 +97,8 @@ export function buildUsage(quota, credit, labels, now) {
       next_reset: typeof quota.next_reset === 'string' ? quota.next_reset : null,
     };
   }
-  rec.api_credit = credit || { measurable: false, reason: 'not read' };
+  rec.gateway_credit = { what: GATEWAY_WHAT, ...(credit || { measurable: false, reason: 'not read' }) };
+  rec.anthropic_api_key_spend = { what: 'the Anthropic API key the proxy overflow uses', measurable: false, reason: KEY_SPEND_REASON };
   return rec;
 }
 
@@ -105,10 +111,11 @@ export function formatLine(rec) {
     parts.push(`pool 5h ${shown(rec.pool.five_hour_pct)}% wk ${shown(rec.pool.weekly_pct)}%`);
     parts.push(`live ${rec.pool.live_seats ?? '?'}/${rec.seats.length}`);
   }
-  const c = rec.api_credit;
+  const c = rec.gateway_credit;
   parts.push(c.measurable
-    ? `API credit: $${c.left_usd.toFixed(2)} of $${c.total_usd.toFixed(2)} left (credit check ${c.status}, ${localTime(Date.parse(c.checked_at))})`
-    : `API credit: not measurable (${c.reason})`);
+    ? `forge gateway credit (LiteLLM anthropic budget): $${c.left_usd.toFixed(2)} of $${c.total_usd.toFixed(2)} left (credit check ${c.status}, ${localTime(Date.parse(c.checked_at))})`
+    : `forge gateway credit (LiteLLM anthropic budget): not measurable (${c.reason})`);
+  parts.push(`Anthropic API key spend: not measurable (${rec.anthropic_api_key_spend.reason})`);
   return parts.join(' · ');
 }
 

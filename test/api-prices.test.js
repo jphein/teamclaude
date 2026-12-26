@@ -21,7 +21,7 @@ test('priceFor: an exact id, a context suffix, a family prefix, else the dearest
   assert.equal(priceFor('claude-opus-5-5'), API_PRICES['claude-opus-5-5']);
   assert.equal(priceFor('claude-opus-5-5[1m]'), API_PRICES['claude-opus-5-5']);
   const unknownOpus = priceFor('claude-opus-9-9');
-  assert.ok(unknownOpus[0] >= 5, 'an unlisted Opus is priced at least as the dearest listed Opus');
+  assert.deepEqual([...unknownOpus], [5, 25, 6.25, 0.5], 'an unlisted Opus is priced as the dearest listed Opus, not the dearest model');
   const dearest = Math.max(...Object.values(API_PRICES).map((r) => r[1]));
   assert.equal(priceFor('some-new-model')[1], dearest);
   assert.equal(priceFor(null)[1], dearest);

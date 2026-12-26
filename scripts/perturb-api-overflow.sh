@@ -1,5 +1,5 @@
 #!/bin/sh
-# Perturbation harness for the API-key overflow (src/api-overflow.js and its hook points in src/server.js).
+# Perturbation harness for the API-key overflow (src/api-overflow.js, src/api-prices.js and the hook points in src/server.js).
 # Each mutation finds its line by exact text (exactly one match, else a loud SKIP that fails the run), replaces that
 # line with a fixed string, runs the two overflow test files and restores the file. A guard is covered only when its
 # mutation is RED. The judge is perturb-mitm-chain.sh's: RED unless the run is complete and clean.
@@ -27,9 +27,9 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
 fi
 ONLY=
 [ "${1:-}" = --only ] && ONLY=$2
-T="test/api-overflow.test.js test/api-overflow-proxy.test.js"
-S=src/server.js; L=src/api-overflow.js
-OUT=$(mktemp); trap 'rm -f "$OUT"; git checkout -q -- "$S" "$L"' EXIT
+T="test/api-overflow.test.js test/api-overflow-proxy.test.js test/api-prices.test.js"
+S=src/server.js; L=src/api-overflow.js; P=src/api-prices.js
+OUT=$(mktemp); trap 'rm -f "$OUT"; git checkout -q -- "$S" "$L" "$P"' EXIT
 BASE=0; bad=0; red=0; total=0
 t() {
   label=$1; shift
@@ -55,7 +55,7 @@ t "P0 baseline" $T || { echo "the baseline is not green: nothing below can be ju
 BASE=$(sed -n 's/^# tests //p' "$OUT" | tail -1); BASE=${BASE:-0}
 
 run "M1 the wall is not read (overflow with a seat free)" "$S" \
-  '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited) > 0) return false;' '  void 0;'
+  '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, p.includeCapped) > 0) return false;' '  void 0;'
 run "M2 a seat that answered a long retry-after counts as live" "$S" \
   '    if (notLive?.has(a)) continue;' '    void 0;'
 run "M2b the long retry-after is not recorded" "$S" \
@@ -65,20 +65,20 @@ run "M3 no overflow at the dry-pool point" "$S" \
 run "M4 no overflow after a seat's long 429" "$S" \
   '      if (await maybeApiOverflow(req, res, body, ctx, accountManager)) return;' '      void 0;'
 run "M5 an API failure is relayed" "$S" \
-  '  if (overflowFailed(r.status)) {' '  if (false) {'
+  '  if (failure || (errText == null && (r.status === 400 || r.status === 402))) {' '  if (false) {'
 run "M6 a redirect is followed" "$S" \
-  "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'error' });" \
-  "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'follow' });"
+  "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'error' });" \
+  "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'follow' });"
 run "M7 an API answer is counted as pool" "$S" \
-  "          if (ctx.route === 'api') routeStats.record('api', ctx.tokens);" "          if (ctx.route === 'api') routeStats.record('pool', ctx.tokens);"
+  "          if (ctx.route === 'api') routeStats.record('api', ctx.tokens, ctx.model ?? null);" "          if (ctx.route === 'api') routeStats.record('pool', ctx.tokens, ctx.model ?? null);"
 run "M8 the client opt-in is ignored" "$S" \
-  '  if (!isOverflowPath(req.method, req.url) || !overflowAllowsClient(p, ctx.client)) return false;' '  if (!isOverflowPath(req.method, req.url)) return false;'
+  '  if (!isOverflowPath(req.method, req.url) || !overflowAllowsClient(p, ctx.client) || !overflowAllowsModel(p, ctx.model)) return false;' '  if (!isOverflowPath(req.method, req.url) || !overflowAllowsModel(p, ctx.model)) return false;'
 run "M9 the stand-in before the API" "$S" \
   '    if (await maybeApiOverflow(req, res, body, ctx, accountManager)) return;' '    if (await maybeFailover(req, res, body, ctx, accountManager, { immediate: true }) || await maybeApiOverflow(req, res, body, ctx, accountManager)) return;'
 run "A1 a key file others can read is used" "$L" \
-  "  if ((st.mode & 0o077) !== 0) return { ok: false, why: \`overflow.keyFile \${file} is readable by others (mode \${(st.mode & 0o777).toString(8)}; it must be 0600 or tighter)\` };" '  void 0;'
+  "    if ((st.mode & 0o077) !== 0) return { ok: false, why: \`overflow.keyFile \${file} is readable by others (mode \${(st.mode & 0o777).toString(8)}; it must be 0600 or tighter)\` };" '  void 0;'
 run "A2 a symlinked key file is followed" "$L" \
-  '  try { st = fs.lstatSync(file); } catch (/** @type {any} */ err) {' '  try { st = fs.statSync(file); } catch (/** @type {any} */ err) {'
+  '  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); } catch (/** @type {any} */ err) {' '  try { fd = fs.openSync(file, fs.constants.O_RDONLY); } catch (/** @type {any} */ err) {'
 run "A3 the oauth beta flag is kept" "$L" \
   "    const kept = out['anthropic-beta'].split(',').map((s) => s.trim()).filter((s) => s && !/^oauth-/i.test(s));" \
   "    const kept = out['anthropic-beta'].split(',').map((s) => s.trim()).filter((s) => s);"
@@ -86,7 +86,7 @@ run "A4 Authorization and cookies go to the API" "$L" \
   "const FORWARD = ['content-type', 'content-encoding', 'accept', 'anthropic-version', 'anthropic-beta', 'user-agent'];" \
   "const FORWARD = ['content-type', 'content-encoding', 'accept', 'anthropic-version', 'anthropic-beta', 'user-agent', 'authorization', 'cookie'];"
 run "A5 only a 5xx is an API failure" "$L" \
-  '  return status === 401 || status === 403 || status === 429 || status >= 500;' '  return status >= 500;'
+  '  return status === 401 || status === 402 || status === 403 || status === 429 || status >= 500;' '  return status >= 500;'
 run "A6 a stream's output tokens are not read" "$L" \
   "      else if (ev?.type === 'message_delta') this._take(ev.usage, { input: false });" "      else if (ev?.type === 'message_delta') void 0;"
 run "A7 any POST path goes on the key" "$L" \
@@ -96,9 +96,47 @@ run "A8 on without overflow.enabled" "$L" \
 run "A11 no default key file" "$L" \
   "  const keyFile = enabled ? (named || defaultKeyFile || defaultOverflowKeyFile()) : null;" '  const keyFile = enabled ? named : null;'
 run "A9 today never rolls over" "$L" \
-  "    if (d !== this.day) { this.day = d; this.today = { pool: zero(), api: zero() }; }" '    if (d !== this.day) { this.day = d; }'
+  "    if (d !== this.day) { this.day = d; this.today = { pool: zero(), api: zero() }; this.todayModels = {}; }" '    if (d !== this.day) { this.day = d; }'
 run "A10 a key with whitespace inside is used" "$L" \
   "  if (!/^[\\x21-\\x7e]+\$/.test(key)) return { ok: false, why: \`overflow.keyFile \${file} does not hold one key (whitespace or non-ASCII inside it)\` };" '  void 0;'
+
+run "B1 a 402 is not read as out of credit" "$L" \
+  "  if (status === 402) return { kind: 'credit' };" '  void 0;'
+run "B2 a 400 naming the credit balance is relayed" "$L" \
+  "  if (status === 400 && namesCredit(bodyText)) return { kind: 'credit' };" '  void 0;'
+run "B3 a buffered 400 is not relayed to the client" "$S" \
+  '      if (!clientGone(res)) res.write(errText);' '      void 0;'
+run "E1 a decoded body keeps its content-encoding (module)" "$L" \
+  "  if (decoded) delete out['content-encoding'];" '  void 0;'
+run "E2 a decoded body keeps its content-encoding (proxy)" "$S" \
+  '    const decoded = !!ctx.familyDropEncoding && plainJsonBody(body);' '    const decoded = false;'
+run "C1 the daily cap is not checked" "$S" \
+  '  if (p.dailyUsdCap != null && st && st.todayApiUsd() >= p.dailyUsdCap) {' '  if (false) {'
+run "C2 the cap line is written on every request" "$S" \
+  '    if (st.cappedLoggedDay !== st.day) {' '    if (true) {'
+run "C3 no warning when the cap is unset" "$S" \
+  '  if (p.enabled && p.dailyUsdCap == null) {' '  if (false) {'
+run "C4 API answers are not priced" "$L" \
+  "    const usd = route === 'api' ? usdFor(model, usage) : 0;" '    const usd = 0;'
+run "C5 /quota never says capped" "$L" \
+  '      capped: cap != null && this.today.api.usd >= cap,' '      capped: false,'
+run "K1 an operator-capped seat is a wall" "$S" \
+  "    if (why == null || (!capsAreWalls && (why === 'capped' || why === 'spend-capped'))) live++;" '    if (why == null) live++;'
+run "K2 overflow.includeCapped is ignored" "$S" \
+  '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, p.includeCapped) > 0) return false;' '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, false) > 0) return false;'
+run "D1 overflow.models is ignored" "$L" \
+  '  if (policy.models == null) return true;' '  return true;'
+run "D2 no per-model counts" "$L" \
+  '      buckets.push(this.sinceModels[id] ||= zero(), this.todayModels[id] ||= zero());' '      void 0;'
+run "L1 refusals are logged on every request" "$L" \
+  '    if (key === this._lastLogKey && now - this._lastLogAt < LOG_REPEAT_MS) return false;' '    void 0;'
+run "P1 cache reads are free" "$P" \
+  '  return (n(usage.input_tokens) * i + n(usage.output_tokens) * o + n(usage.cache_creation_input_tokens) * w + n(usage.cache_read_input_tokens) * r) / 1e6;' \
+  '  return (n(usage.input_tokens) * i + n(usage.output_tokens) * o + n(usage.cache_creation_input_tokens) * w) / 1e6;'
+run "P2 a context tag hides the model" "$P" \
+  "  const id = typeof model === 'string' ? model.replace(/\\[[^\\]]*\\]\$/, '').trim() : '';" "  const id = typeof model === 'string' ? model.trim() : '';"
+run "P3 an unlisted family member is priced as the dearest of all" "$P" \
+  '  if (fam) return dearest(Object.entries(API_PRICES).filter(([k]) => k.startsWith(fam)).map(([, r]) => r));' '  void 0;'
 
 echo "---"
 echo "mutants: $total, red: $red, survived or skipped: $bad"

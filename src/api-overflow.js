@@ -30,12 +30,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getConfigPath } from './config.js';
+import { usdFor } from './api-prices.js';
 
 export const API_ORIGIN = 'https://api.anthropic.com';
 export const OVERFLOW_HEADER = 'x-teamclaude-overflow';
 const MAX_KEY_FILE_BYTES = 4096;
 
-/** @param {any} config */
 /** The key file's name when overflow.keyFile is unset: beside the config, as the other key files are. */
 export const OVERFLOW_KEY_NAME = 'teamclaude-api-overflow.key';
 
@@ -61,7 +61,26 @@ export function overflowPolicy(config, defaultKeyFile) {
     // ("(shared key)" for the shared proxy key) the overflow may serve.
     clients: names(o?.clients),
     excludeClients: names(o?.excludeClients) || [],
+    // USD at list price (api-prices.js) the key may spend in a local day; null = no
+    // ceiling (the proxy warns at start). Reached, the overflow stops until midnight.
+    dailyUsdCap: typeof o?.dailyUsdCap === 'number' && Number.isFinite(o.dailyUsdCap) && o.dailyUsdCap > 0 ? o.dailyUsdCap : null,
+    // A seat stopped only by the operator's own cap (maxUsage, maxSpend) is not a
+    // wall unless this is strictly true: the cap is a decision not to spend there.
+    includeCapped: o?.includeCapped === true,
+    // null = every model; a list names the only model ids the key may serve.
+    models: names(o?.models),
   };
+}
+
+/**
+ * Whether the key may serve `model`: every model unless overflow.models names
+ * the ids it may, compared without a trailing "[1m]"-style context tag.
+ * @param {ReturnType<typeof overflowPolicy>} policy @param {string|null|undefined} model
+ */
+export function overflowAllowsModel(policy, model) {
+  if (policy.models == null) return true;
+  if (typeof model !== 'string' || !model) return false;
+  return policy.models.includes(model.replace(/\[[^\]]*\]$/, '').trim());
 }
 
 /**
@@ -83,16 +102,28 @@ export function overflowAllowsClient(policy, client) {
 export function readOverflowKey(file) {
   if (!file) return { ok: false, why: 'no overflow.keyFile configured' };
   if (!path.isAbsolute(file)) return { ok: false, why: `overflow.keyFile ${file} is not an absolute path` };
-  let st;
-  try { st = fs.lstatSync(file); } catch (/** @type {any} */ err) {
+  // One descriptor for every check and the read: opened with O_NOFOLLOW, so a
+  // symlink is refused at the open and nothing can be swapped in between a check
+  // and the read.
+  let fd;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); } catch (/** @type {any} */ err) {
+    if (err?.code === 'ELOOP') return { ok: false, why: `overflow.keyFile ${file} is a symlink, not a regular file` };
     return { ok: false, why: `overflow.keyFile ${file} cannot be read (${err?.code || 'error'})` };
   }
-  if (!st.isFile()) return { ok: false, why: `overflow.keyFile ${file} is not a regular file` };
-  if ((st.mode & 0o077) !== 0) return { ok: false, why: `overflow.keyFile ${file} is readable by others (mode ${(st.mode & 0o777).toString(8)}; it must be 0600 or tighter)` };
-  if (st.size > MAX_KEY_FILE_BYTES) return { ok: false, why: `overflow.keyFile ${file} is larger than ${MAX_KEY_FILE_BYTES} bytes` };
   let text;
-  try { text = fs.readFileSync(file, 'utf8'); } catch (/** @type {any} */ err) {
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) return { ok: false, why: `overflow.keyFile ${file} is not a regular file` };
+    if ((st.mode & 0o077) !== 0) return { ok: false, why: `overflow.keyFile ${file} is readable by others (mode ${(st.mode & 0o777).toString(8)}; it must be 0600 or tighter)` };
+    if (st.size > MAX_KEY_FILE_BYTES) return { ok: false, why: `overflow.keyFile ${file} is larger than ${MAX_KEY_FILE_BYTES} bytes` };
+    const buf = Buffer.alloc(MAX_KEY_FILE_BYTES + 1);
+    const got = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (got > MAX_KEY_FILE_BYTES) return { ok: false, why: `overflow.keyFile ${file} is larger than ${MAX_KEY_FILE_BYTES} bytes` };
+    text = buf.subarray(0, got).toString('utf8');
+  } catch (/** @type {any} */ err) {
     return { ok: false, why: `overflow.keyFile ${file} cannot be read (${err?.code || 'error'})` };
+  } finally {
+    fs.closeSync(fd);
   }
   const key = text.trim();
   if (!key) return { ok: false, why: `overflow.keyFile ${file} is empty` };
@@ -112,9 +143,12 @@ const FORWARD = ['content-type', 'content-encoding', 'accept', 'anthropic-versio
 /**
  * Headers for the API request: the allow-listed client headers, the OAuth beta
  * flag removed from anthropic-beta (an API key is not an OAuth token), and the key.
+ * When the proxy decoded the body (the family pass), content-encoding no longer
+ * describes it and is not sent.
  * @param {Record<string, string|string[]|undefined>} reqHeaders @param {string} key
+ * @param {{ decoded?: boolean }} [opts]
  */
-export function overflowHeaders(reqHeaders, key) {
+export function overflowHeaders(reqHeaders, key, { decoded = false } = {}) {
   /** @type {Record<string, string>} */
   const out = {};
   for (const name of FORWARD) {
@@ -126,6 +160,7 @@ export function overflowHeaders(reqHeaders, key) {
     const kept = out['anthropic-beta'].split(',').map((s) => s.trim()).filter((s) => s && !/^oauth-/i.test(s));
     if (kept.length) out['anthropic-beta'] = kept.join(','); else delete out['anthropic-beta'];
   }
+  if (decoded) delete out['content-encoding'];
   if (!out['anthropic-version']) out['anthropic-version'] = '2023-06-01';
   out['x-api-key'] = key;
   return out;
@@ -139,7 +174,42 @@ export function overflowHeaders(reqHeaders, key) {
  * @param {number} status
  */
 export function overflowFailed(status) {
-  return status === 401 || status === 403 || status === 429 || status >= 500;
+  return status === 401 || status === 402 || status === 403 || status === 429 || status >= 500;
+}
+
+/** A 400 body that says the key's credit is spent (or a billing problem). Read, never logged. @param {string} text */
+function namesCredit(text) {
+  let err;
+  try { err = JSON.parse(text)?.error; } catch { return false; }
+  if (!err || typeof err !== 'object') return false;
+  if (err.type === 'billing_error') return true;
+  return typeof err.message === 'string' && /credit balance|billing/i.test(err.message);
+}
+
+/**
+ * Whether an API answer means the overflow could not serve, and why: 'credit'
+ * when the key is out of credit (402, or a 400 whose error names the credit
+ * balance or billing), 'failed' for the key's or the API's own state (401, 403,
+ * 429, 5xx). null: the API's answer to THIS request, relayed as it came.
+ * @param {number} status @param {string} bodyText the error body (400 and 402 only need it)
+ * @returns {{ kind: 'credit'|'failed' } | null}
+ */
+export function overflowFailure(status, bodyText) {
+  if (status === 402) return { kind: 'credit' };
+  if (status === 400 && namesCredit(bodyText)) return { kind: 'credit' };
+  if (overflowFailed(status)) return { kind: 'failed' };
+  return null;
+}
+
+/** Whether `body` is plain JSON text (the family pass decodes to JSON). @param {Buffer|string|null|undefined} body */
+export function plainJsonBody(body) {
+  if (body == null) return false;
+  const b = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+  for (const c of b.subarray(0, 64)) {
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) continue;
+    return c === 0x7b || c === 0x5b;
+  }
+  return false;
 }
 
 /**
@@ -193,7 +263,9 @@ function dayOf(t) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-const zero = () => ({ requests: 0, input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 });
+const zero = () => ({ requests: 0, input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, usd: 0 });
+const TOKEN_KEYS = /** @type {const} */ (['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']);
+const LOG_REPEAT_MS = 60_000;
 
 /** Requests and tokens served by each route (pool, api), since start and today. */
 export class RouteStats {
@@ -204,6 +276,15 @@ export class RouteStats {
     /** @type {{ pool: ReturnType<typeof zero>, api: ReturnType<typeof zero> }} */
     this.since = { pool: zero(), api: zero() };
     this.today = { pool: zero(), api: zero() };
+    /** API requests by model, since start and today. @type {Record<string, ReturnType<typeof zero>>} */
+    this.sinceModels = {};
+    /** @type {Record<string, ReturnType<typeof zero>>} */
+    this.todayModels = {};
+    /** @type {string|null} the day the cap-reached line was written */
+    this.cappedLoggedDay = null;
+    /** @type {string|null} */
+    this._lastLogKey = null;
+    this._lastLogAt = 0;
     /** @type {number|null} */
     this.lastApiAt = null;
     /** @type {string|null} */
@@ -212,19 +293,45 @@ export class RouteStats {
   }
   _roll() {
     const d = dayOf(this._now());
-    if (d !== this.day) { this.day = d; this.today = { pool: zero(), api: zero() }; }
+    if (d !== this.day) { this.day = d; this.today = { pool: zero(), api: zero() }; this.todayModels = {}; }
   }
-  /** @param {'pool'|'api'} route @param {Record<string, number>|null|undefined} usage */
-  record(route, usage) {
+  /**
+   * One answered completion. An API answer is priced at list price for `model`.
+   * @param {'pool'|'api'} route @param {Record<string, number>|null|undefined} usage @param {string|null} [model]
+   */
+  record(route, usage, model = null) {
     this._roll();
-    for (const bucket of [this.since[route], this.today[route]]) {
+    const usd = route === 'api' ? usdFor(model, usage) : 0;
+    const buckets = [this.since[route], this.today[route]];
+    if (route === 'api') {
+      const id = typeof model === 'string' && model ? model : '(unknown)';
+      buckets.push(this.sinceModels[id] ||= zero(), this.todayModels[id] ||= zero());
+    }
+    for (const bucket of buckets) {
       bucket.requests++;
-      for (const k of /** @type {const} */ (['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'])) {
+      bucket.usd += usd;
+      for (const k of TOKEN_KEYS) {
         const v = usage?.[k];
         if (typeof v === 'number' && Number.isFinite(v) && v > 0) bucket[k] += v;
       }
     }
     if (route === 'api') this.lastApiAt = this._now();
+  }
+  /** Today's API spend at list price, USD. */
+  todayApiUsd() {
+    this._roll();
+    return this.today.api.usd;
+  }
+  /**
+   * Whether a refusal or failure line should be written now: on a change of
+   * reason, else at most once a minute, so a wall does not flood the log.
+   * @param {string} key
+   */
+  shouldLog(key) {
+    const now = this._now();
+    if (key === this._lastLogKey && now - this._lastLogAt < LOG_REPEAT_MS) return false;
+    this._lastLogKey = key; this._lastLogAt = now;
+    return true;
   }
   /** @param {ReturnType<typeof overflowPolicy>} policy */
   snapshot(policy) {
@@ -233,13 +340,19 @@ export class RouteStats {
       const total = b.pool.requests + b.api.requests;
       return total ? Math.round((b.api.requests / total) * 1000) / 1000 : 0;
     };
+    const round = (/** @type {Record<string, any>} */ b) => ({ ...b, usd: Math.round(b.usd * 1e6) / 1e6 });
+    const models = (/** @type {Record<string, any>} */ m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, round(v)]));
+    const cap = policy.dailyUsdCap ?? null;
     return {
       enabled: policy.enabled,
       key_file_ok: policy.enabled ? readOverflowKey(policy.keyFile).ok : false,
+      daily_usd_cap: cap,
+      capped: cap != null && this.today.api.usd >= cap,
+      policy: { models: policy.models ?? null, include_capped: !!policy.includeCapped, clients: policy.clients ?? null, exclude_clients: policy.excludeClients ?? [] },
       since: new Date(this.startedAt).toISOString(),
       day: this.day,
-      since_start: { pool: { ...this.since.pool }, api: { ...this.since.api }, api_share: share(this.since) },
-      today: { pool: { ...this.today.pool }, api: { ...this.today.api }, api_share: share(this.today) },
+      since_start: { pool: round(this.since.pool), api: round(this.since.api), api_share: share(this.since), api_models: models(this.sinceModels) },
+      today: { pool: round(this.today.pool), api: round(this.today.api), api_share: share(this.today), api_models: models(this.todayModels) },
       api_failed: this.apiFailed,
       last_api_at: this.lastApiAt == null ? null : new Date(this.lastApiAt).toISOString(),
       last_refusal: this.lastRefusal,

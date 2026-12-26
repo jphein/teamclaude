@@ -3516,12 +3516,13 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         openEntry = null;
         // Pool vs API-key overflow share (api-overflow.js): one count per answered completion, by the route that served it.
         // A stand-in answer (failover) is neither; it has its own counters.
-        if (isCompletionPath(classificationPath(req.url)) && ctx.delivered && typeof ctx.status === 'number' && ctx.status >= 200 && ctx.status < 300) {
-          if (ctx.route === 'api') routeStats.record('api', ctx.tokens, ctx.model ?? null);
-          else {
-            const seat = /** @type {unknown} */ (ctx.account);
-            if (typeof seat === 'string' && seat && !seat.startsWith('(')) routeStats.record('pool', ctx.tokens);
-          }
+        // An API answer counts however it ended (serveFromApi sets apiBilled on a 2xx it answered, delivered or not): a
+        // dropped or cut stream was billed too, and the daily cap reads this count.
+        if (isCompletionPath(classificationPath(req.url)) && ctx.route === 'api') {
+          if (ctx.apiBilled) routeStats.record('api', ctx.tokens, ctx.model ?? null);
+        } else if (isCompletionPath(classificationPath(req.url)) && ctx.delivered && typeof ctx.status === 'number' && ctx.status >= 200 && ctx.status < 300) {
+          const seat = /** @type {unknown} */ (ctx.account);
+          if (typeof seat === 'string' && seat && !seat.startsWith('(')) routeStats.record('pool', ctx.tokens);
         }
         // The request ledger (row ea2a3877): one durable record per finished request, written BEFORE the activity
         // hook (which can throw) and guarded, so a failing ledger costs the request nothing.
@@ -4656,9 +4657,13 @@ export function liveSeatsFor(am, model, advisorModel = null, notLive = null, cap
     if (!canServeProvider(a, DEFAULT_PROVIDER)) continue;
     if (notLive?.has(a)) continue;
     const why = am.unavailableReason(a, model || null, advisorModel || null);
-    // A seat the operator capped (maxUsage, maxSpend) is a decision not to spend
-    // there, not an empty pool: it holds the overflow back unless includeCapped.
-    if (why == null || (!capsAreWalls && (why === 'capped' || why === 'spend-capped'))) live++;
+    // A seat stopped ONLY by the operator's cap (maxUsage, maxSpend) is a decision not to spend there, not an empty
+    // pool: it holds the overflow back unless includeCapped. A capped seat that its own quota (or any other reason)
+    // also stops is a wall whatever the cap says, so it is asked again with the cap set aside. An unknown reading
+    // still reads available there, so such a seat stays live (no overflow on a guess).
+    if (why == null) live++;
+    else if (!capsAreWalls && (why === 'capped' || why === 'spend-capped')
+      && am.unavailableReason(a, model || null, advisorModel || null, { ignoreCap: true }) == null) live++;
   }
   return live;
 }
@@ -4754,6 +4759,18 @@ async function serveFromApi(req, res, body, ctx, key) {
   const tap = new UsageTap();
   const decoder = new TextDecoder();
   let whole = '';
+  // A 2xx answer is billed upstream however it ends (delivered, dropped by the client, cut midway), so its usage is
+  // counted on every one of those paths: what the tap has read so far, and the request body's size estimate for the
+  // input when the tap read none (no message_start yet), never 0 (the daily cap reads it). Once per request.
+  const settleUsage = () => {
+    if (ctx.apiBilled || r.status < 200 || r.status >= 300) return;
+    ctx.apiBilled = true;
+    const u = tap.usage();
+    if (!(u.input_tokens > 0 || u.cache_read_input_tokens > 0 || u.cache_creation_input_tokens > 0)) {
+      u.input_tokens = estimateInputTokens(body?.length ?? 0);
+    }
+    ctx.onTokens?.(u);
+  };
   try {
     if (errText != null) {
       tap.takeJson(errText);
@@ -4773,8 +4790,9 @@ async function serveFromApi(req, res, body, ctx, key) {
     if (streamed) tap.pushSse(tail + '\n'); else tap.takeJson(whole + tail);
     if (!res.writableEnded && !clientGone(res)) res.end();
     if (!ctx.abandoned) ctx.delivered = true;
-    if (r.status >= 200 && r.status < 300) ctx.onTokens?.(tap.usage());
+    settleUsage();
   } catch (err) {
+    settleUsage(); // a 2xx cut midway, or dropped by the client (the request signal), was billed too
     ctx.status = 502;
     console.error(`[TeamClaude] API overflow: the stream failed midway (${safeLine(String(/** @type {any} */ (err).cause?.code || /** @type {any} */ (err).cause?.message || /** @type {Error} */ (err).message || 'error'), 80)}); closing the response`);
     res.destroy();

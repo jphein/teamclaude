@@ -130,6 +130,21 @@ test('a window CLEARED and re-reported at the same instant is not a rollover', (
   assert.equal(serve(am, 's1', OPUS).index, first.index, 're-reporting the window moved the pin');
 });
 
+test('a window that comes back a WEEK later across a null gap is a rollover', () => {
+  // A request served during the gap must leave the recorded reset in place, so
+  // the next window is measured against it.
+  const am = pinnedFleet(ON);
+  const first = serve(am, 's1', OPUS);
+  const q = am.accounts[first.index].quota;
+  const before = q.unified7dReset;
+  q.unified7d = null;
+  q.unified7dReset = null;
+  assert.equal(serve(am, 's1', OPUS).index, first.index, 'the null gap moved the pin');
+  q.unified7d = 0.4;
+  q.unified7dReset = before + WEEK;
+  assert.notEqual(serve(am, 's1', OPUS).index, first.index, 'the rollover across the gap did not move the pin');
+});
+
 test('a window re-reported slightly LATER is not a rollover either', () => {
   // The forward half of the same drift, and the half ROLLOVER_MIN_JUMP_MS is
   // for. The two writers of a reset disagree on precision, so one instant

@@ -202,10 +202,16 @@ test('refresh "nearest": a cancellation date after the weekly reset does not sor
   assert.equal(am._refreshPreempts(running, OPUS), false);
 });
 
-test('refresh "nearest": a cancellation date on a seat with no known weekly reset governs, so it sorts first', () => {
-  const am = mgr([oauth('clockless', { cancelAt: iso(200) })], { refresh: 'nearest' });
+test('refresh "nearest": with no known weekly reset, a date inside 7 days governs, so it sorts first', () => {
+  const am = mgr([oauth('clockless', { cancelAt: iso(100) })], { refresh: 'nearest' });
   Object.assign(am.accounts[0].quota, { unified7d: 0.3 });
   assert.equal(am._refreshKey(am.accounts[0], Date.now(), OPUS), 0);
+});
+
+test('refresh "nearest": with no known weekly reset, a date beyond 7 days does not govern (a reset is assumed within the week)', () => {
+  const am = mgr([oauth('clockless', { cancelAt: iso(200) })], { refresh: 'nearest' });
+  Object.assign(am.accounts[0].quota, { unified7d: 0.3 });
+  assert.equal(am._refreshKey(am.accounts[0], Date.now(), OPUS), Infinity);
 });
 
 test('a malformed cancelAt on reload warns once per account and value, and a good value clears it', async () => {
@@ -225,4 +231,33 @@ test('a malformed cancelAt on reload warns once per account and value, and a goo
   });
   assert.equal(more.filter((l) => /cancelAt/.test(l) && /ignor/.test(l)).length, 1, 'a new bad value warns again');
   assert.equal(am.accounts[0].cancelAt, Date.parse('2027-01-05T00:00:00-08:00'));
+});
+
+test('parseCancelAt: a date that does not exist (Feb 30, Apr 31) or a time out of range is malformed, not rolled over', () => {
+  for (const bad of ['2027-02-30T00:00:00Z', '2027-04-31T08:00:00-08:00', '2026-02-29T00:00Z', '2027-01-05T24:00Z', '2027-01-05T08:60Z', '2027-01-05T08:00:60Z', '2027-01-05T08:00+24:00']) {
+    assert.equal(parseCancelAt(bad), null, bad);
+  }
+  assert.equal(parseCancelAt('2028-02-29T00:00:00Z'), Date.parse('2028-02-29T00:00:00Z'), 'a real leap day');
+  assert.equal(parseCancelAt('2027-01-05T23:59:59.999-08:00'), Date.parse('2027-01-05T23:59:59.999-08:00'));
+  const row = ACCOUNT_FIELDS.find((f) => f.key === 'cancelAt');
+  assert.match(String(row?.check?.('2027-02-30T00:00:00Z')), /ISO/, 'the settings row refuses it too');
+});
+
+test('a rolled-over date warns at load as malformed and the seat ranks undated', async () => {
+  let am;
+  const lines = await captured(() => { am = mgr([oauth('feb', { cancelAt: '2027-02-30T00:00:00Z' })]); });
+  assert.equal(am.accounts[0].cancelAt, null);
+  assert.equal(lines.filter((l) => /cancelAt/.test(l) && /ignor/.test(l) && l.includes('"feb"')).length, 1, lines.join('\n'));
+});
+
+test('an empty cancelAt is absent: no warning at load or on reload', async () => {
+  let am;
+  const lines = await captured(async () => {
+    am = mgr([oauth('e', { cancelAt: '' })]);
+    const { syncAccountsFromDisk } = await import('../src/sync-accounts.js');
+    const disk = { accounts: [{ ...oauth('e'), id: am.accounts[0].id, cancelAt: '' }] };
+    await syncAccountsFromDisk(disk, { accounts: [{ ...oauth('e'), id: am.accounts[0].id }] }, am);
+  });
+  assert.equal(am.accounts[0].cancelAt, null);
+  assert.equal(lines.filter((l) => /cancelAt/.test(l)).length, 0, lines.join('\n'));
 });

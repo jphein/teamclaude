@@ -4638,14 +4638,19 @@ async function maybeFailover(req, res, body, ctx, accountManager, { immediate })
 /**
  * Seats that could serve THIS request now: the verdict live_seats counts (unavailableReason == null), over the
  * Claude seats, for this request's model (and advisor model). Asked per request, so a seat that comes back wins the
- * next request. A seat inside a rate-limit pause (a long retry-after it just answered) is not one that can serve, as
- * maybeFailover reads it: selection still offers it, so counting it would answer 429 forever with the key unused.
+ * next request. One exception to live_seats: a seat that answered THIS request a rate-limit 429 whose retry-after is
+ * past the inline-absorb cap (`notLive`, the request's own record) is not one that can serve it. The 429 path pauses
+ * it for at most that cap and never marks it throttled, so selection still offers it and live_seats still counts it:
+ * counting it here would answer 429 for up to an hour with the key unused. A short retry-after (a burst limit of a few
+ * seconds) is no wall: the seat still counts, and the request takes today's path.
  * @param {any} am @param {string|null|undefined} model @param {string|null|undefined} [advisorModel]
+ * @param {Set<any>|null} [notLive]
  */
-export function liveSeatsFor(am, model, advisorModel = null) {
+export function liveSeatsFor(am, model, advisorModel = null, notLive = null) {
   let live = 0;
   for (const a of am.accounts || []) {
-    if (!canServeProvider(a, DEFAULT_PROVIDER) || am.isPaused?.(a.index)) continue;
+    if (!canServeProvider(a, DEFAULT_PROVIDER)) continue;
+    if (notLive?.has(a)) continue;
     if (am.unavailableReason(a, model || null, advisorModel || null) == null) live++;
   }
   return live;
@@ -4662,7 +4667,7 @@ async function maybeApiOverflow(req, res, body, ctx, am) {
   if (!p?.enabled || res.headersSent || clientGone(res)) return false;
   if ((ctx.provider || DEFAULT_PROVIDER) !== DEFAULT_PROVIDER || ctx.pinnedIndex != null) return false;
   if (!isOverflowPath(req.method, req.url) || !overflowAllowsClient(p, ctx.client)) return false;
-  if (liveSeatsFor(am, ctx.model, ctx.advisorModel) > 0) return false;
+  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited) > 0) return false;
   const k = readOverflowKey(p.keyFile);
   if (!k.ok) {
     const st = ctx.routeStats;
@@ -6683,6 +6688,8 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         ctx.failoverImmediate = retryAfter > RATE_LIMIT_ABSORB_MAX_SECONDS;
         return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, nextUseSx);
       }
+      // A long retry-after takes this seat out of the overflow's live count for the rest of THIS request (liveSeatsFor).
+      if (retryAfter > RATE_LIMIT_ABSORB_MAX_SECONDS) (ctx.longLimited ||= new Set()).add(account);
       if (await maybeApiOverflow(req, res, body, ctx, accountManager)) return;
       if (await maybeFailover(req, res, body, ctx, accountManager, { immediate: retryAfter > RATE_LIMIT_ABSORB_MAX_SECONDS })) return;
       console.log(`[TeamClaude] Rate-limit 429 on "${account.name}" — retry-after ${retryAfter}s over inline cap; returning 429 to client (no switch)`);

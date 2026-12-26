@@ -33,7 +33,7 @@ async function setup({ exhausted = true, overflow = undefined, apiMode = 'json',
   const api = http.createServer((req, res) => {
     let raw = ''; req.on('data', (c) => { raw += c; }); req.on('end', () => {
       apiSeen.push({ url: req.url, method: req.method, headers: req.headers, body: raw });
-      if (apiMode === 'redirect') { res.writeHead(307, { location: 'http://127.0.0.1:' + ep + '/v1/messages' }); res.end(); return; }
+      if (apiMode === 'redirect') { res.writeHead(303, { location: 'http://127.0.0.1:' + ep + '/v1/messages' }); res.end(); return; }
       if (apiStatus !== 200) {
         res.writeHead(apiStatus, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ type: 'error', error: { type: apiStatus === 404 ? 'not_found_error' : 'invalid_request_error', message: `model: ${JSON.parse(raw).model}` } }));
@@ -299,5 +299,29 @@ test('a seat answering 429 with a long retry-after: the same request goes to the
     assert.equal(body.content[0].text, 'from the api');
     assert.ok(t.seatSeen.length >= 1, 'the seat was asked first');
     assert.equal(t.apiSeen.length, 1);
+  } finally { t.close(); }
+});
+
+test('a seat in a short burst pause (retry-after of a second) is still live: no wall, the API is never asked', async () => {
+  const t = await setup({ exhausted: false, seatStatus: 429, seatRetryAfter: '1' });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.equal(t.apiSeen.length, 0, 'a seat back within seconds is no wall');
+    assert.ok(t.seatSeen.length >= 1);
+    assert.notEqual(res.headers.get('x-teamclaude-overflow'), 'api');
+  } finally { t.close(); }
+});
+
+test('two seats, the first answering a long retry-after: the other still counts as live, so the API is not asked', async () => {
+  const t = await setup({ exhausted: false, seatStatus: 429, accounts: [
+    { name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+    { name: 'b', type: 'oauth', accessToken: 't2', refreshToken: 'r2', expiresAt: Date.now() + 3600_000 },
+  ] });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.equal(t.apiSeen.length, 0, 'a seat this request did not try is still a live seat');
+    assert.notEqual(res.headers.get('x-teamclaude-overflow'), 'api');
   } finally { t.close(); }
 });

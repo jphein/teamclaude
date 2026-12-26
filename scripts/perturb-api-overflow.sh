@@ -56,8 +56,10 @@ BASE=$(sed -n 's/^# tests //p' "$OUT" | tail -1); BASE=${BASE:-0}
 
 run "M1 the wall is not read (overflow with a seat free)" "$S" \
   '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel) > 0) return false;' '  void 0;'
-run "M2 a paused seat counts as live" "$S" \
-  '    if (!canServeProvider(a, DEFAULT_PROVIDER) || am.isPaused?.(a.index)) continue;' '    if (!canServeProvider(a, DEFAULT_PROVIDER)) continue;'
+run "M2 a seat that answered a long retry-after counts as live" "$S" \
+  '    if (notLive?.has(a)) continue;' '    void 0;'
+run "M2b the long retry-after is not recorded" "$S" \
+  '      if (retryAfter > RATE_LIMIT_ABSORB_MAX_SECONDS) (ctx.longLimited ||= new Set()).add(account);' '      void 0;'
 run "M3 no overflow at the dry-pool point" "$S" \
   '    if (await maybeApiOverflow(req, res, body, ctx, accountManager)) return;' '    void 0;'
 run "M4 no overflow after a seat's long 429" "$S" \

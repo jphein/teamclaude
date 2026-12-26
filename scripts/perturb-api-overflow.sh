@@ -55,7 +55,7 @@ t "P0 baseline" $T || { echo "the baseline is not green: nothing below can be ju
 BASE=$(sed -n 's/^# tests //p' "$OUT" | tail -1); BASE=${BASE:-0}
 
 run "M1 the wall is not read (overflow with a seat free)" "$S" \
-  '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel) > 0) return false;' '  void 0;'
+  '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited) > 0) return false;' '  void 0;'
 run "M2 a seat that answered a long retry-after counts as live" "$S" \
   '    if (notLive?.has(a)) continue;' '    void 0;'
 run "M2b the long retry-after is not recorded" "$S" \

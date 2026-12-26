@@ -4,6 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 
@@ -25,7 +26,7 @@ function keyFile(mode = 0o600, content = `${FAKE_KEY}\n`) {
   return { dir, file };
 }
 
-async function setup({ exhausted = true, overflow = undefined, apiMode = 'json', apiStatus = 200, failover = null, keyMode = 0o600, keyPath = undefined, seatStatus = 200, seatRetryAfter = '3600', accounts = null } = {}) {
+async function setup({ exhausted = true, overflow = undefined, apiMode = 'json', apiStatus = 200, apiError = null, failover = null, keyMode = 0o600, keyPath = undefined, seatStatus = 200, seatRetryAfter = '3600', accounts = null, extra = {}, capped = false } = {}) {
   const kf = keyFile(keyMode);
   const apiSeen = []; const seatSeen = []; const localSeen = []; const elsewhereSeen = [];
   const elsewhere = http.createServer((req, res) => { elsewhereSeen.push({ url: req.url, headers: req.headers }); req.resume(); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"type":"message","content":[]}'); });
@@ -36,7 +37,7 @@ async function setup({ exhausted = true, overflow = undefined, apiMode = 'json',
       if (apiMode === 'redirect') { res.writeHead(303, { location: 'http://127.0.0.1:' + ep + '/v1/messages' }); res.end(); return; }
       if (apiStatus !== 200) {
         res.writeHead(apiStatus, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ type: 'error', error: { type: apiStatus === 404 ? 'not_found_error' : 'invalid_request_error', message: `model: ${JSON.parse(raw).model}` } }));
+        res.end(JSON.stringify({ type: 'error', error: apiError ?? { type: apiStatus === 404 ? 'not_found_error' : 'invalid_request_error', message: `model: ${JSON.parse(raw).model}` } }));
         return;
       }
       if (apiMode === 'sse') {
@@ -71,11 +72,14 @@ async function setup({ exhausted = true, overflow = undefined, apiMode = 'json',
   const [ap, sp, lp] = [await listen(api), await listen(seat), await listen(local)];
   const am = new AccountManager(accounts ?? [{ name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }], 0.98);
   if (exhausted) { am.accounts[0].quota.unified5h = 1; am.accounts[0].quota.unified5hReset = Date.now() + 3 * 3600_000; am.accounts[0].probing = false; }
+  // Stopped only by the operator's own usage cap: under its quota, over its maxUsage.
+  if (capped) { am.accounts[0].maxUsage = 0.5; Object.assign(am.accounts[0].quota, { unified5h: 0.6, unified5hReset: Date.now() + 3 * 3600_000, unified7d: 0.6, unified7dReset: Date.now() + 72 * 3600_000 }); am.accounts[0].probing = false; }
   am._nextProbeAt = Date.now() + 3600_000;
-  const ov = overflow === undefined ? { enabled: true, keyFile: keyPath ?? kf.file } : overflow;
+  const ov = overflow === undefined ? { enabled: true, keyFile: keyPath ?? kf.file, dailyUsdCap: 100 } : overflow;
   const config = {
     proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${sp}`,
     ...(ov ? { overflow: ov } : {}),
+    ...extra,
     ...(failover ? { failover: { enabled: true, url: `http://127.0.0.1:${lp}`, afterSeconds: 0, standInClients: ['(shared key)'], ...failover } } : {}),
   };
   const logs = []; const orig = console.log; const origErr = console.error;
@@ -89,6 +93,9 @@ async function setup({ exhausted = true, overflow = undefined, apiMode = 'json',
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': 'k', authorization: 'Bearer client-oauth-token', 'anthropic-version': '2023-06-01', 'anthropic-beta': 'oauth-2025-04-20,some-beta-flag', cookie: 'c=1', ...headers },
       body: JSON.stringify(body),
+    }),
+    postRaw: (bytes, headers = {}) => fetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'k', 'anthropic-version': '2023-06-01', ...headers }, body: bytes,
     }),
     quota: () => fetch(`http://127.0.0.1:${port}/teamclaude/quota`, { headers: { 'x-api-key': 'k' } }).then((r) => r.json()),
     status: () => fetch(`http://127.0.0.1:${port}/teamclaude/status`, { headers: { 'x-api-key': 'k' } }).then((r) => r.json()),
@@ -327,4 +334,145 @@ test('two seats, the first answering a long retry-after: the other still counts 
     assert.equal(t.apiSeen.length, 0, 'a seat this request did not try is still a live seat');
     assert.notEqual(res.headers.get('x-teamclaude-overflow'), 'api');
   } finally { t.close(); }
+});
+
+test('a 402 billing_error from the API is an overflow failure: the usual 429, one line saying the key is out of credit', async () => {
+  const t = await setup({ apiStatus: 402, apiError: { type: 'billing_error', message: 'billing problem detail' } });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.equal(res.status, 429, 'not relayed as a hard 4xx');
+    assert.equal(t.apiSeen.length, 1);
+    assert.ok(t.logs.some((l) => /out of credit/.test(l) && /402/.test(l)), t.logs.join('\n'));
+    assert.ok(!t.logs.some((l) => l.includes('billing problem detail')), 'the error body is never logged');
+    noKeyInLogs(t);
+  } finally { t.close(); }
+});
+
+test('a 400 "credit balance is too low" is an overflow failure too; another 400 is still relayed', async () => {
+  const t = await setup({ apiStatus: 400, apiError: { type: 'invalid_request_error', message: 'Your credit balance is too low to access the Anthropic API.' } });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.equal(res.status, 429);
+    assert.ok(t.logs.some((l) => /out of credit/.test(l) && /400/.test(l)), t.logs.join('\n'));
+    assert.ok(!t.logs.some((l) => l.includes('Your credit balance')), 'the error body is never logged');
+  } finally { t.close(); }
+  const u = await setup({ apiStatus: 400 });
+  try {
+    const res = await u.post();
+    const body = await res.json();
+    assert.equal(res.status, 400, 'a 400 about the request itself is relayed');
+    assert.equal(body.error.type, 'invalid_request_error');
+  } finally { u.close(); }
+});
+
+test('a gzip body the family pass decoded goes to the API without content-encoding', async () => {
+  const t = await setup({ extra: { fable: { allow: ['some-other-client'] } } });
+  try {
+    const res = await t.postRaw(zlib.gzipSync(JSON.stringify({ model: 'claude-fable-5-1', max_tokens: 20, messages: [{ role: 'user', content: 'hi' }] })), { 'content-encoding': 'gzip' });
+    await res.text();
+    assert.equal(res.status, 200);
+    assert.equal(t.apiSeen.length, 1);
+    assert.equal(t.apiSeen[0].headers['content-encoding'], undefined, 'the body is plain JSON now');
+    assert.equal(JSON.parse(t.apiSeen[0].body).model, 'claude-opus-5-5', 'the rewritten body');
+  } finally { t.close(); }
+});
+
+test('a gzip body nothing decoded keeps its content-encoding', async () => {
+  const t = await setup();
+  try {
+    const res = await t.postRaw(zlib.gzipSync(JSON.stringify(MSG)), { 'content-encoding': 'gzip' });
+    await res.text();
+    assert.equal(t.apiSeen.length, 1);
+    assert.equal(t.apiSeen[0].headers['content-encoding'], 'gzip');
+  } finally { t.close(); }
+});
+
+test('overflow.dailyUsdCap: once today\'s API spend reaches it, the overflow stops for the day and /quota says capped', async () => {
+  const kf = keyFile();
+  const u = await setup({ overflow: { enabled: true, keyFile: kf.file, dailyUsdCap: 0.0001 } });
+  try {
+    const first = await u.post();
+    await first.text();
+    assert.equal(first.status, 200, 'under the cap: served by the API');
+    const q1 = await u.quota();
+    assert.ok(q1.overflow.today.api.usd > 0.0001, `spend counted at list price: ${q1.overflow.today.api.usd}`);
+    const second = await u.post();
+    await second.text();
+    assert.equal(second.status, 429, 'at the cap: the usual path');
+    assert.equal(u.apiSeen.length, 1, 'the API was not asked again');
+    const q2 = await u.quota();
+    assert.equal(q2.overflow.capped, true);
+    assert.equal(q2.overflow.daily_usd_cap, 0.0001);
+    assert.equal(u.logs.filter((l) => /dailyUsdCap/.test(l) && /reached/.test(l)).length, 1, 'one line, not one per request');
+    await (await u.post()).text();
+    assert.equal(u.logs.filter((l) => /dailyUsdCap/.test(l) && /reached/.test(l)).length, 1);
+  } finally { u.close(); fs.rmSync(kf.dir, { recursive: true, force: true }); }
+});
+
+test('enabled with no dailyUsdCap: a warning at start; none when it is set', async () => {
+  const kf = keyFile();
+  const t = await setup({ overflow: { enabled: true, keyFile: kf.file } });
+  try {
+    assert.ok(t.logs.some((l) => /overflow\.dailyUsdCap is not set/.test(l)), t.logs.join('\n'));
+    const q = await t.quota();
+    assert.equal(q.overflow.daily_usd_cap, null);
+    assert.equal(q.overflow.capped, false);
+  } finally { t.close(); fs.rmSync(kf.dir, { recursive: true, force: true }); }
+  const u = await setup();
+  try { assert.ok(!u.logs.some((l) => /overflow\.dailyUsdCap is not set/.test(l))); } finally { u.close(); }
+});
+
+test('a seat stopped only by the operator\'s own cap is not a wall, unless overflow.includeCapped', async () => {
+  const t = await setup({ exhausted: false, capped: true });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.notEqual(res.headers.get('x-teamclaude-overflow'), 'api');
+    assert.equal(t.apiSeen.length, 0, 'the key is not spent past an operator cap');
+  } finally { t.close(); }
+  const kf = keyFile();
+  const u = await setup({ exhausted: false, capped: true, overflow: { enabled: true, keyFile: kf.file, dailyUsdCap: 100, includeCapped: true } });
+  try {
+    const res = await u.post();
+    await res.text();
+    assert.equal(res.headers.get('x-teamclaude-overflow'), 'api');
+    assert.equal(u.apiSeen.length, 1);
+  } finally { u.close(); fs.rmSync(kf.dir, { recursive: true, force: true }); }
+});
+
+test('overflow.models: a model outside the list takes the usual path; per-model counts in /quota', async () => {
+  const kf = keyFile();
+  const t = await setup({ overflow: { enabled: true, keyFile: kf.file, dailyUsdCap: 100, models: ['claude-opus-5-5'] } });
+  try {
+    const no = await t.post({ ...MSG, model: 'claude-sonnet-5-5' });
+    await no.text();
+    assert.equal(no.status, 429);
+    assert.equal(t.apiSeen.length, 0);
+    const yes = await t.post();
+    await yes.text();
+    assert.equal(yes.headers.get('x-teamclaude-overflow'), 'api');
+    const q = await t.quota();
+    assert.deepEqual(q.overflow.policy.models, ['claude-opus-5-5']);
+    const m = q.overflow.today.api_models['claude-opus-5-5'];
+    assert.equal(m.requests, 1);
+    assert.equal(m.input_tokens, 100);
+    assert.ok(m.usd > 0);
+    assert.equal(q.overflow.since_start.api_models['claude-opus-5-5'].requests, 1);
+  } finally { t.close(); fs.rmSync(kf.dir, { recursive: true, force: true }); }
+});
+
+test('an unusable key file or a failing API is logged once per reason, not once per request', async () => {
+  const t = await setup({ keyPath: '/nonexistent/dir/api.key' });
+  try {
+    for (let i = 0; i < 3; i++) await (await t.post()).text();
+    assert.equal(t.logs.filter((l) => /API overflow refused/.test(l)).length, 1, t.logs.join('\n'));
+  } finally { t.close(); }
+  const u = await setup({ apiStatus: 503 });
+  try {
+    for (let i = 0; i < 3; i++) await (await u.post()).text();
+    assert.equal(u.apiSeen.length, 3, 'every request still tries the API');
+    assert.equal(u.logs.filter((l) => /API overflow: the API answered 503/.test(l)).length, 1, u.logs.join('\n'));
+  } finally { u.close(); }
 });

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { overflowPolicy, defaultOverflowKeyFile, OVERFLOW_KEY_NAME, overflowAllowsClient, readOverflowKey, isOverflowPath, overflowHeaders, overflowFailed, UsageTap, RouteStats, API_ORIGIN } from '../src/api-overflow.js';
+import { overflowPolicy, overflowAllowsModel, overflowFailure, defaultOverflowKeyFile, OVERFLOW_KEY_NAME, overflowAllowsClient, readOverflowKey, isOverflowPath, overflowHeaders, overflowFailed, UsageTap, RouteStats, API_ORIGIN } from '../src/api-overflow.js';
 import { overflowText } from '../src/dashboard.js';
 
 // The key here is an obvious fake that matches no real key pattern.
@@ -143,4 +143,45 @@ test('overflowText: nothing when off and unused; pool vs API with the share, tod
     'API overflow on · today pool 3 req / 2k tok, API 1 req / 2.5M tok (25% API) · since start pool 3 req / 2k tok, API 1 req / 2.5M tok (25% API)');
   assert.match(overflowText({ enabled: true, key_file_ok: false, today: {}, since_start: {} }), /^API overflow on, key file unusable · today pool 0 req \/ 0 tok, API 0 req \/ 0 tok \(0% API\)/);
   assert.match(overflowText({ enabled: false, since_start: { api: { requests: 2 } }, today: {} }), /^API overflow off · /, 'off now but used earlier: still shown');
+});
+
+test('overflowFailure: key or API state falls back; billing and spent credit included; a 4xx about the request is relayed', () => {
+  for (const s of [401, 403, 429, 500, 503, 529]) assert.equal(overflowFailure(s, '').kind, 'failed', String(s));
+  assert.equal(overflowFailure(402, '{"type":"error","error":{"type":"billing_error","message":"x"}}').kind, 'credit');
+  assert.equal(overflowFailure(402, '').kind, 'credit');
+  assert.equal(overflowFailure(400, '{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}').kind, 'credit');
+  assert.equal(overflowFailure(400, '{"type":"error","error":{"type":"billing_error","message":"x"}}').kind, 'credit');
+  assert.equal(overflowFailure(400, '{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: too large"}}'), null);
+  assert.equal(overflowFailure(404, '{"type":"error","error":{"type":"not_found_error","message":"model"}}'), null);
+  assert.equal(overflowFailure(400, 'not json'), null);
+  assert.equal(overflowFailure(200, ''), null);
+});
+
+test('overflowPolicy: dailyUsdCap, includeCapped and models; a bad cap is no cap', () => {
+  const p = overflowPolicy({ overflow: { enabled: true, keyFile: '/k', dailyUsdCap: 25, includeCapped: true, models: ['claude-opus-5-5', 7] } });
+  assert.equal(p.dailyUsdCap, 25);
+  assert.equal(p.includeCapped, true);
+  assert.deepEqual(p.models, ['claude-opus-5-5']);
+  const d = overflowPolicy({ overflow: { enabled: true, keyFile: '/k' } });
+  assert.equal(d.dailyUsdCap, null);
+  assert.equal(d.includeCapped, false, 'strictly true');
+  assert.equal(d.models, null, 'every model');
+  for (const bad of [0, -1, 'x', NaN, Infinity]) assert.equal(overflowPolicy({ overflow: { enabled: true, keyFile: '/k', dailyUsdCap: bad } }).dailyUsdCap, null, String(bad));
+  assert.equal(overflowPolicy({ overflow: { enabled: true, keyFile: '/k', includeCapped: 'yes' } }).includeCapped, false);
+  assert.equal(overflowAllowsModel(d, 'claude-fable-5-1'), true);
+  assert.equal(overflowAllowsModel(p, 'claude-opus-5-5'), true);
+  assert.equal(overflowAllowsModel(p, 'claude-opus-5-5[1m]'), true, 'a context suffix is the same model');
+  assert.equal(overflowAllowsModel(p, 'claude-fable-5-1'), false);
+  assert.equal(overflowAllowsModel(p, null), false, 'an unknown model is not on a list');
+});
+
+test('readOverflowKey reads through one descriptor that refuses a symlink', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tc-ofk-'));
+  try {
+    const real = path.join(dir, 'real.key'); fs.writeFileSync(real, FAKE_KEY, { mode: 0o600 });
+    const link = path.join(dir, 'link.key'); fs.symlinkSync(real, link);
+    const r = readOverflowKey(link);
+    assert.equal(r.ok, false);
+    assert.match(/** @type {any} */ (r).why, /symlink|not a regular file/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

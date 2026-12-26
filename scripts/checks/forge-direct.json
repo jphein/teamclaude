@@ -2,8 +2,8 @@
   "_about": "CHECK forge-models (docs/CHECKS.md): what the Forge must list besides the gateway registry, and how each provider's catalog maps to a listed row. Inventory 2026-11-17 05:0x, every row probed live (JP 05:03 via Sen: 'Make sure the forge has comprehensive of all available models'). Vendors: JP 07:43 via Sen (plan-chat 2414): 'The forge is missing assembly ai?' -- every AI vendor the vault holds a key for, probed with one free authenticated call; the vault scan fails on an AI-vendor item that is neither listed nor accounted for.",
   "claude": [
     {
-      "id": "claude-opus-5-5",
-      "label": "Opus 5.5",
+      "id": "claude-opus-5-6",
+      "label": "Opus 5.6",
       "group": "main"
     },
     {
@@ -12,14 +12,24 @@
       "group": "main"
     },
     {
-      "id": "claude-sonnet-5-5",
-      "label": "Sonnet 5.5",
+      "id": "claude-sonnet-5-6",
+      "label": "Sonnet 5.6",
       "group": "main"
     },
     {
       "id": "claude-haiku-5-5",
       "label": "Haiku 5.5",
       "group": "main"
+    },
+    {
+      "id": "claude-opus-5-5",
+      "label": "Opus 5.5",
+      "group": "overflow"
+    },
+    {
+      "id": "claude-sonnet-5-5",
+      "label": "Sonnet 5.5",
+      "group": "overflow"
     },
     {
       "id": "claude-mythos-5-2",
@@ -454,7 +464,8 @@
     "accountedPatterns": {
       "^teamclaude[ -]": "teamclaude proxy credentials (Claude goes through teamclaude only)",
       "^(DEAD|RETIRED|BACKUP)\\b": "retired key",
-      "\\(DEAD key": "retired key"
+      "\\(DEAD key": "retired key",
+      "^llama-server b60 key. ": "local server key (b60, one item per consumer since the fg#89 switch 2026-12-21; the servers are listed through the gateway)"
     },
     "_identifiers": "Items that hold an identifier, not a credential, by exact name, each with the shape its value must have (ID_SHAPES in forge-models.mjs). A listed item holding anything else still fails. Source: forge-gateway deploy/palace-ids.sh and check-env.sh (Sen 2026-12-17).",
     "identifiers": {
@@ -520,7 +531,13 @@
       ]
     }
   },
-  "accepted": [],
+  "accepted": [
+    {"id": "nebius/nemotron-ultra", "code": "left-catalog", "left": "2026-12-22", "until": "2027-01-21T12:00:00-08:00", "row": "63aa095e"},
+    {"id": "nebius/nemotron-3-super-120b", "code": "left-catalog", "left": "2026-12-22", "until": "2027-01-21T12:00:00-08:00", "row": "63aa095e"},
+    {"id": "nebius/minimax-m3", "code": "left-catalog", "left": "2026-12-22", "until": "2027-01-21T12:00:00-08:00", "row": "63aa095e"},
+    {"id": "nebius/glm-5.2", "code": "left-catalog", "left": "2026-12-22", "until": "2027-01-21T12:00:00-08:00", "row": "63aa095e"}
+  ],
+  "expectedWhileStop": [],
   "vendorsWithoutKey": [
     {
       "vendor": "Deepgram",

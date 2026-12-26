@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, resolveLogRetentionHours, sweepRequestLogs } from '../src/server.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 // The name openRequestLog produces, for a given local wall-clock time.
 function logName(d, reqId = 1) {
@@ -27,7 +28,7 @@ function write(dir, name, mtimeAgeHours) {
 }
 
 function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-sweep-'));
+  const dir = tmpDirSync('tc-sweep-');
   const now = Date.now();
   const old = logName(new Date(now - 240 * HOUR), 1);
   const recent = logName(new Date(now - 1 * HOUR), 2);
@@ -94,7 +95,7 @@ test('resolveLogRetentionHours reads each input shape', () => {
 // here that deletes a file. The interval and its teardown are not covered:
 // reaching them needs fake timers, and the sweep they call is pinned above.
 test('a server with a logDir sweeps it once at startup', { timeout: 20000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-sweep-wiring-'));
+  const dir = tmpDirSync('tc-sweep-wiring-');
   const now = Date.now();
   const expired = logName(new Date(now - 240 * HOUR), 1);
   const fresh = logName(new Date(now - 1 * HOUR), 2);

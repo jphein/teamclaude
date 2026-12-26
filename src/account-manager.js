@@ -123,6 +123,31 @@ const ENTITLEMENT_DENIAL_COOLDOWNS_SECONDS = [5 * 60, 15 * 60, 60 * 60];
 // one account for this long: long enough not to re-ask on every request,
 // short enough that a grant upstream is picked up the same working session.
 const MODEL_DENIAL_COOLDOWN_SECONDS = 6 * 60 * 60;
+// How long an account sits out a model family its plan answered with "usage
+// credits are required" (credits-required.js, markFamilyRefused). A plan that
+// does not include the family will not start to soon, so it is asked again once
+// a day; a spent included allowance is closer to a quota window, so hourly
+// (upstream a10aab7's lengths). A served request for the family ends a hold.
+export const FAMILY_REFUSAL_HOLD_SECONDS = Object.freeze({ 'not-in-plan': 24 * 60 * 60, 'allowance-spent': 60 * 60 });
+// Holds kept per account: the named families, plus exact ids outside them.
+const MAX_FAMILY_HOLDS = 16;
+// The longest id outside the named families a hold is kept for, and the
+// characters it may use. The id can come from the client's request, so one
+// that is not a plausible model id holds nothing: the refusal still fails the
+// request over, it just arms no hold (W3x r1 #5).
+const MAX_HELD_MODEL_ID = 128;
+const HELD_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:@/+-]*$/;
+/** The key a usage-credits hold is kept under: the model's family, or for a
+ * model outside the named families its exact, whole id, so one unknown id never
+ * bars another (W3x r1 #5: the id was cut at 64, and two ids sharing those
+ * characters shared a hold). Null for an id that holds nothing.
+ * @param {string} model
+ * @returns {string|null} */
+function familyHoldKey(model) {
+  const family = modelFamily(model);
+  if (family !== 'other') return family;
+  return model.length <= MAX_HELD_MODEL_ID && HELD_MODEL_ID.test(model) ? `model:${model}` : null;
+}
 // An account whose OWN routing proxy cannot be reached is no use until the
 // proxy answers again, and asking costs up to the 30s connect budget per
 // request when the proxy is black-holed rather than refusing. Short, because
@@ -236,7 +261,7 @@ const PERSISTED_QUOTA_FIELDS = [
   'unified5hReset', 'unified7dReset', 'unified7dSonnetReset', 'unified7dFableReset',
   'unified5hSeenAt', 'unified7dSeenAt',
   'unified7dSonnetSeenAt', 'unified7dFableSeenAt',
-  'unifiedStatus', 'unifiedStatusSeenAt',
+  'unifiedStatus', 'unifiedStatusSeenAt', 'unifiedStatusWindows',
   'tokensLimit', 'tokensRemaining', 'requestsLimit', 'requestsRemaining', 'resetsAt',
   'scopedWeekly',
   // Codex free rate-limit reset credits and Claude banked usage-limit resets,
@@ -272,6 +297,8 @@ const isFiniteNumber = v => typeof v === 'number' && Number.isFinite(v);
 /** @param {unknown} v @returns {v is Record<string, any>} */
 const isPlainObject = v => v != null && typeof v === 'object' && !Array.isArray(v);
 const DATE_MAX_MS = 8.64e15;
+// The shared windows a per-window status header can name.
+const STATUS_WINDOWS = ['5h', '7d'];
 /** @param {(v: unknown) => boolean} check */
 const keptIf = check => (/** @type {unknown} */ v) => (check(v) ? v : null);
 
@@ -298,6 +325,8 @@ const RESTORED_QUOTA_VALUES = {
   unified5hSeenAt: keptIf(isFiniteNumber), unified7dSeenAt: keptIf(isFiniteNumber),
   unified7dSonnetSeenAt: keptIf(isFiniteNumber), unified7dFableSeenAt: keptIf(isFiniteNumber),
   unifiedStatusSeenAt: keptIf(isFiniteNumber),
+  // Anything else restores as null: a verdict naming no window, which any reset ends.
+  unifiedStatusWindows: keptIf(v => Array.isArray(v) && v.length > 0 && v.every(w => STATUS_WINDOWS.includes(w))),
   tokensRemaining: keptIf(isFiniteNumber), requestsRemaining: keptIf(isFiniteNumber),
   resetsAt: keptIf(v => typeof v === 'string'),
   sessionWindowStated: keptIf(v => typeof v === 'boolean'),
@@ -317,6 +346,12 @@ function restoredQuotaValue(field, value) {
   const restore = RESTORED_QUOTA_VALUES[field];
   return restore ? restore(value) : value;
 }
+
+// Per account, the windows whose saved reading restored as absent. Each was
+// running when saved, so its reset ends it as a held reading's would; a reset
+// saved with no reading at all is left alone (see _clearExpiredQuotas).
+/** @type {WeakMap<object, Set<string>>} */
+const unreadableWindows = new WeakMap();
 
 /**
  * Returns the saved scopedWeekly map under the rules above. A bucket that is not
@@ -406,7 +441,7 @@ const underOne = v => v != null && v < 1;
  * is gone nothing else would clear it before it went stale: the expiry sweep
  * that drops it with an expiring reading has no reading left to expire.
  *
- * @param {{sessionWindowStated: boolean|null, unified5h: number|null, unified5hReset: number|null, unified5hSeenAt: number|null, unifiedStatus?: string|null, unifiedStatusSeenAt?: number|null}} q
+ * @param {{sessionWindowStated: boolean|null, unified5h: number|null, unified5hReset: number|null, unified5hSeenAt: number|null, unifiedStatus?: string|null, unifiedStatusSeenAt?: number|null, unifiedStatusWindows?: string[]|null}} q
  * @param {{session: boolean, weekly: boolean, clear?: boolean, rejectionExplained?: boolean}} stated
  */
 function noteSessionWindow(q, { session, weekly, clear = false, rejectionExplained = false }) {
@@ -419,12 +454,30 @@ function noteSessionWindow(q, { session, weekly, clear = false, rejectionExplain
       q.unified5h = null;
       q.unified5hReset = null;
       q.unified5hSeenAt = null;
-      if (hadReading && q.unifiedStatus === 'rejected' && !rejectionExplained) {
-        q.unifiedStatus = null;
-        q.unifiedStatusSeenAt = null;
-      }
+      if (hadReading && q.unifiedStatus === 'rejected' && !rejectionExplained) endStatusWindow(q, '5h');
     }
   }
+}
+
+/**
+ * A shared window has ended. The stored verdict ends with it unless its
+ * response named only other windows as refusing: a weekly rejection is not
+ * lifted by a 5-hour reset, nor a 5-hour one by a weekly reset. A verdict that
+ * named no window (an older state file, or a response without per-window
+ * statuses) is taken to be about every shared window, so any reset ends it.
+ *
+ * @param {{unifiedStatus?: string|null, unifiedStatusSeenAt?: number|null, unifiedStatusWindows?: string[]|null}} q
+ * @param {string} window
+ */
+function endStatusWindow(q, window) {
+  const rest = (q.unifiedStatusWindows ?? []).filter(w => w !== window);
+  if (rest.length) {
+    q.unifiedStatusWindows = rest;
+    return;
+  }
+  q.unifiedStatus = null;
+  q.unifiedStatusSeenAt = null;
+  q.unifiedStatusWindows = null;
 }
 
 function emptyQuota() {
@@ -465,6 +518,9 @@ function emptyQuota() {
     // /teamclaude/quota (quota-summary.js).
     backend: null,
     unifiedStatusSeenAt: null,  // ms timestamp of the response that reported it
+    // The shared windows ('5h', '7d') a `rejected` verdict's response named as
+    // refusing; null when it named none (see endStatusWindow).
+    unifiedStatusWindows: /** @type {string[]|null} */ (null),
     // Every model-scoped weekly bucket the usage endpoint named, keyed by its
     // own display_name (lowercased): { fable: { utilization, resetAt }, ... }.
     // Upstream owns this list and it changes, so it is learned rather than
@@ -1354,9 +1410,18 @@ export class AccountManager {
    * @param {string|null} [model]
    * @param {string|null} [advisorModel]
    */
-  capBars(account, model = null, advisorModel = null) {
+  capBars(account, model = null, advisorModel = null, { pinned = false, ignoreFamilyHold = false } = {}) {
     return this.capExceeded(account, model)
-      || (advisorModel && this.advisorEligibility !== 'prefer' ? this._familyCapExceeded(account, advisorModel) : null);
+      || (advisorModel && this.advisorEligibility !== 'prefer' ? this._familyCapExceeded(account, advisorModel) : null)
+      // Not a cap, but the same kind of bar on the same paths, the ones that
+      // skip unavailableReason (W3x): the request model's family held for usage
+      // credits. Not for a pin (the operator named the account; upstream gives
+      // its own answer, and a served one ends the hold), nor for the one
+      // re-check a fully held pool sends (server.js). The advisor's hold is
+      // left to unavailableReason: selection already degrades to the request
+      // model when no account can serve the advisor, and barring that account
+      // here too would leave the request nowhere.
+      || (!pinned && !ignoreFamilyHold && this.familyHold(account, model) ? 'credits-required' : null);
   }
 
   /** Start (or restart) the ramp window for an account that just became current,
@@ -1557,6 +1622,89 @@ export class AccountManager {
       }
     }
     return false;
+  }
+
+  /** Sit an account out of one model family its plan answered with "usage
+   * credits are required" (credits-required.js): the plan still serves the
+   * other families, so only this one is barred, on the same terms as a spent
+   * family weekly bucket (unavailableReason `credits-required`, every selection
+   * path and capBars). Keyed by modelFamily; a model outside the named families
+   * is held by its exact id (familyHoldKey), so one unknown id never bars
+   * another; an id that is not a plausible model id holds nothing. Extends a
+   * hold, never shortens it. In memory only: after a restart the first request
+   * for the family pays one refusal, which fails over, and arms it again.
+   * The hold keeps no upstream text (W3x r1 #6): the reason word, the times
+   * and the count only.
+   * Returns the expiry (ms), or null when there is nothing to hold.
+   * @param {number} index
+   * @param {string|null|undefined} model  the refused model
+   * @param {{ reason?: 'not-in-plan'|'allowance-spent' }} [refusal] */
+  markFamilyRefused(index, model, { reason = 'not-in-plan' } = {}) {
+    // The hold fields are added on first use, not in makeAccount's shape.
+    const account = /** @type {Record<string, any>|undefined} */ (this.accounts[index]);
+    if (!account || typeof model !== 'string' || !model) return null;
+    const key = familyHoldKey(model);
+    if (key == null) return null;
+    const seconds = FAMILY_REFUSAL_HOLD_SECONDS[reason] ?? FAMILY_REFUSAL_HOLD_SECONDS['not-in-plan'];
+    /** @type {Record<string, any>} */
+    const holds = (account.familyHolds ||= Object.create(null));
+    const prior = holds[key];
+    if (!prior && Object.keys(holds).length >= MAX_FAMILY_HOLDS) {
+      // Make room by the hold that ends first: never a named family's own.
+      const drop = Object.keys(holds).filter((k) => k.startsWith('model:'))
+        .sort((a, b) => holds[a].until - holds[b].until)[0];
+      if (drop == null) return null;
+      delete holds[drop];
+    }
+    const now = Date.now();
+    account.familyHoldEpoch = (account.familyHoldEpoch || 0) + 1;
+    holds[key] = {
+      family: modelFamily(model),
+      model: safeLine(model, 64),
+      reason: reason === 'allowance-spent' ? 'allowance-spent' : 'not-in-plan',
+      until: Math.max(prior?.until || 0, now + seconds * 1000),
+      since: prior?.since ?? now,
+      count: (prior?.count || 0) + 1,
+      epoch: account.familyHoldEpoch,
+    };
+    return holds[key].until;
+  }
+
+  /** The live hold on `model`'s family for this account, or null. Expiry is
+   * consumed lazily, like the model bench.
+   * @param {Record<string, any>|undefined|null} account @param {string|null|undefined} model @param {number} [now] */
+  familyHold(account, model, now = Date.now()) {
+    if (!account?.familyHolds || typeof model !== 'string' || !model) return null;
+    const key = familyHoldKey(model);
+    if (key == null) return null;
+    const hold = account.familyHolds[key];
+    if (!hold) return null;
+    if (now < hold.until) return hold;
+    delete account.familyHolds[key];
+    console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" may serve ${hold.family === 'other' ? hold.model : hold.family} again (usage-credits hold expired)`);
+    return null;
+  }
+
+  /** True while `account` sits out `model`'s family or `advisorModel`'s.
+   * @param {Record<string, any>|undefined|null} account @param {string|null|undefined} model @param {string|null|undefined} [advisorModel] */
+  _familyHeld(account, model, advisorModel = null) {
+    return !!(this.familyHold(account, model) || this.familyHold(account, advisorModel));
+  }
+
+  /** A request for the family served by this account, sent after the hold was
+   * armed, proves the plan serves it again: the hold ends at once. Takes the
+   * account the request went to (a removal renumbers the rest) and the
+   * familyHoldEpoch it was sent under, so an answer to a request sent BEFORE
+   * the refusal never lifts it.
+   * @param {Record<string, any>} account @param {string|null|undefined} model @param {number} epoch */
+  clearFamilyRefused(account, model, epoch) {
+    if (this.accounts[account?.index] !== account || typeof model !== 'string' || !model) return;
+    const key = familyHoldKey(model);
+    if (key == null) return;
+    const hold = account.familyHolds?.[key];
+    if (!hold || !(epoch >= hold.epoch)) return;
+    delete account.familyHolds[key];
+    console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" served ${hold.family === 'other' ? hold.model : hold.family}; back in rotation for it`);
   }
 
   /** A completion served for a request sent after the last denial is proof the
@@ -1983,9 +2131,22 @@ export class AccountManager {
     // this one request and not the fleet.
     const reach = advisorModel && this.advisorEligibility === 'prefer'
       ? this._advisorReach(excluded, model, advisorModel) : null;
-    const normal = this._pickBestAvailable(excluded, model, reach && reach.eligible < reach.of ? null : advisorModel);
+    // Under 'strict' the advisor is set aside, as selection's degrade does,
+    // only when no account of the provider can serve it, TRIED ONES INCLUDED,
+    // while some can serve the request (upstream cb5ee71, its `unserved` half;
+    // the cap-filter half is not taken: the fork's pickAlternate has no
+    // _withoutAdvisorCapped, and per-seat caps are off). A hop off the only
+    // account that can serve the advisor keeps it; a fleet that cannot serve
+    // the request at all keeps it too.
+    let unserved = false;
+    if (advisorModel && this.advisorEligibility !== 'prefer') {
+      const fleet = this._advisorReach(this._excludeOtherProviders(null, provider), model, advisorModel);
+      unserved = fleet.of > 0 && fleet.eligible === 0;
+    }
+    const hopAdvisor = (reach && reach.eligible < reach.of) || unserved ? null : advisorModel;
+    const normal = this._pickBestAvailable(excluded, model, hopAdvisor);
     if (normal) return normal;
-    const pick = this._pickFallback(excluded, model, provider, reach && reach.eligible < reach.of ? null : advisorModel);
+    const pick = this._pickFallback(excluded, model, provider, hopAdvisor);
     if (!pick) return null;
     // A paid hop must not bill silently, yet it is still a detour: no cursor,
     // no ramp. So it only records the scope's episode — bookkeeping that feeds
@@ -3334,14 +3495,18 @@ export class AccountManager {
    * the refusal was the proxy's own doing (issue #166).
    *
    * Returns one of: 'disabled', 'spend-capped', 'capped', 'throttled', 'error',
-   * 'entitlement', 'exhausted', 'upstream-rejected', 'quota', 'route', 'routing',
-   * 'credential', 'advisor-capped', 'advisor-quota', 'advisor-route'.
+   * 'entitlement', 'model-denied', 'credits-required', 'exhausted',
+   * 'upstream-rejected', 'quota', 'route', 'routing', 'credential',
+   * 'advisor-capped', 'advisor-quota', 'advisor-route'.
+   * `ignoreFamilyHold` asks the same question with the usage-credits holds set
+   * aside: whether a held account is otherwise healthy (server.js, re-check).
    * @param {any} account
    * @param {string|null} [model]
    * @param {string|null} [advisorModel]
+   * @param {{ ignoreFamilyHold?: boolean }} [opts]
    * @returns {string|null}
    */
-  unavailableReason(account, model = null, advisorModel = null) {
+  unavailableReason(account, model = null, advisorModel = null, { ignoreFamilyHold = false } = {}) {
     if (!account) return 'error';
 
     // Manually disabled accounts are skipped entirely until re-enabled.
@@ -3370,6 +3535,10 @@ export class AccountManager {
 
     // A model upstream refused on this account: that exact model only.
     if (this._modelDenied(account, model, advisorModel)) return 'model-denied';
+    // This account's plan wants usage credits for the model's (or the
+    // advisor's) family: that family only, like a spent family weekly bucket,
+    // and ahead of the quota reasons so no reset is spent on it (W3x).
+    if (!ignoreFamilyHold && this._familyHeld(account, model, advisorModel)) return 'credits-required';
     // The account's own routing proxy could not be reached a moment ago.
     if (this._routingDown(account)) return 'routing';
 
@@ -4649,6 +4818,20 @@ export class AccountManager {
   }
 
   /**
+   * Called by every path that writes a window's reading or reset. A window
+   * leaves the restored-unreadable set once a reading has replaced the lost
+   * one or its reset is gone, so a reset stated later with no reading, before
+   * any sweep, does not end it again.
+   *
+   * @param {Record<string, any>} account
+   */
+  _settleUnreadableWindows(account) {
+    const q = account.quota;
+    const unreadable = unreadableWindows.get(account);
+    for (const key of unreadable ?? []) if (q[key] != null || !q[`${key}Reset`]) unreadable?.delete(key);
+  }
+
+  /**
    * Clear any quota counters whose reset time has passed. Cheap and safe to
    * call frequently (e.g. from the TUI render loop) — once a counter is cleared
    * it stays null until the next upstream response repopulates it, so the
@@ -4667,9 +4850,12 @@ export class AccountManager {
     let changed = false;
     let session = false;
     const noSessionWindow = q.sessionWindowStated === false;
+    const unreadable = unreadableWindows.get(account);
+    /** @param {string} key */
+    const held = key => q[key] != null || !!unreadable?.has(key);
 
     // Clear expired unified quotas
-    if (q.unified5h != null && q.unified5hReset && now >= q.unified5hReset) {
+    if (held('unified5h') && q.unified5hReset && now >= q.unified5hReset) {
       console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" session quota reset`);
       // Recorded on the account, not just returned. _clearExpiredQuotas is
       // reached from two directions — refreshExpiredQuotas on the request path,
@@ -4695,8 +4881,7 @@ export class AccountManager {
       q.unified5hSeenAt = null;
       // `rejected` describes the shared buckets and this is one of them: a
       // 5-hour rejection must not outlive the 5-hour window it was about.
-      q.unifiedStatus = null;
-      q.unifiedStatusSeenAt = null;
+      endStatusWindow(q, '5h');
       changed = true;
     } else if (noSessionWindow && q.unified5h != null && !q.unified5hReset) {
       // A session reading with no reset on a plan that meters no session
@@ -4726,27 +4911,27 @@ export class AccountManager {
       }
       changed = true;
     }
-    if (q.unified7d != null && q.unified7dReset && now >= q.unified7dReset) {
+    if (held('unified7d') && q.unified7dReset && now >= q.unified7dReset) {
       console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" weekly quota reset`);
       q.unified7d = null;
       q.unified7dReset = null;
       q.unified7dSeenAt = null;
-      q.unifiedStatus = null;
-      q.unifiedStatusSeenAt = null;
+      endStatusWindow(q, '7d');
       changed = true;
     }
-    if (q.unified7dSonnet != null && q.unified7dSonnetReset && now >= q.unified7dSonnetReset) {
+    if (held('unified7dSonnet') && q.unified7dSonnetReset && now >= q.unified7dSonnetReset) {
       q.unified7dSonnet = null;
       q.unified7dSonnetReset = null;
       q.unified7dSonnetSeenAt = null;
       changed = true;
     }
-    if (q.unified7dFable != null && q.unified7dFableReset && now >= q.unified7dFableReset) {
+    if (held('unified7dFable') && q.unified7dFableReset && now >= q.unified7dFableReset) {
       q.unified7dFable = null;
       q.unified7dFableReset = null;
       q.unified7dFableSeenAt = null;
       changed = true;
     }
+    this._settleUnreadableWindows(account);
 
     // A family bucket is refreshed ONLY by upstream evidence for that family:
     // the `7d_oi` headers ride on Fable responses (they are absent from every
@@ -4807,6 +4992,7 @@ export class AccountManager {
       else if (now >= q.unifiedStatusSeenAt + this.statusStaleMs) {
         q.unifiedStatus = null;
         q.unifiedStatusSeenAt = null;
+        q.unifiedStatusWindows = null;
         changed = true;
       }
     }
@@ -5264,6 +5450,7 @@ export class AccountManager {
     // subscription that meters no session window reads (see codex-quota.js).
     // The usage probe records the same fact in applyCodexUsageData.
     noteSessionWindow(account.quota, { session: parsed.unified5h != null, weekly: parsed.unified7d != null });
+    this._settleUnreadableWindows(account);
 
     // A model-scoped weekly bucket is the counterpart of Anthropic's `7d_oi`
     // Fable bucket: it rides only on responses for that model, so stamp when
@@ -5409,6 +5596,7 @@ export class AccountManager {
     }
     const r7dOi = resetHeaderMs(headers['anthropic-ratelimit-unified-7d_oi-reset'], RESET_MAX_AHEAD_MS.weekly, this._resetNow());
     if (r7dOi != null) account.quota.unified7dFableReset = r7dOi;
+    this._settleUnreadableWindows(account);
 
     // We switched to this account to discover its weekly quota; now that we
     // know it, flag for re-evaluation so selection can pick the best account.
@@ -5437,6 +5625,8 @@ export class AccountManager {
       // header-derived string.
       account.quota.unifiedStatus = uStatus === 'rejected' && sharedSaidAllowed ? 'allowed' : safeLine(uStatus, 32);
       account.quota.unifiedStatusSeenAt = Date.now();
+      const refusing = STATUS_WINDOWS.filter(w => headers[`anthropic-ratelimit-unified-${w}-status`] === 'rejected');
+      account.quota.unifiedStatusWindows = account.quota.unifiedStatus === 'rejected' && refusing.length ? refusing : null;
     }
 
     // Standard rate limits (API key accounts)
@@ -5884,6 +6074,7 @@ export class AccountManager {
       clear: true,
       rejectionExplained: this._weeklyExplainsRejection(account),
     });
+    this._settleUnreadableWindows(account);
     // Typed loosely as at the sweep's own write: the field is set on the
     // account object at runtime, not declared on its shape.
     if (sessionGating && q.unified5h == null) /** @type {any} */ (account).sessionResetPending = true;
@@ -5951,6 +6142,7 @@ export class AccountManager {
     // response sets no unifiedStatus today, so this guards a verdict that
     // could only come from elsewhere.
     noteSessionWindow(q, { session: !!usage.fiveHour, weekly: !!usage.sevenDay, clear: true, rejectionExplained: this._weeklyExplainsRejection(account) });
+    this._settleUnreadableWindows(account);
     if (usage.planType) q.planType = safeLine(usage.planType, 64);
     // Stamped, because nothing else refreshes it: a payload that mentions no
     // credits leaves the last reading alone rather than blanking it, so the
@@ -6196,6 +6388,7 @@ export class AccountManager {
     if (!account || account.quota.unifiedStatus !== 'rejected') return;
     account.quota.unifiedStatus = null;
     account.quota.unifiedStatusSeenAt = null;
+    account.quota.unifiedStatusWindows = null;
     console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" upstream rejection cleared — it no longer applies`);
   }
 
@@ -6705,6 +6898,14 @@ export class AccountManager {
     return this.accounts.map(a => {
       const quota = {};
       for (const f of PERSISTED_QUOTA_FIELDS) quota[f] = a.quota[f];
+      // A window whose saved reading restored unreadable is still running to its
+      // reset. Its reading saves as null (upstream 838), so the mark is saved
+      // beside the quota and the next restore marks the window again: the expiry
+      // sweep then still ends it, and a rejection saved with it, at that reset.
+      // Without it a second restart lost the mark and the rejection waited for
+      // staleness (fork, W3y xreview r1 #1).
+      const aq = /** @type {Record<string, any>} */ (a.quota);
+      const unreadable = [...(unreadableWindows.get(a) ?? [])].filter(key => aq[key] == null && aq[`${key}Reset`] != null);
       const profile = {
         organizationType: a.organizationType,
         rateLimitTier: a.rateLimitTier,
@@ -6729,7 +6930,7 @@ export class AccountManager {
       const outsideSpend = this.outsideSpend.export(a.index);
       const rejected = a.status === 'error' && a.errorReason && PERSISTED_ERROR_CODES.has(a.errorReason.code)
         ? { ...a.errorReason, token: tokenFingerprint(a), ...(a.hold ? { hold: { ...a.hold } } : {}) } : null;
-      return { accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend, ...(rejected ? { rejected } : {}) };
+      return { accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend, ...(rejected ? { rejected } : {}), ...(unreadable.length ? { unreadableWindows: unreadable } : {}) };
     });
   }
 
@@ -6813,6 +7014,10 @@ export class AccountManager {
         }
         /** @type {any} */ (account.quota)[f] = value;
       }
+      // Marked again from the mark saved beside the quota as well (see exportQuotaState).
+      const savedMarks = Array.isArray(match.unreadableWindows) ? match.unreadableWindows : [];
+      unreadableWindows.set(account, new Set(/** @type {const} */ (['unified5h', 'unified7d', 'unified7dSonnet', 'unified7dFable'])
+        .filter(key => (match.quota[key] != null || savedMarks.includes(key)) && account.quota[key] == null && account.quota[`${key}Reset`] != null)));
       // A state file written before updateQuota refused a limit that is not a
       // positive number can still hold one, and restoring it would hand the
       // NaN back to every reader. Such a pair was one refused reading, so it

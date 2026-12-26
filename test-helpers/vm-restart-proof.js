@@ -1,11 +1,10 @@
 // The restart-proof harness of the vm-restart-idle tests: the REMOTE body of scripts/vm-restart-idle.sh run under
 // BusyBox sh against a fake child record, /proc, :3456 listener table and a real local quota server. Used by
 // test/vm-restart-idle-proof*.test.js (row 82e0cd1f split: each file stays well inside the 120 s per-file timeout).
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
+import { tmpDirSync } from './tmp.js';
 
 const script = readFileSync(new URL('../scripts/vm-restart-idle.sh', import.meta.url), 'utf8');
 // ---------- after the restart: prove it (2026-11-15 outage: the old node outlived the restart, every
@@ -25,7 +24,7 @@ export const WIDE = '20';
  *   verifyWait: TC_VERIFY_WAIT, default 3 (see WIDE).
  */
 export async function restartRun(o) {
-  const d = mkdtempSync(join(tmpdir(), 'tc-restart-'));
+  const d = tmpDirSync('tc-restart-');
   const stat = (/** @type {string} */ pid, /** @type {string} */ start, state = 'S') =>
     `mkdir -p ${d}/proc/${pid}; echo "${pid} (node) ${state} ${Array.from({ length: 18 }, (_, i) => i + 4).join(' ')} ${start} 0" > ${d}/proc/${pid}/stat`;
   const expand = (/** @type {string} */ sh) => sh

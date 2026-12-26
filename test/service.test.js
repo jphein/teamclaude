@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { rm, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   serviceKind, launchAgentPath, systemdUnitPath, logPath, resolveExec, servicePath,
   renderLaunchAgent, renderSystemdUnit, systemdQuote, installService, uninstallService, serviceStatus, LABEL,
   LAUNCHD_UNLOAD_WAIT_MS,
 } from '../src/service.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // Records every command a call would run, and answers each with a canned result.
 // A list answers successive matching calls in turn, then repeats its last entry.
@@ -173,7 +173,7 @@ test('a control character in any unit path is refused, not written', () => {
 });
 
 test('installing on launchd writes the plist and loads it', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'tc-svc-'));
+  const home = await tmpDir('tc-svc-');
   try {
     const { run, calls } = recorder({ print: NOT_LOADED });
     const clock = fakeClock();
@@ -199,7 +199,7 @@ test('installing on launchd writes the plist and loads it', async () => {
 // `bootout` can return while the old process is still exiting. A bootstrap
 // sent then fails with EIO, and the reinstall leaves no agent loaded at all.
 test('a reinstall waits for launchd to let go of the old agent before loading the new one', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'tc-svc-'));
+  const home = await tmpDir('tc-svc-');
   try {
     const { run, calls } = recorder({ print: [LOADED, LOADED, NOT_LOADED] });
     const clock = fakeClock();
@@ -219,7 +219,7 @@ test('a reinstall waits for launchd to let go of the old agent before loading th
 });
 
 test('a bootstrap that answers EIO is retried after a pause', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'tc-svc-'));
+  const home = await tmpDir('tc-svc-');
   try {
     const { run, calls } = recorder({ print: NOT_LOADED, bootstrap: [EIO, { code: 0, stdout: '', stderr: '' }] });
     const clock = fakeClock();
@@ -238,7 +238,7 @@ test('a bootstrap that answers EIO is retried after a pause', async () => {
 // The wait has a cap, and an agent launchd never lets go of ends in a failure
 // that says what to do, not a hang and not a silent success.
 test('the wait for the old agent is bounded, and EIO on every attempt fails loudly', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'tc-svc-'));
+  const home = await tmpDir('tc-svc-');
   try {
     const rec = recorder({ print: LOADED, bootstrap: EIO });
     const clock = fakeClock();
@@ -266,7 +266,7 @@ test('the wait for the old agent is bounded, and EIO on every attempt fails loud
 });
 
 test('a bootstrap failure other than EIO is reported at once, without a retry', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'tc-svc-'));
+  const home = await tmpDir('tc-svc-');
   try {
     const { run, calls } = recorder({
       print: NOT_LOADED, bootstrap: { code: 2, stdout: '', stderr: 'Bootstrap failed: 2: No such file or directory' },
@@ -286,7 +286,7 @@ test('a bootstrap failure other than EIO is reported at once, without a retry', 
 });
 
 test('a failed load is reported as a failure, not a silent success', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'tc-svc-'));
+  const home = await tmpDir('tc-svc-');
   try {
     const { run } = recorder({ print: NOT_LOADED, bootstrap: { code: 5, stdout: '', stderr: 'Load failed: 5: Input/output error' } });
     const clock = fakeClock();
@@ -307,7 +307,7 @@ test('a failed load is reported as a failure, not a silent success', async () =>
 // reporting success. `restart` starts a stopped unit and restarts a running
 // one, as bootout + bootstrap do on macOS.
 test('installing on systemd reloads the daemon, enables the unit and restarts it', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'tc-svc-'));
+  const home = await tmpDir('tc-svc-');
   try {
     const { run, calls } = recorder();
     // xdgConfig: null keeps the unit under `home`. Without it the call honours
@@ -331,7 +331,7 @@ test('installing on systemd reloads the daemon, enables the unit and restarts it
 });
 
 test('a failed systemd restart is reported as a failure, not a silent success', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'tc-svc-'));
+  const home = await tmpDir('tc-svc-');
   try {
     const { run } = recorder({ restart: { code: 1, stdout: '', stderr: 'Job for teamclaude.service failed.' } });
     const res = await installService({
@@ -349,7 +349,7 @@ test('a failed systemd restart is reported as a failure, not a silent success', 
 // systemd --user unit belongs on a machine that sets it. Asserted explicitly
 // because the same knob decides whether a test can reach the real config dir.
 test('the systemd unit follows XDG_CONFIG_HOME when one is set', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'tc-svc-'));
+  const home = await tmpDir('tc-svc-');
   try {
     const xdg = join(home, 'xdg');
     const { run } = recorder();
@@ -366,7 +366,7 @@ test('the systemd unit follows XDG_CONFIG_HOME when one is set', async () => {
 });
 
 test('uninstall unloads before deleting the unit file', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'tc-svc-'));
+  const home = await tmpDir('tc-svc-');
   try {
     const { run, calls } = recorder({ print: NOT_LOADED });
     await installService({
@@ -384,7 +384,7 @@ test('uninstall unloads before deleting the unit file', async () => {
 });
 
 test('status reports loaded-but-not-running distinctly from running', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'tc-svc-'));
+  const home = await tmpDir('tc-svc-');
   try {
     const loaded = recorder({ print: { code: 0, stdout: 'state = running\n\tpid = 4242\n', stderr: '' } });
     const running = await serviceStatus({ kind: 'launchd', home, run: loaded.run });

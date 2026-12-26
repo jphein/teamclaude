@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import tls from 'node:tls';
 import { once } from 'node:events';
-import { mkdtempSync, renameSync, readFileSync, existsSync, readdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { renameSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
+import { tmpDir, tmpDirSync } from '../test-helpers/tmp.js';
 
 // Point cert storage at a temp dir before importing modules that read the path.
-const TMP = mkdtempSync(join(tmpdir(), 'tc-mitm-'));
+const TMP = tmpDirSync('tc-mitm-');
 process.env.TEAMCLAUDE_CONFIG = join(TMP, 'config.json');
 
 const { ensureCerts, clientCa, _setChainRename, _setChainFsync, _setChainTrace, _setChainLockWait, _setFlockBin, _chainLockHolderPid, _chainLockLost, _publishChain, caCertPath, TEST_HOST, leafCovers, chainShortfall, keyMatchesCert, parseConnectAuthority } = await import('../src/mitm.js');
@@ -410,12 +410,17 @@ test('a publish cut at any rename leaves the served set old or nothing, and the 
   const { rename, readdir, writeFile } = await import('node:fs/promises');
   const dir = join(caCertPath(), '..');
   const hosts = ['api.anthropic.com', TEST_HOST];
+  // The start states are built from chains made once here, not once per cut: a cut's cost is the publishes it
+  // makes, and every iteration still starts from the same state on disk (timing margin, rows 7afa7dc9/f6a560e6).
+  const plainShort = generateCertChain(hosts, { leafDays: 5 });
+  const made = generateCertChain(hosts);
+  const published = { caCertPem: made.caCertPem, leafCertPem: made.leafCertPem, leafKeyPem: String(made.leafKeyPem) };
+  const short = generateCertChain(hosts, { leafDays: 5 });
   const starts = {
     'a fresh dir': async () => {},
-    'plain files due for renewal': async () => { await storeChain(generateCertChain(hosts, { leafDays: 5 })); },
+    'plain files due for renewal': async () => { await storeChain(plainShort); },
     'a published chain due for renewal': async () => {
-      await ensureCerts('api.anthropic.com');
-      const short = generateCertChain(hosts, { leafDays: 5 });
+      await _publishChain(published);
       const gen = (await readFile(join(dir, 'teamclaude-mitm.current'), 'utf8')).trim();
       for (const [n, body] of [['teamclaude-ca.pem', short.caCertPem], ['teamclaude-leaf.pem', short.leafCertPem], ['teamclaude-leaf.key', short.leafKeyPem]]) {
         await writeFile(join(dir, gen, n), body); await writeFile(join(dir, n), body);
@@ -504,8 +509,8 @@ async function chainSnapshot() {
 // flock that is not util-linux's (BusyBox's refuses -w and -E), each refuse a mint on an empty dir, a load that would
 // complete a cut publish and prune, and a rotation step's live write; nothing on disk changes.
 test('with no usable flock(1) nothing is published, completed or pruned', async () => {
-  const { mkdtemp, writeFile, chmod, rm, mkdir } = await import('node:fs/promises');
-  const bin = await mkdtemp(join(tmpdir(), 'tc-noflock-'));
+  const { writeFile, chmod, rm, mkdir } = await import('node:fs/promises');
+  const bin = await tmpDir('tc-noflock-');
   try {
     const busybox = join(bin, 'flock');
     await writeFile(busybox, '#!/bin/sh\necho "flock: unrecognized option: E" >&2\nexit 1\n');
@@ -535,7 +540,7 @@ test('with no usable flock(1) nothing is published, completed or pruned', async 
 // flock(2) needs only a readable descriptor, so the lock file is this user's alone: a lock file left world-readable is
 // narrowed to 0600 before it is used, and one that is a link is refused with the chain untouched.
 test('the lock file is 0600 and never followed through a link', async () => {
-  const { writeFile, chmod, stat, symlink, rm, mkdtemp } = await import('node:fs/promises');
+  const { writeFile, chmod, stat, symlink, rm } = await import('node:fs/promises');
   await clearChain();
   const lock = join(caCertPath(), '..', 'teamclaude-mitm.lock');
   await writeFile(lock, '');
@@ -543,7 +548,7 @@ test('the lock file is 0600 and never followed through a link', async () => {
   await ensureCerts('api.anthropic.com');
   assert.equal((await stat(lock)).mode & 0o777, 0o600, 'a world-readable lock file was used as it was');
   const before = await chainSnapshot();
-  const elsewhere = await mkdtemp(join(tmpdir(), 'tc-lock-link-'));
+  const elsewhere = await tmpDir('tc-lock-link-');
   try {
     await rm(lock);
     await symlink(join(elsewhere, 'target'), lock);
@@ -676,11 +681,11 @@ for (const where of ['at the fsync await after the temp is written', 'as the tem
 // The lead's round 7 ruling (2): the handshake has its own deadline. A flock(1) that never says it holds the lock (one
 // stopped before or after acquiring it) is killed after the wait plus the grace, and the publish refused unwritten.
 test('a flock(1) that never answers is killed after the handshake deadline and nothing is written', async () => {
-  const { mkdtemp, writeFile, chmod, rm } = await import('node:fs/promises');
+  const { writeFile, chmod, rm } = await import('node:fs/promises');
   await clearChain();
   await ensureCerts('api.anthropic.com');
   const before = await chainSnapshot();
-  const bin = await mkdtemp(join(tmpdir(), 'tc-mute-flock-'));
+  const bin = await tmpDir('tc-mute-flock-');
   try {
     const mute = join(bin, 'flock');
     await writeFile(mute, `#!/bin/sh\necho $$ > ${JSON.stringify(join(bin, 'pid'))}\nexec sleep 60\n`);
@@ -756,16 +761,19 @@ test('a holder killed mid-publish frees the lock; the next load serves the old c
 // rotation step. Under the chain lock the pointer always ends on a whole generation, the copies equal it, and at most
 // two generations remain; no lock is left behind.
 test('two processes publishing at once leave the pointer on a whole generation, the copies equal, two generations at most', async () => {
-  const { mkdtemp, readFile, readdir, rm } = await import('node:fs/promises');
-  const home = await mkdtemp(join(tmpdir(), 'tc-mitm-two-'));
+  const { readFile, readdir, rm } = await import('node:fs/promises');
+  const home = await tmpDir('tc-mitm-two-');
   try {
     const mitm = JSON.stringify(new URL('../src/mitm.js', import.meta.url).href);
     const x509 = JSON.stringify(new URL('../src/x509.js', import.meta.url).href);
-    // Each child makes its chains first, says "ready", and publishes them all on "go", so both publish at the same
-    // time; each fsync waits a few random ms, as a slow disk does, which is what lets unlocked publishes interleave.
+    // Each child makes its chains first, says "ready", and publishes on "go", so both publish at the same time; each
+    // fsync waits a few random ms, as a slow disk does, which is what lets unlocked publishes interleave. A child
+    // makes two chains and alternates them over its 12 publishes: a mix needs chains that differ between the two
+    // publishers (and between one child's consecutive publishes), not 12 fresh ones each (timing margin, row 7afa7dc9).
     const script = `const { _publishChain, _setChainFsync } = await import(${mitm}); const { generateCertChain } = await import(${x509});
-      const chains = Array.from({ length: 12 }, () => { const c = generateCertChain(['api.anthropic.com', 'teamclaude.test']);
+      const two = Array.from({ length: 2 }, () => { const c = generateCertChain(['api.anthropic.com', 'teamclaude.test']);
         return { caCertPem: c.caCertPem, leafCertPem: c.leafCertPem, leafKeyPem: String(c.leafKeyPem) }; });
+      const chains = Array.from({ length: 12 }, (_, i) => two[i % 2]);
       _setChainFsync(async (fh) => { await new Promise((r) => setTimeout(r, Math.random() * 6)); return fh.sync(); });
       process.stdout.write('ready\\n');
       await new Promise((r) => process.stdin.once('data', r));

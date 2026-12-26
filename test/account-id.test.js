@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ensureAccountIds, mintAccountId } from '../src/account-id.js';
 import { resolveAccounts } from '../src/resolve-accounts.js';
 import { AccountManager } from '../src/account-manager.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // Every lookup that pairs a config entry to a running account assumes an entry's
 // id is unique within its list. Nothing downstream can repair a violation: two
@@ -84,7 +84,7 @@ test('an account built from an entry without an id has none, rather than a wrong
 test('a delegated entry keeps its id through the credential import', async () => {
   // resolveAccounts rebuilds an importFrom entry as `{ ...acct, ...creds }`, so
   // the id has to survive that spread — the import supplies credentials only.
-  const dir = await mkdtemp(join(tmpdir(), 'tc-acct-id-'));
+  const dir = await tmpDir('tc-acct-id-');
   const credsPath = join(dir, 'creds.json');
   await writeFile(credsPath, JSON.stringify({ accessToken: 'at', refreshToken: 'rt', expiresAt: 9_000 }));
 
@@ -100,7 +100,7 @@ test('a delegated entry keeps its id through the credential import', async () =>
 // ── the boundary where a config read from disk enters memory ──
 
 test('a config written before the field existed is given ids on load', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-acct-id-'));
+  const dir = await tmpDir('tc-acct-id-');
   const configPath = join(dir, 'teamclaude.json');
   await writeFile(configPath, JSON.stringify({
     accounts: [

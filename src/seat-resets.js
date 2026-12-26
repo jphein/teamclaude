@@ -23,6 +23,15 @@ const HOUR_MS = 3600_000;
 const SAME_WEEK_MS = HOUR_MS;
 /** A probe of every seat costs one usage request each; asking again within this window reuses it. */
 export const PROBE_MIN_INTERVAL_MS = 10 * 60_000;
+/** How often the server probes every seat (index.js); the 'expiring' rule's window is sized against it. */
+export const RESETS_PROBE_EVERY_MS = 30 * 60_000;
+/**
+ * The longest a probe pass waits on one seat (its token refresh, status reads and profile read together):
+ * a seat whose call never settles is a timed-out read and the pass goes on to the next seat, so one stalled
+ * seat cannot hold the pass, and the rules that run after it, for good (xreview PR 200 r1 #3). The call
+ * itself is not cancelled (the injected functions take no signal); the pass only stops waiting for it.
+ */
+export const PROBE_SEAT_BUDGET_MS = 60_000;
 // A seat's subscription tier is re-read from its OAuth profile at most this often (a seat upgraded after
 // it was added otherwise keeps its import-time tier: 2026-11-16, claude5/claude6 read team_standard for
 // weeks after becoming premium, so the pool's capacity weight was 27 instead of 35).
@@ -293,10 +302,11 @@ export class ResetsProbe {
    * and answers 401 (live 2026-11-16: 5 of 7 seats, last good reads 3-8 h old).
    * `fetchProfile(account)` / `applyProfile(account, profile)`: the seat's tier, re-read once per
    * PROFILE_REFRESH_MS (the first probe after a start reads every seat). Off when not given.
-   * @param {{ accounts: () => Record<string, any>[], fetchStatus?: Function, refresh?: (account: Record<string, any>, force: boolean) => Promise<void>, applyUsage?: (account: Record<string, any>, usage: any) => void, fetchProfile?: ((account: Record<string, any>) => Promise<any>)|null, applyProfile?: (account: Record<string, any>, profile: any) => void, now?: () => number }} opts
+   * @param {{ accounts: () => Record<string, any>[], fetchStatus?: Function, refresh?: (account: Record<string, any>, force: boolean) => Promise<void>, applyUsage?: (account: Record<string, any>, usage: any) => void, fetchProfile?: ((account: Record<string, any>) => Promise<any>)|null, applyProfile?: (account: Record<string, any>, profile: any) => void, now?: () => number, seatBudgetMs?: number }} opts
    */
-  constructor({ accounts, fetchStatus = fetchClaudeResetStatus, refresh = async () => {}, applyUsage = () => {}, fetchProfile = null, applyProfile = () => {}, now = Date.now }) {
+  constructor({ accounts, fetchStatus = fetchClaudeResetStatus, refresh = async () => {}, applyUsage = () => {}, fetchProfile = null, applyProfile = () => {}, now = Date.now, seatBudgetMs = PROBE_SEAT_BUDGET_MS }) {
     this.accounts = accounts;
+    this.seatBudgetMs = seatBudgetMs;
     this.fetchStatus = fetchStatus;
     this.refresh = refresh;
     this.fetchProfile = fetchProfile;
@@ -322,14 +332,16 @@ export class ResetsProbe {
           if (!isClaudeOAuth(account)) continue;
           const before = this.byName.get(account.name);
           const fail = (/** @type {unknown} */ e) => this.byName.set(account.name, { kept: before?.kept ?? null, okAt: before?.okAt ?? null, triedAt: this.now(), error: errorCategory(e) });
+          const seat = seatBudget(this.seatBudgetMs);
+          const bound = seat.bound;
           try {
-            try { await this.refresh(account, false); } catch { fail('token refresh failed'); continue; }
-            let read = await this.fetchStatus(account);
+            try { await bound(this.refresh(account, false)); } catch (e) { fail(e === seat.timedOut ? e : 'token refresh failed'); continue; }
+            let read = await bound(this.fetchStatus(account));
             // A 401 on a token we believed fresh (revoked, or refreshed elsewhere): force one refresh and
             // read once more. Never loops.
             if (read?.status === 401) {
-              try { await this.refresh(account, true); } catch { fail('token refresh failed'); continue; }
-              read = await this.fetchStatus(account);
+              try { await bound(this.refresh(account, true)); } catch (e) { fail(e === seat.timedOut ? e : 'token refresh failed'); continue; }
+              read = await bound(this.fetchStatus(account));
             }
             if (!read || read.error) { fail(read?.error ?? 'read failed'); continue; }
             const at = this.now();
@@ -341,12 +353,14 @@ export class ResetsProbe {
             if (this.fetchProfile && (lastProfile == null || this.now() - lastProfile >= PROFILE_REFRESH_MS)) {
               this.profileAt.set(account.name, this.now()); // tried: a failing profile read waits a day too
               try {
-                const profile = await this.fetchProfile(account);
+                const profile = await bound(this.fetchProfile(account));
                 if (profile && !profile.error) this.applyProfile(account, profile);
               } catch { /* the tier stays as it was; the reset reading stands */ }
             }
           } catch (e) {
             fail(e); // a malformed reading is a failed read of this seat, not an escape past the cooldown
+          } finally {
+            seat.clear();
           }
         }
       } finally {
@@ -355,6 +369,27 @@ export class ResetsProbe {
     })();
     try { await this.inFlight; } finally { this.inFlight = null; }
   }
+}
+
+/**
+ * One seat's share of a probe pass: `bound(p)` settles with `p`, or rejects with `timedOut` once `ms` have
+ * passed since the seat's turn began (one deadline for all of its calls). `clear()` ends the timer.
+ * @param {number} ms
+ */
+function seatBudget(ms) {
+  const timedOut = new Error('seat read timed out (probe seat budget)');
+  /** @type {ReturnType<typeof setTimeout>|undefined} */
+  let timer;
+  /** @type {Promise<never>} */
+  const expired = new Promise((_, reject) => { timer = setTimeout(() => reject(timedOut), ms); });
+  /** @type {any} */ (timer)?.unref?.();
+  expired.catch(() => {}); // settled by whichever call is waiting, or by none
+  return {
+    timedOut,
+    /** @template T @param {T|Promise<T>} p @returns {Promise<T>} */
+    bound: (p) => Promise.race([Promise.resolve(p), expired]),
+    clear: () => clearTimeout(timer),
+  };
 }
 
 /** @param {Record<string, any>} account */

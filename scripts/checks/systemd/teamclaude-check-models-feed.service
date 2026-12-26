@@ -1,0 +1,11 @@
+[Unit]
+Description=CHECK models-feed: data/forge/models.json, every model the fleet can reach (teamclaude docs/CHECKS.md)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/libexec/teamclaude-checks/models-feed.sh
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+# two forge CLI reads (route show 10 s, a week of spend 60 s) and a few small files
+TimeoutStartSec=180
+Nice=10

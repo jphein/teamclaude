@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { keepStatus, resetSummary, WindowLedger, windowsLeft, redeemVerdict, ResetsProbe, seatRows, PROBE_MIN_INTERVAL_MS } from '../src/seat-resets.js';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 const NOW = Date.parse('2026-11-16T07:00:00Z');
 const H = 3600_000;
@@ -51,7 +51,7 @@ test('WindowLedger: a window burns what the weekly gained by the next start; a w
 });
 
 test('WindowLedger: keeps 7 days, persists (0600) and reloads, ignores a malformed file', () => {
-  const d = mkdtempSync(join(tmpdir(), 'tc-windows-'));
+  const d = tmpDirSync('tc-windows-');
   try {
     const path = join(d, 'w.json');
     let now = NOW;

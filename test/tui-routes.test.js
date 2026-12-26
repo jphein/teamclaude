@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { TUI } from '../src/tui.js';
+import { TUI, unmarkPaint } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
 
 // A real TUI over the manager, as the dashboard builds one, so the row renderer
@@ -269,7 +269,7 @@ test('TUI: targeting a family route moves the cursor to its bar and dims the row
 
   const tui = rowTUI(am);
   tui.mode = 'select'; tui.selAction = 'switch'; tui.selIdx = 1;
-  const render = (i) => tui._renderAcct(i, 8, true, routes, [], { fable: null, sonnet: null });
+  const render = (i) => unmarkPaint(tui._renderAcct(i, 8, true, routes, [], { fable: null, sonnet: null }));
   const CYAN_CURSOR = '\x1b[36m>\x1b[0m';
   const DIM_CURSOR = '\x1b[2m>\x1b[0m';
 

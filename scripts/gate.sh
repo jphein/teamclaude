@@ -18,6 +18,10 @@ unset HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy NO_PROXY
 # when this is unset: 3.6 MB per gate run into familiar's 512 MB RAM-backed
 # /tmp (2026-11-07). Keep it on disk unless the caller already chose a place.
 export NODE_COMPILE_CACHE=${NODE_COMPILE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/node-compile-cache}
+# The per-file test timeout (scripts/run-tests.mjs; TEAMCLAUDE_TEST_TIMEOUT_MS, default 120000): printed first so a
+# gate line says which one ran, and a bad value stops the gate here (exit 2), before any step.
+timeout_ms=$(node scripts/run-tests.mjs --print-timeout) || { echo "gate: refused before any step: TEAMCLAUDE_TEST_TIMEOUT_MS" >&2; exit 2; }
+echo "gate: per-file test timeout $timeout_ms ms"
 
 if [ "$base" = origin/master ]; then
   git fetch -q origin master || { echo "gate: cannot fetch origin/master" >&2; exit 2; }
@@ -64,4 +68,4 @@ step "strict ratchet" node scripts/typecheck-strict.mjs --base "$(git rev-parse 
 
 counts=$(grep -E '^# (pass|fail|skipped) ' "$log" | awk '{printf "%s %s, ", $3, $2}' | sed 's/, $//')
 passed=1
-echo "gate: PASS on $head vs $(git rev-parse --short "$base") — ${summary[*]} (tests: $counts)"
+echo "gate: PASS on $head vs $(git rev-parse --short "$base") — ${summary[*]} (tests: $counts; per-file timeout $timeout_ms ms)"

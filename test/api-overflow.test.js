@@ -210,8 +210,9 @@ test('overflowPolicy: baseUrl defaults to the API origin; a usable one is kept w
 
 test('overflowModelFor: exact ids, then globs; the [1m] tag ignored; Fable and Mythos never mapped; no map renames nothing', () => {
   const overflowModelFor = /** @type {any} */ (AO).overflowModelFor;
-  const p = overflowPolicy({ overflow: { enabled: true, keyFile: '/x/k', modelMap: { 'claude-opus-5-5': 'exact-alias', 'claude-opus-*': 'claude-palace-opus', 'claude-*': 'catch-all', bad: 7 } } });
-  assert.equal(overflowModelFor(p, 'claude-opus-5-5'), 'exact-alias');
+  const p = overflowPolicy({ overflow: { enabled: true, keyFile: '/x/k', modelMap: { 'claude-opus-*': 'claude-palace-opus', 'claude-*': 'catch-all', 'claude-opus-5-5': 'exact-alias', bad: 7 } } });
+  assert.equal(overflowModelFor(p, 'claude-opus-5-5'), 'exact-alias', 'an exact id wins over a glob listed before it');
+  assert.equal(overflowModelFor(p, 'claude-opus-5-5[1m]'), 'exact-alias', 'the tag is ignored for an exact id');
   assert.equal(overflowModelFor(p, 'claude-opus-5-6[1m]'), 'claude-palace-opus');
   assert.equal(overflowModelFor(p, 'claude-sonnet-5-6'), 'catch-all');
   assert.equal(overflowModelFor(p, 'claude-fable-5-2'), null);

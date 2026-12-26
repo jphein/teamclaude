@@ -67,8 +67,8 @@ run "M4 no overflow after a seat's long 429" "$S" \
 run "M5 an API failure is relayed" "$S" \
   '  if (failure || (errText == null && (r.status === 400 || r.status === 402))) {' '  if (false) {'
 run "M6 a redirect is followed" "$S" \
-  "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'error' });" \
-  "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'follow' });"
+  "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded, bearer: base != null }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'error' });" \
+  "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded, bearer: base != null }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'follow' });"
 run "M7 an API answer is counted as pool" "$S" \
   "          if (ctx.apiBilled) routeStats.record('api', ctx.tokens, ctx.model ?? null);" "          if (ctx.apiBilled) routeStats.record('pool', ctx.tokens, ctx.model ?? null);"
 run "M8 the client opt-in is ignored" "$S" \
@@ -150,6 +150,35 @@ run "B2b a stream that fails or is dropped mid-read is not settled" "$S" \
   '    settleUsage(); // a 2xx cut midway, or dropped by the client (the request signal), was billed too' '    void 0;'
 run "B2c unknown usage counts 0" "$S" \
   '      u.input_tokens = estimateInputTokens(body?.length ?? 0);' '      void 0;'
+
+run "F1 overflow.baseUrl is ignored" "$S" \
+  '  const target = `${ctx.overflowOrigin || base || API_ORIGIN}${req.url}`;' '  const target = `${ctx.overflowOrigin || API_ORIGIN}${req.url}`;'
+run "F2 a gateway gets x-api-key, not a Bearer token" "$S" \
+  "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded, bearer: base != null }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'error' });" \
+  "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded, bearer: false }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'error' });"
+run "F3 an unusable baseUrl leaves the overflow on" "$L" \
+  '  const enabled = asked && !base.error;' '  const enabled = asked;'
+run "F4 the trailing slash is kept" "$L" \
+  "  return { url: (u.origin + u.pathname).replace(/\/+\$/, ''), error: null };" '  return { url: u.origin + u.pathname, error: null };'
+run "F5 a baseUrl with credentials is taken" "$L" \
+  "  if (u.username || u.password) return { url: null, error: 'must not carry credentials (the key comes from keyFile)' };" '  void 0;'
+run "F6 a baseUrl with a query or fragment is taken" "$L" \
+  "  if (u.search || u.hash || v.includes('?') || v.includes('#')) return { url: null, error: 'must have no query or fragment' };" '  void 0;'
+run "G1 an unmapped model overflows" "$S" \
+  '  if (sendModel == null) return false;' '  void 0;'
+run "G2 Fable and Mythos can be mapped" "$L" \
+  "  if (fam === 'fable' || fam === 'mythos') return null;" '  void 0;'
+run "G3 the body keeps the requested model" "$S" \
+  '    sendBody = Buffer.from(JSON.stringify({ ...msg, model: sendModel }));' '    void 0;'
+run "G4 the [1m] tag is compared" "$L" \
+  "  const id = model.replace(/\[[^\]]*\]\$/, '').trim();" '  const id = model;'
+run "G5 globs are tried before exact ids" "$L" \
+  "  return [...pairs.filter(([k]) => !k.includes('*')), ...pairs.filter(([k]) => k.includes('*'))];" '  return pairs;'
+run "H1 a gateway budget refusal is relayed" "$L" \
+  "  if ((status === 400 || status === 422 || status === 429) && namesBudget(bodyText)) return { kind: 'credit' };" '  void 0;'
+run "H2 a 422 body is not read" "$S" \
+  '  if (r.status === 400 || r.status === 402 || r.status === 422 || r.status === 429) errText = await readBounded(r, 64 * 1024, ctx.signal || AbortSignal.timeout(30_000)).catch(() => null);' \
+  '  if (r.status === 400 || r.status === 402) errText = await readBounded(r, 64 * 1024, ctx.signal || AbortSignal.timeout(30_000)).catch(() => null);'
 
 echo "---"
 echo "mutants: $total, red: $red, survived or skipped: $bad"

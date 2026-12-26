@@ -364,7 +364,7 @@ test('the synthetic retry-after names the 5-hour reset an account threshold hold
   t.mock.timers.tick(60_000);
   am._nextProbeAt = Date.now() + 60_000;
   assert.equal(am.getActiveAccount()?.name, undefined);
-  assert.deepEqual(retryWait(am, am.accounts), { seconds: (session - Date.now()) / 1000, resetAt: session });
+  assert.deepEqual(retryWait(am, am.accounts), { seconds: (session - Date.now()) / 1000, resetAt: session, window: 'five_hour' });
 });
 
 // 0.95 sits past the cap and under both the fleet and the account thresholds,
@@ -379,7 +379,7 @@ for (const [field, reset] of [['unified5h', RW_NOW + 3 * H], ['unified7d', RW_NO
     Object.assign(am.accounts[0].quota, { [field]: 0.95, [`${field}Reset`]: reset, [`${field}SeenAt`]: RW_NOW });
     am._nextProbeAt = RW_NOW + 60_000;
     const picked = am.getActiveAccount()?.name;
-    assert.deepEqual({ picked, wait: retryWait(am, am.accounts) }, { picked: undefined, wait: { seconds: (reset - RW_NOW) / 1000, resetAt: reset } });
+    assert.deepEqual({ picked, wait: retryWait(am, am.accounts) }, { picked: undefined, wait: { seconds: (reset - RW_NOW) / 1000, resetAt: reset, window: field === 'unified5h' ? 'five_hour' : 'seven_day' } });
   });
 }
 
@@ -393,6 +393,7 @@ test('the synthetic retry-after names no reset for an account a zero cap holds',
   am._nextProbeAt = RW_NOW + 60_000;
   assert.equal(am.getActiveAccount()?.name, undefined, 'the account is held');
   assert.equal(retryWait(am, am.accounts).resetAt, null, 'no reset is named for a cap that never lifts');
+  assert.equal(retryWait(am, am.accounts).window, null, 'nor a usage window (e6a4fdf)');
 });
 
 test('a zero-capped account does not shorten the retry-after that another account names', async t => {
@@ -406,5 +407,5 @@ test('a zero-capped account does not shorten the retry-after that another accoun
   Object.assign(am.accounts[1].quota, { unified5h: 0.99, unified5hReset: reset, unified5hSeenAt: RW_NOW });
   am._nextProbeAt = RW_NOW + 60_000;
   assert.equal(am.getActiveAccount()?.name, undefined, 'both accounts are held');
-  assert.deepEqual(retryWait(am, am.accounts), { seconds: (reset - RW_NOW) / 1000, resetAt: reset });
+  assert.deepEqual(retryWait(am, am.accounts), { seconds: (reset - RW_NOW) / 1000, resetAt: reset, window: 'five_hour' });
 });

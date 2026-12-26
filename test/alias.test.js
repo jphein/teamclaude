@@ -28,13 +28,15 @@ test("aliasLine survives a ' in the embedded path, in bash and in fish", () => {
 
 // The proof is the shell: define the alias, run it, and see the script at the
 // awkward path receive the arguments. The bash it runs in is the test's own:
-// `env` is laid over the inherited environment (undefined drops a name).
+// --norc --noprofile, so no rc file of the host can change what the alias does
+// (see the next case), and no BASH_ENV or ENV file either. `env` is laid over
+// the inherited environment (undefined drops a name).
 /** @param {string} line @param {Record<string, string|undefined>} [env] */
 function runAliasProof(line, env = {}) {
   /** @type {Record<string, string|undefined>} */
-  const merged = { ...process.env, ...env };
+  const merged = { ...process.env, ...env, BASH_ENV: undefined, ENV: undefined };
   for (const k of Object.keys(merged)) if (merged[k] === undefined) delete merged[k];
-  return spawnSync('bash', ['-O', 'expand_aliases', '-c', `${line}\nclaude one "two words"`],
+  return spawnSync('bash', ['--norc', '--noprofile', '-O', 'expand_aliases', '-c', `${line}\nclaude one "two words"`],
     { encoding: 'utf8', env: /** @type {NodeJS.ProcessEnv} */ (merged) });
 }
 

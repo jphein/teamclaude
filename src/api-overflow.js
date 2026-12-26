@@ -31,6 +31,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getConfigPath } from './config.js';
 import { usdFor } from './api-prices.js';
+import { modelGlobMatches, modelFamily } from './model.js';
 
 export const API_ORIGIN = 'https://api.anthropic.com';
 export const OVERFLOW_HEADER = 'x-teamclaude-overflow';
@@ -50,7 +51,10 @@ export function defaultOverflowKeyFile() {
  */
 export function overflowPolicy(config, defaultKeyFile) {
   const o = config?.overflow;
-  const enabled = !!(o && typeof o === 'object' && o.enabled === true);
+  const asked = !!(o && typeof o === 'object' && o.enabled === true);
+  const base = asked ? parseBaseUrl(o.baseUrl) : { url: null, error: null };
+  // An unusable baseUrl turns the overflow off: the key never goes to a guessed place.
+  const enabled = asked && !base.error;
   const named = typeof o?.keyFile === 'string' && o.keyFile.trim() ? o.keyFile.trim() : null;
   const keyFile = enabled ? (named || defaultKeyFile || defaultOverflowKeyFile()) : null;
   const names = (/** @type {unknown} */ v) => Array.isArray(v) ? v.filter((c) => typeof c === 'string' && c) : null;
@@ -69,7 +73,53 @@ export function overflowPolicy(config, defaultKeyFile) {
     includeCapped: o?.includeCapped === true,
     // null = every model; a list names the only model ids the key may serve.
     models: names(o?.models),
+    // The upstream base (an Anthropic-compatible gateway, e.g. LiteLLM's /v1/messages); null = the API origin,
+    // reached with x-api-key. A base set here is reached with the key as a Bearer token.
+    baseUrl: base.url,
+    disabledReason: base.error ? `overflow.baseUrl ${base.error}` : null,
+    // null = every model goes as asked; else [requested-model glob, model to send] pairs, exact ids first, and a
+    // model no pair maps (and every Fable or Mythos model) has no overflow.
+    modelMap: modelPairs(o?.modelMap),
   };
+}
+
+/**
+ * overflow.baseUrl as an origin plus an optional path, with no trailing slash; null when unset.
+ * @param {unknown} v @returns {{ url: string|null, error: string|null }}
+ */
+function parseBaseUrl(v) {
+  if (v == null || v === '') return { url: null, error: null };
+  if (typeof v !== 'string') return { url: null, error: 'is not a string' };
+  let u;
+  try { u = new URL(v); } catch { return { url: null, error: 'is not a URL' }; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return { url: null, error: 'must be http or https' };
+  if (u.username || u.password) return { url: null, error: 'must not carry credentials (the key comes from keyFile)' };
+  if (u.search || u.hash || v.includes('?') || v.includes('#')) return { url: null, error: 'must have no query or fragment' };
+  return { url: (u.origin + u.pathname).replace(/\/+$/, ''), error: null };
+}
+
+/** @param {unknown} v @returns {Array<[string, string]>|null} */
+function modelPairs(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const pairs = /** @type {Array<[string, string]>} */ (Object.entries(v).filter(([k, a]) => k && typeof a === 'string' && a.trim()).map(([k, a]) => [k, a.trim()]));
+  if (!pairs.length) return null;
+  return [...pairs.filter(([k]) => !k.includes('*')), ...pairs.filter(([k]) => k.includes('*'))];
+}
+
+/**
+ * The model the overflow sends for a requested `model`: the model itself when no modelMap is set, else the first
+ * pair that matches (exact ids before globs, compared without a trailing "[1m]"-style tag), else null (no overflow).
+ * A Fable or Mythos model is never mapped: under a modelMap they stay on the pool.
+ * @param {ReturnType<typeof overflowPolicy>} policy @param {string|null|undefined} model @returns {string|null}
+ */
+export function overflowModelFor(policy, model) {
+  if (policy.modelMap == null) return typeof model === 'string' ? model : null;
+  if (typeof model !== 'string' || !model) return null;
+  const id = model.replace(/\[[^\]]*\]$/, '').trim();
+  const fam = modelFamily(id);
+  if (fam === 'fable' || fam === 'mythos') return null;
+  for (const [glob, alias] of policy.modelMap) if (modelGlobMatches(glob, id)) return alias;
+  return null;
 }
 
 /**
@@ -148,7 +198,7 @@ const FORWARD = ['content-type', 'content-encoding', 'accept', 'anthropic-versio
  * @param {Record<string, string|string[]|undefined>} reqHeaders @param {string} key
  * @param {{ decoded?: boolean }} [opts]
  */
-export function overflowHeaders(reqHeaders, key, { decoded = false } = {}) {
+export function overflowHeaders(reqHeaders, key, { decoded = false, bearer = false } = {}) {
   /** @type {Record<string, string>} */
   const out = {};
   for (const name of FORWARD) {
@@ -162,7 +212,9 @@ export function overflowHeaders(reqHeaders, key, { decoded = false } = {}) {
   }
   if (decoded) delete out['content-encoding'];
   if (!out['anthropic-version']) out['anthropic-version'] = '2023-06-01';
-  out['x-api-key'] = key;
+  // A gateway (overflow.baseUrl) takes the key as a Bearer token: LiteLLM's edge forwards Authorization and clears
+  // X-Api-Key. The API origin takes x-api-key.
+  if (bearer) out.authorization = `Bearer ${key}`; else out['x-api-key'] = key;
   return out;
 }
 
@@ -187,15 +239,29 @@ function namesCredit(text) {
 }
 
 /**
+ * LiteLLM's budget refusal for the key (a gateway at overflow.baseUrl): its Anthropic error envelope carries
+ * error.litellm_error_type "budget_exceeded" (litellm/proxy/common_utils/anthropic_error_payload.py,
+ * _with_litellm_error_type), at litellm.budget_exceeded_status_code: 422 by default, 429 or 400 by setting.
+ * @param {string} text
+ */
+function namesBudget(text) {
+  let err;
+  try { err = JSON.parse(text)?.error; } catch { return false; }
+  return !!err && typeof err === 'object' && err.litellm_error_type === 'budget_exceeded';
+}
+
+/**
  * Whether an API answer means the overflow could not serve, and why: 'credit'
  * when the key is out of credit (402, or a 400 whose error names the credit
  * balance or billing), 'failed' for the key's or the API's own state (401, 403,
  * 429, 5xx). null: the API's answer to THIS request, relayed as it came.
- * @param {number} status @param {string} bodyText the error body (400 and 402 only need it)
+ * A gateway's budget refusal (namesBudget) is 'credit' too.
+ * @param {number} status @param {string} bodyText the error body (400, 402, 422 and 429 need it)
  * @returns {{ kind: 'credit'|'failed' } | null}
  */
 export function overflowFailure(status, bodyText) {
   if (status === 402) return { kind: 'credit' };
+  if ((status === 400 || status === 422 || status === 429) && namesBudget(bodyText)) return { kind: 'credit' };
   if (status === 400 && namesCredit(bodyText)) return { kind: 'credit' };
   if (overflowFailed(status)) return { kind: 'failed' };
   return null;

@@ -2,7 +2,7 @@ import http from 'node:http';
 import { validName as validAccountName } from './add-account.js';
 import { failoverPolicy, failoverEligibility, bodyForFailover, prepareForClaude, countLocalTokens, estimateInputTokens, MIN_ANSWER_TOKENS, FailoverState, createFailoverRewriter, rewriteFailoverJson, FAILOVER_JSON_LIMIT } from './failover.js';
 import { FableStats } from './fable-policy.js';
-import { overflowPolicy, overflowAllowsClient, overflowAllowsModel, readOverflowKey, isOverflowPath, overflowHeaders, overflowFailure, plainJsonBody, UsageTap, RouteStats, API_ORIGIN, OVERFLOW_HEADER } from './api-overflow.js';
+import { overflowPolicy, overflowAllowsClient, overflowAllowsModel, overflowModelFor, readOverflowKey, isOverflowPath, overflowHeaders, overflowFailure, plainJsonBody, UsageTap, RouteStats, API_ORIGIN, OVERFLOW_HEADER } from './api-overflow.js';
 import { TunnelStats } from './tunnel-stats.js';
 import { FAMILIES, familyPolicy, rewriteFamilyBody, familyModelIn, isFamilyModel, clientAllowed, FamilyStats, isFamilyRefusal, requestModelAsRead } from './family-policy.js';
 import https from 'node:https';
@@ -2949,7 +2949,8 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
   const routeStats = /** @type {any} */ (hooks).routeStats ||= new RouteStats();
   warnOverflowUncapped(config);
   // The API origin the overflow key goes to: a constant; a code hook (tests) may point it at a stub, configuration never.
-  const overflowOrigin = typeof (/** @type {any} */ (hooks).apiOverflowOrigin) === 'string' ? /** @type {any} */ (hooks).apiOverflowOrigin : API_ORIGIN;
+  // The test seam only; otherwise overflow.baseUrl or the API origin decides (serveFromApi).
+  const overflowOrigin = typeof (/** @type {any} */ (hooks).apiOverflowOrigin) === 'string' ? /** @type {any} */ (hooks).apiOverflowOrigin : null;
   return async (req, res) => {
     // Set before anything else, so every response from this listener carries the
     // id, the refusals below included. setHeader rather than an object in a later
@@ -4678,6 +4679,7 @@ function warnOverflowUncapped(config) {
   if (p.enabled && p.dailyUsdCap == null) {
     console.error('[TeamClaude] WARNING: API overflow is on and overflow.dailyUsdCap is not set: nothing limits what the overflow key spends in a day');
   }
+  if (p.disabledReason) console.error(`[TeamClaude] WARNING: API overflow is OFF: ${safeLine(p.disabledReason, 200)}`);
 }
 
 /**
@@ -4691,6 +4693,9 @@ async function maybeApiOverflow(req, res, body, ctx, am) {
   if (!p?.enabled || res.headersSent || clientGone(res)) return false;
   if ((ctx.provider || DEFAULT_PROVIDER) !== DEFAULT_PROVIDER || ctx.pinnedIndex != null) return false;
   if (!isOverflowPath(req.method, req.url) || !overflowAllowsClient(p, ctx.client) || !overflowAllowsModel(p, ctx.model)) return false;
+  // overflow.modelMap: the model to send, or null for no overflow (an unmapped model, and Fable or Mythos always).
+  const sendModel = overflowModelFor(p, ctx.model);
+  if (sendModel == null) return false;
   if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, p.includeCapped) > 0) return false;
   const st = ctx.routeStats;
   if (p.dailyUsdCap != null && st && st.todayApiUsd() >= p.dailyUsdCap) {
@@ -4706,7 +4711,20 @@ async function maybeApiOverflow(req, res, body, ctx, am) {
     if (!st || st.shouldLog(`refused:${k.why}`)) console.error(`[TeamClaude] API overflow refused: ${safeLine(k.why, 200)}; the request takes the usual path`);
     return false;
   }
-  return serveFromApi(req, res, body, ctx, k.key);
+  let sendBody = body;
+  if (p.modelMap != null && sendModel !== ctx.model) {
+    // The body names the alias instead. Only a plain JSON body can be rewritten; anything else takes the usual path.
+    let msg = null;
+    try { msg = plainJsonBody(body) ? JSON.parse(body.toString('utf8')) : null; } catch { msg = null; }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+      if (!st || st.shouldLog('unmappable-body')) console.error('[TeamClaude] API overflow: the request body is not plain JSON, so overflow.modelMap cannot rename its model; the request takes the usual path');
+      return false;
+    }
+    sendBody = Buffer.from(JSON.stringify({ ...msg, model: sendModel }));
+    ctx.overflowRewritten = true;
+  }
+  ctx.overflowSendModel = sendModel;
+  return serveFromApi(req, res, sendBody, ctx, k.key);
 }
 
 /**
@@ -4717,24 +4735,25 @@ async function maybeApiOverflow(req, res, body, ctx, am) {
  */
 async function serveFromApi(req, res, body, ctx, key) {
   const st = ctx.routeStats;
-  const target = `${ctx.overflowOrigin || API_ORIGIN}${req.url}`;
+  const base = ctx.overflow?.baseUrl ?? null;
+  const target = `${ctx.overflowOrigin || base || API_ORIGIN}${req.url}`;
   let r;
   try {
-    // redirect: 'error': the key goes to the API origin only, never to where a redirect points.
-    const decoded = !!ctx.familyDropEncoding && plainJsonBody(body);
-    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'error' });
+    // redirect: 'error': the key goes to the configured upstream only, never to where a redirect points.
+    const decoded = (!!ctx.familyDropEncoding || !!ctx.overflowRewritten) && plainJsonBody(body);
+    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded, bearer: base != null }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'error' });
   } catch (err) {
     if (st) st.apiFailed++;
     if (!st || st.shouldLog('unreachable')) console.error(`[TeamClaude] API overflow: the API could not be reached (${safeLine(String(/** @type {any} */ (err).cause?.code || /** @type {any} */ (err).cause?.message || /** @type {Error} */ (err).message || 'error'), 80)}); the request takes the usual path`);
     return false;
   }
-  // A 400 or 402 may say the key is out of credit: read its (small) body to
-  // tell, and relay it as read when it does not.
+  // A 400 or 402 may say the key is out of credit, and a gateway's 422 or 429 that its budget is spent: read its
+  // (small) body to tell, and relay it as read when it does not.
   /** @type {string|null} */
   let errText = null;
-  if (r.status === 400 || r.status === 402) errText = await readBounded(r, 64 * 1024, ctx.signal || AbortSignal.timeout(30_000)).catch(() => null);
+  if (r.status === 400 || r.status === 402 || r.status === 422 || r.status === 429) errText = await readBounded(r, 64 * 1024, ctx.signal || AbortSignal.timeout(30_000)).catch(() => null);
   const failure = overflowFailure(r.status, errText ?? '');
-  if (failure || (errText == null && (r.status === 400 || r.status === 402))) {
+  if (failure || (errText == null && (r.status === 400 || r.status === 402 || r.status === 422 || r.status === 429))) {
     if (errText == null) await r.body?.cancel().catch(() => {});
     const credit = failure?.kind === 'credit';
     if (st) { st.apiFailed++; st.lastRefusal = credit ? `the overflow key is out of credit (the API answered ${r.status})` : `the API answered ${r.status}`; }
@@ -4754,7 +4773,7 @@ async function serveFromApi(req, res, body, ctx, key) {
   if (rid) headers['request-id'] = rid;
   ctx.route = 'api'; ctx.status = r.status; ctx.account = '(api overflow)';
   const who = ctx.client ? `"${safeLine(ctx.client, 64)}"` : '(shared key)';
-  console.log(`[TeamClaude] API OVERFLOW: no Claude seat can serve — sent to the API on the overflow key for ${who} (${safeLine(String(ctx.model || 'model?'), 64)}), answered ${r.status}`);
+  console.log(`[TeamClaude] API OVERFLOW: no Claude seat can serve — sent to the API on the overflow key for ${who} (${safeLine(String(ctx.model || 'model?'), 64)}${ctx.overflowSendModel && ctx.overflowSendModel !== ctx.model ? ` as ${safeLine(String(ctx.overflowSendModel), 64)}` : ''}), answered ${r.status}`);
   res.writeHead(r.status, headers);
   const tap = new UsageTap();
   const decoder = new TextDecoder();

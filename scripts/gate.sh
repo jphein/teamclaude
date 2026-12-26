@@ -32,14 +32,24 @@ step() {
   "$@"
   local status=$?
   if [ $status -ne 0 ]; then
+    [ -s "$log" ] && echo "gate: full TAP kept at $log" >&2
     echo "gate: FAILED at $name (exit $status) on $head" >&2
     exit 1
   fi
   summary+=("$name ok")
 }
 
-log=$(mktemp)
-trap 'rm -f "$log"' EXIT
+# The whole `npm test` TAP (Flow a4a2a704): kept when the gate does not pass, so a file-level not-ok (a test file
+# that exits non-zero with no failing subtest, which the summary below cannot explain) can be read afterwards; the
+# FAILED line names it and stays the last line. It lives under the user cache dir, never /tmp (RAM on the gate
+# hosts), owner-only, and is removed on PASS; kept ones older than 14 days are pruned at the next run.
+tapdir=${XDG_CACHE_HOME:-$HOME/.cache}/teamclaude-gate
+(umask 077 && mkdir -p "$tapdir") || { echo "gate: cannot make $tapdir" >&2; exit 2; }
+find "$tapdir" -maxdepth 1 -type f -name 'tap-*.log' -mtime +14 -delete 2>/dev/null
+log="$tapdir/tap-$head-$(date +%Y%m%d-%H%M%S)-$$.log"
+(umask 077 && : > "$log") || { echo "gate: cannot write $log" >&2; exit 2; }
+passed=0
+trap '[ "$passed" = 1 ] && rm -f "$log"' EXIT
 tests() {
   npm test >"$log" 2>&1
   local status=$?
@@ -53,4 +63,5 @@ step typecheck npm run -s typecheck
 step "strict ratchet" node scripts/typecheck-strict.mjs --base "$(git rev-parse "$base")"
 
 counts=$(grep -E '^# (pass|fail|skipped) ' "$log" | awk '{printf "%s %s, ", $3, $2}' | sed 's/, $//')
+passed=1
 echo "gate: PASS on $head vs $(git rev-parse --short "$base") — ${summary[*]} (tests: $counts)"

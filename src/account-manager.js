@@ -159,6 +159,13 @@ const ROUTING_FAILURE_COOLDOWN_SECONDS = 30;
 // prompt cache's default lifetime, after which the next request rebuilds it
 // wherever it lands, so moving costs nothing a stay would have saved.
 export const PIN_IDLE_BREAK_MS = 5 * 60 * 1000;
+
+/**
+ * The unavailableReason readings that name an operator cap (maxUsage, maxSpend, on the model or the advisor family):
+ * exactly the reasons `ignoreCap` sets aside. One list, so liveSeatsFor (server.js) cannot drift from it again
+ * (round 3 B4 of #227: 'advisor-capped' was missing there).
+ */
+export const OPERATOR_CAP_REASONS = Object.freeze(new Set(['capped', 'spend-capped', 'advisor-capped']));
 // How long an API-key account sits out after upstream answers 401, indexed by
 // how many 401s it has answered in a row. A 401 on an API key is weaker
 // evidence than it looks: a gateway (LiteLLM and the like) answers one while

@@ -23,7 +23,7 @@ import { patchAccountUuid } from './account-uuid-rewrite.js';
 import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
 import { sanitizeContentBlocks, contentBlockTypesToStrip } from './content-block-sanitize.js';
-import { parseRequestModel, parseAdvisorModel, isoOrNull } from './account-manager.js';
+import { parseRequestModel, parseAdvisorModel, isoOrNull, OPERATOR_CAP_REASONS } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
 import { TopLevelFieldFinder, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
 import { creditsRequiredRefusal } from './credits-required.js';
@@ -4663,7 +4663,7 @@ export function liveSeatsFor(am, model, advisorModel = null, notLive = null, cap
     // also stops is a wall whatever the cap says, so it is asked again with the cap set aside. An unknown reading
     // still reads available there, so such a seat stays live (no overflow on a guess).
     if (why == null) live++;
-    else if (!capsAreWalls && (why === 'capped' || why === 'spend-capped')
+    else if (!capsAreWalls && OPERATOR_CAP_REASONS.has(why)
       && am.unavailableReason(a, model || null, advisorModel || null, { ignoreCap: true }) == null) live++;
   }
   return live;
@@ -4743,6 +4743,17 @@ async function serveFromApi(req, res, body, ctx, key) {
     const decoded = (!!ctx.familyDropEncoding || !!ctx.overflowRewritten) && plainJsonBody(body);
     r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded, bearer: base != null }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'error' });
   } catch (err) {
+    // The client left while the fetch waited for the API's headers (round 3 B3 of #227): for a plain request that is
+    // the whole generation. The body was on its way, so the API may bill it: count it as an API request at the body's
+    // size estimate, as a 2xx cut before any usage is (the daily cap reads it), and stop (nobody is left to answer).
+    // An abort before the body went out is counted too, erring on the cap's side. An API that refuses or cannot be
+    // reached, the client still there, is not counted and the request takes the usual path.
+    if (ctx.signal?.aborted) {
+      ctx.route = 'api'; ctx.account = '(api overflow)'; ctx.apiBilled = true;
+      ctx.onTokens?.({ input_tokens: estimateInputTokens(body?.length ?? 0) });
+      if (!st || st.shouldLog('dropped-before-headers')) console.error('[TeamClaude] API overflow: the client left before the API answered; counted at the request body\'s size estimate');
+      return true;
+    }
     if (st) st.apiFailed++;
     if (!st || st.shouldLog('unreachable')) console.error(`[TeamClaude] API overflow: the API could not be reached (${safeLine(String(/** @type {any} */ (err).cause?.code || /** @type {any} */ (err).cause?.message || /** @type {Error} */ (err).message || 'error'), 80)}); the request takes the usual path`);
     return false;

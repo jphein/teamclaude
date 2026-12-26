@@ -121,7 +121,7 @@ run "C4 API answers are not priced" "$L" \
 run "C5 /quota never says capped" "$L" \
   '      capped: cap != null && this.today.api.usd >= cap,' '      capped: false,'
 run "K1 an operator-capped seat is a wall" "$S" \
-  "    else if (!capsAreWalls && (why === 'capped' || why === 'spend-capped')" '    else if (false'
+  '    else if (!capsAreWalls && OPERATOR_CAP_REASONS.has(why)' '    else if (false'
 run "K2 overflow.includeCapped is ignored" "$S" \
   '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, p.includeCapped) > 0) return false;' '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, false) > 0) return false;'
 run "D1 overflow.models is ignored" "$L" \

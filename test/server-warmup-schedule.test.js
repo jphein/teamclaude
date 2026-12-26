@@ -1,12 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { spawnServer } from '../test-helpers/spawn-server.js';
 import { createRollingWarmupSchedule } from '../src/warmup-schedule.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // The warm-up schedule, end to end through the real server: restored from the
 // config at startup, exposed through /teamclaude/quota, and replaced live by the
@@ -26,7 +25,7 @@ const base = {
 };
 
 async function serverWith(extra, prefix) {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
+  const dir = await tmpDir(prefix);
   const server = await spawnServer({ dir, config: () => ({ proxy: { apiKey: 'tc-test' }, ...base, ...extra }) });
   return {
     ...server,

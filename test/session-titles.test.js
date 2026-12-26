@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { SessionTitles } from '../src/session-titles.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 const SID = '7fc09547-5aee-43e7-ac7d-a48246fb367a';
 const SLUG = '-Volumes-Code-District-district';
@@ -13,7 +14,8 @@ const DEFAULT_DIR = join(homedir(), '.claude', 'projects');
 // named after the session id, and a sibling directory of the same name holding
 // the rename sidecar.
 async function projects({ transcript = null, sidecar = null, slug = SLUG, sid = SID } = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-titles-'));
+  // one level down, so a traversal test's "<dir>/../escaped" lands in this test's own directory, not in TMPDIR itself
+  const dir = join(await tmpDir('tc-titles-'), 'projects');
   await mkdir(join(dir, slug), { recursive: true });
   if (transcript != null) await writeFile(join(dir, slug, `${sid}.jsonl`), transcript);
   if (sidecar != null) {

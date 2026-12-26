@@ -2,11 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closedPort } from '../test-helpers/spawn-server.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // `teamclaude login --api` loads the config, waits on the key prompt for as long
 // as the user takes, and then saves. A running server may rotate an OAuth
@@ -33,7 +33,7 @@ const baseConfig = (proxyPort) => ({
 });
 
 async function writeConfig(config) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-login-api-'));
+  const dir = await tmpDir('teamclaude-login-api-');
   const path = join(dir, 'config.json');
   await writeFile(path, JSON.stringify(config));
   return path;

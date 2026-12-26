@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, writeFile, stat, chmod } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, readdir, writeFile, stat, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // The config holds every account's OAuth tokens and the proxy key. A save that
 // truncates in place leaves nothing behind if the process dies mid-write; a
@@ -10,7 +10,7 @@ import { join } from 'node:path';
 // a half-written copy of the credentials beside it.
 
 async function withConfigDir(fn) {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-atomic-'));
+  const dir = await tmpDir('tc-atomic-');
   const prev = process.env.TEAMCLAUDE_CONFIG;
   process.env.TEAMCLAUDE_CONFIG = join(dir, 'teamclaude.json');
   try {

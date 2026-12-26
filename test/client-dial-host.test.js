@@ -6,8 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, readFile, chmod } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile, readFile, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { clientDialHost, resolveClientDialHost } from '../src/bind-host.js';
@@ -15,6 +14,7 @@ import { buildClaudeEnvLines, clearSelfProxyEnvLines, otherProxyInEnv } from '..
 import { RemoteControl } from '../src/tui-remote.js';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -113,7 +113,7 @@ test('F13 client: with the proxy bound to one address, a squatter on 127.0.0.1 o
   const proxy = http.createServer(answer(seen.proxy));
   const squatter = http.createServer(answer(seen.squatter));
   const port = await listenPair(proxy, '127.0.0.2', squatter, '127.0.0.1');
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-f13-client-'));
+  const dir = await tmpDir('teamclaude-f13-client-');
   const configPath = join(dir, 'config.json');
   await writeFile(configPath, JSON.stringify({
     proxy: { port, host: '127.0.0.2', apiKey: 'tc-test' }, upstream: 'https://api.anthropic.com',
@@ -147,7 +147,7 @@ test('F13 client: run builds its proxy and base URLs from the dialled host (src/
 
 /** A config in its own directory; returns its path. */
 async function writeTestConfig(proxy) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-f13-client-'));
+  const dir = await tmpDir('teamclaude-f13-client-');
   const configPath = join(dir, 'config.json');
   await writeFile(configPath, JSON.stringify({
     proxy: { apiKey: 'tc-test', ...proxy }, upstream: 'https://api.anthropic.com',
@@ -189,7 +189,7 @@ test('F13 client: run rebuilds a legacy pinned base URL on the dialled host and 
   const seen = { proxy: [] };
   const proxy = http.createServer(recorder(seen.proxy));
   const port = await listenOn(proxy, 0, '127.0.0.2');
-  const bin = await mkdtemp(join(tmpdir(), 'teamclaude-f13-bin-'));
+  const bin = await tmpDir('teamclaude-f13-bin-');
   const out = join(bin, 'claude-env.txt');
   await writeFile(join(bin, 'claude'), `#!/bin/sh\nprintf '%s\\n%s\\n' "$ANTHROPIC_BASE_URL" "$NO_PROXY" > "${out}"\n`);
   await chmod(join(bin, 'claude'), 0o755);

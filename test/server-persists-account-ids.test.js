@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, writeFileSync } from 'node:fs';
-import { mkdtemp, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { spawnServer } from '../test-helpers/spawn-server.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // The server persists refreshed tokens by re-reading the config and finding the
 // account's row by entry id — and by id only, since identity is not one-to-one
@@ -59,7 +59,7 @@ test('a server started on a config without entry ids writes them to disk, once',
 // server's first attempt to take the lock, which is after its opening read.
 test('a server started on a file without ids keeps what another writer saved before its locked read', async () => {
   const racePreload = new URL('../test-helpers/config-race.js', import.meta.url).href;
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-ids-race-'));
+  const dir = await tmpDir('teamclaude-ids-race-');
   const racePath = join(dir, 'server-save.json');
   const rows = () => [{ name: 'a', type: 'apikey', apiKey: 'k1' }, { name: 'b', type: 'apikey', apiKey: 'k2' }];
   const srv = await spawnServer({
@@ -93,7 +93,7 @@ test('a server started on a file without ids keeps what another writer saved bef
 // the first attempt to take the lock is still in place once the server answers.
 test('a server started on a file that carries every id takes no config lock', async () => {
   const racePreload = new URL('../test-helpers/config-race.js', import.meta.url).href;
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-ids-nolock-'));
+  const dir = await tmpDir('teamclaude-ids-nolock-');
   const racePath = join(dir, 'server-save.json');
   const srv = await spawnServer({
     dir,

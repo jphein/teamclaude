@@ -2,8 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, stat, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, writeFile, stat, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -11,6 +10,7 @@ import {
   getCallbackAuthPath, loadCallbackToken, saveCallbackToken, clearCallbackToken,
   callbackCall, callbackApi, callbackWhoami, logoutCallback, callbackTokenLapsed,
 } from '../src/callback-auth.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // Sign-in to callback.net: a poll-token OAuth2 flow. The client asks for a poll
 // token, shows a URL, and polls until the user has approved in a browser; the
@@ -104,7 +104,7 @@ async function mockApi(t, overrides = {}) {
 // The token file sits beside the config, so each test that touches it gets a
 // config path of its own.
 async function tempConfig(t) {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-callback-'));
+  const dir = await tmpDir('teamclaude-callback-');
   const prev = { c: process.env.TEAMCLAUDE_CONFIG, r: process.env.TEAMROUTER_CONFIG };
   delete process.env.TEAMROUTER_CONFIG;
   process.env.TEAMCLAUDE_CONFIG = join(dir, 'config.json');
@@ -391,7 +391,7 @@ function runCli(configPath, base, cliArgs, extraEnv = {}) {
 }
 
 test('teamclaude callback: login prints the URL and saves the token, status names the user, logout forgets', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-callback-cli-'));
+  const dir = await tmpDir('teamclaude-callback-cli-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   const configPath = join(dir, 'config.json');
   const tokenPath = join(dir, 'config.callback.json');
@@ -450,7 +450,7 @@ test('a CALLBACK_API_BASE that is set but not acceptable sends nothing, to the d
 });
 
 test('teamclaude callback login: the browser is opened on a private page, never with the poll token on a command line (scan F20)', { skip: process.platform !== 'linux' && 'xdg-open is the Linux opener' }, async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-callback-cli-'));
+  const dir = await tmpDir('teamclaude-callback-cli-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   const run = join(dir, 'run');
   const bin = join(dir, 'bin');

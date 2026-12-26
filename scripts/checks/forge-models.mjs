@@ -69,6 +69,16 @@ export function safeId(s) {
 // awaiting-key (row 1d742c98): forge-gateway #47 ships a provider off until its vault item exists.
 export const REASON_CODES = Object.freeze(['no-published-price', 'upstream-deprecated', 'cost', 'quality', 'duplicate', 'policy', 'awaiting-key', 'other']);
 const REASON_CODE_SET = new Set(REASON_CODES);
+// An ACCEPTED red's code (config `accepted`) is from the registry vocabulary or `left-catalog` (Sen 14:2x 2026-12-22):
+// an id gone from its provider's catalog, accepted by name with the date it left (`left`) and `until` as its review.
+// The registry's own vocabulary above is unchanged (forge-gateway's registry mirrors it).
+const ACCEPT_CODE_SET = new Set([...REASON_CODES, 'left-catalog']);
+/** @param {unknown} s @returns {number|null} UTC midnight of a real calendar date written YYYY-MM-DD, else null */
+function calendarDay(s) {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  const t = Date.parse(`${s}T00:00:00Z`);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === s ? t : null;
+}
 /** @param {unknown} s @returns {string} the code itself, or "reason not shown" */
 export function reasonCode(s) {
   return typeof s === 'string' && REASON_CODE_SET.has(s) ? s : 'reason not shown';
@@ -612,11 +622,33 @@ export function judge(cfg, inp, nowMs) {
     : !['ok', 'warn', 'fail'].includes(cc.status) || ccAge === null ? `result is unreadable (${safeId(cc.error || 'malformed')})`
     : cc.status === 'fail' ? 'fails' : ccAge < -60_000 ? 'result is dated in the future'
       : ccAge > 26 * 3_600_000 ? `result is ${Math.floor(ccAge / 3_600_000)} h old` : null;
+  // Reds expected while a provider's key is stopped (Sen 11:2x 2026-12-22: money's Nebius STOP, the key paused until
+  // forge-gateway #94's lifetime cap lands, Flow 6c693fa3): `expectedWhileStop: [{provider, errors, until, row, ref}]`.
+  // A gateway probe of that provider's model failing with one of `errors` warns, each listed with row/ref and the date.
+  // not_found is never expected (an id gone from the catalog is not explained by a stopped key), and `until` is at most
+  // 31 days ahead, so an expectation cannot outlive the STOP unseen: past it the reds fail again and the line says so.
+  // Every field must be valid or the row expects nothing and is a named config error (fail), as an acceptance is.
+  const stops = [], badStops = [], lapsed = [], expectedStop = [];
+  for (const [i, x] of (Array.isArray(cfg.expectedWhileStop) ? cfg.expectedWhileStop : []).entries()) {
+    const t = strictInstant(x?.until);
+    const errs = Array.isArray(x?.errors) ? x.errors : null;
+    if (typeof x?.provider !== 'string' || !/^[a-z0-9][a-z0-9-]{0,19}$/.test(x.provider) || !errs || !errs.length
+      || !errs.every((e) => typeof e === 'string' && GATEWAY_ERRORS.has(e) && e !== 'not_found')
+      || t === null || t - nowMs > ACCEPT_MAX_MS || typeof x.row !== 'string' || !/^[0-9a-f]{8}$/.test(x.row)
+      || typeof x.ref !== 'string' || !/^[a-z]{1,8}#[0-9]{1,6}$/.test(x.ref)) {
+      badStops.push(`expectedWhileStop[${i}] (${typeof x?.provider === 'string' && /^[a-z0-9-]{1,20}$/.test(x.provider) ? x.provider : 'provider?'})`);
+      continue;
+    }
+    const s = { provider: x.provider, errors: new Set(errs), t, day: x.until.slice(0, 10), tag: `${x.row}/${x.ref}`, hits: [] };
+    if (nowMs >= t) lapsed.push(`${s.provider} (${s.tag}, ${s.day})`); else stops.push(s);
+  }
   const creditCovered = [];
   for (const m of enabled) {
     const p = inp.gatewayProbes?.[m.name];
     if (p?.ok) continue;
     if (asleepStems.has(m.name)) continue;   // a desktop asleep: warn above, not unreachable
+    const st = p && stops.find((s) => s.provider === m.provider && s.errors.has(p.error));
+    if (st) { st.hits.push(`${safeId(m.name)} (${p.error})`); continue; }
     if (m.provider === 'anthropic' && p?.error === 'not probed: claude') {
       if (ccWhy === null) creditCovered.push(safeId(m.name));
       else unreachable.push(`${safeId(m.name)} (not probed: claude; CHECK forge-claude-credits ${ccWhy})`);
@@ -721,32 +753,44 @@ export function judge(cfg, inp, nowMs) {
   const badAccepts = [];
   for (const [i, a] of (Array.isArray(cfg.accepted) ? cfg.accepted : []).entries()) {
     const t = strictInstant(a?.until);
+    // left-catalog: `left` is a real YYYY-MM-DD, not after now and not after the review day (`until`'s date)
+    const leftT = a?.code === 'left-catalog' ? calendarDay(a?.left) : 0;
     if (typeof a?.id !== 'string' || !a.id || t === null || t - nowMs > ACCEPT_MAX_MS
-      || typeof a.code !== 'string' || !REASON_CODE_SET.has(a.code) || typeof a.row !== 'string' || !/^[0-9a-f]{8}$/.test(a.row)) {
+      || typeof a.code !== 'string' || !ACCEPT_CODE_SET.has(a.code) || typeof a.row !== 'string' || !/^[0-9a-f]{8}$/.test(a.row)
+      || leftT === null || (a.code === 'left-catalog' && (leftT > nowMs || a.left > a.until.slice(0, 10)))) {
       badAccepts.push(`accepted[${i}] (${typeof a?.id === 'string' && a.id ? `id ${safeId(a.id)}` : 'no id'})`);
       continue;
     }
-    acc.set(a.id, { t, day: a.until.slice(0, 10), code: a.code, row: a.row });
+    acc.set(a.id, { t, day: a.until.slice(0, 10), code: a.code, row: a.row, left: a.code === 'left-catalog' ? a.left : null });
   }
   for (let k = unreachable.length - 1; k >= 0; k--) {
     const e = unreachable[k], id = e.slice(0, e.indexOf(' (') < 0 ? e.length : e.indexOf(' (')), a = acc.get(id);
     if (!a) continue;
+    // an id that left the catalog answers not_found; any other error on it is a different red and still fails
+    if (a.left && !e.endsWith(' (not_found)')) continue;
     if (nowMs >= a.t) { expired.unshift(`${safeId(id)} (${a.day})`); continue; }
     unreachable.splice(k, 1);
-    acceptedReds.unshift(`${e.slice(0, -1)}; ${a.code} until ${a.day}, row ${a.row})`);
+    acceptedReds.unshift(a.left ? `${e.slice(0, -1)}; left the catalog ${a.left}, review ${a.day}, row ${a.row})`
+      : `${e.slice(0, -1)}; ${a.code} until ${a.day}, row ${a.row})`);
   }
 
   const nGateway = enabled.length, nFeed = Object.values(cfg.feedStems).filter((g) => !g).length;
   const nDirect = cfg.claude.length + cfg.speech.length + cfg.foundryDirect.length + cfg.local.length;
-  const state = unlisted.length || unreachable.length || drift.length || badAccepts.length ? 'fail' : unread.length || asleep.length || accounted.length || acceptedReds.length ? 'warn' : 'ok';
+  for (const s of stops) if (s.hits.length) expectedStop.push(`${s.provider} STOP (${s.tag}) until ${s.day}: ${s.hits.join(', ')}`);
+  const state = unlisted.length || unreachable.length || drift.length || badAccepts.length || badStops.length ? 'fail'
+    : unread.length || asleep.length || accounted.length || acceptedReds.length || expectedStop.length || lapsed.length ? 'warn' : 'ok';
   const few = (a) => a.slice(0, 6).join(', ') + (a.length > 6 ? ` +${a.length - 6} more` : '');
   let fact = `${nGateway + nFeed + nDirect} listed (${nGateway} gateway, ${nFeed} host-feed voices, ${nDirect} direct)`;
   if (vendors.length) fact += `; ${vendors.length} vendor keys (${vendors.filter((v) => v.probe).length} probed)`;
-  fact += unreachable.length ? `; didn't answer: ${few(unreachable)}` : acceptedReds.length ? '; no other model failed'
+  fact += unreachable.length ? `; didn't answer: ${few(unreachable)}` : acceptedReds.length || expectedStop.length ? '; no other model failed'
     : unread.length || asleep.length ? '; none of the models probed failed' : '; every listed model answered';
   // every one, like "unlisted on purpose": each is a dated decision and must stay in sight
   if (acceptedReds.length) fact += `; accepted until a date: ${acceptedReds.join(', ')}`;
   if (expired.length) fact += `; acceptance expired: ${expired.join(', ')}`;
+  // every one, never "+N more": each is a standing decision tied to its row and PR
+  if (expectedStop.length) fact += `; expected while ${expectedStop.join('; expected while ')}`;
+  if (lapsed.length) fact += `; STOP expectation lapsed: ${lapsed.join(', ')}`;
+  if (badStops.length) fact += `; config: a STOP expectation needs a provider, gateway error words (never not_found), a real date with a time zone at most 31 days ahead, a Flow row and a ref like fg#94, in ${CFG_PATH}: ${badStops.join(', ')}`;
   if (badAccepts.length) fact += `; config: an acceptance needs an exact id, a real date with a time zone at most 31 days ahead, a reason code and a Flow row, in ${CFG_PATH}: ${badAccepts.join(', ')}`;
   if (unlisted.length) fact += `; reachable but unlisted: ${few(unlisted)}`;
   // Every one, never "+N more": each entry is a standing decision, and its id and reason must stay in

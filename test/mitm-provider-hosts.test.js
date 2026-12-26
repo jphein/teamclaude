@@ -12,9 +12,9 @@ import dns from 'node:dns';
 import net from 'node:net';
 import http from 'node:http';
 import tls from 'node:tls';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // MITM is the mode that works without the client cooperating: a CLI that honours
 // only HTTPS_PROXY has no base URL to redirect. So a provider the proxy will not
@@ -90,7 +90,7 @@ test('mitmHosts covers the Anthropic upstream and every used provider host', () 
 });
 
 test('the minted leaf is valid for every intercepted host', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-cert-'));
+  const dir = await tmpDir('tc-cert-');
   const prev = process.env.TEAMCLAUDE_CONFIG;
   process.env.TEAMCLAUDE_CONFIG = join(dir, 'teamclaude.json');
   try {
@@ -110,7 +110,7 @@ test('the minted leaf is valid for every intercepted host', async () => {
 
 // A single host string must keep working — every existing caller passed one.
 test('ensureCerts still accepts a single host', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-cert-'));
+  const dir = await tmpDir('tc-cert-');
   const prev = process.env.TEAMCLAUDE_CONFIG;
   process.env.TEAMCLAUDE_CONFIG = join(dir, 'teamclaude.json');
   try {
@@ -262,7 +262,7 @@ function tlsThroughProxy(proxyPort, host, port, caPem, request = null) {
  * captured, and `hosts` resolving to loopback through `addresses`.
  */
 async function withServerScene(hosts, fn) {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-leaf-hosts-'));
+  const dir = await tmpDir('tc-leaf-hosts-');
   const prev = process.env.TEAMCLAUDE_CONFIG;
   process.env.TEAMCLAUDE_CONFIG = join(dir, 'teamclaude.json');
   const addresses = Object.fromEntries(hosts.map((h) => [h, '127.0.0.1']));

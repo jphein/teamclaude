@@ -1,0 +1,10 @@
+[Unit]
+Description=CHECK gate-host-disk timer (hourly at :41)
+
+[Timer]
+OnCalendar=*:41
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

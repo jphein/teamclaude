@@ -6,12 +6,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 const H = 3_600_000;
 // a client key for the refusal test, built at run time (a literal would read to a scanner like a real credential)
@@ -164,7 +164,7 @@ test('teamclaude seat use NAME --for N, seat, and seat clear drive the running s
   const am = new AccountManager(seats(), 0.98);
   const proxy = createProxyServer(am, { proxy: { apiKey: 'tc-op' }, upstream: 'https://api.anthropic.com' }, {});
   const port = await listen(proxy);
-  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-seat-'));
+  const dir = await tmpDir('teamclaude-seat-');
   const cfg = join(dir, 'config.json');
   await writeFile(cfg, JSON.stringify({ proxy: { port, apiKey: 'tc-op' }, upstream: 'https://api.anthropic.com', upstreamProxy: false, accounts: seats() }));
   const cli = (args) => new Promise((resolve, reject) => {

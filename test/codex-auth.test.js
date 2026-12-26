@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { importCodexCredentials } from '../src/codex-auth.js';
 
@@ -9,7 +8,7 @@ const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
 const jwt = (claims) => `${b64u({ alg: 'none' })}.${b64u(claims)}.sig`;
 
 async function writeAuth(contents) {
-  const home = await mkdtemp(join(tmpdir(), 'tc-codex-'));
+  const home = await tmpDir('tc-codex-');
   await mkdir(join(home, '.codex'), { recursive: true });
   await writeFile(join(home, '.codex', 'auth.json'), JSON.stringify(contents));
   return home;
@@ -59,6 +58,7 @@ test('a file with no tokens yields no access token, so the account is skipped', 
 // ── Browser login ───────────────────────────────────────────────────────────
 
 import { buildCodexAuthUrl, credentialsFromTokenResponse } from '../src/codex-auth.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 test('the authorize URL carries the parameters OpenAI requires', () => {
   const url = new URL(buildCodexAuthUrl({ state: 'st', codeChallenge: 'cc' }));

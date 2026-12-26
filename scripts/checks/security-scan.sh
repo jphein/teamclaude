@@ -157,7 +157,14 @@ audit() { # -> npm audit JSON, then "#RC n" ("#RC show-1" / "#RC no-lockfile" wh
   mkdir -p "$tmp/audit"
   git -C "$TC" show origin/master:package.json > "$tmp/audit/package.json" 2>/dev/null || { echo "#RC show-1"; return; }
   git -C "$TC" show origin/master:package-lock.json > "$tmp/audit/package-lock.json" 2>/dev/null || { echo "#RC no-lockfile"; return; }
-  (cd "$tmp/audit" && noproxy timeout 120 npm audit --package-lock-only --ignore-scripts --json 2>/dev/null); rc=$?
+  # A timeout (exit 124) is asked ONCE more, with the same 120 s: on 2026-12-19 06:43 the registry call hung past it
+  # once and the CHECK read fail, while the same audit by hand a minute later answered in about 1 s (a 40 KB lockfile,
+  # so the timeout is not short for the tree). Any other exit is not retried; a second timeout is still blind.
+  (cd "$tmp/audit" && noproxy timeout 120 npm audit --package-lock-only --ignore-scripts --json 2>/dev/null) > "$tmp/audit/out.json"; rc=$?
+  if [ "$rc" -eq 124 ]; then
+    (cd "$tmp/audit" && noproxy timeout 120 npm audit --package-lock-only --ignore-scripts --json 2>/dev/null) > "$tmp/audit/out.json"; rc=$?
+  fi
+  cat "$tmp/audit/out.json"
   echo; echo "#RC $rc"
 }
 out=$(probe audit.json audit); rc=$(rc_of <<<"$out"); body=$(body_of <<<"$out")

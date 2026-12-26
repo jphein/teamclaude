@@ -12,10 +12,10 @@ import { setUpstreamProxy, resolveUpstreamProxy, resetUpstreamProxy } from '../s
 // so they have to be right: counted from the dial, released exactly once.
 
 // The MITM test below mints a leaf: certificates go to a throwaway config dir.
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-process.env.TEAMCLAUDE_CONFIG = join(mkdtempSync(join(tmpdir(), 'tc-tunnelcap-home-')), 'teamclaude.json');
+import { tmpDirSync } from '../test-helpers/tmp.js';
+process.env.TEAMCLAUDE_CONFIG = join(tmpDirSync('tc-tunnelcap-home-'), 'teamclaude.json');
 test.after(() => rmSync(dirname(/** @type {string} */ (process.env.TEAMCLAUDE_CONFIG)), { recursive: true, force: true }));
 
 test.beforeEach(() => setUpstreamProxy(resolveUpstreamProxy({ upstreamProxy: false }, {})));

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, writeFile, appendFile, rename, rm, truncate } from 'node:fs/promises';
+import { writeFile, appendFile, rename, rm, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
@@ -10,6 +10,7 @@ import { SessionTitles } from '../src/session-titles.js';
 import {
   resolveLogSource, resolveRestartMethod, startRestartCommand, tailFile, splitLines, EXIT_FOR_RESTART, MAX_READ_BYTES,
 } from '../src/service-control.js';
+import { tmpDir } from '../test-helpers/tmp.js';
 
 // The dashboard's log viewer and Restart button on a host without systemd
 // (2026-10-07: teamclaude moved to an Alpine/OpenRC VM, where journalctl and
@@ -97,7 +98,7 @@ test('a restart binary that does not exist is reported as unavailable (real spaw
 // ── File tail ─────────────────────────────────────────────────
 
 async function withDir(fn) {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-tail-'));
+  const dir = await tmpDir('tc-tail-');
   try { return await fn(dir); } finally { await rm(dir, { recursive: true, force: true }); }
 }
 

@@ -26,7 +26,7 @@ function keyFile(mode = 0o600, content = `${FAKE_KEY}\n`) {
   return { dir, file };
 }
 
-async function setup({ exhausted = true, overflow = undefined, apiMode = 'json', apiStatus = 200, apiError = null, failover = null, keyMode = 0o600, keyPath = undefined, seatStatus = 200, seatRetryAfter = '3600', accounts = null, extra = {}, capped = false, seatCap = null, viaBase = null, ovExtra = {} } = {}) {
+async function setup({ exhausted = true, overflow = undefined, apiMode = 'json', apiStatus = 200, apiError = null, failover = null, keyMode = 0o600, keyPath = undefined, seatStatus = 200, seatRetryAfter = '3600', accounts = null, extra = {}, capped = false, seatCap = null, viaBase = null, ovExtra = {}, apiDown = false } = {}) {
   const kf = keyFile(keyMode);
   const apiSeen = []; const seatSeen = []; const localSeen = []; const elsewhereSeen = [];
   const elsewhere = http.createServer((req, res) => { elsewhereSeen.push({ url: req.url, headers: req.headers }); req.resume(); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"type":"message","content":[]}'); });
@@ -40,6 +40,15 @@ async function setup({ exhausted = true, overflow = undefined, apiMode = 'json',
       if (apiStatus !== 200) {
         res.writeHead(apiStatus, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ type: 'error', error: apiError ?? { type: apiStatus === 404 ? 'not_found_error' : 'invalid_request_error', message: `model: ${JSON.parse(raw).model}` } }));
+        return;
+      }
+      if (apiMode === 'slow-json') {
+        // the whole answer (a large prompt) after 400 ms: for a plain request the headers come only then (round 3 B3)
+        setTimeout(() => {
+          if (res.destroyed) return;
+          res.writeHead(200, { 'content-type': 'application/json', 'request-id': 'req_api_1' });
+          res.end(JSON.stringify({ id: 'm1', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [], usage: { input_tokens: 200000, output_tokens: 5000 } }));
+        }, 400);
         return;
       }
       if (apiMode === 'bare-cut') {
@@ -87,6 +96,8 @@ async function setup({ exhausted = true, overflow = undefined, apiMode = 'json',
     });
   });
   const [ap, sp, lp] = [await listen(api), await listen(seat), await listen(local)];
+  // apiDown: the API's port refuses connections (nothing listens there any more)
+  if (apiDown) await new Promise((r) => api.close(r));
   const am = new AccountManager(accounts ?? [{ name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }], 0.98);
   if (seatCap != null) am.accounts[0].maxUsage = seatCap;
   if (exhausted) { am.accounts[0].quota.unified5h = 1; am.accounts[0].quota.unified5hReset = Date.now() + 3 * 3600_000; am.accounts[0].probing = false; }
@@ -677,3 +688,39 @@ test('a 422 that is not a budget refusal is the answer to this request and is re
     assert.equal(res.headers.get('x-teamclaude-overflow'), 'api');
   } finally { t.close(); }
 });
+
+test('a request the client drops before the API answers is counted, so the daily cap holds (round 3 B3)', async () => {
+  const kf = keyFile();
+  const t = await setup({ apiMode: 'slow-json', overflow: { enabled: true, keyFile: kf.file, dailyUsdCap: 0.01 } });
+  try {
+    // 40 KB of prompt: its body-size estimate alone passes the 0.01 USD cap
+    const big = { ...MSG, messages: [{ role: 'user', content: 'x'.repeat(40_000) }] };
+    for (let i = 0; i < 3; i++) {
+      const ac = new AbortController();
+      const p = t.post(big, {}, ac.signal).then((r) => r.text()).catch(() => null);
+      await new Promise((r) => setTimeout(r, 150));
+      ac.abort();
+      await p;
+      for (let w = 0; w < 50 && (await t.quota()).overflow.today.api.requests < 1; w++) await new Promise((r) => setTimeout(r, 20));
+    }
+    const q = await t.quota();
+    assert.ok(q.overflow.today.api.requests >= 1, `today_requests=${q.overflow.today.api.requests}`);
+    assert.ok(q.overflow.today.api.input_tokens >= 10_000, `the body-size estimate: ${q.overflow.today.api.input_tokens}`);
+    assert.ok(q.overflow.today.api.usd > 0, `today_usd=${q.overflow.today.api.usd}`);
+    assert.equal(q.overflow.capped, true, 'capped after the first');
+    assert.equal(t.apiSeen.length, 1, 'past the cap, the next two take the usual path');
+  } finally { t.close(); fs.rmSync(kf.dir, { recursive: true, force: true }); }
+});
+
+test('an API that refuses the connection is not counted: the usual path answers (the B3 control)', async () => {
+  const t = await setup({ apiDown: true });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.equal(res.status, 429, 'the usual path');
+    const q = await t.quota();
+    assert.equal(q.overflow.today.api.requests, 0);
+    assert.equal(q.overflow.today.api.usd, 0);
+  } finally { t.close(); }
+});
+

@@ -470,8 +470,6 @@ export function seatRequest(name, minutes, key) {
   };
 }
 
-// The status summary's words for a seat override, or '' when there is none.
-/** @param {{ account: string, minutesLeft: number, inEffect: boolean, reason?: string, until?: string } | null} o */
 /**
  * The pool vs API-key overflow line (api-overflow.js, `overflow` in /teamclaude/status): requests and tokens
  * each route served today and since start, and the API's share. Null when the overflow is off and nothing
@@ -480,15 +478,18 @@ export function seatRequest(name, minutes, key) {
  */
 export function overflowText(o) {
   if (!o || (!o.enabled && !(o.since_start && o.since_start.api && o.since_start.api.requests))) return null;
+  /** @param {any} b */
   function part(b) {
     var p = (b && b.pool) || {}; var a = (b && b.api) || {};
-    var tok = function (x) { var n = (x.input_tokens || 0) + (x.output_tokens || 0); return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n); };
+    var tok = function (/** @type {any} */ x) { var n = (x.input_tokens || 0) + (x.output_tokens || 0); return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n); };
     return 'pool ' + (p.requests || 0) + ' req / ' + tok(p) + ' tok, API ' + (a.requests || 0) + ' req / ' + tok(a) + ' tok (' + Math.round(((b && b.api_share) || 0) * 100) + '% API)';
   }
   var head = o.enabled ? (o.key_file_ok ? 'API overflow on' : 'API overflow on, key file unusable') : 'API overflow off';
   return head + ' · today ' + part(o.today) + ' · since start ' + part(o.since_start);
 }
 
+// The status summary's words for a seat override, or '' when there is none.
+/** @param {{ account: string, minutesLeft: number, inEffect: boolean, reason?: string, until?: string } | null} o */
 export function seatOverrideText(o) {
   if (!o || !o.account) return '';
   var t = 'seat override: every request on ' + o.account + ', ' + (o.minutesLeft != null ? o.minutesLeft + ' min left' : 'until ' + o.until);

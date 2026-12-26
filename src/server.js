@@ -3457,7 +3457,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // retries and holds of this request keep them, and a reload applies to
       // subsequent requests. `tried` and `reauthed` collect accounts, not
       // indices (indicesOf).
-      const ctx = { startedAt: Date.now(), tokens: /** @type {Record<string, number>|null} */ (null), onTokens: /** @type {(u: Record<string, any>) => void} */ ((u) => addTokens(ctx, u)), account: null, callerRequestId: callerId, status: null, attempt: 0, proxyConfig: /** @type {any} */ (config).proxy, tried: new Set(), reauthed: new Set(), failover, failoverState, overflow, routeStats, overflowOrigin, families, familyDropEncoding, familyCap, sessionId, model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), errorType: /** @type {string|null} */ (null) };
+      const ctx = { startedAt: Date.now(), tokens: /** @type {Record<string, number>|null} */ (null), onTokens: /** @type {(u: Record<string, any>) => void} */ ((u) => addTokens(ctx, u)), account: null, callerRequestId: callerId, status: null, attempt: 0, proxyConfig: /** @type {any} */ (config).proxy, tried: new Set(), reauthed: new Set(), failover, failoverState, overflow, routeStats, overflowOrigin, route: /** @type {string|null} */ (null), families, familyDropEncoding, familyCap, sessionId, model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), errorType: /** @type {string|null} */ (null) };
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -3517,7 +3517,10 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         // A stand-in answer (failover) is neither; it has its own counters.
         if (isCompletionPath(classificationPath(req.url)) && ctx.delivered && typeof ctx.status === 'number' && ctx.status >= 200 && ctx.status < 300) {
           if (ctx.route === 'api') routeStats.record('api', ctx.tokens);
-          else if (typeof ctx.account === 'string' && ctx.account && !ctx.account.startsWith('(')) routeStats.record('pool', ctx.tokens);
+          else {
+            const seat = /** @type {unknown} */ (ctx.account);
+            if (typeof seat === 'string' && seat && !seat.startsWith('(')) routeStats.record('pool', ctx.tokens);
+          }
         }
         // The request ledger (row ea2a3877): one durable record per finished request, written BEFORE the activity
         // hook (which can throw) and guarded, so a failing ledger costs the request nothing.
@@ -4669,7 +4672,7 @@ async function maybeApiOverflow(req, res, body, ctx, am) {
   if (!isOverflowPath(req.method, req.url) || !overflowAllowsClient(p, ctx.client)) return false;
   if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited) > 0) return false;
   const k = readOverflowKey(p.keyFile);
-  if (!k.ok) {
+  if ('why' in k) {
     const st = ctx.routeStats;
     if (st) { st.apiFailed++; st.lastRefusal = k.why; }
     console.error(`[TeamClaude] API overflow refused: ${safeLine(k.why, 200)}; the request takes the usual path`);

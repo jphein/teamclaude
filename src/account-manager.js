@@ -10,7 +10,10 @@ import { SessionPins } from './session-pins.js';
 import { buildQuotaSummary, quotaTier } from './quota-summary.js';
 import { ROLLOVER_MIN_JUMP_MS, remapHeld, findHeld, dropHeld, newObservation } from './rollover.js';
 import { decideBand, pressureOf, pressureRank, assertNever, spendableFraction } from './band-decision.js';
-import { parseCancelAt } from './cancel-at.js';
+import { parseCancelAt, noteCancelAt } from './cancel-at.js';
+
+/** Accounts already warned about a passed cancelAt: one line per account. */
+const cancelPassedWarned = new WeakSet();
 
 export { parseCancelAt };
 import { BurnRateLearner, ConcurrencyLearner, scoreCandidate } from './adaptive-distribution.js';
@@ -708,7 +711,7 @@ function makeAccount(acct, index, listener = null) {
   if (acct.allowExtraUsage === true && !accountAllowsExtraUsage(acct)) {
     console.warn(`[TeamClaude] Account "${safeLine(acct.name, 64)}": allowExtraUsage is ignored — only an Anthropic OAuth account can serve on extra usage`);
   }
-  return {
+  const account = {
     index,
     // The entry this account was built from. `index` is a position in this list
     // and says nothing about the config list, which drops credential-less
@@ -905,6 +908,8 @@ function makeAccount(acct, index, listener = null) {
     // the account is then refused (server.js refusalMessage). Never persisted.
     _lastRefreshFailure: /** @type {{ at: number, reason: string, status: any } | null} */ (null),
   };
+  noteCancelAt(account, acct.name, acct.cancelAt);
+  return account;
 }
 
 // Does a declared `models` entry name `model`? The declared side may carry a
@@ -2825,7 +2830,7 @@ export class AccountManager {
       const heldOff = spent[i];
       // Ahead of load when refresh routing is on: spreading sessions evenly
       // would spend every window at once, which is what it exists to avoid.
-      const refresh = this._refreshKey(account, now);
+      const refresh = this._refreshKey(account, now, model);
       const requests = byRequests ? this.sessionTracker.recentRequestsFor(account.index, now) : 0;
       const sessions = this.sessionTracker.activeCountFor(account.index, now);
       const inFlight = account.inFlight || 0;
@@ -4066,9 +4071,29 @@ export class AccountManager {
    */
   _effectiveExpiry(account, reset) {
     const known = typeof reset === 'number' && reset ? reset : null;
-    const cancel = account?.cancelAt;
-    if (typeof cancel !== 'number' || !Number.isFinite(cancel)) return reset ?? null;
+    const cancel = this._liveCancelAt(account);
+    if (cancel == null) return reset ?? null;
     return known == null ? cancel : Math.min(known, cancel);
+  }
+
+  /**
+   * The seat's cancellation date while it is still ahead, else null. A date
+   * that has passed while the seat is still being ranked means the cancellation
+   * slipped and the seat still serves (a cancelled seat fails on its own, at
+   * auth or entitlement), so it is ignored, with one warning per account,
+   * rather than ranking the seat as already expired and starving it.
+   * @param {Record<string, any>} account @param {number} [now]
+   * @returns {number|null}
+   */
+  _liveCancelAt(account, now = Date.now()) {
+    const cancel = account?.cancelAt;
+    if (typeof cancel !== 'number' || !Number.isFinite(cancel)) return null;
+    if (cancel > now) return cancel;
+    if (account && !cancelPassedWarned.has(account)) {
+      cancelPassedWarned.add(account);
+      console.warn(`[TeamClaude] Account "${safeLine(account.name, 64)}": cancelAt ${new Date(cancel).toISOString()} has passed and the seat still serves; ranking it on its weekly reset as if it had no date`);
+    }
+    return null;
   }
 
   /**
@@ -4080,7 +4105,7 @@ export class AccountManager {
    * @param {Record<string, any>} account @param {string|null} model
    */
   _cancelTieKey(account, model) {
-    if (typeof account?.cancelAt !== 'number') return 0;
+    if (this._liveCancelAt(account) == null) return 0;
     const { window, utilization: used } = this._governingWindow(account, model);
     const spendable = typeof used === 'number' && Number.isFinite(used)
       ? spendableFraction(used, this._spendLimit(account, window, used) ?? 1) : 0;
@@ -4092,13 +4117,16 @@ export class AccountManager {
    * Infinity when none is running (a cold seat starts a new window, the thing
    * this rule saves for last). 0 for every seat when the rule is off, so the
    * key is inert rather than a branch.
-   * @param {Record<string, any>} account @param {number} now
+   * @param {Record<string, any>} account @param {number} now @param {string|null} [model]
    */
-  _refreshKey(account, now) {
+  _refreshKey(account, now, model = null) {
     if (!this.expiryRouting?.enabled || this.expiryRouting.refresh !== 'nearest') return 0;
-    // A seat with a cancellation date still ahead burns first:
-    // there is no later to save it for, so it sorts ahead of every running window.
-    if (typeof account.cancelAt === 'number' && account.cancelAt > now) return 0;
+    // A seat whose cancellation date is its effective expiry (ahead of now, and
+    // before its governing weekly reset or with none known) burns first: there
+    // is no later to save it for, so it sorts ahead of every running window. A
+    // date after the reset binds nothing, and the seat sorts as if undated.
+    const cancel = this._liveCancelAt(account, now);
+    if (cancel != null && this._rankingReset(account, model) === cancel) return 0;
     const reset = account.quota?.unified5hReset;
     return reset != null && reset > now ? reset : Infinity;
   }
@@ -4113,9 +4141,9 @@ export class AccountManager {
   _refreshPreempts(current, model = null, advisorModel = null, exclude = null) {
     if (!this.expiryRouting?.enabled || this.expiryRouting.refresh !== 'nearest') return false;
     const now = Date.now();
-    const mine = this._refreshKey(current, now);
+    const mine = this._refreshKey(current, now, model);
     return this._bandedCandidates(exclude, model, advisorModel)
-      .some(a => a.index !== current.index && (a.priority || 0) <= (current.priority || 0) && this._refreshKey(a, now) < mine);
+      .some(a => a.index !== current.index && (a.priority || 0) <= (current.priority || 0) && this._refreshKey(a, now, model) < mine);
   }
 
   /**
@@ -5314,7 +5342,7 @@ export class AccountManager {
     const pressures = this._rankedPressures(candidates, model, now);
     candidates.forEach((account, i) => {
       const priority = account.priority || 0;
-      const refresh = this._refreshKey(account, now);
+      const refresh = this._refreshKey(account, now, model);
       const pressure = pressures[i];
       // Rank by the reset of the weekly window that governs THIS model (Fable and
       // Sonnet have their own, and a family can be metered by a learned scoped

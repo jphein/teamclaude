@@ -67,15 +67,29 @@ run "R4 a date with no known reset is not used" "$A" \
 run "R5 the tie key ignores headroom" "$A" \
   "    return -(1 + spendable);" "    return -1;"
 run "R6 a dated seat does not win the tie (key 0)" "$A" \
-  "    if (typeof account?.cancelAt !== 'number') return 0;" "    return 0;"
+  "    if (this._liveCancelAt(account) == null) return 0;" "    return 0;"
 run "R7 best-available picker drops the tie key" "$A" \
   "          || (sameRefresh && pressure === bestPressure && weeklyReset === bestReset && tie < bestTie)) {" "          || false) {"
 run "R8 even picker drops the tie key" "$A" \
   "        || (sameLoad && sessions === bestSessions && inFlight === bestInFlight && pressure === bestPressure && reset === bestReset && tie < bestTie)) {" "        || false) {"
 run "R9 refresh nearest: a dated seat is not first" "$A" \
-  "    if (typeof account.cancelAt === 'number' && account.cancelAt > now) return 0;" "    void 0;"
+  "    if (cancel != null && this._rankingReset(account, model) === cancel) return 0;" "    void 0;"
 run "R10 refresh nearest: a past date still sorts first" "$A" \
-  "    if (typeof account.cancelAt === 'number' && account.cancelAt > now) return 0;" "    if (typeof account.cancelAt === 'number') return 0;"
+  "    if (cancel != null && this._rankingReset(account, model) === cancel) return 0;" "    if (typeof account.cancelAt === 'number') return 0;"
+run "R18 refresh nearest: a date after the weekly reset still sorts first" "$A" \
+  "    if (cancel != null && this._rankingReset(account, model) === cancel) return 0;" "    if (cancel != null) return 0;"
+run "R19 a passed date is used (the seat starves)" "$A" \
+  "    if (cancel > now) return cancel;" "    return cancel;"
+run "R20 no warning for a passed date" "$A" \
+  "      cancelPassedWarned.add(account);" "      return null;"
+run "R21 no warning for a malformed date" "$C" \
+  "  warnedRaw.set(account, shown);" "  return;"
+run "R22 a malformed date warns on every reload" "$C" \
+  "  if (warnedRaw.get(account) === shown) return;" "  void 0;"
+run "R23 makeAccount does not warn" "$A" \
+  "  noteCancelAt(account, acct.name, acct.cancelAt);" "  void 0;"
+run "R24 a reload does not warn" "$SY" \
+  "    noteCancelAt(mgr, diskAcct.name ?? mgr.name, diskAcct.cancelAt);" "    void 0;"
 run "R11 makeAccount never reads the date" "$A" \
   "    cancelAt: parseCancelAt(acct.cancelAt)," "    cancelAt: null,"
 run "R12 status does not echo the date" "$A" \

@@ -5,7 +5,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { modelFamily } from '../src/model.js';
 import * as server from '../src/server.js';
 
-const { createProxyServer } = server;
+const { createProxyServer, createProxyRequestListener } = server;
 // read through the namespace so a missing export fails its own case, not the file
 const poolUnifiedHeaders = (h) => server.poolUnifiedHeaders(h);
 const dropped = () => server.POOL_DROPPED_UNIFIED_HEADERS ?? [];
@@ -193,3 +193,38 @@ test('an error response passes its unified headers unchanged even with live seat
   assert.equal(res.status, 400);
   assertUnchanged(res.headers, '400');
 });
+
+// A hard pin (a /tc-acct/ path, a TC_ACCT listener, an operator `switch --session` pin) is the one request rotation
+// cannot move: its seat's own headers are the true state for it, so they reach the client unchanged even while
+// another seat is live. Saying `allowed` there would hide the pinned seat's real limit.
+async function pinnedRoundTrip(am, form, headers, model) {
+  const upstream = upstreamWith(200, headers);
+  const upstreamPort = await listen(upstream);
+  if (form === 'session') am.sessionPins.set('sess-pin', 's0');
+  const config = { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upstreamPort}` };
+  const proxy = form === 'TC_ACCT'
+    ? http.createServer(createProxyRequestListener({ accountManager: am, upstream: config.upstream, config, forcedPin: 's0' }))
+    : createProxyServer(am, config);
+  const proxyPort = await listen(proxy);
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}${form === 'path' ? '/tc-acct/s0' : ''}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(form === 'session' ? { 'x-claude-code-session-id': 'sess-pin' } : {}) },
+      body: JSON.stringify({ model, max_tokens: 8, messages: [] }),
+    });
+    await res.arrayBuffer();
+    return res;
+  } finally {
+    proxy.close(); upstream.close();
+  }
+}
+
+for (const form of ['path', 'TC_ACCT', 'session']) {
+  test(`a request pinned by ${form} to a seat near its wall gets that seat's own unified headers while another seat is live`, async () => {
+    const am = seats(2);
+    const res = await pinnedRoundTrip(am, form, { ...SEAT, ...OTHER }, 'claude-opus-4-5');
+    assert.equal(res.status, 200);
+    assert.ok(am.liveSeatsForModel('claude-opus-4-5') > 0, 'fixture: the other seat is still live');
+    assertUnchanged(res.headers, `pinned by ${form}`);
+  });
+}

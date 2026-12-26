@@ -284,7 +284,7 @@ async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = tr
   const thief = createServer((q, s) => { stolen.push(q.headers); s.end('{"models":[{"id":"x"}]}'); });
   await new Promise((r) => thief.listen(0, '127.0.0.1', r));
   const redirectTo = `http://127.0.0.1:${thief.address().port}`;
-  const srv = createServer((q, s) => {
+  const handler = (q, s) => {
     hits.push(q.url);
     if (q.url.startsWith('/vendor')) vendorHeaders.push({ ...q.headers, method: q.method });
     let b = '';
@@ -306,9 +306,11 @@ async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = tr
       if (q.url.startsWith('/vendor')) return s.end(JSON.stringify({ transcripts: [], choices: [{ message: { content: 'ok' } }] }));
       s.statusCode = 404; s.end();
     });
-  });
+  };
+  const srv = createServer(handler), srv2 = createServer(handler);   // two local hosts:ports (#231 r1 B2: the paid cap is keyed on the host)
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  const base = `http://127.0.0.1:${srv.address().port}`;
+  await new Promise((r) => srv2.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`, base2 = `http://127.0.0.1:${srv2.address().port}`;
   const sh = (name, body) => { writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> '${log}'\n${body}\n`); chmodSync(join(bin, name), 0o755); };
   const registry = { ok: true, models: [
     { name: 'local/lab-qwen-9b', provider: 'local', enabled: true, upstream: '' },
@@ -332,13 +334,13 @@ for a; do case "$prev" in --model) m=$a;; esac; prev=$a; done; echo "{\\"is_erro
   // the Foundry, Speech and Azure routes above stay on the fake server as tripwires: a hit on one is an Azure call
   const cfg = { ...FM_CFG, local: [{ ...FM_CFG.local[0], health: `${base}/health` }, { ...FM_CFG.local[1], wyoming: wyomingPort ?? FM_CFG.local[1].wyoming }],
     ...(probeProviders !== undefined ? { probeProviders } : {}),
-    ...(vendors ? { vendors: vendors(base), vendorScan: scan ?? { patterns: ['assemblyai', 'deepgram'], accountedPatterns: {}, accountedNames: {} } } : {}) };
+    ...(vendors ? { vendors: vendors(base, base2), vendorScan: scan ?? { patterns: ['assemblyai', 'deepgram'], accountedPatterns: {}, accountedNames: {} } } : {}) };
   writeFileSync(join(d, 'cfg.json'), JSON.stringify(cfg));
   const urls = { foundryApi: `${base}/foundry/list`, foundryBase: `${base}/foundry`, nebius: `${base}/nebius`, tts: `${base}/tts`, stt: `${base}/stt`, katana: `${base}/katana`, status: 'http://127.0.0.1:3456/teamclaude/status' };
   const env = { PATH: `${bin}:${process.env.PATH}`, HOME: d, CHECK_FM_HOME: d, CHECK_FM_PLAN: join(d, 'forge'), CHECK_FM_CONFIG: join(d, 'cfg.json'),
     CHECK_FM_URLS: JSON.stringify(urls), CHECK_FM_PACE_MS: '0', CHECK_FM_RATE_WAIT_MS: '0', CHECK_FM_OUT: join(d, 'forge', 'direct.json'), CHECK_FM_NOW_MS: String(FM_NOW), ...extraEnv };
   const out = await new Promise((res) => execFile('node', [join(C, 'forge-models.mjs')], { env, encoding: 'utf8', timeout: 60_000 }, (e, so) => res(so)));
-  srv.close(); thief.close();
+  srv.close(); srv2.close(); thief.close();
   return { out, calls: readFileSync(log, 'utf8'), hits, vendorHeaders, stolen, direct: existsSync(join(d, 'forge', 'direct.json')) ? JSON.parse(readFileSync(join(d, 'forge', 'direct.json'), 'utf8')) : null };
 }
 const DEPLOYS = [{ id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', status: 'succeeded' }, { id: 'gpt-image-1.5', model: 'gpt-image-1.5', status: 'succeeded' }];
@@ -366,7 +368,7 @@ test('forge-models collect: one inference call per vendor provider; a second is 
   const row = (base, id, provider, probe) => ({ id, label: id, provider, modality: ['llm'], policy: 'vendor-direct', vault: 'k', instrument: 'x',
     probe: { url: `${base}/vendor/${id}`, header: 'Authorization', scheme: 'Bearer ', ...probe } });
   const post = { expect: 'choices', body: { model: 'm', max_tokens: 2 } };
-  const vendors = (base) => [row(base, 'pa', 'Paid Co', post), row(base, 'pb', 'paid co', post), row(base, 'pc', 'Other Co', post),
+  const vendors = (base, base2) => [row(base, 'pa', 'Paid Co', post), row(base, 'pb', 'paid co', post), row(base2, 'pc', 'Other Co', post),
     row(base, 'list', 'Paid Co', { expect: 'transcripts', allowEmpty: true })];
   const r = await fmCollect({ deployments: DEPLOYS, vendors, vaultList });
   const real = (h) => h.authorization === 'Bearer testkey123';
@@ -374,6 +376,57 @@ test('forge-models collect: one inference call per vendor provider; a second is 
   assert.equal(r.vendorHeaders.filter((h) => h.method === 'POST' && real(h)).length, 2, 'one inference call each for two providers');
   assert.ok(r.hits.some((h) => h.startsWith('/vendor/list')), 'a free list from the same provider is still read');
   assert.equal(r.direct.models.find((m) => m.name === 'pb').error, 'second paid call');
+});
+
+// #231 r1 B2: a paid call is one call. A gateway provider listed `one: true` gets exactly one attempt (no retry on any
+// answer); the vendor cap is keyed on the probe's host (and the provider), so a second row with another label on the same
+// host is refused; and the gateway and the vendors share one count per provider per run.
+test('forge-models collect: a gateway provider on credit (one: true) gets exactly one attempt, whatever it answers (#231 r1 B2)', async () => {
+  for (const err of ['rate_limited', 'upstream', 'timeout_or_unreachable', 'gibberish']) {
+    const r = await fmCollect({ deployments: DEPLOYS, probeProviders: { local: { why: 'on credit', one: true } }, gatewayError: err });
+    assert.equal((r.calls.match(/^forge probe local\//gm) || []).length, 1, `one: true and ${err}: one attempt`);
+  }
+  const free = await fmCollect({ deployments: DEPLOYS, gatewayError: 'upstream' });
+  assert.equal((free.calls.match(/^forge probe local\//gm) || []).length, 2, 'a free route keeps its one retry (control)');
+});
+
+test('forge-models collect: the vendor paid cap is keyed on the host: another label, or none, on the same host is a second paid call (#231 r1 B2)', async () => {
+  const vaultList = [{ type: 1, name: 'k', login: { password: 'PW-SECRET-2', uris: [] } }];
+  const post = { expect: 'choices', body: { model: 'm', max_tokens: 2 } };
+  const row = (base, id, provider) => ({ id, label: id, ...(provider ? { provider } : {}), modality: ['llm'], policy: 'vendor-direct', vault: 'k', instrument: 'x',
+    probe: { url: `${base}/vendor/${id}`, header: 'Authorization', scheme: 'Bearer ', ...post } });
+  const vendors = (base, base2) => [row(base, 'pa', 'Paid Co'), row(base, 'pd', 'A Different Label'), row(base, 'pn', null), row(base2, 'pc', 'Other Co')];
+  const r = await fmCollect({ deployments: DEPLOYS, vendors, vaultList });
+  assert.deepEqual(r.hits.filter((h) => /^\/vendor\/(pd|pn)/.test(h)), [], 'nothing sent for the second and third rows on the first host');
+  for (const id of ['pd', 'pn']) assert.equal(r.direct.models.find((m) => m.name === id).error, 'second paid call', id);
+  assert.equal(r.vendorHeaders.filter((h) => h.method === 'POST' && h.authorization === 'Bearer testkey123').length, 2, 'one call per host');
+});
+
+test('forge-models collect: the gateway and the vendors share one paid count per provider per run (#231 r1 B2)', async () => {
+  const vaultList = [{ type: 1, name: 'k', login: { password: 'PW-SECRET-2', uris: [] } }];
+  const vendors = (base, base2) => [{ id: 'nb', label: 'nb', provider: 'Nebius', modality: ['llm'], policy: 'vendor-direct', vault: 'k', instrument: 'x',
+    probe: { url: `${base2}/vendor/nb`, header: 'Authorization', scheme: 'Bearer ', expect: 'choices', body: { model: 'm', max_tokens: 2 } } }];
+  const r = await fmCollect({ deployments: DEPLOYS, vendors, vaultList, probeProviders: { local: { why: 'x' }, nebius: { why: 'on credit', one: true } } });
+  assert.equal((r.calls.match(/^forge probe nebius\//gm) || []).length, 1, 'the gateway spends the provider its one call');
+  assert.deepEqual(r.hits.filter((h) => h.startsWith('/vendor/nb')), [], 'so the vendor row for the same provider sends nothing');
+  assert.equal(r.direct.models.find((m) => m.name === 'nb').error, 'second paid call');
+});
+
+// #231 r1 B1, the gateway side: an azure_ai upstream or an azure/foundry/microsoft provider is an Azure route
+test('forge-models: azureRoute and probePolicy know azure_ai, foundry and microsoft providers; a model named microsoft/* elsewhere is not Azure (#231 r1 B1)', async () => {
+  const { azureRoute, probePolicy } = await import(join(C, 'forge-models.mjs'));
+  for (const m of [{ provider: 'azure', upstream: '' }, { provider: 'azure_ai', upstream: '' }, { provider: 'local', upstream: 'azure_ai/gpt-x' },
+    { provider: 'litellm', upstream: 'azure/gpt-x' }, { provider: 'foundry', upstream: 'openai/x' }, { provider: 'microsoft', upstream: '' }, { provider: 'Azure-AI', upstream: '' }])
+    assert.equal(azureRoute(m), true, JSON.stringify(m));
+  for (const m of [{ provider: 'nebius', upstream: 'nebius/microsoft/Phi-4' }, { provider: 'local', upstream: 'openai/qwen' }, { provider: 'bedrock', upstream: 'bedrock/amazon.nova' }])
+    assert.equal(azureRoute(m), false, JSON.stringify(m));
+  for (const p of ['azure', 'azure-ai', 'foundry', 'msft-azure', 'microsoft', 'azurefoundry'])
+    assert.deepEqual(probePolicy({ probeProviders: { [p]: { why: 'x' } } }).bad, [`probeProviders.${p}`], p);
+  const off = { ok: false, error: 'not probed: azure off' };
+  const rows = [{ name: 'x/ai', provider: 'azure_ai', enabled: true, mode: 'chat', upstream: 'azure_ai/gpt-x' },
+    { name: 'x/lite', provider: 'litellm', enabled: true, mode: 'chat', upstream: 'azure_ai/m' }];
+  const r = fm(fmIn({ registry: [...fmIn().registry, ...rows], gatewayProbes: { ...fmIn().gatewayProbes, 'x/ai': off, 'x/lite': off } }));
+  assert.match(r.line, /^CHECK forge-models fail · .*Azure is off \(2026-12-26\) but the gateway enables: x\/ai, x\/lite/);
 });
 
 test('forge-models: an Azure route the gateway still enables fails; a paid route left unprobed is noted, not dead', () => {
@@ -507,6 +560,27 @@ test('forge-models vendors: vendorSpec takes https only (no credentials in the U
     { url: 'https://eastus.tts.speech.microsoft.com/cognitiveservices/v1' }, { url: 'https://x.openai.azure.com/v1/models' }, { url: 'https://login.microsoftonline.com/x' }])
     assert.equal(vendorSpec({ ...ok, ...bad }), null, JSON.stringify(bad));
   assert.ok(vendorSpec({ ...ok, url: 'https://azure.com.example.org/v1/models' }), 'a lookalike name that is not an Azure host is judged as any other');
+});
+
+// #231 r1 B1: the host is normalised before the match (case, trailing dots, a %2e, fullwidth letters), the match covers
+// every Azure/Microsoft cloud suffix the review listed, and an IP literal is refused unless it is a private address set local
+test('forge-models vendors: the Azure/Microsoft refusal normalises the host and covers every listed suffix; IP literals are refused (#231 r1 B1)', async () => {
+  const { vendorSpec, azureHost } = await import(join(C, 'forge-models.mjs'));
+  const ok = { url: 'https://api.example.com/v1/models', header: 'Authorization', scheme: 'Bearer ', expect: 'data' };
+  const azure = ['https://x.cognitiveservices.azure.com./v1', 'https://westus.tts.speech.microsoft.com./x', 'https://x.cognitiveservices.azure.com%2e/v1',
+    'https://X.CognitiveServices.Azure.COM/v1', 'https://x.\uFF41\uFF5A\uFF55\uFF52\uFF45.com/v1', 'https://azure.us./x',
+    'https://x.azure.us/v1', 'https://x.azure.cn/v1', 'https://x.cognitiveservices.azure.us/v1', 'https://x.azurewebsites.net/v1', 'https://x.azurefd.net/v1',
+    'https://x.cloudapp.net/v1', 'https://x.trafficmanager.net/v1', 'https://x.azurecontainerapps.io/v1', 'https://x.msappproxy.net/v1',
+    'https://api.cognitive.microsofttranslator.com/translate', 'https://microsofttranslator.com/x'];
+  for (const u of azure) { assert.equal(azureHost(u), true, `azureHost ${u}`); assert.equal(vendorSpec({ ...ok, url: u }), null, `vendorSpec ${u}`); }
+  for (const u of ['https://20.42.65.92/v1', 'https://[2603:1030:20e:3::23c]/v1', 'https://0x14.0x2a.0x41.0x5c/v1', 'https://338313564/v1', 'https://10.0.0.5/v1'])
+    assert.equal(vendorSpec({ ...ok, url: u }), null, `an IP literal is refused: ${u}`);
+  assert.ok(vendorSpec({ ...ok, url: 'https://10.0.0.5:8091/v1/models', local: true }), 'a private address configured as local');
+  assert.ok(vendorSpec({ ...ok, url: 'https://[fd00::5]/v1', local: true }), 'a ULA address configured as local');
+  for (const u of ['https://20.42.65.92/v1', 'https://8.8.8.8/v1', 'https://api.example.com/v1'])
+    assert.equal(vendorSpec({ ...ok, url: u, local: true }), null, `local is only for a private address literal: ${u}`);
+  for (const u of ['https://azure.com.example.org/v1', 'https://notazure.com/v1', 'https://microsofttranslator.com.example.org/v1', 'https://example.us/v1'])
+    assert.ok(vendorSpec({ ...ok, url: u }), `not Azure: ${u}`);
 });
 
 test('forge-models collect: vendor keys go in the configured header only, never argv; the vault list keeps names, not passwords', async () => {

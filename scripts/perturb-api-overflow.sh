@@ -65,7 +65,7 @@ run "M3 no overflow at the dry-pool point" "$S" \
 run "M4 no overflow after a seat's long 429" "$S" \
   '      if (await maybeApiOverflow(req, res, body, ctx, accountManager)) return;' '      void 0;'
 run "M5 an API failure is relayed" "$S" \
-  '  if (failure || (errText == null && (r.status === 400 || r.status === 402))) {' '  if (false) {'
+  '  if (failure || (errText == null && (r.status === 400 || r.status === 402 || r.status === 422 || r.status === 429))) {' '  if (false) {'
 run "M6 a redirect is followed" "$S" \
   "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded, bearer: base != null }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'error' });" \
   "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded, bearer: base != null }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'follow' });"
@@ -92,7 +92,7 @@ run "A6 a stream's output tokens are not read" "$L" \
 run "A7 any POST path goes on the key" "$L" \
   "  return method === 'POST' && /^\\/v1\\/messages(\\/count_tokens)?(\\?|\$)/.test(String(url || ''));" "  return method === 'POST';"
 run "A8 on without overflow.enabled" "$L" \
-  "  const enabled = !!(o && typeof o === 'object' && o.enabled === true);" '  const enabled = !!o;'
+  "  const asked = !!(o && typeof o === 'object' && o.enabled === true);" '  const asked = !!o;'
 run "A11 no default key file" "$L" \
   "  const keyFile = enabled ? (named || defaultKeyFile || defaultOverflowKeyFile()) : null;" '  const keyFile = enabled ? named : null;'
 run "A9 today never rolls over" "$L" \
@@ -109,7 +109,7 @@ run "B3 a buffered 400 is not relayed to the client" "$S" \
 run "E1 a decoded body keeps its content-encoding (module)" "$L" \
   "  if (decoded) delete out['content-encoding'];" '  void 0;'
 run "E2 a decoded body keeps its content-encoding (proxy)" "$S" \
-  '    const decoded = !!ctx.familyDropEncoding && plainJsonBody(body);' '    const decoded = false;'
+  '    const decoded = (!!ctx.familyDropEncoding || !!ctx.overflowRewritten) && plainJsonBody(body);' '    const decoded = !!ctx.overflowRewritten && plainJsonBody(body);'
 run "C1 the daily cap is not checked" "$S" \
   '  if (p.dailyUsdCap != null && st && st.todayApiUsd() >= p.dailyUsdCap) {' '  if (false) {'
 run "C2 the cap line is written on every request" "$S" \

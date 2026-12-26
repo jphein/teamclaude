@@ -15,6 +15,14 @@ function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 }
 
+// close() alone leaves open a connection whose request is still arriving, and
+// once the server is closed nothing times it out: one such connection from
+// another process keeps this file from ever exiting.
+function shutdown(server) {
+  server.closeAllConnections();
+  server.close();
+}
+
 const CONFIG = { proxy: { apiKey: 'tc-test' }, upstream: 'https://api.anthropic.com' };
 const ACCTS = [
   { name: 'alice@example.com', type: 'apikey', apiKey: 'k1', accountUuid: 'aaaaaaaa-0000-0000-0000-000000000001' },
@@ -37,7 +45,7 @@ async function withServer(fn, hooks = {}) {
   try {
     await fn(am, port, proxy);
   } finally {
-    proxy.close();
+    shutdown(proxy);
   }
 }
 
@@ -134,7 +142,7 @@ test('switching to a disabled account succeeds but reports it as ineligible', as
     // Proof the report is not pedantic: the next selection abandons the choice.
     assert.equal(am.getActiveAccount().name, 'live@example.com');
   } finally {
-    proxy.close();
+    shutdown(proxy);
   }
 });
 
@@ -169,7 +177,7 @@ test('a switch that priority will immediately override is reported as ineligible
     // Proof the report is not pedantic: selection hands it straight back.
     assert.equal(am.getActiveAccount().name, 'high@example.com');
   } finally {
-    proxy.close();
+    shutdown(proxy);
   }
 });
 
@@ -187,7 +195,7 @@ test('switching to the highest-priority account is eligible', async () => {
     assert.equal(res.body.reason, undefined);
     assert.equal(am.getActiveAccount().name, 'high@example.com');
   } finally {
-    proxy.close();
+    shutdown(proxy);
   }
 });
 
@@ -228,7 +236,7 @@ test('a successful switch is logged, and says so when the target is ineligible',
     await post(port, JSON.stringify({ account: 'off@example.com' }));
   } finally {
     console.log = origLog;
-    proxy.close();
+    shutdown(proxy);
   }
   assert.ok(lines.some(l => l.includes('live@example.com') && /switch/i.test(l)), lines.join(' | '));
   const offLine = lines.find(l => l.includes('off@example.com'));

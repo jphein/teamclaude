@@ -91,6 +91,7 @@ async function setup({ exhausted = true, overflow = undefined, apiMode = 'json',
       body: JSON.stringify(body),
     }),
     quota: () => fetch(`http://127.0.0.1:${port}/teamclaude/quota`, { headers: { 'x-api-key': 'k' } }).then((r) => r.json()),
+    status: () => fetch(`http://127.0.0.1:${port}/teamclaude/status`, { headers: { 'x-api-key': 'k' } }).then((r) => r.json()),
     close() { console.log = orig; console.error = origErr; proxy.close(); api.close(); seat.close(); local.close(); elsewhere.close(); fs.rmSync(kf.dir, { recursive: true, force: true }); },
   };
 }
@@ -126,6 +127,8 @@ test('pool walled: the request goes to the API with x-api-key and no OAuth, and 
     assert.equal(q.overflow.today.api.requests, 1);
     assert.equal(q.overflow.since_start.pool.requests, 0);
     assert.equal(q.overflow.since_start.api_share, 1);
+    const st = await t.status();
+    assert.equal(st.overflow.since_start.api.requests, 1, '/teamclaude/status carries it too (the dashboard reads status)');
     assert.ok(t.logs.some((l) => /API OVERFLOW: no Claude seat can serve/.test(l)), t.logs.join('\n'));
     noKeyInLogs(t);
   } finally { t.close(); }

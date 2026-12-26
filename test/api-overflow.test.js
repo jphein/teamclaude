@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { overflowPolicy, overflowAllowsClient, readOverflowKey, isOverflowPath, overflowHeaders, overflowFailed, UsageTap, RouteStats, API_ORIGIN } from '../src/api-overflow.js';
+import { overflowText } from '../src/dashboard.js';
 
 // The key here is an obvious fake that matches no real key pattern.
 const FAKE_KEY = 'fake-overflow-key-for-tests-only';
@@ -115,4 +116,14 @@ test('RouteStats: by route, since start and today; today rolls over at local mid
   assert.equal(snap.today.api.requests, 0, 'today starts empty');
   assert.equal(snap.since_start.api.requests, 2, 'since start keeps it');
   assert.equal(snap.key_file_ok, false);
+});
+
+test('overflowText: nothing when off and unused; pool vs API with the share, today and since start', () => {
+  assert.equal(overflowText(null), null);
+  assert.equal(overflowText({ enabled: false, since_start: { api: { requests: 0 } } }), null);
+  const b = { pool: { requests: 3, input_tokens: 1200, output_tokens: 300 }, api: { requests: 1, input_tokens: 2_000_000, output_tokens: 500_000 }, api_share: 0.25 };
+  assert.equal(overflowText({ enabled: true, key_file_ok: true, today: b, since_start: b }),
+    'API overflow on · today pool 3 req / 2k tok, API 1 req / 2.5M tok (25% API) · since start pool 3 req / 2k tok, API 1 req / 2.5M tok (25% API)');
+  assert.match(overflowText({ enabled: true, key_file_ok: false, today: {}, since_start: {} }), /^API overflow on, key file unusable · today pool 0 req \/ 0 tok, API 0 req \/ 0 tok \(0% API\)/);
+  assert.match(overflowText({ enabled: false, since_start: { api: { requests: 2 } }, today: {} }), /^API overflow off · /, 'off now but used earlier: still shown');
 });

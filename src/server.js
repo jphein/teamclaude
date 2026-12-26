@@ -1267,7 +1267,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         const fable = familyStatus(config, 'fable', familyStats.fable);
         const mythos = familyStatus(config, 'mythos', familyStats.mythos);
         const failover = failoverState.snapshot(failoverPolicy(config));
-        res.end(JSON.stringify({ ...extra, ...status, caller: callerView(req.tcClient, sso, auth.scope), fable, mythos, failover, tunnels: tunnelStats.snapshot(), upstreamPool: upstreamPoolStatus(), mitm: { servedCa: servedMitmCa }, drain: drain.status() }, null, 2));
+        res.end(JSON.stringify({ ...extra, ...status, caller: callerView(req.tcClient, sso, auth.scope), fable, mythos, failover, overflow: routeStats.snapshot(overflowPolicy(config)), tunnels: tunnelStats.snapshot(), upstreamPool: upstreamPoolStatus(), mitm: { servedCa: servedMitmCa }, drain: drain.status() }, null, 2));
         return;
       }
 

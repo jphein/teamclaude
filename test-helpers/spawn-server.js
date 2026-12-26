@@ -185,16 +185,16 @@ export async function spawnServer({ config: buildConfig, dir, env = {}, args = [
     await writeFile(configPath, JSON.stringify(config));
 
     signal?.throwIfAborted();
-    const { child, exited, output } = spawnChild(configPath, env, args);
+    const { child, exited, bound, output } = spawnChild(configPath, env, args, port);
     let done = false;
     exited.then(() => { done = true; });
     const onAbort = () => { void stop(child, exited); };
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    // Readiness is a status reply carrying the child's OWN pid. A 200 from a
-    // server with a different pid is the wrong-server case: keep polling — the
-    // child cannot come up on a taken port, so it will exit and end the wait.
-    const status = await waitForStatus(port, s => s?.server?.pid === child.pid, { stopWhen: () => done });
+    // Status is asked only once the child says it holds the port. Before that
+    // the port may be a neighbor's, and a stub there would count the polls as
+    // requests. Readiness is then a status reply carrying the child's OWN pid.
+    const status = await bound && await waitForStatus(port, s => s?.server?.pid === child.pid, { stopWhen: () => done });
     signal?.removeEventListener('abort', onAbort);
     // An abort that came as the child's ready reply arrived has begun stopping
     // it: reject rather than hand back a child on its way out.
@@ -216,7 +216,7 @@ export async function spawnServer({ config: buildConfig, dir, env = {}, args = [
   throw new Error(`server lost the port race ${MAX_ATTEMPTS} times\n${failures.join('\n')}`);
 }
 
-function spawnChild(configPath, extraEnv, args) {
+function spawnChild(configPath, extraEnv, args, port) {
   // The child must not inherit a proxy from the shell (see test/README.md),
   // nor a bind address: status is polled on 127.0.0.1, and a child bound
   // elsewhere leaves that port to a neighbor, which would get the polls. Any
@@ -230,10 +230,22 @@ function spawnChild(configPath, extraEnv, args) {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
+  let stdout = '';
+  // The headless banner's Bind line, printed once listen() has succeeded. Only
+  // a whole stdout line that starts with it counts: an account name can carry
+  // the same text into a warning printed before the bind.
+  const listening = new RegExp(`^  Bind: +\\S+:${port}(?: |$)`, 'm');
+  /** @type {(bound: boolean) => void} */
+  let markBound = () => {};
+  const bound = new Promise(resolve => { markBound = resolve; });
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
-  child.stdout.on('data', c => { output += c; });
-  child.stderr.on('data', c => { output += c; });
+  child.stdout.on('data', (/** @type {string} */ c) => {
+    output += c;
+    stdout += c;
+    if (listening.test(stdout.slice(0, stdout.lastIndexOf('\n') + 1))) markBound(true);
+  });
+  child.stderr.on('data', (/** @type {string} */ c) => { output += c; });
   // Attached at spawn, not at stop(): Node does not replay 'exit' to late
   // listeners, so a child that died before stop() ran (startup port race,
   // mid-test crash) would otherwise hang the await. 'close' rather than 'exit'
@@ -244,7 +256,8 @@ function spawnChild(configPath, extraEnv, args) {
     child.once('close', (code, signal) => resolve({ code, signal }));
     child.once('error', err => resolve({ code: null, signal: null, error: err }));
   });
-  return { child, exited, output: () => output };
+  exited.then(() => markBound(false));
+  return { child, exited, bound, output: () => output };
 }
 
 // SIGTERM, escalate to SIGKILL after a few seconds, await exit. Safe on a

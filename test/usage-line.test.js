@@ -1,7 +1,9 @@
 // scripts/usage-line.mjs: the daily seat and API usage line (used-down measurement before seats are cancelled).
 // Seats are labelled seat1..N by first sight and the label is kept in a state map, so no account name is ever
-// printed or written; an unmeasured value is "?" and never 0; the API credit is read from the credit check's
-// result file when it is fresh and well formed, and otherwise the line says it is not measurable and why.
+// printed or written; an unmeasured value is "?" and never 0. Two money fields, each named for what it measures:
+// the forge gateway's Anthropic credit (its LiteLLM provider budget, read from the gateway credit check's result when
+// fresh and well formed), and the Anthropic API key spend, not measurable until an Admin key or the overflow's own
+// counters exist. Neither is ever called plain "API credit".
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, utimesSync, existsSync, rmSync, statSync } from 'node:fs';
@@ -69,12 +71,15 @@ test('a fresh credit check result gives the credit left; a stale, missing or mal
   try {
     const f = join(d, 'credit.line');
     assert.equal(readCredit(f, NOW).measurable, false);
-    assert.match(readCredit(f, NOW).reason, /no admin key/);
+    assert.match(readCredit(f, NOW).reason, /no credit check result/);
     writeFileSync(f, CREDIT + '\n');
     utimesSync(f, (NOW - H) / 1000, (NOW - H) / 1000);
     const ok = readCredit(f, NOW);
     assert.deepEqual([ok.measurable, ok.left_usd, ok.total_usd], [true, 118.96, 580]);
-    assert.match(formatLine(buildUsage(quota([]), ok, new Map(), NOW)), /API credit: \$118\.96 of \$580\.00 left/);
+    const okLine = formatLine(buildUsage(quota([]), ok, new Map(), NOW));
+    assert.match(okLine, /forge gateway credit \(LiteLLM anthropic budget\): \$118\.96 of \$580\.00 left/);
+    assert.ok(!/API credit/.test(okLine), 'the gateway budget is not labelled API credit');
+    assert.match(okLine, /Anthropic API key spend: not measurable \(no Admin key; no overflow counters yet\)/);
     utimesSync(f, (NOW - 30 * H) / 1000, (NOW - 30 * H) / 1000);
     assert.match(readCredit(f, NOW).reason, /30 h old/);
     writeFileSync(f, 'garbage\n');
@@ -82,7 +87,11 @@ test('a fresh credit check result gives the credit left; a stale, missing or mal
     writeFileSync(f, CREDIT + '\n' + CREDIT + '\n');
     assert.equal(readCredit(f, NOW).measurable, false);
   } finally { rmSync(d, { recursive: true, force: true }); }
-  assert.match(formatLine(buildUsage(quota([]), { measurable: false, reason: 'r' }, new Map(), NOW)), /API credit: not measurable \(r\)/);
+  const off = buildUsage(quota([]), { measurable: false, reason: 'r' }, new Map(), NOW);
+  assert.match(formatLine(off), /forge gateway credit \(LiteLLM anthropic budget\): not measurable \(r\)/);
+  assert.equal(off.anthropic_api_key_spend.measurable, false);
+  assert.match(off.gateway_credit.what, /forge gateway/);
+  assert.equal(off.api_credit, undefined);
 });
 
 test('the run prints one line, writes the day file and keeps labels across runs; no name on disk', () => {

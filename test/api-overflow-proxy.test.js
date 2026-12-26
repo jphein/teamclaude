@@ -26,11 +26,13 @@ function keyFile(mode = 0o600, content = `${FAKE_KEY}\n`) {
   return { dir, file };
 }
 
-async function setup({ exhausted = true, overflow = undefined, apiMode = 'json', apiStatus = 200, apiError = null, failover = null, keyMode = 0o600, keyPath = undefined, seatStatus = 200, seatRetryAfter = '3600', accounts = null, extra = {}, capped = false } = {}) {
+async function setup({ exhausted = true, overflow = undefined, apiMode = 'json', apiStatus = 200, apiError = null, failover = null, keyMode = 0o600, keyPath = undefined, seatStatus = 200, seatRetryAfter = '3600', accounts = null, extra = {}, capped = false, seatCap = null } = {}) {
   const kf = keyFile(keyMode);
   const apiSeen = []; const seatSeen = []; const localSeen = []; const elsewhereSeen = [];
   const elsewhere = http.createServer((req, res) => { elsewhereSeen.push({ url: req.url, headers: req.headers }); req.resume(); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"type":"message","content":[]}'); });
   const ep = await listen(elsewhere);
+  /** @type {any[]} */
+  const hung = [];
   const api = http.createServer((req, res) => {
     let raw = ''; req.on('data', (c) => { raw += c; }); req.on('end', () => {
       apiSeen.push({ url: req.url, method: req.method, headers: req.headers, body: raw });
@@ -38,6 +40,21 @@ async function setup({ exhausted = true, overflow = undefined, apiMode = 'json',
       if (apiStatus !== 200) {
         res.writeHead(apiStatus, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ type: 'error', error: apiError ?? { type: apiStatus === 404 ? 'not_found_error' : 'invalid_request_error', message: `model: ${JSON.parse(raw).model}` } }));
+        return;
+      }
+      if (apiMode === 'bare-cut') {
+        // a 200 and its headers, then the connection drops before any event: no usage was read.
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'request-id': 'req_api_1' });
+        res.flushHeaders();
+        setTimeout(() => res.socket?.destroy(), 30);
+        return;
+      }
+      if (apiMode === 'hang' || apiMode === 'cut') {
+        // message_start (a large prompt), then nothing: 'hang' never ends, 'cut' drops the connection.
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'request-id': 'req_api_1' });
+        res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'm1', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [], usage: { input_tokens: 200000, output_tokens: 1 } } })}\n\n`);
+        if (apiMode === 'cut') setTimeout(() => res.socket?.destroy(), 30);
+        else hung.push(res);
         return;
       }
       if (apiMode === 'sse') {
@@ -71,6 +88,7 @@ async function setup({ exhausted = true, overflow = undefined, apiMode = 'json',
   });
   const [ap, sp, lp] = [await listen(api), await listen(seat), await listen(local)];
   const am = new AccountManager(accounts ?? [{ name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }], 0.98);
+  if (seatCap != null) am.accounts[0].maxUsage = seatCap;
   if (exhausted) { am.accounts[0].quota.unified5h = 1; am.accounts[0].quota.unified5hReset = Date.now() + 3 * 3600_000; am.accounts[0].probing = false; }
   // Stopped only by the operator's own usage cap: under its quota, over its maxUsage.
   if (capped) { am.accounts[0].maxUsage = 0.5; Object.assign(am.accounts[0].quota, { unified5h: 0.6, unified5hReset: Date.now() + 3 * 3600_000, unified7d: 0.6, unified7dReset: Date.now() + 72 * 3600_000 }); am.accounts[0].probing = false; }
@@ -89,8 +107,8 @@ async function setup({ exhausted = true, overflow = undefined, apiMode = 'json',
   const port = await listen(proxy);
   return {
     am, apiSeen, seatSeen, localSeen, elsewhereSeen, logs, kf,
-    post: (body = MSG, headers = {}) => fetch(`http://127.0.0.1:${port}/v1/messages?beta=true`, {
-      method: 'POST',
+    post: (body = MSG, headers = {}, signal = undefined) => fetch(`http://127.0.0.1:${port}/v1/messages?beta=true`, {
+      method: 'POST', signal,
       headers: { 'content-type': 'application/json', 'x-api-key': 'k', authorization: 'Bearer client-oauth-token', 'anthropic-version': '2023-06-01', 'anthropic-beta': 'oauth-2025-04-20,some-beta-flag', cookie: 'c=1', ...headers },
       body: JSON.stringify(body),
     }),
@@ -99,7 +117,7 @@ async function setup({ exhausted = true, overflow = undefined, apiMode = 'json',
     }),
     quota: () => fetch(`http://127.0.0.1:${port}/teamclaude/quota`, { headers: { 'x-api-key': 'k' } }).then((r) => r.json()),
     status: () => fetch(`http://127.0.0.1:${port}/teamclaude/status`, { headers: { 'x-api-key': 'k' } }).then((r) => r.json()),
-    close() { console.log = orig; console.error = origErr; proxy.close(); api.close(); seat.close(); local.close(); elsewhere.close(); fs.rmSync(kf.dir, { recursive: true, force: true }); },
+    close() { console.log = orig; console.error = origErr; for (const h of hung) h.destroy(); proxy.closeAllConnections?.(); api.closeAllConnections?.(); proxy.close(); api.close(); seat.close(); local.close(); elsewhere.close(); fs.rmSync(kf.dir, { recursive: true, force: true }); },
   };
 }
 const MSG = { model: 'claude-opus-5-5', max_tokens: 20, messages: [{ role: 'user', content: 'hi' }] };
@@ -475,4 +493,84 @@ test('an unusable key file or a failing API is logged once per reason, not once 
     assert.equal(u.apiSeen.length, 3, 'every request still tries the API');
     assert.equal(u.logs.filter((l) => /API overflow: the API answered 503/.test(l)).length, 1, u.logs.join('\n'));
   } finally { u.close(); }
+});
+
+test('a spent seat that also carries an operator cap is a wall: the overflow serves (round 2 B1)', async () => {
+  const t = await setup({ seatCap: 0.9 });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.equal(res.headers.get('x-teamclaude-overflow'), 'api', 'maxUsage 0.9 with the five-hour window at 1.0: walled by its own quota');
+    assert.equal(t.apiSeen.length, 1);
+  } finally { t.close(); }
+});
+
+test('a capped seat with quota left still holds the overflow back (the B1 control)', async () => {
+  const t = await setup({ exhausted: false, capped: true });
+  try {
+    await (await t.post()).text();
+    assert.equal(t.apiSeen.length, 0);
+  } finally { t.close(); }
+});
+
+/** Post a streamed request, read until the first bytes arrive, then drop it. @param {any} t */
+async function postAndDrop(t) {
+  const ac = new AbortController();
+  const res = await t.post({ ...MSG, stream: true }, {}, ac.signal);
+  if (res.headers.get('x-teamclaude-overflow') !== 'api') { await res.text(); return res; }
+  const reader = res.body.getReader();
+  await reader.read();
+  ac.abort();
+  await reader.cancel().catch(() => {});
+  return res;
+}
+
+test('streams dropped by the client are counted, so the daily cap holds (round 2 B2)', async () => {
+  const kf = keyFile();
+  const t = await setup({ apiMode: 'hang', overflow: { enabled: true, keyFile: kf.file, dailyUsdCap: 0.01 } });
+  try {
+    for (let i = 0; i < 5; i++) {
+      await postAndDrop(t);
+      for (let w = 0; w < 50 && (await t.quota()).overflow.today.api.requests < 1; w++) await new Promise((r) => setTimeout(r, 20));
+    }
+    const q = await t.quota();
+    assert.ok(q.overflow.today.api.usd > 0, `today_usd=${q.overflow.today.api.usd}`);
+    assert.ok(q.overflow.today.api.input_tokens >= 200000, 'the input tokens message_start reported');
+    assert.equal(q.overflow.capped, true);
+    assert.equal(t.apiSeen.length, 1, 'past the cap, the next four take the usual path');
+  } finally { t.close(); fs.rmSync(kf.dir, { recursive: true, force: true }); }
+});
+
+test('a stream the API cuts midway is counted too', async () => {
+  const t = await setup({ apiMode: 'cut' });
+  try {
+    const res = await t.post({ ...MSG, stream: true });
+    await res.text().catch(() => {});
+    let q;
+    for (let w = 0; w < 50; w++) { q = await t.quota(); if (q.overflow.today.api.requests >= 1) break; await new Promise((r) => setTimeout(r, 20)); }
+    assert.equal(q.overflow.today.api.requests, 1);
+    assert.ok(q.overflow.today.api.usd > 0);
+  } finally { t.close(); }
+});
+
+test('a 2xx cut before any usage arrives counts the request body estimate, never 0', async () => {
+  const t = await setup({ apiMode: 'bare-cut' });
+  try {
+    // The proxy destroys the client socket on a midway failure, so the fetch itself may reject.
+    const res = await t.post({ ...MSG, stream: true }).catch(() => null);
+    await res?.text().catch(() => {});
+    let q;
+    for (let w = 0; w < 50; w++) { q = await t.quota(); if (q.overflow.today.api.requests >= 1) break; await new Promise((r) => setTimeout(r, 20)); }
+    assert.equal(q.overflow.today.api.requests, 1);
+    assert.ok(q.overflow.today.api.input_tokens > 0, 'the body-size estimate');
+    assert.ok(q.overflow.today.api.usd > 0);
+  } finally { t.close(); }
+});
+
+test('unavailableReason with ignoreCap sets the advisor family cap aside too', () => {
+  const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }], 0.98);
+  const a = am.accounts[0];
+  am._familyCapExceeded = (_acct, model) => (model === 'claude-fable-5' ? 'usage' : null);
+  assert.notEqual(am.unavailableReason(a, 'claude-opus-5-5', 'claude-fable-5'), null, 'the control: the advisor cap stops it');
+  assert.equal(am.unavailableReason(a, 'claude-opus-5-5', 'claude-fable-5', { ignoreCap: true }), null);
 });

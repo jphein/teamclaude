@@ -415,7 +415,8 @@ export function isOverageHeader(name) {
 // response says `anthropic-ratelimit-unified-status: allowed` and carries none
 // of the per-seat names below. At zero live seats it is a real wall and the
 // upstream headers pass unchanged; an error response (4xx/5xx) always passes
-// unchanged. No config: this is the fleet rule. updateQuota has already read
+// unchanged, and so does a hard-pinned request (/tc-acct/, TC_ACCT, `switch
+// --session`), which rotation cannot move. No config: this is the fleet rule. updateQuota has already read
 // the unfiltered set by the time the client copy is built.
 //
 // The names upstream sends for one seat's plan quota. updateQuota reads the
@@ -6937,7 +6938,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // request's family has a live seat, the client is told `allowed` with no
     // per-seat reset or warning. Counted only when a unified header is present,
     // and after updateQuota above, so this seat's own response is in the count.
+    // A hard pin (/tc-acct/, TC_ACCT, `switch --session`) is left alone: rotation
+    // cannot move it, so its seat's own limit is the true one for it.
     if (upstreamRes.status < 400
+        && ctx.pinnedIndex == null
         && Object.keys(responseHeaders).some((k) => k === POOL_STATUS_HEADER || isPoolDroppedHeader(k))
         && accountManager.liveSeatsForModel(ctx.model) > 0) {
       responseHeaders = poolUnifiedHeaders(responseHeaders);

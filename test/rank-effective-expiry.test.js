@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager, parseCancelAt } from '../src/account-manager.js';
 import { ACCOUNT_FIELDS } from '../src/settings.js';
@@ -9,6 +9,12 @@ import { ACCOUNT_FIELDS } from '../src/settings.js';
 // burns first. With no seat carrying a date, the order is exactly today's.
 
 const H = 3600_000;
+
+// One clock per case: Date is frozen at the case's start, so the fixtures (week(), iso()) and the
+// code under test read the same instant. Two Date.now() reads a millisecond apart made two seats
+// set up alike differ in pressure about 1 run in 32.
+beforeEach(() => { mock.timers.enable({ apis: ['Date'], now: Date.now() }); });
+afterEach(() => { mock.timers.reset(); });
 const OPUS = 'claude-opus-5-5';
 
 /** @param {string} name @param {Record<string, any>} [extra] */

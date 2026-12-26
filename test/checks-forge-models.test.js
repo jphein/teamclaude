@@ -437,6 +437,7 @@ async function fmCollect({ deployments, bwStatus = 'unlocked', claudeCounts = tr
   const base = `http://127.0.0.1:${srv.address().port}`;
   const sh = (name, body) => { writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> '${log}'\n${body}\n`); chmodSync(join(bin, name), 0o755); };
   const registry = { ok: true, models: [
+    { name: 'local/lab-qwen-9b', provider: 'local', enabled: true, upstream: '' },
     { name: 'foundry/gpt-6.1-sol', provider: 'azure', enabled: true, upstream: 'azure/gpt-6.1-sol' },
     { name: 'nebius/glm-5.3', provider: 'nebius', enabled: true, upstream: 'nebius/zai-org/GLM-5.3' },
     ...(anthRow ? [{ name: 'anthropic/claude-opus-5-5', provider: 'anthropic', enabled: true, upstream: 'anthropic/claude-opus-5-5' }] : []) ] };
@@ -467,6 +468,41 @@ for a; do case "$prev" in --model) m=$a;; esac; prev=$a; done; echo "{\\"is_erro
   return { out, calls: readFileSync(log, 'utf8'), hits, vendorHeaders, stolen, direct: existsSync(join(d, 'forge', 'direct.json')) ? JSON.parse(readFileSync(join(d, 'forge', 'direct.json'), 'utf8')) : null };
 }
 const DEPLOYS = [{ id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', status: 'succeeded' }, { id: 'gpt-image-1.5', model: 'gpt-image-1.5', status: 'succeeded' }];
+
+// ---------- Azure off and no paid probe (the owner's order, 2026-12-26 09:28: "stop using azure completely and check to make sure we have
+// nothing spending money after 0 credit")
+test('forge-models collect: Azure off: no az, no Foundry, Speech or Entra request', async () => {
+  const vendors = (base) => [{ id: 'fd', label: 'FD', provider: 'Azure AI Foundry', modality: ['llm'], policy: 'foundry-first-party', instrument: 'x',
+    probe: { url: `${base}/vendor/entra`, header: 'Authorization', scheme: 'Bearer ', expect: 'transcripts', allowEmpty: true, auth: 'entra' } }];
+  const r = await fmCollect({ deployments: DEPLOYS, vendors, vaultList: [] });
+  assert.doesNotMatch(r.calls, /^az /m, 'no az invocation');
+  assert.deepEqual(r.hits.filter((h) => /^\/(foundry|tts|stt|vendor\/entra)/.test(h)), [], 'no Foundry, Speech or Entra request');
+  assert.doesNotMatch(r.calls, /forge probe foundry\//);
+});
+
+test('forge-models collect: no paid probe: Nebius (and every paid gateway route) is never probed; a local route is', async () => {
+  const r = await fmCollect({ deployments: DEPLOYS });
+  assert.doesNotMatch(r.calls, /forge probe nebius\//, 'no Nebius completion');
+  assert.match(r.calls, /forge probe local\/lab-qwen-9b/);
+  assert.ok(r.hits.some((h) => h.startsWith('/nebius')), 'the free catalog list is still read');
+});
+
+test('forge-models: an Azure route the gateway still enables fails; a paid route left unprobed is noted, not dead', () => {
+  const paid = { ok: false, error: 'not probed: paid' }, off = { ok: false, error: 'not probed: azure off' };
+  const probes = { 'local/katana-qwen35-9b': { ok: true }, 'nebius/glm-5.3': paid };
+  const r = fm(fmIn({ gatewayProbes: { ...probes, 'foundry/gpt-6.1-sol': off, 'foundry/gpt-5.4-pro': off } }));
+  assert.match(r.line, /^CHECK forge-models fail · .*Azure is off \(2026-12-26\) but the gateway enables: foundry\/gpt-6\.1-sol, foundry\/gpt-5\.4-pro/);
+  assert.doesNotMatch(r.line, /nebius\/glm-5\.3 \(/);
+  const noAz = fmIn({ registry: fmIn().registry.filter((m) => m.provider !== 'azure'), gatewayProbes: probes });
+  const ok = fm(noAz);
+  assert.match(ok.line, /^CHECK forge-models ok · .*not probed \(paid, no free call\): nebius 1/);
+  assert.doesNotMatch(ok.line + JSON.stringify(ok.direct), /Foundry|azure-speech|foundry-direct/);
+});
+
+test('forge-models: the check names no Azure endpoint and runs no az', () => {
+  const src = readFileSync(join(C, 'forge-models.mjs'), 'utf8');
+  assert.doesNotMatch(src, /cognitiveservices\.azure\.com|speech\.microsoft\.com|run\('az'|foundry\.conf/);
+});
 
 test('forge-models collect: a Foundry deployment that drifted to Claude is never probed, and fails as drift', async () => {
   const r = await fmCollect({ deployments: [{ id: 'gpt-6.1-sol', model: 'claude-opus-5-5', status: 'succeeded' }, DEPLOYS[1]] });

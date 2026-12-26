@@ -92,7 +92,9 @@ run "A6 a stream's output tokens are not read" "$L" \
 run "A7 any POST path goes on the key" "$L" \
   "  return method === 'POST' && /^\\/v1\\/messages(\\/count_tokens)?(\\?|\$)/.test(String(url || ''));" "  return method === 'POST';"
 run "A8 on without overflow.enabled" "$L" \
-  "  const enabled = !!(o && typeof o === 'object' && o.enabled === true && keyFile);" '  const enabled = !!keyFile;'
+  "  const enabled = !!(o && typeof o === 'object' && o.enabled === true);" '  const enabled = !!o;'
+run "A11 no default key file" "$L" \
+  "  const keyFile = enabled ? (named || defaultKeyFile || defaultOverflowKeyFile()) : null;" '  const keyFile = enabled ? named : null;'
 run "A9 today never rolls over" "$L" \
   "    if (d !== this.day) { this.day = d; this.today = { pool: zero(), api: zero() }; }" '    if (d !== this.day) { this.day = d; }'
 run "A10 a key with whitespace inside is used" "$L" \

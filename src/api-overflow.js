@@ -29,20 +29,34 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { getConfigPath } from './config.js';
 
 export const API_ORIGIN = 'https://api.anthropic.com';
 export const OVERFLOW_HEADER = 'x-teamclaude-overflow';
 const MAX_KEY_FILE_BYTES = 4096;
 
 /** @param {any} config */
-export function overflowPolicy(config) {
+/** The key file's name when overflow.keyFile is unset: beside the config, as the other key files are. */
+export const OVERFLOW_KEY_NAME = 'teamclaude-api-overflow.key';
+
+/** The default overflow.keyFile: OVERFLOW_KEY_NAME in the config file's directory. */
+export function defaultOverflowKeyFile() {
+  return path.join(path.dirname(getConfigPath()), OVERFLOW_KEY_NAME);
+}
+
+/**
+ * @param {any} config
+ * @param {string} [defaultKeyFile] the key file when overflow.keyFile is unset (defaultOverflowKeyFile())
+ */
+export function overflowPolicy(config, defaultKeyFile) {
   const o = config?.overflow;
-  const keyFile = typeof o?.keyFile === 'string' && o.keyFile.trim() ? o.keyFile.trim() : null;
-  const enabled = !!(o && typeof o === 'object' && o.enabled === true && keyFile);
+  const enabled = !!(o && typeof o === 'object' && o.enabled === true);
+  const named = typeof o?.keyFile === 'string' && o.keyFile.trim() ? o.keyFile.trim() : null;
+  const keyFile = enabled ? (named || defaultKeyFile || defaultOverflowKeyFile()) : null;
   const names = (/** @type {unknown} */ v) => Array.isArray(v) ? v.filter((c) => typeof c === 'string' && c) : null;
   return {
     enabled,
-    keyFile: enabled ? keyFile : null,
+    keyFile,
     // null = every client (the default once enabled); a list names the only clients
     // ("(shared key)" for the shared proxy key) the overflow may serve.
     clients: names(o?.clients),

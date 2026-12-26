@@ -3,15 +3,18 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { overflowPolicy, overflowAllowsClient, readOverflowKey, isOverflowPath, overflowHeaders, overflowFailed, UsageTap, RouteStats, API_ORIGIN } from '../src/api-overflow.js';
+import { overflowPolicy, defaultOverflowKeyFile, OVERFLOW_KEY_NAME, overflowAllowsClient, readOverflowKey, isOverflowPath, overflowHeaders, overflowFailed, UsageTap, RouteStats, API_ORIGIN } from '../src/api-overflow.js';
 import { overflowText } from '../src/dashboard.js';
 
 // The key here is an obvious fake that matches no real key pattern.
 const FAKE_KEY = 'fake-overflow-key-for-tests-only';
 
-test('overflowPolicy: off unless enabled with a key file; every client by default once on', () => {
+test('overflowPolicy: off unless enabled; the key file defaults beside the config; every client by default once on', () => {
   assert.equal(overflowPolicy({}).enabled, false);
-  assert.equal(overflowPolicy({ overflow: { enabled: true } }).enabled, false, 'no key file');
+  assert.equal(overflowPolicy({}, '/cfg/teamclaude-api-overflow.key').keyFile, null, 'off: no key file named');
+  const dflt = overflowPolicy({ overflow: { enabled: true } }, '/cfg/teamclaude-api-overflow.key');
+  assert.equal(dflt.enabled, true, 'enabled alone is enough');
+  assert.equal(dflt.keyFile, '/cfg/teamclaude-api-overflow.key', 'the default key file');
   assert.equal(overflowPolicy({ overflow: { keyFile: '/k' } }).enabled, false, 'not enabled');
   const p = overflowPolicy({ overflow: { enabled: true, keyFile: ' /run/k ' } });
   assert.equal(p.enabled, true);
@@ -24,6 +27,20 @@ test('overflowPolicy: off unless enabled with a key file; every client by defaul
   assert.equal(overflowAllowsClient(named, 'lane-c'), false);
   assert.equal(overflowAllowsClient(named, 'lane-b'), false);
   assert.equal(overflowAllowsClient(overflowPolicy({ overflow: { enabled: true, keyFile: '/k', excludeClients: ['(shared key)'] } }), null), false);
+});
+
+test('defaultOverflowKeyFile: teamclaude-api-overflow.key in the config file directory', () => {
+  assert.equal(OVERFLOW_KEY_NAME, 'teamclaude-api-overflow.key');
+  const saved = { a: process.env.TEAMROUTER_CONFIG, b: process.env.TEAMCLAUDE_CONFIG };
+  try {
+    delete process.env.TEAMROUTER_CONFIG;
+    process.env.TEAMCLAUDE_CONFIG = '/srv/proxy-cfg/teamclaude.json';
+    assert.equal(defaultOverflowKeyFile(), '/srv/proxy-cfg/teamclaude-api-overflow.key');
+    assert.equal(overflowPolicy({ overflow: { enabled: true } }).keyFile, '/srv/proxy-cfg/teamclaude-api-overflow.key', 'the policy uses it when keyFile is unset');
+    assert.equal(overflowPolicy({ overflow: { enabled: true, keyFile: '/elsewhere/k' } }).keyFile, '/elsewhere/k', 'a named keyFile wins');
+  } finally {
+    for (const [k, v] of [['TEAMROUTER_CONFIG', saved.a], ['TEAMCLAUDE_CONFIG', saved.b]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
 });
 
 test('the API origin is the Anthropic API, a constant', () => {

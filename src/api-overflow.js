@@ -196,7 +196,7 @@ const FORWARD = ['content-type', 'content-encoding', 'accept', 'anthropic-versio
  * When the proxy decoded the body (the family pass), content-encoding no longer
  * describes it and is not sent.
  * @param {Record<string, string|string[]|undefined>} reqHeaders @param {string} key
- * @param {{ decoded?: boolean }} [opts]
+ * @param {{ decoded?: boolean, bearer?: boolean }} [opts]
  */
 export function overflowHeaders(reqHeaders, key, { decoded = false, bearer = false } = {}) {
   /** @type {Record<string, string>} */

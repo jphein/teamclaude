@@ -427,3 +427,25 @@ test('every hot proxy.* setting is re-read by the reload path', async () => {
     .filter(sub => !new RegExp(`config\\.proxy\\.${sub} = diskConfig\\.proxy\\??\\.${sub}`).test(code));
   assert.deepEqual(missing, [], `hot in settings.js but not re-read on reload: ${missing.map(s => 'proxy.' + s).join(', ')}`);
 });
+
+test('the overflow keys: refused where the overflow policy would turn itself off or read 0 as no ceiling; none is SSO-editable', async () => {
+  const { SSO_EDITABLE } = await import('../src/settings.js');
+  const bad = {
+    'overflow.dailyUsdCap': 0,
+    'overflow.baseUrl': 'http://user:pw@gateway.lan:4000',
+    'overflow.keyFile': 'relative/key',
+    'overflow.modelMap': { 'claude-opus-*': 7 },
+  };
+  for (const [k, v] of Object.entries(bad)) {
+    assert.throws(() => applySettingsChanges(fixture(), { set: { [k]: v } }), (e) => e instanceof SettingsError && e.message.startsWith(k), k);
+  }
+  for (const v of ['https://gateway.lan:4000/v1?x=1', 'ftp://gateway.lan']) {
+    assert.throws(() => applySettingsChanges(fixture(), { set: { 'overflow.baseUrl': v } }), SettingsError, v);
+  }
+  const c = fixture();
+  const r = applySettingsChanges(c, { set: { 'overflow.enabled': true, 'overflow.dailyUsdCap': 5, 'overflow.baseUrl': 'http://gateway.lan:4000',
+    'overflow.modelMap': { 'claude-opus-*': 'palace-opus' } } });
+  assert.equal(c.overflow.dailyUsdCap, 5);
+  assert.deepEqual(r.needsRestart.sort(), ['overflow.baseUrl', 'overflow.dailyUsdCap', 'overflow.enabled', 'overflow.modelMap']);
+  assert.deepEqual(FIELDS.filter(f => f.key.startsWith('overflow.') && SSO_EDITABLE.has(f.key)).map(f => f.key), []);
+});

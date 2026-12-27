@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDirSync } from '../test-helpers/tmp.js';
@@ -888,5 +890,114 @@ test('directClients: unknown names are ignored with one log line', async () => {
     assert.match(lines[0], /no-such-lane/);
     assert.match(lines[0], /typo/);
     assert.doesNotMatch(lines[0], /lane-a/);
+  } finally { t.close(); }
+});
+
+// The day's totals across a restart, through the real server process (src/index.js) and its state file.
+const CLI = fileURLToPath(new URL('../src/index.js', import.meta.url));
+
+function localDay() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** A config, a stub serving both the seat's upstream and the overflow baseUrl, and a way to (re)start the server. */
+async function restartRig({ dailyUsdCap = 100 } = {}) {
+  const kf = keyFile();
+  const seen = { api: 0, seat: 0 };
+  const stub = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      const api = req.url.startsWith('/gw/');
+      seen[api ? 'api' : 'seat']++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'm', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: api ? 'from the api' : 'from a seat' }], usage: { input_tokens: 100, output_tokens: 7 } }));
+    });
+  });
+  const stubPort = await listen(stub);
+  const probe = http.createServer();
+  const port = await listen(probe);
+  await new Promise((r) => probe.close(r));
+  const config = path.join(kf.dir, 'config.json');
+  fs.writeFileSync(config, JSON.stringify({
+    proxy: { port, apiKey: 'k', clientKeys: [{ name: 'lane-a', key: 'ka' }] },
+    upstream: `http://127.0.0.1:${stubPort}`, switchThreshold: 0.98,
+    accounts: [{ name: 'seat', type: 'apikey', apiKey: 'fake-seat-key-for-tests-only' }],
+    overflow: { enabled: true, keyFile: kf.file, dailyUsdCap, baseUrl: `http://127.0.0.1:${stubPort}/gw`, directClients: ['lane-a'] },
+  }), { mode: 0o600 });
+  const env = { ...process.env, HOME: kf.dir, TEAMCLAUDE_CONFIG: config, TEAMCLAUDE_DISABLE_AUTOUPDATE: '1' };
+  for (const n of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy']) delete env[n];
+  let child = null;
+  let output = '';
+  const quota = () => fetch(`http://127.0.0.1:${port}/teamclaude/quota`, { headers: { 'x-api-key': 'k' } }).then((r) => r.json());
+  return {
+    seen, quota, stateFile: path.join(kf.dir, 'config.state.json'),
+    post: () => fetch(`http://127.0.0.1:${port}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'ka', 'anthropic-version': '2023-06-01' }, body: JSON.stringify(MSG) }).then((r) => r.json()).then((b) => b.content?.[0]?.text),
+    async start() {
+      child = spawn(process.execPath, [CLI, 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      child.stdout.on('data', (c) => { output += c; });
+      child.stderr.on('data', (c) => { output += c; });
+      for (let i = 0; i < 600; i++) {
+        try { await quota(); return; } catch { await new Promise((r) => setTimeout(r, 50)); }
+        if (child.exitCode != null) break;
+      }
+      throw new Error(`the server did not come up:\n${output}`);
+    },
+    async stop() {
+      if (!child || child.exitCode != null) return;
+      const gone = new Promise((r) => child.once('exit', r));
+      child.kill('SIGTERM');
+      await gone;
+    },
+    close() { child?.kill('SIGKILL'); stub.closeAllConnections?.(); stub.close(); fs.rmSync(kf.dir, { recursive: true, force: true }); },
+  };
+}
+
+test('restart on the same day: the day\'s totals by reason and client are restored; since_start starts over', async () => {
+  const t = await restartRig();
+  try {
+    await t.start();
+    assert.equal(await t.post(), 'from the api');
+    const before = (await t.quota()).overflow;
+    assert.equal(before.today.api.requests, 1);
+    await t.stop();
+    assert.equal(JSON.parse(fs.readFileSync(t.stateFile, 'utf8')).overflow?.day, localDay(), 'written to the state file before exit');
+    await t.start();
+    const after = (await t.quota()).overflow;
+    assert.deepEqual(after.today, before.today);
+    assert.equal(after.today.api_by_client['lane-a'].requests, 1);
+    assert.equal(after.today.api_by_reason.direct.requests, 1);
+    assert.equal(after.since_start.api.requests, 0);
+    assert.equal(await t.post(), 'from the api');
+    const more = (await t.quota()).overflow;
+    assert.equal(more.today.api_by_client['lane-a'].requests, 2, 'added to the restored totals');
+  } finally { t.close(); }
+});
+
+test('restart on the same day: the daily cap still counts what was spent before it', async () => {
+  const t = await restartRig({ dailyUsdCap: 0.0001 });
+  try {
+    await t.start();
+    assert.equal(await t.post(), 'from the api');
+    await t.stop();
+    await t.start();
+    assert.equal((await t.quota()).overflow.capped, true);
+    assert.equal(await t.post(), 'from a seat');
+    assert.equal(t.seen.api, 1);
+  } finally { t.close(); }
+});
+
+test('restart with a stored older day: today starts at zero', async () => {
+  const t = await restartRig();
+  try {
+    const spent = { requests: 5, input_tokens: 500, output_tokens: 35, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, usd: 3 };
+    fs.writeFileSync(t.stateFile, JSON.stringify({ overflow: { day: '2020-01-01', pool: spent, api: spent, models: { m: spent }, reasons: { wall: spent, direct: spent }, clients: { 'lane-a': spent } } }), { mode: 0o600 });
+    await t.start();
+    const o = (await t.quota()).overflow;
+    assert.equal(o.today.api.requests, 0);
+    assert.equal(o.today.api.usd, 0);
+    assert.equal(o.today.pool.requests, 0);
+    assert.deepEqual(o.today.api_by_client, {});
+    assert.equal(o.today.api_by_reason.wall.requests, 0);
   } finally { t.close(); }
 });

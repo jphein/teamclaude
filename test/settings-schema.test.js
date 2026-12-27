@@ -449,3 +449,14 @@ test('the overflow keys: refused where the overflow policy would turn itself off
   assert.deepEqual(r.needsRestart.sort(), ['overflow.baseUrl', 'overflow.dailyUsdCap', 'overflow.enabled', 'overflow.modelMap']);
   assert.deepEqual(FIELDS.filter(f => f.key.startsWith('overflow.') && SSO_EDITABLE.has(f.key)).map(f => f.key), []);
 });
+
+test('overflow.directClients: a restart-only list, never SSO-editable', async () => {
+  const { SSO_EDITABLE } = await import('../src/settings.js');
+  const c = fixture();
+  const r = applySettingsChanges(c, { set: { 'overflow.directClients': ['lane-a'] } });
+  assert.deepEqual(c.overflow.directClients, ['lane-a']);
+  assert.deepEqual(r.needsRestart, ['overflow.directClients']);
+  assert.equal(SSO_EDITABLE.has('overflow.directClients'), false);
+  const row = FIELDS.find(f => f.key === 'overflow.directClients');
+  assert.equal(row?.danger, true);
+});

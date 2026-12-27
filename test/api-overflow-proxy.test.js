@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDirSync } from '../test-helpers/tmp.js';
@@ -748,4 +750,254 @@ test('liveSeatsFor counts an advisor-capped seat with quota left as live; a spen
   Object.assign(am.accounts[0].quota, { unified5h: 1, unified5hReset: Date.now() + 3 * 3600_000 });
   am.accounts[0].probing = false;
   assert.equal(liveSeatsFor(am, 'claude-opus-5-5', 'claude-fable-5', null, false), 0, 'advisor-capped and spent: a wall');
+});
+
+// overflow.directClients: a named share routed to the API whatever the pool holds.
+const LANES = { proxy: { apiKey: 'k', clientKeys: [{ name: 'lane-a', key: 'ka' }, { name: 'lane-b', key: 'kb' }] } };
+const asLaneA = { 'x-api-key': 'ka' };
+const asLaneB = { 'x-api-key': 'kb' };
+
+/** setup() with two client keys, a free seat, and overflow.directClients. */
+function directSetup(opts = {}, directClients = ['lane-a']) {
+  return setup({ exhausted: false, extra: LANES, ...opts, ovExtra: { directClients, ...opts.ovExtra } });
+}
+
+async function text(res) { return (await res.json()).content?.[0]?.text; }
+
+test('directClients: a listed client goes to the API with a seat free; an unlisted one stays on the pool; counted by reason and client', async () => {
+  const t = await directSetup();
+  try {
+    const a = await t.post(MSG, asLaneA);
+    assert.equal(a.headers.get('x-teamclaude-overflow'), 'api');
+    assert.equal(await text(a), 'from the api');
+    assert.equal(t.seatSeen.length, 0, 'no seat was asked for lane-a');
+    assert.equal(await text(await t.post(MSG, asLaneB)), 'from a seat');
+    assert.equal(await text(await t.post()), 'from a seat', 'the shared key is not a listed client');
+    assert.equal(t.apiSeen.length, 1);
+    const o = (await t.quota()).overflow;
+    assert.deepEqual(o.policy.direct_clients, ['lane-a']);
+    assert.equal(o.today.api_by_reason.direct.requests, 1);
+    assert.equal(o.today.api_by_reason.wall.requests, 0);
+    assert.equal(o.today.api_by_client['lane-a'].requests, 1);
+    assert.ok(o.today.api_by_client['lane-a'].usd > 0);
+    assert.equal(o.today.api_by_client['lane-a'].usd, o.today.api.usd);
+    assert.equal(o.today.api_by_reason.direct.usd, o.today.api.usd);
+    assert.equal(o.since_start.api_by_client['lane-a'].requests, 1);
+    assert.equal(o.since_start.api_by_reason.direct.requests, 1);
+    assert.equal(o.today.pool.requests, 2);
+    assert.ok(t.logs.some((l) => /API DIRECT: "lane-a"/.test(l)), t.logs.join('\n'));
+    assert.ok(!t.logs.some((l) => /no Claude seat can serve/.test(l)), 'a direct request is not reported as a wall');
+    noKeyInLogs(t);
+  } finally { t.close(); }
+});
+
+test('directClients: a wall is recorded as reason wall, per client, the shared key included', async () => {
+  const t = await directSetup({ exhausted: true });
+  try {
+    await (await t.post(MSG, asLaneB)).text();
+    await (await t.post()).text();
+    await (await t.post(MSG, asLaneA)).text();
+    const o = (await t.quota()).overflow;
+    assert.equal(o.today.api_by_reason.wall.requests, 2);
+    assert.equal(o.today.api_by_reason.direct.requests, 1);
+    assert.equal(o.today.api_by_client['lane-b'].requests, 1);
+    assert.equal(o.today.api_by_client['(shared key)'].requests, 1);
+    assert.equal(o.today.api_by_client['lane-a'].requests, 1);
+  } finally { t.close(); }
+});
+
+test('directClients: absent or empty is today\'s behaviour', async () => {
+  for (const ovExtra of [{}, { directClients: [] }]) {
+    const t = await setup({ exhausted: false, extra: LANES, ovExtra });
+    try {
+      assert.equal(await text(await t.post(MSG, asLaneA)), 'from a seat');
+      assert.equal(t.apiSeen.length, 0);
+    } finally { t.close(); }
+  }
+});
+
+test('directClients: an API that refuses (credit, budget, key, limit, or about this request) falls back to the seat', async () => {
+  const cases = [
+    { apiStatus: 402, apiError: { type: 'billing_error', message: 'x' } },
+    { apiStatus: 400, apiError: { type: 'invalid_request_error', message: 'Your credit balance is too low' } },
+    { apiStatus: 422, apiError: { type: 'x', litellm_error_type: 'budget_exceeded', message: 'x' } },
+    { apiStatus: 401 }, { apiStatus: 429 }, { apiStatus: 529 }, { apiStatus: 400 }, { apiStatus: 404 },
+    { apiMode: 'redirect' }, { apiDown: true }, { keyPath: '/nonexistent/dir/api.key' },
+  ];
+  for (const c of cases) {
+    const t = await directSetup(c);
+    try {
+      const res = await t.post(MSG, asLaneA);
+      assert.equal(res.status, 200, JSON.stringify(c));
+      assert.equal(res.headers.get('x-teamclaude-overflow'), null, JSON.stringify(c));
+      assert.equal(await text(res), 'from a seat', JSON.stringify(c));
+      assert.equal(t.elsewhereSeen.length, 0);
+      const o = (await t.quota()).overflow;
+      assert.equal(o.today.api.requests, 0, JSON.stringify(c));
+      assert.equal(o.today.pool.requests, 1, JSON.stringify(c));
+      noKeyInLogs(t);
+    } finally { t.close(); }
+  }
+});
+
+test('directClients: at the daily cap the client is served by the pool', async () => {
+  const t = await directSetup({ ovExtra: { dailyUsdCap: 0.0001 } });
+  try {
+    assert.equal(await text(await t.post(MSG, asLaneA)), 'from the api');
+    assert.equal(await text(await t.post(MSG, asLaneA)), 'from a seat');
+    assert.equal(t.apiSeen.length, 1);
+  } finally { t.close(); }
+});
+
+test('directClients on a walled pool with the API out of credit: the usual 429, the API asked once', async () => {
+  const t = await directSetup({ exhausted: true, apiStatus: 402 });
+  try {
+    const res = await t.post(MSG, asLaneA);
+    await res.text();
+    assert.equal(res.status, 429);
+    assert.equal(t.apiSeen.length, 1, 'not asked a second time at the wall');
+  } finally { t.close(); }
+});
+
+test('directClients: the other overflow limits still apply (excludeClients, clients, models, modelMap)', async () => {
+  for (const ovExtra of [{ excludeClients: ['lane-a'] }, { clients: ['lane-b'] }, { models: ['claude-sonnet-5-5'] }, { modelMap: { 'claude-haiku-*': 'h' } }]) {
+    const t = await directSetup({ ovExtra });
+    try {
+      assert.equal(await text(await t.post(MSG, asLaneA)), 'from a seat', JSON.stringify(ovExtra));
+      assert.equal(t.apiSeen.length, 0, JSON.stringify(ovExtra));
+    } finally { t.close(); }
+  }
+});
+
+test('directClients: a draining proxy turns the request away as before; the API is not asked', async () => {
+  const t = await directSetup();
+  t.am.draining = true;
+  try {
+    const res = await t.post(MSG, asLaneA);
+    await res.text();
+    assert.equal(res.status, 503);
+    assert.equal(t.apiSeen.length, 0);
+  } finally { t.close(); }
+});
+
+test('directClients: unknown names are ignored with one log line', async () => {
+  const t = await directSetup({}, ['lane-a', 'no-such-lane', 'typo']);
+  try {
+    assert.equal(await text(await t.post(MSG, asLaneA)), 'from the api');
+    assert.equal(await text(await t.post(MSG, asLaneB)), 'from a seat');
+    const lines = t.logs.filter((l) => /WARNING: overflow\.directClients/.test(l));
+    assert.equal(lines.length, 1, t.logs.join('\n'));
+    assert.match(lines[0], /no-such-lane/);
+    assert.match(lines[0], /typo/);
+    assert.doesNotMatch(lines[0], /lane-a/);
+  } finally { t.close(); }
+});
+
+// The day's totals across a restart, through the real server process (src/index.js) and its state file.
+const CLI = fileURLToPath(new URL('../src/index.js', import.meta.url));
+
+function localDay() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** A config, a stub serving both the seat's upstream and the overflow baseUrl, and a way to (re)start the server. */
+async function restartRig({ dailyUsdCap = 100 } = {}) {
+  const kf = keyFile();
+  const seen = { api: 0, seat: 0 };
+  const stub = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      const api = req.url.startsWith('/gw/');
+      seen[api ? 'api' : 'seat']++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'm', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: api ? 'from the api' : 'from a seat' }], usage: { input_tokens: 100, output_tokens: 7 } }));
+    });
+  });
+  const stubPort = await listen(stub);
+  const probe = http.createServer();
+  const port = await listen(probe);
+  await new Promise((r) => probe.close(r));
+  const config = path.join(kf.dir, 'config.json');
+  fs.writeFileSync(config, JSON.stringify({
+    proxy: { port, apiKey: 'k', clientKeys: [{ name: 'lane-a', key: 'ka' }] },
+    upstream: `http://127.0.0.1:${stubPort}`, switchThreshold: 0.98,
+    accounts: [{ name: 'seat', type: 'apikey', apiKey: 'fake-seat-key-for-tests-only' }],
+    overflow: { enabled: true, keyFile: kf.file, dailyUsdCap, baseUrl: `http://127.0.0.1:${stubPort}/gw`, directClients: ['lane-a'] },
+  }), { mode: 0o600 });
+  const env = { ...process.env, HOME: kf.dir, TEAMCLAUDE_CONFIG: config, TEAMCLAUDE_DISABLE_AUTOUPDATE: '1' };
+  for (const n of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy']) delete env[n];
+  let child = null;
+  let output = '';
+  const quota = () => fetch(`http://127.0.0.1:${port}/teamclaude/quota`, { headers: { 'x-api-key': 'k' } }).then((r) => r.json());
+  return {
+    seen, quota, stateFile: path.join(kf.dir, 'config.state.json'),
+    post: () => fetch(`http://127.0.0.1:${port}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'ka', 'anthropic-version': '2023-06-01' }, body: JSON.stringify(MSG) }).then((r) => r.json()).then((b) => b.content?.[0]?.text),
+    async start() {
+      child = spawn(process.execPath, [CLI, 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      child.stdout.on('data', (c) => { output += c; });
+      child.stderr.on('data', (c) => { output += c; });
+      for (let i = 0; i < 600; i++) {
+        try { await quota(); return; } catch { await new Promise((r) => setTimeout(r, 50)); }
+        if (child.exitCode != null) break;
+      }
+      throw new Error(`the server did not come up:\n${output}`);
+    },
+    async stop() {
+      if (!child || child.exitCode != null) return;
+      const gone = new Promise((r) => child.once('exit', r));
+      child.kill('SIGTERM');
+      await gone;
+    },
+    close() { child?.kill('SIGKILL'); stub.closeAllConnections?.(); stub.close(); fs.rmSync(kf.dir, { recursive: true, force: true }); },
+  };
+}
+
+test('restart on the same day: the day\'s totals by reason and client are restored; since_start starts over', async () => {
+  const t = await restartRig();
+  try {
+    await t.start();
+    assert.equal(await t.post(), 'from the api');
+    const before = (await t.quota()).overflow;
+    assert.equal(before.today.api.requests, 1);
+    await t.stop();
+    assert.equal(JSON.parse(fs.readFileSync(t.stateFile, 'utf8')).overflow?.day, localDay(), 'written to the state file before exit');
+    await t.start();
+    const after = (await t.quota()).overflow;
+    assert.deepEqual(after.today, before.today);
+    assert.equal(after.today.api_by_client['lane-a'].requests, 1);
+    assert.equal(after.today.api_by_reason.direct.requests, 1);
+    assert.equal(after.since_start.api.requests, 0);
+    assert.equal(await t.post(), 'from the api');
+    const more = (await t.quota()).overflow;
+    assert.equal(more.today.api_by_client['lane-a'].requests, 2, 'added to the restored totals');
+  } finally { t.close(); }
+});
+
+test('restart on the same day: the daily cap still counts what was spent before it', async () => {
+  const t = await restartRig({ dailyUsdCap: 0.0001 });
+  try {
+    await t.start();
+    assert.equal(await t.post(), 'from the api');
+    await t.stop();
+    await t.start();
+    assert.equal((await t.quota()).overflow.capped, true);
+    assert.equal(await t.post(), 'from a seat');
+    assert.equal(t.seen.api, 1);
+  } finally { t.close(); }
+});
+
+test('restart with a stored older day: today starts at zero', async () => {
+  const t = await restartRig();
+  try {
+    const spent = { requests: 5, input_tokens: 500, output_tokens: 35, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, usd: 3 };
+    fs.writeFileSync(t.stateFile, JSON.stringify({ overflow: { day: '2020-01-01', pool: spent, api: spent, models: { m: spent }, reasons: { wall: spent, direct: spent }, clients: { 'lane-a': spent } } }), { mode: 0o600 });
+    await t.start();
+    const o = (await t.quota()).overflow;
+    assert.equal(o.today.api.requests, 0);
+    assert.equal(o.today.api.usd, 0);
+    assert.equal(o.today.pool.requests, 0);
+    assert.deepEqual(o.today.api_by_client, {});
+    assert.equal(o.today.api_by_reason.wall.requests, 0);
+  } finally { t.close(); }
 });

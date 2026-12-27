@@ -40,6 +40,7 @@ import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { ClaudeResetRedeemer } from './claude-resets.js';
 import { WindowLedger, ResetsProbe, seatRows, RESETS_PROBE_EVERY_MS } from './seat-resets.js';
 import { requestLedgerFrom } from './request-ledger.js';
+import { RouteStats } from './api-overflow.js';
 import { reportResetRuleAttempt, reportResetRuleFailure, quietRefusalCounts, quietRefusalsLine } from './reset-rule-audit.js';
 import { drain, drainMsFrom, DRAIN_MARKER } from './drain.js';
 import { ruleFor, atWall, outOfRotation, byEarliestExpiry } from './reset-rules.js';
@@ -437,13 +438,20 @@ async function serverCommand() {
   const dimensionUsage = new UsageDimensionTracker();
   if (savedState?.usageDimensions) dimensionUsage.restore(savedState.usageDimensions);
 
+  // Today's pool and API-overflow totals (api-overflow.js): the daily report and the overflow's daily cap both read
+  // them, so a restart within the same local day keeps them.
+  const routeStats = new RouteStats();
+  routeStats.restoreState(savedState?.overflow);
+
   // With quota restored, pick the best account up front (highest priority /
   // soonest-resetting weekly window) instead of defaulting to the first one.
   accountManager.selectActiveAccount();
 
   // Periodically persist quota (and once more on shutdown) to the state file.
+  // Every writer of the state file writes all of it: one that left a part out would erase it.
+  const stateSnapshot = () => ({ quota: accountManager.exportQuotaState(), clients: clientUsage.exportState(), usageDimensions: dimensionUsage.exportState(), overflow: routeStats.exportState() });
   const persistQuotaState = () =>
-    saveState({ quota: accountManager.exportQuotaState(), clients: clientUsage.exportState(), usageDimensions: dimensionUsage.exportState() })
+    saveState(stateSnapshot())
       .catch(err => console.error(`[TeamClaude] Failed to save quota state: ${err.message}`));
   let quotaSaveInterval = null;
   // On that minute tick too: one line a day for an account whose refresh token
@@ -939,7 +947,7 @@ async function serverCommand() {
   // binds on the next refusal, not the next restart.
   const redeemer = new ResetCreditRedeemer(accountManager, { config });
   // Banked Claude usage-limit resets, armed by the same switch (autoRedeemResets).
-  const claudeRedeemer = new ClaudeResetRedeemer(accountManager, { config, persist: () => saveState({ quota: accountManager.exportQuotaState(), clients: clientUsage.exportState(), usageDimensions: dimensionUsage.exportState() }) });
+  const claudeRedeemer = new ClaudeResetRedeemer(accountManager, { config, persist: () => saveState(stateSnapshot()) });
   hooks.redeemClaudeResetForPool = (/** @type {Record<string, any>[]} */ accounts, /** @type {{ model?: string|null }} */ opts = {}) => claudeRedeemer.maybeRedeemForPool(accounts, opts);
   hooks.redeemCodexResetForPool = (/** @type {Record<string, any>[]} */ accounts) => redeemer.maybeRedeemForPool(accounts);
   hooks.getStatusExtra = () => ({
@@ -1167,6 +1175,7 @@ async function serverCommand() {
   const requestLedger = requestLedgerFrom(config.requestLedger, getConfigPath());
   if (requestLedger) console.log(`[TeamClaude] Request ledger: ${requestLedger.stats().dir}`);
   ruleLedger = requestLedger;
+  hooks.routeStats = routeStats;
   const server = createProxyServer(accountManager, config, hooks, sx, clientUsage, dimensionUsage, { bindHost, requestLedger });
 
   // Optional TLS listener (proxy.tls): a second port serving the same handlers

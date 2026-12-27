@@ -190,6 +190,8 @@ export const FIELDS = [
     help: 'The only client-key names (or "(shared key)") the overflow may serve. Unset = every client; an empty list = none.' },
   { key: 'overflow.excludeClients', group: 'API overflow', label: 'Never overflow for', type: 'list', apply: 'restart', def: [], danger: true,
     help: 'Client-key names (or "(shared key)") the overflow never serves: they get the usual 429.' },
+  { key: 'overflow.directClients', group: 'API overflow', label: 'Always to the API', type: 'list', apply: 'restart', def: [], danger: true,
+    help: 'Client-key names sent to the API on the overflow key even with seats free; if the API refuses (credit, daily cap, any non-2xx), the seats serve.' },
   { key: 'overflow.dailyUsdCap', group: 'API overflow', label: 'Daily overflow cap (USD)', type: 'number', apply: 'restart', def: null, danger: true, check: positiveCheck,
     help: 'The most the overflow key may spend in a local day at list prices (src/api-prices.js); reached, the overflow stops until midnight. Unset = no ceiling (warned at start).' },
   { key: 'overflow.includeCapped', group: 'API overflow', label: 'Capped seats count as walled', type: 'bool', apply: 'restart', def: false, danger: true,

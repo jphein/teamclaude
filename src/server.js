@@ -3459,7 +3459,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // retries and holds of this request keep them, and a reload applies to
       // subsequent requests. `tried` and `reauthed` collect accounts, not
       // indices (indicesOf).
-      const ctx = { startedAt: Date.now(), tokens: /** @type {Record<string, number>|null} */ (null), onTokens: /** @type {(u: Record<string, any>) => void} */ ((u) => addTokens(ctx, u)), account: null, callerRequestId: callerId, status: null, attempt: 0, proxyConfig: /** @type {any} */ (config).proxy, tried: new Set(), reauthed: new Set(), failover, failoverState, overflow, routeStats, overflowOrigin, route: /** @type {string|null} */ (null), families, familyDropEncoding, familyCap, sessionId, model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, apiBilled: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), errorType: /** @type {string|null} */ (null) };
+      const ctx = { startedAt: Date.now(), tokens: /** @type {Record<string, number>|null} */ (null), onTokens: /** @type {(u: Record<string, any>) => void} */ ((u) => addTokens(ctx, u)), account: null, callerRequestId: callerId, status: null, attempt: 0, proxyConfig: /** @type {any} */ (config).proxy, tried: new Set(), reauthed: new Set(), failover, failoverState, overflow, routeStats, overflowOrigin, route: /** @type {string|null} */ (null), families, familyDropEncoding, familyCap, sessionId, model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, apiBilled: false, apiReason: /** @type {'wall'|'direct'|undefined} */ (undefined), onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), errorType: /** @type {string|null} */ (null) };
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -3486,7 +3486,11 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       res.once('close', onRequestClose);
       if (clientGone(res)) onRequestClose();
       try {
-        await forwardRequest(req, res, body, accountManager, upstream, 0, hooks, reqId, ctx, logDir, sx);
+        // overflow.directClients: the API first; anything it refuses before answering takes the seats as usual.
+        const direct = client != null && overflow.directClients.includes(client);
+        if (!(direct && await maybeApiOverflow(req, res, body, ctx, accountManager, { direct }))) {
+          await forwardRequest(req, res, body, accountManager, upstream, 0, hooks, reqId, ctx, logDir, sx);
+        }
       } catch (err) {
         ctx.status = ctx.status || 502;
         // Same rule as the two outer catches: a recovery path does not report
@@ -3520,7 +3524,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         // An API answer counts however it ended (serveFromApi sets apiBilled on a 2xx it answered, delivered or not): a
         // dropped or cut stream was billed too, and the daily cap reads this count.
         if (isCompletionPath(classificationPath(req.url)) && ctx.route === 'api') {
-          if (ctx.apiBilled) routeStats.record('api', ctx.tokens, ctx.model ?? null);
+          if (ctx.apiBilled) routeStats.record('api', ctx.tokens, ctx.model ?? null, { client, reason: ctx.apiReason });
         } else if (isCompletionPath(classificationPath(req.url)) && ctx.delivered && typeof ctx.status === 'number' && ctx.status >= 200 && ctx.status < 300) {
           const seat = /** @type {unknown} */ (ctx.account);
           if (typeof seat === 'string' && seat && !seat.startsWith('(')) routeStats.record('pool', ctx.tokens);
@@ -4680,15 +4684,24 @@ function warnOverflowUncapped(config) {
     console.error('[TeamClaude] WARNING: API overflow is on and overflow.dailyUsdCap is not set: nothing limits what the overflow key spends in a day');
   }
   if (p.disabledReason) console.error(`[TeamClaude] WARNING: API overflow is OFF: ${safeLine(p.disabledReason, 200)}`);
+  const keys = config.proxy?.clientKeys;
+  const known = new Set((Array.isArray(keys) ? usableClientKeys(keys) : []).map((/** @type {any} */ e) => e.name.trim()));
+  const unknown = p.directClients.filter((n) => !known.has(n));
+  if (p.enabled && unknown.length) {
+    console.error(`[TeamClaude] WARNING: overflow.directClients names no client key, ignored: ${safeLine(unknown.join(', '), 200)}`);
+  }
 }
 
 /**
  * API-key overflow (api-overflow.js): when no Claude seat can serve this request (live seats for it = 0), send it
  * to the Anthropic API on the configured key. Returns true when the response was written (the API's answer,
  * success or a 4xx about this request); false leaves today's handling (the stand-in, a hold, the 429) in place.
+ * `direct` (a client in overflow.directClients) skips the wall check: asked before any seat, and only a 2xx is
+ * written, so a false return goes on to the seats.
  * @param {any} req @param {any} res @param {Buffer} body @param {any} ctx @param {any} am
+ * @param {{ direct?: boolean }} [opts]
  */
-async function maybeApiOverflow(req, res, body, ctx, am) {
+async function maybeApiOverflow(req, res, body, ctx, am, { direct = false } = {}) {
   const p = ctx.overflow;
   if (!p?.enabled || res.headersSent || clientGone(res)) return false;
   if ((ctx.provider || DEFAULT_PROVIDER) !== DEFAULT_PROVIDER || ctx.pinnedIndex != null) return false;
@@ -4696,7 +4709,13 @@ async function maybeApiOverflow(req, res, body, ctx, am) {
   // overflow.modelMap: the model to send, or null for no overflow (an unmapped model, and Fable or Mythos always).
   const sendModel = overflowModelFor(p, ctx.model);
   if (sendModel == null) return false;
-  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, p.includeCapped) > 0) return false;
+  // A draining proxy or an unknown account pin is forwardRequest's to refuse.
+  if (direct && (am.draining || ctx.unknownPin)) return false;
+  if (!direct && liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, p.includeCapped) > 0) return false;
+  // The direct attempt just found the API or the key refusing: the dry-pool point right after it does not ask again
+  // (a later attempt, after a hold, does).
+  if (!direct && ctx.apiRefused) { ctx.apiRefused = false; return false; }
+  ctx.apiReason = direct ? 'direct' : 'wall';
   const st = ctx.routeStats;
   if (p.dailyUsdCap != null && st && st.todayApiUsd() >= p.dailyUsdCap) {
     if (st.cappedLoggedDay !== st.day) {
@@ -4755,6 +4774,7 @@ async function serveFromApi(req, res, body, ctx, key) {
       return true;
     }
     if (st) st.apiFailed++;
+    ctx.apiRefused = ctx.apiReason === 'direct';
     if (!st || st.shouldLog('unreachable')) console.error(`[TeamClaude] API overflow: the API could not be reached (${safeLine(String(/** @type {any} */ (err).cause?.code || /** @type {any} */ (err).cause?.message || /** @type {Error} */ (err).message || 'error'), 80)}); the request takes the usual path`);
     return false;
   }
@@ -4774,6 +4794,15 @@ async function serveFromApi(req, res, body, ctx, key) {
         ? `[TeamClaude] API overflow: the overflow key is out of credit (the API answered ${r.status}); the request takes the usual path`
         : `[TeamClaude] API overflow: the API answered ${r.status}; the request takes the usual path`);
     }
+    ctx.apiRefused = ctx.apiReason === 'direct';
+    return false;
+  }
+  // A direct request never fails for being in the list: an answer a seat would not have given (a 400 or 404 about
+  // this request on this key) is dropped and the seats are asked. At a wall it is relayed, as below.
+  if (ctx.apiReason === 'direct' && (r.status < 200 || r.status >= 300)) {
+    await r.body?.cancel().catch(() => {});
+    if (st) { st.apiFailed++; st.lastRefusal = `the API answered ${r.status}`; }
+    if (!st || st.shouldLog(`direct:${r.status}`)) console.error(`[TeamClaude] API overflow: the API answered ${r.status} to a direct request; it takes the usual path`);
     return false;
   }
   const contentType = r.headers.get('content-type') || 'application/json';
@@ -4784,7 +4813,8 @@ async function serveFromApi(req, res, body, ctx, key) {
   if (rid) headers['request-id'] = rid;
   ctx.route = 'api'; ctx.status = r.status; ctx.account = '(api overflow)';
   const who = ctx.client ? `"${safeLine(ctx.client, 64)}"` : '(shared key)';
-  console.log(`[TeamClaude] API OVERFLOW: no Claude seat can serve — sent to the API on the overflow key for ${who} (${safeLine(String(ctx.model || 'model?'), 64)}${ctx.overflowSendModel && ctx.overflowSendModel !== ctx.model ? ` as ${safeLine(String(ctx.overflowSendModel), 64)}` : ''}), answered ${r.status}`);
+  const why = ctx.apiReason === 'direct' ? `API DIRECT: ${who} is in overflow.directClients — sent to the API on the overflow key` : `API OVERFLOW: no Claude seat can serve — sent to the API on the overflow key for ${who}`;
+  console.log(`[TeamClaude] ${why} (${safeLine(String(ctx.model || 'model?'), 64)}${ctx.overflowSendModel && ctx.overflowSendModel !== ctx.model ? ` as ${safeLine(String(ctx.overflowSendModel), 64)}` : ''}), answered ${r.status}`);
   res.writeHead(r.status, headers);
   const tap = new UsageTap();
   const decoder = new TextDecoder();

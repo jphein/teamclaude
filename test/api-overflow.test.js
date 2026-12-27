@@ -222,3 +222,58 @@ test('overflowModelFor: exact ids, then globs; the [1m] tag ignored; Fable and M
   assert.equal(none.modelMap, null);
   assert.equal(overflowModelFor(none, 'claude-opus-5-5'), 'claude-opus-5-5');
 });
+
+test('overflowPolicy.directClients: empty unless a list of names', () => {
+  assert.deepEqual(overflowPolicy({ overflow: { enabled: true, keyFile: '/k' } }).directClients, []);
+  assert.deepEqual(overflowPolicy({ overflow: { enabled: true, keyFile: '/k', directClients: 'lane-a' } }).directClients, []);
+  assert.deepEqual(overflowPolicy({ overflow: { enabled: true, keyFile: '/k', directClients: ['lane-a', 7, '', 'lane-b'] } }).directClients, ['lane-a', 'lane-b']);
+});
+
+test('RouteStats: API answers by reason and by client, rolled over at local midnight', () => {
+  let now = new Date(2026, 11, 26, 23, 59).getTime();
+  const s = new RouteStats(() => now);
+  const usage = { input_tokens: 100, output_tokens: 20 };
+  s.record('api', usage, 'claude-opus-5-5', { client: 'lane-a', reason: 'direct' });
+  s.record('api', usage, 'claude-opus-5-5', { client: null, reason: 'wall' });
+  s.record('api', usage, 'claude-opus-5-5', { client: 'constructor', reason: 'wall' });
+  s.record('pool', usage);
+  let snap = s.snapshot(overflowPolicy({}));
+  assert.equal(snap.today.api_by_reason.direct.requests, 1);
+  assert.equal(snap.today.api_by_reason.wall.requests, 2);
+  assert.equal(snap.today.api_by_client['lane-a'].requests, 1);
+  assert.equal(snap.today.api_by_client['(shared key)'].requests, 1);
+  assert.equal(snap.today.api_by_client.constructor.requests, 1);
+  assert.ok(snap.today.api_by_client['lane-a'].usd > 0);
+  now = new Date(2026, 11, 27, 0, 1).getTime();
+  snap = s.snapshot(overflowPolicy({}));
+  assert.equal(snap.today.api_by_reason.direct.requests, 0);
+  assert.deepEqual({ ...snap.today.api_by_client }, {});
+  assert.equal(snap.since_start.api_by_client['lane-a'].requests, 1);
+});
+
+test('RouteStats: today survives export and restore on the same day; an older day or bad values start at zero', () => {
+  let now = new Date(2026, 11, 26, 20, 0).getTime();
+  const a = new RouteStats(() => now);
+  a.record('api', { input_tokens: 100, output_tokens: 20 }, 'claude-opus-5-5', { client: 'lane-a', reason: 'direct' });
+  a.record('pool', { input_tokens: 10, output_tokens: 2 });
+  const saved = JSON.parse(JSON.stringify(a.exportState()));
+  const b = new RouteStats(() => now);
+  b.restoreState(saved);
+  const p = overflowPolicy({});
+  assert.deepEqual(b.snapshot(p).today, a.snapshot(p).today);
+  assert.equal(b.todayApiUsd(), a.todayApiUsd());
+  assert.equal(b.snapshot(p).since_start.api.requests, 0);
+  const bad = new RouteStats(() => now);
+  bad.restoreState({ day: saved.day, api: { requests: 'x', usd: -1 }, clients: { c: null }, reasons: { wall: 7, other: {} } });
+  assert.equal(bad.todayApiUsd(), 0);
+  assert.equal(bad.snapshot(p).today.api.requests, 0);
+  assert.equal(bad.snapshot(p).today.api_by_reason.wall.requests, 0);
+  assert.equal(bad.snapshot(p).today.api_by_reason.other, undefined);
+  for (const junk of [null, undefined, 'x', 7, {}]) new RouteStats(() => now).restoreState(junk);
+  now = new Date(2026, 11, 27, 0, 1).getTime();
+  const c = new RouteStats(() => now);
+  c.restoreState(saved);
+  assert.equal(c.snapshot(p).today.api.requests, 0, 'yesterday is not restored');
+  assert.equal(c.todayApiUsd(), 0);
+  assert.equal(a.exportState().api.requests, 0, 'an export after midnight is the new day');
+});

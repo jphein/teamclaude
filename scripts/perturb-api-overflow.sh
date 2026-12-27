@@ -208,6 +208,14 @@ run "X4 a drain does not stop a direct request" "$S" \
 run "X5 every answer is counted as a wall" "$S" \
   "  ctx.apiReason = direct ? 'direct' : 'wall';" "  ctx.apiReason = 'wall';"
 
+# the day's totals across a restart
+run "X6 an older stored day is restored as today" "$L" \
+  '    if (saved?.day !== this.day) return;' '    void 0;'
+run "X7 nothing is restored" "$L" \
+  '    if (saved?.day !== this.day) return;' '    return;'
+run "X8 the per-client totals are not restored" "$L" \
+  '    for (const [name, b] of storedEntries(saved.clients)) this.todayClients[name] = b;' '    void 0;'
+
 echo "---"
 echo "mutants: $total, red: $red, survived or skipped: $bad"
 [ "$bad" = 0 ] && [ "$red" = "$total" ] && echo "ALL RED" || { echo "PERTURB FAIL"; exit 1; }

@@ -336,6 +336,17 @@ const zero = () => ({ requests: 0, input_tokens: 0, output_tokens: 0, cache_read
 const TOKEN_KEYS = /** @type {const} */ (['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']);
 const LOG_REPEAT_MS = 60_000;
 
+/** A stored counter bucket, with anything that is not a finite number above 0 read as 0. @param {any} v */
+const storedBucket = (v) => {
+  const b = zero();
+  for (const k of /** @type {Array<keyof typeof b>} */ (Object.keys(b))) {
+    if (typeof v?.[k] === 'number' && Number.isFinite(v[k]) && v[k] > 0) b[k] = v[k];
+  }
+  return b;
+};
+/** A stored name → bucket map, as entries. @param {any} v */
+const storedEntries = (v) => Object.entries(v && typeof v === 'object' ? v : {}).map(([k, b]) => /** @type {const} */ ([k, storedBucket(b)]));
+
 /** Why the API answered: no seat could ('wall'), or the client is in overflow.directClients ('direct'). */
 const reasons = () => ({ wall: zero(), direct: zero() });
 /** API requests by client name; no prototype, so a client named "constructor" is only a name. */
@@ -372,6 +383,24 @@ export class RouteStats {
   _roll() {
     const d = dayOf(this._now());
     if (d !== this.day) { this.day = d; this.today = { pool: zero(), api: zero() }; this.todayModels = {}; this.todayReasons = reasons(); this.todayClients = byName(); }
+  }
+  /** Today's totals, for the state file, so a restart within the day does not lose them (nor reset the daily cap). */
+  exportState() {
+    this._roll();
+    return { day: this.day, pool: this.today.pool, api: this.today.api, models: this.todayModels, reasons: this.todayReasons, clients: this.todayClients };
+  }
+  /**
+   * The state file's totals, taken at start: only when they are today's (a local day). since_start is not restored.
+   * @param {any} saved
+   */
+  restoreState(saved) {
+    this._roll();
+    if (saved?.day !== this.day) return;
+    this.today = { pool: storedBucket(saved.pool), api: storedBucket(saved.api) };
+    this.todayModels = Object.fromEntries(storedEntries(saved.models));
+    this.todayReasons = { wall: storedBucket(saved.reasons?.wall), direct: storedBucket(saved.reasons?.direct) };
+    this.todayClients = byName();
+    for (const [name, b] of storedEntries(saved.clients)) this.todayClients[name] = b;
   }
   /**
    * One answered completion. An API answer is priced at list price for `model`.

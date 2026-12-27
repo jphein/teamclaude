@@ -883,7 +883,7 @@ test('directClients: unknown names are ignored with one log line', async () => {
   try {
     assert.equal(await text(await t.post(MSG, asLaneA)), 'from the api');
     assert.equal(await text(await t.post(MSG, asLaneB)), 'from a seat');
-    const lines = t.logs.filter((l) => /overflow\.directClients/.test(l));
+    const lines = t.logs.filter((l) => /WARNING: overflow\.directClients/.test(l));
     assert.equal(lines.length, 1, t.logs.join('\n'));
     assert.match(lines[0], /no-such-lane/);
     assert.match(lines[0], /typo/);

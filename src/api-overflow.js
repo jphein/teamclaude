@@ -65,6 +65,9 @@ export function overflowPolicy(config, defaultKeyFile) {
     // ("(shared key)" for the shared proxy key) the overflow may serve.
     clients: names(o?.clients),
     excludeClients: names(o?.excludeClients) || [],
+    // Client-key names sent to the API whatever the pool holds; a refusal there falls back to the seats. Every other
+    // limit (clients, excludeClients, models, modelMap, dailyUsdCap) still applies to them.
+    directClients: names(o?.directClients) || [],
     // USD at list price (api-prices.js) the key may spend in a local day; null = no
     // ceiling (the proxy warns at start). Reached, the overflow stops until midnight.
     dailyUsdCap: typeof o?.dailyUsdCap === 'number' && Number.isFinite(o.dailyUsdCap) && o.dailyUsdCap > 0 ? o.dailyUsdCap : null,
@@ -333,6 +336,11 @@ const zero = () => ({ requests: 0, input_tokens: 0, output_tokens: 0, cache_read
 const TOKEN_KEYS = /** @type {const} */ (['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']);
 const LOG_REPEAT_MS = 60_000;
 
+/** Why the API answered: no seat could ('wall'), or the client is in overflow.directClients ('direct'). */
+const reasons = () => ({ wall: zero(), direct: zero() });
+/** API requests by client name; no prototype, so a client named "constructor" is only a name. */
+const byName = () => /** @type {Record<string, ReturnType<typeof zero>>} */ (Object.create(null));
+
 /** Requests and tokens served by each route (pool, api), since start and today. */
 export class RouteStats {
   constructor(now = () => Date.now()) {
@@ -346,6 +354,10 @@ export class RouteStats {
     this.sinceModels = {};
     /** @type {Record<string, ReturnType<typeof zero>>} */
     this.todayModels = {};
+    this.sinceReasons = reasons();
+    this.todayReasons = reasons();
+    this.sinceClients = byName();
+    this.todayClients = byName();
     /** @type {string|null} the day the cap-reached line was written */
     this.cappedLoggedDay = null;
     /** @type {string|null} */
@@ -359,19 +371,22 @@ export class RouteStats {
   }
   _roll() {
     const d = dayOf(this._now());
-    if (d !== this.day) { this.day = d; this.today = { pool: zero(), api: zero() }; this.todayModels = {}; }
+    if (d !== this.day) { this.day = d; this.today = { pool: zero(), api: zero() }; this.todayModels = {}; this.todayReasons = reasons(); this.todayClients = byName(); }
   }
   /**
    * One answered completion. An API answer is priced at list price for `model`.
    * @param {'pool'|'api'} route @param {Record<string, number>|null|undefined} usage @param {string|null} [model]
+   * @param {{ client?: string|null, reason?: 'wall'|'direct' }} [by] an API answer's client and why it went there
    */
-  record(route, usage, model = null) {
+  record(route, usage, model = null, { client = null, reason = 'wall' } = {}) {
     this._roll();
     const usd = route === 'api' ? usdFor(model, usage) : 0;
     const buckets = [this.since[route], this.today[route]];
     if (route === 'api') {
       const id = typeof model === 'string' && model ? model : '(unknown)';
       buckets.push(this.sinceModels[id] ||= zero(), this.todayModels[id] ||= zero());
+      const who = client || '(shared key)';
+      buckets.push(this.sinceReasons[reason], this.todayReasons[reason], this.sinceClients[who] ||= zero(), this.todayClients[who] ||= zero());
     }
     for (const bucket of buckets) {
       bucket.requests++;
@@ -414,11 +429,11 @@ export class RouteStats {
       key_file_ok: policy.enabled ? readOverflowKey(policy.keyFile).ok : false,
       daily_usd_cap: cap,
       capped: cap != null && this.today.api.usd >= cap,
-      policy: { models: policy.models ?? null, include_capped: !!policy.includeCapped, clients: policy.clients ?? null, exclude_clients: policy.excludeClients ?? [] },
+      policy: { models: policy.models ?? null, include_capped: !!policy.includeCapped, clients: policy.clients ?? null, exclude_clients: policy.excludeClients ?? [], direct_clients: policy.directClients ?? [] },
       since: new Date(this.startedAt).toISOString(),
       day: this.day,
-      since_start: { pool: round(this.since.pool), api: round(this.since.api), api_share: share(this.since), api_models: models(this.sinceModels) },
-      today: { pool: round(this.today.pool), api: round(this.today.api), api_share: share(this.today), api_models: models(this.todayModels) },
+      since_start: { pool: round(this.since.pool), api: round(this.since.api), api_share: share(this.since), api_models: models(this.sinceModels), api_by_reason: models(this.sinceReasons), api_by_client: models(this.sinceClients) },
+      today: { pool: round(this.today.pool), api: round(this.today.api), api_share: share(this.today), api_models: models(this.todayModels), api_by_reason: models(this.todayReasons), api_by_client: models(this.todayClients) },
       api_failed: this.apiFailed,
       last_api_at: this.lastApiAt == null ? null : new Date(this.lastApiAt).toISOString(),
       last_refusal: this.lastRefusal,

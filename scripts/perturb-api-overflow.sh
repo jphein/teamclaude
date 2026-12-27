@@ -55,7 +55,7 @@ t "P0 baseline" $T || { echo "the baseline is not green: nothing below can be ju
 BASE=$(sed -n 's/^# tests //p' "$OUT" | tail -1); BASE=${BASE:-0}
 
 run "M1 the wall is not read (overflow with a seat free)" "$S" \
-  '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, p.includeCapped) > 0) return false;' '  void 0;'
+  '  if (!direct && liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, p.includeCapped) > 0) return false;' '  void 0;'
 run "M2 a seat that answered a long retry-after counts as live" "$S" \
   '    if (notLive?.has(a)) continue;' '    void 0;'
 run "M2b the long retry-after is not recorded" "$S" \
@@ -70,7 +70,7 @@ run "M6 a redirect is followed" "$S" \
   "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded, bearer: base != null }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'error' });" \
   "    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded, bearer: base != null }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'follow' });"
 run "M7 an API answer is counted as pool" "$S" \
-  "          if (ctx.apiBilled) routeStats.record('api', ctx.tokens, ctx.model ?? null);" "          if (ctx.apiBilled) routeStats.record('pool', ctx.tokens, ctx.model ?? null);"
+  "          if (ctx.apiBilled) routeStats.record('api', ctx.tokens, ctx.model ?? null, { client, reason: ctx.apiReason });" "          if (ctx.apiBilled) routeStats.record('pool', ctx.tokens, ctx.model ?? null);"
 run "M8 the client opt-in is ignored" "$S" \
   '  if (!isOverflowPath(req.method, req.url) || !overflowAllowsClient(p, ctx.client) || !overflowAllowsModel(p, ctx.model)) return false;' '  if (!isOverflowPath(req.method, req.url) || !overflowAllowsModel(p, ctx.model)) return false;'
 run "M9 the stand-in before the API" "$S" \
@@ -96,7 +96,7 @@ run "A8 on without overflow.enabled" "$L" \
 run "A11 no default key file" "$L" \
   "  const keyFile = enabled ? (named || defaultKeyFile || defaultOverflowKeyFile()) : null;" '  const keyFile = enabled ? named : null;'
 run "A9 today never rolls over" "$L" \
-  "    if (d !== this.day) { this.day = d; this.today = { pool: zero(), api: zero() }; this.todayModels = {}; }" '    if (d !== this.day) { this.day = d; }'
+  "    if (d !== this.day) { this.day = d; this.today = { pool: zero(), api: zero() }; this.todayModels = {}; this.todayReasons = reasons(); this.todayClients = byName(); }" '    if (d !== this.day) { this.day = d; }'
 run "A10 a key with whitespace inside is used" "$L" \
   "  if (!/^[\\x21-\\x7e]+\$/.test(key)) return { ok: false, why: \`overflow.keyFile \${file} does not hold one key (whitespace or non-ASCII inside it)\` };" '  void 0;'
 
@@ -123,7 +123,7 @@ run "C5 /quota never says capped" "$L" \
 run "K1 an operator-capped seat is a wall" "$S" \
   '    else if (!capsAreWalls && OPERATOR_CAP_REASONS.has(why)' '    else if (false'
 run "K2 overflow.includeCapped is ignored" "$S" \
-  '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, p.includeCapped) > 0) return false;' '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, false) > 0) return false;'
+  '  if (!direct && liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, p.includeCapped) > 0) return false;' '  if (!direct && liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, false) > 0) return false;'
 run "D1 overflow.models is ignored" "$L" \
   '  if (policy.models == null) return true;' '  return true;'
 run "D2 no per-model counts" "$L" \
@@ -145,7 +145,7 @@ run "B1b ignoreCap does not set the cap aside" "$A" \
 run "B1c ignoreCap keeps the advisor family cap" "$A" \
   '      const advisorCap = ignoreCap ? null : this._familyCapExceeded(account, advisorModel);' '      const advisorCap = this._familyCapExceeded(account, advisorModel);'
 run "B2a an API answer counts only when delivered (round 2 B2)" "$S" \
-  "          if (ctx.apiBilled) routeStats.record('api', ctx.tokens, ctx.model ?? null);" "          if (ctx.apiBilled && ctx.delivered) routeStats.record('api', ctx.tokens, ctx.model ?? null);"
+  "          if (ctx.apiBilled) routeStats.record('api', ctx.tokens, ctx.model ?? null, { client, reason: ctx.apiReason });" "          if (ctx.apiBilled && ctx.delivered) routeStats.record('api', ctx.tokens, ctx.model ?? null, { client, reason: ctx.apiReason });"
 run "B2b a stream that fails or is dropped mid-read is not settled" "$S" \
   '    settleUsage(); // a 2xx cut midway, or dropped by the client (the request signal), was billed too' '    void 0;'
 run "B2c unknown usage counts 0" "$S" \
@@ -194,6 +194,19 @@ run "R5 advisor-capped is not an operator cap" "$A" \
   "export const OPERATOR_CAP_REASONS = Object.freeze(new Set(['capped', 'spend-capped']));"
 run "R6 liveSeatsFor keeps its own list" "$S" \
   '    else if (!capsAreWalls && OPERATOR_CAP_REASONS.has(why)' "    else if (!capsAreWalls && (why === 'capped' || why === 'spend-capped')"
+
+# overflow.directClients
+run "X1 a direct client is held to the wall" "$S" \
+  '  if (!direct && liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, p.includeCapped) > 0) return false;' \
+  '  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, p.includeCapped) > 0) return false;'
+run "X2 a direct non-2xx is relayed" "$S" \
+  "  if (ctx.apiReason === 'direct' && (r.status < 200 || r.status >= 300)) {" '  if (false) {'
+run "X3 the API is asked again at the wall" "$S" \
+  '  if (!direct && ctx.apiRefused) { ctx.apiRefused = false; return false; }' '  void 0;'
+run "X4 a drain does not stop a direct request" "$S" \
+  '  if (direct && (am.draining || ctx.unknownPin)) return false;' '  void 0;'
+run "X5 every answer is counted as a wall" "$S" \
+  "  ctx.apiReason = direct ? 'direct' : 'wall';" "  ctx.apiReason = 'wall';"
 
 echo "---"
 echo "mutants: $total, red: $red, survived or skipped: $bad"

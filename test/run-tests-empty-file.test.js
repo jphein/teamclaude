@@ -66,3 +66,22 @@ test('a run of a good file and an empty one fails, naming only the empty one', (
   assert.ok(named.some((l) => l.includes(empty)), `the empty file is named:\n${r.out}`);
   assert.ok(!named.some((l) => l.includes(one)), `the good file is not named:\n${r.out}`);
 });
+
+test('control: a file whose one real test carries the file name itself is not empty', (t) => {
+  const dir = tmpDirSync(t, 'teamclaude-empty-file-');
+  const named = join(dir, 'named.test.js');
+  // node 22+ names the file-level result by the path relative to the working directory, node 20 by the absolute path
+  writeFileSync(named, `import { test } from 'node:test';\nimport { relative } from 'node:path';\ntest(relative(process.cwd(), ${JSON.stringify(named)}), () => {});\ntest(${JSON.stringify(named)}, () => {});\ntest('named.test.js', () => {});\n`);
+  const r = runner([named]);
+  assert.equal(r.status, 0, r.out);
+  assert.doesNotMatch(r.out, /registers no test/);
+});
+
+test('the default output is the reporter node picks by itself off a terminal (tap before node 23, which gate.sh reads)', (t) => {
+  const { one } = fixtures(t);
+  const r = runner([one]);
+  assert.equal(r.status, 0, r.out);
+  const major = Number(process.versions.node.split('.')[0]);
+  if (major >= 23) assert.match(r.out, /^ℹ tests 1$/m);
+  else assert.match(r.out, /^# tests 1$/m);
+});

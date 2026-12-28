@@ -54,7 +54,7 @@ tests() {
   npm test >"$log" 2>&1
   local status=$?
   grep -E '^# (pass|fail|skipped) ' "$log"
-  [ $status -ne 0 ] && grep -E '^not ok' "$log" | head -20
+  [ $status -ne 0 ] && grep -E '^(not ok|run-tests: )' "$log" | head -20
   return $status
 }
 step tests tests

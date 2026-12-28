@@ -1,4 +1,5 @@
 import { importCredentials } from './oauth.js';
+import { knownSignedInAt } from './measured-token-lifetime.js';
 import { sameIdentity } from './identity.js';
 import { safeLine } from './safe-text.js';
 import { removedAccountIds, addedAccountIds, configIndexFor } from './account-pairing.js';
@@ -33,6 +34,10 @@ function mirrorRowOntoEntry(cfgAcct, diskAcct) {
   // would win the save stencil's spread and undo the disk edit.
   if (typeof diskAcct.autoRedeemReset === 'boolean') cfgAcct.autoRedeemReset = diskAcct.autoRedeemReset;
   else delete cfgAcct.autoRedeemReset;
+  // Written by a sign-in (measured-token-lifetime.js): a stale mirror would win
+  // the save's spread and put an earlier sign-in's time back on the row.
+  const signedInAt = knownSignedInAt(diskAcct.signedInAt);
+  if (signedInAt != null) cfgAcct.signedInAt = signedInAt; else delete cfgAcct.signedInAt;
 }
 
 /**
@@ -218,6 +223,9 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     // missing from this sync until #374: an edit waited for a restart.
     mgr.stripRequestFields = diskAcct.stripRequestFields || null;
     mgr.messageThreads = diskAcct.messageThreads === true;
+    // The sign-in time a login wrote on the row (measured-token-lifetime.js):
+    // read like the fields above, null for a row whose tokens come from a file.
+    mgr.signedInAt = diskAcct.importFrom ? null : knownSignedInAt(diskAcct.signedInAt);
     if (cfgAcct) mirrorRowOntoEntry(cfgAcct, diskAcct);
     // Pick up enable/disable toggles; re-enabling clears a stuck error state.
     const wantDisabled = !!diskAcct.disabled;

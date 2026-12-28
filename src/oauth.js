@@ -283,6 +283,25 @@ function refusesGrant(text) {
 }
 
 /**
+ * Whether a refused refresh says the refresh token EXPIRED: `invalid_grant`
+ * whose reason (the flat `error_description`, or the nested error's own
+ * message) names an expiry, as `Refresh token expired` does. A revoked or
+ * rotated token (`not found or invalid`) is not an expiry, and neither is a
+ * refusal that gives no reason: only an expiry measures how long a refresh
+ * token lives (measured-token-lifetime.js, Flow d74d1873). Reads the reason
+ * only to match it; nothing of it is returned.
+ * @param {unknown} text  the refused refresh's body
+ * @returns {boolean}
+ */
+export function refusalSaysExpired(text) {
+  if (typeof text !== 'string') return false;
+  const e = oauthErrorOf(text);
+  if (e?.code !== 'invalid_grant') return false;
+  const reason = typeof e.description === 'string' ? e.description : typeof e.message === 'string' ? e.message : '';
+  return /\bexpired\b/i.test(reason);
+}
+
+/**
  * Whether a failed refresh says the refresh token itself is dead: it is not
  * sent again, and the account needs a re-login.
  *

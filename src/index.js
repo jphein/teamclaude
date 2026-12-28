@@ -28,7 +28,7 @@ import { createAddAccountManager } from './add-account.js';
 import { resolveAccounts } from './resolve-accounts.js';
 import { loginCodex, startCodexLogin } from './codex-auth.js';
 import { isRemoteSession, openBrowser, openBrowserPrivately, PANEL_LOGIN_TIMEOUT_MS } from './login-flow.js';
-import { providerOf } from './provider.js';
+import { providerOf, isClaudeSeat } from './provider.js';
 import { syncAccountsFromDisk } from './sync-accounts.js';
 import { publicSettings, saveSettings } from './settings.js';
 import { mergeAccountsForSave, syncRefreshedTokens, removedAccountIds, clearRemovedAccountIds, clearAddedAccountIds, markAccountRemoved, configIndexFor } from './account-pairing.js';
@@ -71,6 +71,7 @@ import { resolveSecretArg, fromEnvSpelling, urlHasCredentials, inlineSecretWarni
 import { loginCallback, loadCallbackToken, saveCallbackToken, callbackWhoami, logoutCallback, callbackClientId, getCallbackAuthPath } from './callback-auth.js';
 import { CredentialSync, refreshOutsideProxy } from './credential-sync.js';
 import { setRefreshTokenExpiry, createRefreshTokenExpiryWarner } from './refresh-token-expiry.js';
+import { createLifetimeRecorder, createMeasuredExpiryWarner, recordSignIn, setSignedInAt, signInTimeFor } from './measured-token-lifetime.js';
 
 // The server's credential sync, once it runs; a CLI command that changes an
 // account on disk talks to the store through a sync of its own instead.
@@ -436,6 +437,13 @@ async function serverCommand() {
   if (savedState?.clients) clientUsage.restore(savedState.clients);
   const dimensionUsage = new UsageDimensionTracker();
   if (savedState?.usageDimensions) dimensionUsage.restore(savedState.usageDimensions);
+  // How long Claude refresh tokens turned out to live, from sign-in to a
+  // refresh refused as expired (Flow d74d1873): kept in the state file with
+  // the rest, and saved at once when one is added, as each token is seen once.
+  const refreshTokenLifetimes = createLifetimeRecorder({
+    initial: savedState?.refreshTokenLifetimes,
+    onChange: () => persistQuotaState(),
+  });
 
   // With quota restored, pick the best account up front (highest priority /
   // soonest-resetting weekly window) instead of defaulting to the first one.
@@ -443,13 +451,17 @@ async function serverCommand() {
 
   // Periodically persist quota (and once more on shutdown) to the state file.
   const persistQuotaState = () =>
-    saveState({ quota: accountManager.exportQuotaState(), clients: clientUsage.exportState(), usageDimensions: dimensionUsage.exportState() })
+    saveState({ quota: accountManager.exportQuotaState(), clients: clientUsage.exportState(), usageDimensions: dimensionUsage.exportState(), refreshTokenLifetimes: refreshTokenLifetimes.samples() })
       .catch(err => console.error(`[TeamClaude] Failed to save quota state: ${err.message}`));
   let quotaSaveInterval = null;
   // On that minute tick too: one line a day for an account whose refresh token
   // is known to lapse within days, so the re-login is planned, not discovered
   // (upstream 1ffac30, #706).
   const warnRefreshTokenExpiry = createRefreshTokenExpiryWarner();
+  // And for a Claude account with no stated date: at 80% of the shortest
+  // lifetime measured so far, from its own sign-in (measured-token-lifetime.js).
+  const warnMeasuredExpiry = createMeasuredExpiryWarner({ samples: () => refreshTokenLifetimes.samples() });
+  const claudeAccounts = () => accountManager.accounts.filter((a) => isClaudeSeat(a));
 
   // An account admitted from somewhere other than this install's config: the
   // callback.net credential store (credential-sync.js). Same three lists the
@@ -495,6 +507,12 @@ async function serverCommand() {
   accountManager.onAccountRemoved((account) => { credentialSync.onAccountRemoved(account).catch(() => {}); });
   // An account in error looks in the store for a token another install holds.
   accountManager.onAccountError((account) => { credentialSync.onAccountError(account).catch(() => {}); });
+  // A Claude refresh token that expired is one measured lifetime (Flow
+  // d74d1873). Another provider's tokens live by other rules, so they are
+  // neither counted nor warned about with these.
+  accountManager.onRefreshTokenExpired((account, at) => {
+    if (isClaudeSeat(account)) refreshTokenLifetimes.record(account, at);
+  });
 
   // Persist refreshed tokens back to config (re-read from disk to avoid clobbering
   // accounts added externally, e.g. by `teamclaude import` while server is running)
@@ -1122,6 +1140,9 @@ async function serverCommand() {
       acct.accessToken = creds.accessToken;
       acct.refreshToken = creds.refreshToken;
       acct.expiresAt = creds.expiresAt;
+      // A re-login is a full sign-in: the moment its refresh token's life
+      // starts (measured-token-lifetime.js, Flow d74d1873).
+      recordSignIn(acct, Date.now());
       if (profile.accountUuid && !acct.accountUuid) acct.accountUuid = profile.accountUuid;
       if (profile.orgUuid && !acct.orgUuid) acct.orgUuid = profile.orgUuid;
       if (profile.orgName && !acct.orgName) acct.orgName = profile.orgName;
@@ -1273,9 +1294,11 @@ async function serverCommand() {
 
   // Persist quota every minute; unref so it never keeps the process alive.
   warnRefreshTokenExpiry(accountManager.accounts);
+  warnMeasuredExpiry(claudeAccounts());
   quotaSaveInterval = setInterval(() => {
     persistQuotaState();
     warnRefreshTokenExpiry(accountManager.accounts);
+    warnMeasuredExpiry(claudeAccounts());
   }, 60_000);
   quotaSaveInterval.unref?.();
 
@@ -3806,6 +3829,9 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
       // was about the old one, so it is replaced by the one these credentials
       // came with (the login response, the credential file), or dropped.
       setRefreshTokenExpiry(config.accounts[idx], creds.refreshTokenExpiresAt);
+      // Likewise its sign-in time: now for a login, kept for the very token
+      // it is about, else unknown (signInTimeFor, Flow d74d1873).
+      setSignedInAt(config.accounts[idx], signInTimeFor(source, prev, creds, Date.now()));
       outcome = { action: 'updated', name: prev.name };
       if (storeRouting && !routing) delete config.accounts[idx].routing; // --routing none
       console.log(`Updated account "${prev.name}"`);
@@ -3824,6 +3850,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
           account.name = `${name} (${orgLabel(account)})`;
         }
       }
+      setSignedInAt(account, signInTimeFor(source, null, creds, Date.now()));
       config.accounts.push(account);
       outcome = { action: 'added', name: account.name };
       console.log(`Added account "${account.name}"`);

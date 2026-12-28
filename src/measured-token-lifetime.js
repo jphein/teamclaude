@@ -8,8 +8,9 @@
 // reads as a stated date. With no sample there is no warning: nothing is guessed here (the 30-day figure a sign-in
 // without a stated lifetime is given lives in refresh-token-expiry.js and is a different thing).
 //
-// Pure functions only: no config file, no clock but the argument. Wiring (recording signedInAt at sign-in, taking a
-// sample when a refresh fails with "Refresh token expired", persisting the samples) is a separate step.
+// Pure functions, and two small holders the server wires (createLifetimeRecorder, createMeasuredExpiryWarner): no
+// config file, no clock but the arguments. index.js stamps signedInAt at sign-in, keeps the samples in the state file
+// and runs the warner on its minute tick; account-manager.js reports a refresh refused as "Refresh token expired".
 
 import { loginCommandFor } from './refresh-token-expiry.js';
 import { safeLine } from './safe-text.js';
@@ -125,5 +126,97 @@ export function measuredExpiryWarning(account, samples, now = Date.now()) {
     n: shortest.n,
     warnAt,
     estimatedExpiresAt,
+  };
+}
+
+/**
+ * Write a sign-in time on a row when it is a usable one; otherwise remove the field, so a time
+ * about an earlier token is never read as this one's (as setRefreshTokenExpiry does for a date).
+ * @template {Record<string, any>} T
+ * @param {T} record
+ * @param {unknown} at  epoch ms, or null when unknown
+ * @returns {T}
+ */
+export function setSignedInAt(record, at) {
+  const known = knownSignedInAt(at);
+  if (known != null) /** @type {Record<string, any>} */ (record).signedInAt = known;
+  else delete record.signedInAt;
+  return record;
+}
+
+/**
+ * The sign-in time a row should hold after a sign-in or an import writes `incoming` over `prev`
+ * (epoch ms), or null when it is not known. A full sign-in (`login`) is the moment: `now`. Any
+ * other source keeps the time only while the refresh token is the very one that time is about;
+ * a different one belongs to a sign-in made elsewhere, at a time nobody here saw, and a wrong
+ * time would put a wrong lifetime among the samples.
+ * @param {string} source  'login', 'import', ...
+ * @param {Record<string, any>|null|undefined} prev  the row before
+ * @param {{ refreshToken?: unknown }|null|undefined} incoming  the credentials written
+ * @param {unknown} now  epoch ms
+ * @returns {number|null}
+ */
+export function signInTimeFor(source, prev, incoming, now) {
+  if (source === 'login') return knownSignedInAt(now);
+  if (prev && incoming?.refreshToken && prev.refreshToken === incoming.refreshToken) return knownSignedInAt(prev.signedInAt);
+  return null;
+}
+
+/**
+ * The lifetime samples, held: read once from where they were kept, added to by each expiry seen
+ * on an account with a known sign-in, and handed to `onChange` to keep again. One log line per
+ * sample kept, naming the account and the lifetime in days, never a token.
+ * @param {{ initial?: unknown, onChange?: (samples: number[]) => void, log?: (line: string) => void }} [opts]
+ * @returns {{ samples: () => number[], record: (account: Record<string, any>|null|undefined, at: unknown) => number|null }}
+ */
+export function createLifetimeRecorder({ initial, onChange = () => {}, log = (line) => console.log(line) } = {}) {
+  // Read through the same filter a new sample passes (believable, sorted, capped).
+  let samples = (Array.isArray(initial) ? initial : []).reduce((/** @type {number[]} */ acc, x) => addLifetimeSample(acc, x), []);
+  return {
+    samples: () => samples.slice(),
+    record(account, at) {
+      const ms = observedLifetimeMs(account, at);
+      // Not believable (shorter than a day, longer than ten years): addLifetimeSample would drop it.
+      if (ms == null || ms < MIN_LIFETIME_MS || ms > MAX_LIFETIME_MS) return null;
+      samples = addLifetimeSample(samples, ms);
+      log(`[TeamClaude] Account "${safeLine(account?.name, 64)}": its refresh token lasted ${(ms / DAY_MS).toFixed(1)} days from its sign-in (${samples.length} lifetime${samples.length === 1 ? '' : 's'} measured)`);
+      onChange(samples.slice());
+      return ms;
+    },
+  };
+}
+
+/**
+ * The server's measured warning: one log line per account per day, at most, once it is past 80%
+ * of the shortest measured lifetime counted from its own sign-in (measuredExpiryWarning). Called
+ * from the tick that already runs the stated-date warner (refresh-token-expiry.js), which it
+ * mirrors; the two never speak for one account, as a stated date silences this one.
+ * @param {{ log?: (line: string) => void, now?: () => number, samples?: () => unknown }} [opts]
+ * @returns {(accounts: Iterable<Record<string, any>>) => string[]}
+ */
+export function createMeasuredExpiryWarner({ log = (line) => console.error(line), now = Date.now, samples = () => [] } = {}) {
+  /** @type {Map<unknown, number>} when each account was last warned about, by entry id (or name) */
+  const warnedAt = new Map();
+  return (accounts) => {
+    const at = now();
+    const held = samples();
+    /** @type {string[]} */
+    const lines = [];
+    const seen = new Set();
+    for (const account of accounts) {
+      const key = account?.id ?? account?.name;
+      seen.add(key);
+      const w = measuredExpiryWarning(account, held, at);
+      if (!w) continue;
+      const last = warnedAt.get(key);
+      if (last != null && at - last < DAY_MS) continue;
+      warnedAt.set(key, at);
+      const line = `[TeamClaude] ${w.text}`;
+      lines.push(line);
+      log(line);
+    }
+    // A removed account takes its entry with it.
+    for (const key of warnedAt.keys()) if (!seen.has(key)) warnedAt.delete(key);
+    return lines;
   };
 }

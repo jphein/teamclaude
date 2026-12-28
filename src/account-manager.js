@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, isRefreshRejection, oauthErrorSummary, formatMoney } from './oauth.js';
+import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, isRefreshRejection, oauthErrorSummary, formatMoney, refusalSaysExpired } from './oauth.js';
 import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider } from './provider.js';
 import { refreshCodexToken } from './codex-auth.js';
 import { parseCodexQuota, parseCodexPlanType, parseCodexActiveLimit } from './codex-quota.js';
@@ -15,6 +15,7 @@ import { OutsideSpendTracker, OUTSIDE_SPEND_STATES, OUTSIDE_SPEND_SETTLE_MS, out
 import { forecastWindow } from './forecast.js';
 import { safeLine, maskedLine, withoutSecrets, keptBody, refreshFailureText, refreshBodySummary } from './safe-text.js';
 import { knownRefreshTokenExpiry, setRefreshTokenExpiry, withFamilyExpiry, expiryAfterReplacement, loginCommandFor } from './refresh-token-expiry.js';
+import { knownSignedInAt } from './measured-token-lifetime.js';
 import { accountHold, knownHold, appealLinkWithout } from './account-refusal.js';
 import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
 import { isSelfProxy } from './upstream-proxy.js';
@@ -794,6 +795,12 @@ function makeAccount(acct, index, listener = null) {
     // the imported credential file said; null when nobody did. See
     // refresh-token-expiry.js (upstream 1ffac30, #706).
     refreshTokenExpiresAt: knownRefreshTokenExpiry(acct.refreshTokenExpiresAt),
+    // When the sign-in that issued this refresh token happened (epoch ms), as
+    // the row recorded it; null when unknown, and always for a row whose tokens
+    // are read from a credential file, which holds a sign-in made elsewhere.
+    // A refresh refused as expired measures its lifetime from this
+    // (measured-token-lifetime.js, Flow d74d1873).
+    signedInAt: acct.importFrom ? null : knownSignedInAt(acct.signedInAt),
     status: 'active',
     // Why the account last went to 'error' (see _needsLogin); read only while
     // status is 'error', so a recovery path need not clear it.
@@ -6644,6 +6651,15 @@ export class AccountManager {
           this._needsLogin(account, 'refresh_rejected', `upstream rejected its refresh token (${err.status}${why})`);
           if (!account.hold) console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: teamclaude login`);
           this._onAccountError?.(account);
+          // An EXPIRED refresh token (not a revoked or rotated one) is a
+          // measurement: how long a token lives from its sign-in (Flow
+          // d74d1873). Told once, as the dead token is never sent again; a
+          // listener's own failure must not change what happened above.
+          if (refusalSaysExpired(source)) {
+            try { this._onRefreshTokenExpired?.(account, Date.now()); } catch (/** @type {any} */ e) {
+              console.error(`[TeamClaude] Recording a refresh-token lifetime failed: ${safeLine(e?.message, 140)}`);
+            }
+          }
         }
       } finally {
         account._refreshPromise = null;
@@ -6658,6 +6674,15 @@ export class AccountManager {
    */
   onTokenRefresh(callback) {
     this._onTokenRefresh = callback;
+  }
+
+  /**
+   * Set a callback told of an OAuth account whose refresh was refused because
+   * its refresh token EXPIRED, with the time that was seen (epoch ms). Once per
+   * dead token. See measured-token-lifetime.js.
+   */
+  onRefreshTokenExpired(/** @type {(account: Record<string, any>, at: number) => void} */ callback) {
+    this._onRefreshTokenExpired = callback;
   }
 
   /** Replace the refresh coordinator (see the constructor option). */

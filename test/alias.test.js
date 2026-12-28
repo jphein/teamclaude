@@ -27,20 +27,60 @@ test("aliasLine survives a ' in the embedded path, in bash and in fish", () => {
 });
 
 // The proof is the shell: define the alias, run it, and see the script at the
-// awkward path receive the arguments.
+// awkward path receive the arguments. The bash it runs in is the test's own:
+// --norc --noprofile, so no rc file of the host can change what the alias does
+// (see the next case), and no BASH_ENV or ENV file either. `env` is laid over
+// the inherited environment (undefined drops a name).
+/** @param {string} line @param {Record<string, string|undefined>} [env] */
+function runAliasProof(line, env = {}) {
+  /** @type {Record<string, string|undefined>} */
+  const merged = { ...process.env, ...env, BASH_ENV: undefined, ENV: undefined };
+  for (const k of Object.keys(merged)) if (merged[k] === undefined) delete merged[k];
+  return spawnSync('bash', ['--norc', '--noprofile', '-O', 'expand_aliases', '-c', `${line}\nclaude one "two words"`],
+    { encoding: 'utf8', env: /** @type {NodeJS.ProcessEnv} */ (merged) });
+}
+
+/** @param {string} dir */
+function awkwardScript(dir) {
+  const script = join(dir, 'index.js');
+  writeFileSync(script, '#!/bin/sh\nprintf "%s|" "$@"\n', { mode: 0o755 });
+  chmodSync(script, 0o755);
+  return aliasLine('bash', `"${script.replace(/[\\"$]/g, (c) => `\\${c}`)}"`);
+}
+
 test('an alias with a quote and a space in the path runs the script under bash', async () => {
   const dir = await tmpDir("tc-o'brien has space-");
   try {
-    const script = join(dir, 'index.js');
-    writeFileSync(script, '#!/bin/sh\nprintf "%s|" "$@"\n', { mode: 0o755 });
-    chmodSync(script, 0o755);
-    const ref = `"${script.replace(/[\\"$]/g, (c) => `\\${c}`)}"`;
-    const line = aliasLine('bash', ref);
-    const result = spawnSync('bash', ['-O', 'expand_aliases', '-c', `${line}\nclaude one "two words"`], { encoding: 'utf8' });
+    const result = runAliasProof(awkwardScript(dir));
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, 'run|--|one|two words|');
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Friction 2026-12-26 12:04 (alias.test.js:31 red in every whole npm test on a
+// gate host, green alone): a bash that looks started by ssh (SSH_CLIENT set,
+// SHLVL unset, as under a systemd unit started from an ssh session) sources
+// ~/.bashrc even with -c (Debian's SSH_SOURCE_BASHRC). That host's rc turned
+// aliases off, so `claude` ran the real CLI: exit 1 after ~4 s, no stderr. The
+// proof must not depend on the host's rc file: here an rc file that turns
+// aliases off, the ssh markers, and no `claude` on PATH, so a leak shows as a
+// failure on any host.
+test('the alias proof reads no rc file: an ssh-started bash with a hostile ~/.bashrc still proves the alias', async () => {
+  const dir = await tmpDir("tc-o'brien has space-");
+  const home = await tmpDir('tc-alias-home-');
+  try {
+    writeFileSync(join(home, '.bashrc'), 'shopt -u expand_aliases\n');
+    writeFileSync(join(home, '.bash_profile'), 'shopt -u expand_aliases\n');
+    const result = runAliasProof(awkwardScript(dir), {
+      HOME: home, SSH_CLIENT: '192.0.2.1 50000 22', SHLVL: undefined, BASH_ENV: undefined, ENV: undefined, PATH: '/usr/bin:/bin',
+    });
+    assert.equal(result.status, 0, `status ${result.status}: ${result.stderr}`);
+    assert.equal(result.stdout, 'run|--|one|two words|');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
   }
 });
 

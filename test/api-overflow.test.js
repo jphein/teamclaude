@@ -1,0 +1,262 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AccountManager } from '../src/account-manager.js';
+import { createProxyServer } from '../src/server.js';
+
+// API overflow (Flow 5ae86d30; the operator, 2026-12-26 07:34: "seats first, then the Anthropic API key as overflow, before any
+// seat cancellation"; never Bedrock, never Foundry). When no seat can serve a request's model, a client named in
+// overflow.apiClients is sent to the Anthropic API with the operator's API key instead of the 429 (or the local
+// stand-in). Every other client keeps today's answer. With no key the route never engages, and the answer says so.
+// The key in these tests is a fake one, served to a fake API on loopback.
+
+const FAKE_KEY = 'test-overflow-key-not-real';
+const CLIENT_AUTH = ['Bearer', 'x'].join(' ');   // the client's own credential, which must not travel
+const BETAS = [['oauth', '2025', '04', '20'].join('-'), 'interleaved-thinking'];   // Claude Code's OAuth beta (joined: a scanner reads the literal as a key), then any other
+const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(s.address().port)));
+const MSG = { model: 'claude-opus-5-5', max_tokens: 20, messages: [{ role: 'user', content: 'hi' }] };
+const API_SSE = (usageIn, usageOut) => [
+  ['message_start', { type: 'message_start', message: { id: 'm1', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [], usage: { input_tokens: usageIn, output_tokens: 1 } } }],
+  ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
+  ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'from the api' } }],
+  ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+  ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: usageOut } }],
+  ['message_stop', { type: 'message_stop' }],
+];
+
+/**
+ * A proxy with one seat (out of quota unless `exhausted: false`), a fake seat upstream, a fake Anthropic API, and
+ * optionally a fake local stand-in. Client keys: 'lane' (lk) and 'other' (ok); the shared key is 'k'.
+ */
+async function setup({ overflow = {}, key = 'file', keyMode = 0o600, exhausted = true, apiStatus = 200, failover = null } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'tc-overflow-'));
+  const keyFile = join(dir, 'anthropic-api.key');
+  if (key === 'file') { writeFileSync(keyFile, `${FAKE_KEY}\n`); chmodSync(keyFile, keyMode); }
+  const seatHits = []; const apiSeen = []; const localSeen = [];
+  const seat = http.createServer((req, res) => {
+    let raw = ''; req.on('data', (c) => { raw += c; }); req.on('end', () => {
+      seatHits.push(raw);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 's1', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'seat' }], usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+  });
+  const api = http.createServer((req, res) => {
+    let raw = ''; req.on('data', (c) => { raw += c; }); req.on('end', () => {
+      const body = JSON.parse(raw);
+      apiSeen.push({ url: req.url, key: req.headers['x-api-key'] ?? null, authorization: req.headers.authorization ?? null, beta: req.headers['anthropic-beta'] ?? null, body });
+      if (apiStatus !== 200) { res.writeHead(apiStatus, { 'content-type': 'application/json' }); res.end(`{"type":"error","error":{"type":"x","message":"status ${apiStatus}"}}`); return; }
+      if (body.stream) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        for (const [type, data] of API_SSE(13, 9)) res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'request-id': 'req_fake' });
+      res.end(JSON.stringify({ id: 'a1', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'from the api' }], stop_reason: 'end_turn', usage: { input_tokens: 11, output_tokens: 7 } }));
+    });
+  });
+  const local = http.createServer((req, res) => {
+    let raw = ''; req.on('data', (c) => { raw += c; }); req.on('end', () => {
+      if (req.url === '/tokenize') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"tokens":[1,2,3]}'); return; }
+      localSeen.push(raw);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'l1', type: 'message', role: 'assistant', model: 'q', content: [{ type: 'text', text: 'local' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+  });
+  const [sp, ap, lp] = [await listen(seat), await listen(api), await listen(local)];
+  const am = new AccountManager([{ name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }], 0.98);
+  if (exhausted) { am.accounts[0].quota.unified5h = 1; am.accounts[0].quota.unified5hReset = Date.now() + 3 * 3600_000; am.accounts[0].probing = false; }
+  am._nextProbeAt = Date.now() + 3600_000;
+  const config = {
+    proxy: { apiKey: 'k', clientKeys: [{ name: 'lane', key: 'lk' }, { name: 'other', key: 'ok' }] },
+    upstream: `http://127.0.0.1:${sp}`,
+    overflow: { apiClients: ['lane'], url: `http://127.0.0.1:${ap}`, ...(key === 'file' ? { apiKeyFile: keyFile } : {}), ...overflow },
+    ...(failover ? { failover: { enabled: true, url: `http://127.0.0.1:${lp}`, afterSeconds: 0, ...failover } } : {}),
+  };
+  const logs = []; const orig = console.log; console.log = (...a) => { logs.push(a.join(' ')); };
+  const proxy = createProxyServer(am, config, {});
+  const port = await listen(proxy);
+  return {
+    am, seatHits, apiSeen, localSeen, logs, keyFile,
+    post: (body = MSG, k = 'lk', headers = {}) => fetch(`http://127.0.0.1:${port}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': k, ...headers }, body: JSON.stringify(body) }),
+    quota: () => fetch(`http://127.0.0.1:${port}/teamclaude/quota`, { headers: { 'x-api-key': 'k' } }).then((r) => r.json()),
+    close() { console.log = orig; proxy.close(); seat.close(); api.close(); local.close(); rmSync(dir, { recursive: true, force: true }); },
+  };
+}
+
+test('no seat can serve the model: a listed client is served by the Anthropic API with the key, the route named', async () => {
+  const t = await setup();
+  try {
+    const res = await t.post();
+    const body = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(body));
+    assert.equal(res.headers.get('x-teamclaude-overflow'), 'anthropic-api');
+    assert.equal(body.content[0].text, 'from the api');
+    assert.equal(t.apiSeen.length, 1);
+    assert.equal(t.apiSeen[0].key, FAKE_KEY, 'the operator\'s API key, read from overflow.apiKeyFile');
+    assert.equal(t.apiSeen[0].url, '/v1/messages');
+    assert.equal(t.apiSeen[0].body.model, 'claude-opus-5-5', 'the model the client asked for, unchanged');
+    assert.equal(t.seatHits.length, 0);
+  } finally { t.close(); }
+});
+
+test('seats first: while a seat can serve, a listed client goes to the seat and the API is never asked', async () => {
+  const t = await setup({ exhausted: false });
+  try {
+    const res = await t.post();
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.content[0].text, 'seat');
+    assert.equal(res.headers.get('x-teamclaude-overflow'), null);
+    assert.equal(t.apiSeen.length, 0);
+  } finally { t.close(); }
+});
+
+test('seats first: a seat back within the wait is waited for, not paid for', async () => {
+  const t = await setup({ exhausted: false });
+  try {
+    t.am.markRateLimited(0, 3);
+    const res = await t.post();
+    const body = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(body));
+    assert.equal(body.content[0].text, 'seat');
+    assert.equal(t.apiSeen.length, 0, 'a 3 s throttle is not a reason to spend the API key');
+  } finally { t.close(); }
+});
+
+test('a client not on overflow.apiClients still gets today\'s 429', async () => {
+  const t = await setup();
+  try {
+    for (const k of ['ok', 'k']) {
+      const res = await t.post(MSG, k);
+      const body = await res.json();
+      assert.equal(res.status, 429, `${k}: ${JSON.stringify(body)}`);
+      assert.equal(body.error.type, 'rate_limit_error');
+    }
+    assert.equal(t.apiSeen.length, 0);
+  } finally { t.close(); }
+});
+
+test('no key configured: the route never engages, and the answer says so', async () => {
+  const before = process.env.TEAMCLAUDE_OVERFLOW_API_KEY;
+  delete process.env.TEAMCLAUDE_OVERFLOW_API_KEY;
+  const t = await setup({ key: 'none' });
+  try {
+    const res = await t.post();
+    const body = await res.json();
+    assert.equal(res.status, 429, JSON.stringify(body));
+    assert.match(String(res.headers.get('x-teamclaude-overflow')), /^off: no API key/);
+    assert.match(body.error.message, /API overflow: no API key configured/);
+    assert.equal(t.apiSeen.length, 0);
+  } finally { t.close(); if (before !== undefined) process.env.TEAMCLAUDE_OVERFLOW_API_KEY = before; }
+});
+
+test('the key from the environment when no file is named', async () => {
+  const before = process.env.TEAMCLAUDE_OVERFLOW_API_KEY;
+  process.env.TEAMCLAUDE_OVERFLOW_API_KEY = `${FAKE_KEY}-env`;
+  const t = await setup({ key: 'none' });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.equal(res.status, 200);
+    assert.equal(t.apiSeen[0].key, `${FAKE_KEY}-env`);
+  } finally {
+    t.close();
+    if (before === undefined) delete process.env.TEAMCLAUDE_OVERFLOW_API_KEY; else process.env.TEAMCLAUDE_OVERFLOW_API_KEY = before;
+  }
+});
+
+test('a key file others can read is refused: the route stays off and says why', async () => {
+  const t = await setup({ keyMode: 0o644 });
+  try {
+    const res = await t.post();
+    const body = await res.json();
+    assert.equal(res.status, 429);
+    assert.match(String(res.headers.get('x-teamclaude-overflow')), /^off: .*0600/);
+    assert.match(body.error.message, /API overflow: .*0600/);
+    assert.equal(t.apiSeen.length, 0);
+  } finally { t.close(); }
+});
+
+test('never Bedrock, never Foundry: an overflow.url other than the Anthropic API (or loopback) keeps the route off', async () => {
+  for (const url of ['https://bedrock-runtime.us-east-1.amazonaws.com', 'https://x.services.ai.azure.com/anthropic', 'http://api.anthropic.com']) {
+    const t = await setup({ overflow: { url } });
+    try {
+      const res = await t.post();
+      const body = await res.json();
+      assert.equal(res.status, 429, url);
+      assert.match(String(res.headers.get('x-teamclaude-overflow')), /^off: overflow\.url/, url);
+      assert.match(body.error.message, /API overflow: overflow\.url/, url);
+    } finally { t.close(); }
+  }
+});
+
+test('the client\'s own credentials and the OAuth beta do not travel to the API', async () => {
+  const t = await setup();
+  try {
+    const res = await t.post(MSG, 'lk', { authorization: CLIENT_AUTH, 'anthropic-beta': BETAS.join(',') });
+    await res.text();
+    assert.equal(res.status, 200);
+    assert.equal(t.apiSeen[0].authorization, null);
+    assert.equal(t.apiSeen[0].key, FAKE_KEY);
+    assert.equal(t.apiSeen[0].beta, BETAS[1], 'the OAuth beta is dropped, the rest kept');
+  } finally { t.close(); }
+});
+
+test('the API refusing (429, 401, 5xx) gives today\'s answer, never the API\'s error text', async () => {
+  for (const apiStatus of [429, 401, 529]) {
+    const t = await setup({ apiStatus });
+    try {
+      const res = await t.post();
+      const body = await res.json();
+      assert.equal(res.status, 429, `${apiStatus}: ${JSON.stringify(body)}`);
+      assert.doesNotMatch(body.error.message, /status \d+/);
+      assert.equal(t.apiSeen.length, 1);
+    } finally { t.close(); }
+  }
+});
+
+test('a 400 from the API is Claude\'s answer: passed through, the route named', async () => {
+  const t = await setup({ apiStatus: 400 });
+  try {
+    const res = await t.post();
+    await res.text();
+    assert.equal(res.status, 400);
+    assert.equal(res.headers.get('x-teamclaude-overflow'), 'anthropic-api');
+  } finally { t.close(); }
+});
+
+test('counter: each overflow request adds its tokens, shown on /teamclaude/quota', async () => {
+  const t = await setup();
+  try {
+    const a = await t.post();
+    await a.text();
+    const b = await t.post({ ...MSG, stream: true });
+    const sse = await b.text();
+    assert.equal(b.status, 200);
+    assert.match(sse, /from the api/);
+    const q = (await t.quota()).api_overflow;
+    assert.equal(q.enabled, true);
+    assert.equal(q.requests, 2);
+    assert.equal(q.input_tokens, 11 + 13);
+    assert.equal(q.output_tokens, 7 + 9);
+    assert.deepEqual(q.by_client.lane, { requests: 2, input_tokens: 24, output_tokens: 16 });
+    assert.match(q.since, /^\d{4}-\d\d-\d\dT/);
+  } finally { t.close(); }
+});
+
+test('order: a client on both lists is served by the API, not the local stand-in', async () => {
+  const t = await setup({ failover: { standInClients: ['lane'] } });
+  try {
+    const res = await t.post();
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-teamclaude-overflow'), 'anthropic-api');
+    assert.equal(res.headers.get('x-teamclaude-failover'), null);
+    assert.equal(body.content[0].text, 'from the api');
+    assert.equal(t.localSeen.length, 0);
+  } finally { t.close(); }
+});

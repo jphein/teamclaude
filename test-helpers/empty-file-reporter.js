@@ -9,8 +9,11 @@
 // path relative to the working directory on node 22 and 24. A passing event of
 // that shape, for a file that reported no other test, is a file with no
 // registered test. A failing one is a file that did not load, which already
-// fails the run. A file with real tests never gets the file-named event, so a
-// real test that happens to carry its file's name is still told apart.
+// fails the run. The file-level result is placed at line 1, column 1, where no
+// real test of an ES module can start (its import comes first), so a real test
+// that carries its file's name is still counted as a test. (A CommonJS file
+// whose only test starts at line 1, column 1 and is named like the file would
+// be misread; node 20.0's events carry no line, and then the name decides.)
 //
 // Output: one absolute path per line, written once the run has ended.
 import { basename, relative } from 'node:path';
@@ -23,9 +26,10 @@ export default async function* emptyFiles(source) {
   const registered = new Set();
   for await (const event of source) {
     if (event.type !== 'test:pass' && event.type !== 'test:fail') continue;
-    const { file, name, nesting } = event.data ?? {};
+    const { file, name, nesting, line, column } = event.data ?? {};
     if (typeof file !== 'string' || !file) continue;
-    const self = nesting === 0 && (name === file || name === relative(process.cwd(), file) || name === basename(file));
+    const self = nesting === 0 && (line ?? 1) === 1 && (column ?? 1) === 1
+      && (name === file || name === relative(process.cwd(), file) || name === basename(file));
     if (!self) registered.add(file);
     else if (event.type === 'test:pass') fileNamed.add(file);
   }

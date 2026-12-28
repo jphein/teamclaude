@@ -8,7 +8,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { syncAccountsFromDisk } from '../src/sync-accounts.js';
 import { refusalSaysExpired } from '../src/oauth.js';
 import {
-  signInTimeFor, createLifetimeRecorder, createMeasuredExpiryWarner, MAX_LIFETIME_SAMPLES,
+  signInTimeFor, setSignedInAt, createLifetimeRecorder, createMeasuredExpiryWarner, MAX_LIFETIME_SAMPLES,
 } from '../src/measured-token-lifetime.js';
 
 const DAY = 24 * 3_600_000;
@@ -52,6 +52,15 @@ test('a reload takes a new sign-in time from disk', async () => {
   assert.equal(am.accounts[0].signedInAt, null);
   await syncAccountsFromDisk({ accounts: [{ ...row(), accessToken: 'at-2', refreshToken: 'rt-2', signedInAt: T0 }] }, { accounts: mem }, am);
   assert.equal(am.accounts[0].signedInAt, T0);
+  assert.equal(mem[0].signedInAt, T0, 'and the in-memory row mirrors it, so a later save does not write back an older time');
+});
+
+test('a reload drops an in-memory sign-in time the disk row no longer has', async () => {
+  const mem = [{ name: 'a@example.com', type: 'oauth', accessToken: 'at-1', refreshToken: 'rt-1', expiresAt: T0 + DAY, signedInAt: T0 }];
+  const am = new AccountManager(mem.map((a) => ({ ...a })), 0.98);
+  await syncAccountsFromDisk({ accounts: [{ name: 'a@example.com', type: 'oauth', accessToken: 'at-2', refreshToken: 'rt-2', expiresAt: T0 + 2 * DAY }] }, { accounts: mem }, am);
+  assert.equal('signedInAt' in mem[0], false);
+  assert.equal(am.accounts[0].signedInAt, null);
 });
 
 function expiringMgr(body, extra = {}) {
@@ -155,4 +164,14 @@ test('a removed seat leaves the warner, so a re-added one is warned at once', ()
   assert.equal(warn([]).length, 0);
   now += 1000;
   assert.equal(warn([a]).length, 1);
+});
+
+test('setSignedInAt writes a usable time and removes the field otherwise, as setRefreshTokenExpiry does', () => {
+  const row = { name: 'a', signedInAt: T0 };
+  assert.equal(setSignedInAt(row, T0 + DAY), row);
+  assert.equal(row.signedInAt, T0 + DAY);
+  setSignedInAt(row, null);
+  assert.equal('signedInAt' in row, false, 'unknown: no field, so no stale time is read later');
+  setSignedInAt(row, 5);
+  assert.equal('signedInAt' in row, false);
 });

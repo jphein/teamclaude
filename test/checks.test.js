@@ -226,7 +226,7 @@ test('pool-quota: seat names cannot carry control characters into the line', () 
   assert.match(r.line, /serving 2 of 3 seats: \?\?2J\?\?Hspoof \(5h 10%, week 10% used\), ok .*, not active: re\?x=bad\?, /);
 });
 
-// Fleet row d313214f, second item (Sen 04:36): measured 04:31, the check said "serving 0 of 8 seats" (a wall) while
+// Fleet row d313214f, second item (12-28 04:36): measured 04:31, the check said "serving 0 of 8 seats" (a wall) while
 // the proxy's live_seats said 1 (claude5, 5h 98 %, week 60 %): the check's 0.97 / 0.98 literals were not the live
 // proxy's switchThresholds {"default":0.93,"unified7d":1,"unified5h":1}. A seat serves when each governing bucket is
 // under the proxy's own threshold for it (the bucket's key, then default); unreadable thresholds fall back to the old

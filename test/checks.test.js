@@ -250,6 +250,9 @@ test('pool-quota: a bucket the table does not list takes its default; a bare num
   const pool = quota(0.4, 0.3, [seat('a', 0.92, 0.1), at(seat('b', 0.94, 0.1), 'fiveHour', NOW + PQH), at(seat('c', 0.1, 0.95), 'weeklyShared', NOW + 5 * PQH)]);
   let r = pq(pool, {}, { switchThreshold: 0.93, switchThresholds: { default: 0.93 }, accounts: [] });
   assert.match(r.line, new RegExp(`serving 1 of 3 seats: a \\(5h 92%, week 10% used\\); 5h-full, back: b ${hm(NOW + PQH)}; week-spent, back: c ${hm(NOW + 5 * PQH)}; `), r.line);
+  r = pq(pool, {}, { switchThresholds: { default: 0.93 }, accounts: [] });
+  assert.match(r.line, new RegExp(`serving 1 of 3 seats: a .*; 5h-full, back: b ${hm(NOW + PQH)}; week-spent, back: c ${hm(NOW + 5 * PQH)}; `), `the table's default alone: ${r.line}`);
+  assert.doesNotMatch(r.line, /unreadable/, r.line);
   r = pq(pool, {}, { switchThreshold: 0.93, switchThresholds: null, accounts: [] });
   assert.match(r.line, new RegExp(`serving 1 of 3 seats: a .*; 5h-full, back: b ${hm(NOW + PQH)}; week-spent, back: c ${hm(NOW + 5 * PQH)}; `), r.line);
 });

@@ -230,13 +230,14 @@ export async function readRefreshErrorBody(res, { max = REFRESH_BODY_MAX_BYTES, 
   expired.catch(() => {});
   try {
     // A locked or otherwise unreadable stream throws here: unreadable, not thrown.
-    reader = body.getReader();
+    const r = body.getReader();
+    reader = r;   // for the catch below; r is the narrowed one the loop reads (strict ratchet)
     for (;;) {
-      const { done, value } = await Promise.race([reader.read(), expired]);
+      const { done, value } = await Promise.race([r.read(), expired]);
       if (done) break;
       bytes += value.byteLength;
       if (bytes > max) {
-        reader.cancel().catch(() => {});
+        r.cancel().catch(() => {});
         return { text: null, line: over };
       }
       chunks.push(Buffer.from(value));

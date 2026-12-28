@@ -4,10 +4,16 @@
 # the lead's seat drew six per-seat notices in 18 h while the line read "5h 45-99% left", the 5h capacity of seats whose
 # week was spent).
 #   A seat (not disabled, status active) is
-#     serving     when its week is under 98 % used and its 5 hours under 97 % (the proxy's servable rule and 5h switch),
+#     serving     when each governing bucket is under the proxy's OWN switch threshold for it: 5 hours under the
+#                 unified5h threshold, the week under the unified7d one (fleet row d313214f, 12-28),
 #     5h-full     when its week has room but its 5 hours do not: back at its 5h reset,
-#     week-spent  when its week is 98 % or more used: back at its weekly reset,
+#     week-spent  when its week is at or over its threshold: back at its weekly reset,
 #     unknown     when its weekly use is not reported (missing or not a number): never serving, never spent; named.
+#   The thresholds come from GET /teamclaude/status, resolved the way the proxy resolves them (resolveFleetThreshold
+#   in src/model.js): switchThresholds[<bucket>], then switchThresholds.default, then the bare switchThreshold. When
+#   they cannot be read (no answer, no usable number in (0, 1]) the line says so and warns, and the old literals decide:
+#   5 hours at 97 %, the week at 98 %. A seat the proxy and the check count differently (the status's per-seat
+#   `unavailable`, null when the proxy would route to it) is named, and warns.
 #   The per-seat back-at times, "week resets" and the line's "at" time carry their zone (the host's local time, e.g.
 #   "Thu 20:59 PST"); the touch times keep #108's form (HH:MM today, "Sat 14:00" another day) by the lead's rule.
 #   The touches (#108/#109): every seat's last reset and its keep-warm touch, from the stagger's follower; a touch more
@@ -20,7 +26,9 @@
 #   warn: one seat serves, the servable 5h headroom is under 15 % (the raw figure when the proxy reports no servable
 #         one), the weekly-shared remaining is at or under 15 %, or a seat bucket whose reset time is more than
 #         15 minutes past still shows usage (the numbers stopped updating)
-# Inputs (tests): CHECK_QUOTA_FILE (read instead of the endpoint), CHECK_QUOTA_URL, CHECK_NOW_MS.
+# Inputs (tests): CHECK_QUOTA_FILE (read instead of the endpoint), CHECK_QUOTA_URL, CHECK_STATUS_FILE (read instead of
+# the status endpoint; a run with CHECK_QUOTA_FILE and no CHECK_STATUS_FILE never asks the live proxy), CHECK_STATUS_URL,
+# CHECK_NOW_MS.
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 NAME=pool-quota
@@ -34,11 +42,37 @@ else
     || check_emit "$NAME" fail "quota endpoint $url did not answer at $(check_now)" "$NEXT"
 fi
 now_ms=${CHECK_NOW_MS:-$(( $(date +%s) * 1000 ))}
+# The proxy's own switch thresholds and per-seat verdicts (fleet row d313214f, second item): one status read.
+status_url=${CHECK_STATUS_URL:-http://127.0.0.1:3456/teamclaude/status}
+sbody= sfail=
+if [ -n "${CHECK_STATUS_FILE:-}" ]; then
+  sbody=$(cat "$CHECK_STATUS_FILE" 2>/dev/null) || sfail="the status endpoint did not answer"
+elif [ -n "${CHECK_QUOTA_FILE:-}" ]; then
+  sfail="no status file given"   # a fixture run never reaches the live proxy
+else
+  sbody=$(env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy -u ALL_PROXY \
+    curl -q -s -f --noproxy '*' --max-time 15 "$status_url" 2>/dev/null) || sfail="the status endpoint did not answer"
+fi
+th=BAD
+[ -n "$sfail" ] || th=$(jq -r '
+  def thr($b): (if (.switchThresholds | type) == "object" then (.switchThresholds[$b] // .switchThresholds.default) else null end) as $v
+    | (if ($v | type) == "number" then $v elif (.switchThreshold | type) == "number" then .switchThreshold else null end)
+    | if type == "number" and . > 0 and . <= 1 then . else null end;
+  if type != "object" then "BAD" else [thr("unified5h"), thr("unified7d")] | if any(. == null) then "BAD" else map(tostring) | join(" ") end end' <<<"$sbody" 2>/dev/null) || th=BAD
+if [[ $th =~ ^[0-9.eE+-]+\ [0-9.eE+-]+$ ]]; then read -r t5 t7 <<<"$th"
+else t5=0.97 t7=0.98; [ -n "$sfail" ] || sfail="no switch thresholds in it"; fi
+# who -> the proxy's reason a seat cannot serve, null when it can; {} when the status gave none
+pv=$( [ -n "$sbody" ] && jq -c '
+  def who: (.name // "?") | tostring | (split("@")[0] // "") | gsub("[^A-Za-z0-9._-]"; "?") | if . == "" then "?" else . end;
+  if type != "object" then {} else
+  reduce ((.accounts // [])[]? | select(type == "object")) as $a ({};
+    .[$a | who] = ($a.unavailable | if . == null then null else tostring | gsub("[^A-Za-z0-9 ._:-]"; "?") | .[0:40] end)) end' <<<"$sbody" 2>/dev/null)
+[[ $pv == \{* ]] || pv='{}'
 # One record, \x1f-separated: five, servable, week, live, total, serving, fivefull, spent, stale, inactive, first_back_s,
 # nlocal. serving: "name (5h x%, week y% used)" items joined by ", "; fivefull and spent: "names Day HH:MM" groups,
 # soonest first, joined by ", " (seats whose resets fall in the same minute share one group). nlocal: the seats the
 # seat data calls servable, which can differ from the proxy's own live_seats.
-r=$(jq -r -s --argjson now "$now_ms" '
+r=$(jq -r -s --argjson now "$now_ms" --argjson t5 "$t5" --argjson t7 "$t7" --argjson pv "$pv" '
   # the local part only, reduced to [A-Za-z0-9._-]: a name never carries an escape into the line
   def who: (.name // "?") | tostring | (split("@")[0] // "") | gsub("[^A-Za-z0-9._-]"; "?") | if . == "" then "?" else . end;
   def u($b): (.buckets[$b].utilization // null) | if type == "number" then . else null end;
@@ -48,7 +82,7 @@ r=$(jq -r -s --argjson now "$now_ms" '
   # a week-spent seat serves again only when every blocking bucket has reset: its week, and its 5 hours too when those
   # are full; an unknown blocking reset makes the return unknown
   def wkback: at("weeklyShared") as $w
-    | if (u("fiveHour") // 0) >= 0.97 then at("fiveHour") as $f | (if $w == null or $f == null then null else ([$w, $f] | max) end)
+    | if (u("fiveHour") // 0) >= $t5 then at("fiveHour") as $f | (if $w == null or $f == null then null else ([$w, $f] | max) end)
       else $w end;
   # [{t, who}] -> "a b Thu 20:59, c Fri 12:00": by time, a group per minute, unknown times last
   def backs: map({k: (if .t == null then 1e12 else (.t / 60 | floor) end), t, who}) | sort_by(.k, .who) | group_by(.k)
@@ -60,9 +94,9 @@ r=$(jq -r -s --argjson now "$now_ms" '
     else
       [.accounts[]? | select(.disabled != true)] as $seats
       | [$seats[] | select(.status == "active")] as $act
-      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") < 0.98 and (u("fiveHour") // 0) < 0.97)] as $srv
-      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") < 0.98 and (u("fiveHour") // 0) >= 0.97)] as $f5
-      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") >= 0.98)] as $wk
+      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") < $t7 and (u("fiveHour") // 0) < $t5)] as $srv
+      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") < $t7 and (u("fiveHour") // 0) >= $t5)] as $f5
+      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") >= $t7)] as $wk
       | [$act[] | select(u("weeklyShared") == null)] as $unk
       | ([$f5[] | at("fiveHour")] + [$wk[] | wkback] | map(select(. != null)) | min) as $first
       | [ $a.fiveHour.remaining,
@@ -82,13 +116,22 @@ r=$(jq -r -s --argjson now "$now_ms" '
           ($srv | length),
           ([$unk[] | who] | join(" ")),
           (if ($a.weeklyShared.nextResetAt | type) == "number" and $a.weeklyShared.nextResetAt > 0
-             then ($a.weeklyShared.nextResetAt / 1000 | floor) else "" end)
+             then ($a.weeklyShared.nextResetAt / 1000 | floor) else "" end),
+          # a seat the proxy and the check count differently, by the per-seat verdict of the status, \u001e between them
+          ([$seats[] | who as $w | select($pv | has($w))
+              | (if u("weeklyShared") == null then "weekly use unknown"
+                 elif .status != "active" then "not active"
+                 elif u("weeklyShared") >= $t7 then "week-spent"
+                 elif (u("fiveHour") // 0) >= $t5 then "5h-full" else "serving" end) as $mine
+              | if $pv[$w] == null and $mine != "serving" then "proxy serves \($w), the check reads it \($mine)"
+                elif $pv[$w] != null and $mine == "serving" then "the check reads \($w) serving, the proxy does not (\($pv[$w]))"
+                else empty end] | unique | join("\u001e"))
         ] | map(tostring) | join("\u001f") end end' <<<"$body" 2>/dev/null) || r=BAD
-# exactly one record of fourteen fields, or nothing here can be trusted
-[ "$(printf '%s' "$r" | grep -c '')" = 1 ] && [ "$(printf '%s' "$r" | tr -cd '\037' | wc -c)" = 13 ] || r=BAD
+# exactly one record of fifteen fields, or nothing here can be trusted
+[ "$(printf '%s' "$r" | grep -c '')" = 1 ] && [ "$(printf '%s' "$r" | tr -cd '\037' | wc -c)" = 14 ] || r=BAD
 [ "$r" = BAD ] || [ -z "$r" ] && check_emit "$NAME" fail "quota endpoint answered without aggregate numbers at $(check_now)" "$NEXT"
 # \x1f, not a tab: read collapses runs of a whitespace IFS, so an empty field would shift the rest
-IFS=$'\x1f' read -r five servable week live total serving fivefull spent stale inactive first_s nlocal unknown reset_s <<<"$r"
+IFS=$'\x1f' read -r five servable week live total serving fivefull spent stale inactive first_s nlocal unknown reset_s disagree <<<"$r"
 pct() { awk -v x="$1" 'BEGIN { printf "%d%%", x * 100 + 0.5 }'; }
 [[ $live =~ ^[0-9]+$ ]] || live=   # the proxy's live_seats, or empty when it reports none
 [[ $total =~ ^[0-9]+$ ]] || total=0
@@ -103,6 +146,14 @@ elif [ "$nlocal" = 1 ]; then status=warn; why+=("one seat serves"); fi
 if [ -n "$live" ] && [ "$live" != "$nlocal" ]; then
   [ "$status" = fail ] || status=warn
   why+=("proxy reports $live live, the seats read $nlocal serving")
+fi
+if [ -n "$disagree" ]; then
+  [ "$status" = fail ] || status=warn
+  IFS=$'\x1e' read -r -a dis <<<"$disagree"; why+=("${dis[@]}")
+fi
+if [ -n "$sfail" ]; then
+  [ "$status" = fail ] || status=warn
+  why+=("switch thresholds unreadable ($sfail): the old 5h 97% / week 98% rule")
 fi
 room=${servable:-$five}
 awk -v x="$room" 'BEGIN { exit !(x < 0.15) }' && { [ "$status" = fail ] || status=warn; why+=("5h servable under 15%"); }

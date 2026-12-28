@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, symlinkSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { overflowPolicy, overflowUrlOk, overflowKey, overflowHeaders, createUsageTap, overflowListed } from '../src/api-overflow.js';
 
 // API overflow (Flow 5ae86d30; the operator, 2026-12-26 07:34: "seats first, then the Anthropic API key as overflow, before any
 // seat cancellation"; never Bedrock, never Foundry). When no seat can serve a request's model, a client named in
@@ -259,4 +260,69 @@ test('order: a client on both lists is served by the API, not the local stand-in
     assert.equal(body.content[0].text, 'from the api');
     assert.equal(t.localSeen.length, 0);
   } finally { t.close(); }
+});
+
+// ── units ────────────────────────────────────────────────────────────────
+
+test('policy: off for everyone by default; names only; the url defaults to the Anthropic API', () => {
+  const p = overflowPolicy({});
+  assert.deepEqual([p.apiClients, p.url, p.minWaitSeconds, p.maxConcurrent], [[], 'https://api.anthropic.com', 60, 4]);
+  assert.deepEqual(overflowPolicy({ overflow: { apiClients: ['lane', 3, '', null, '(shared key)'] } }).apiClients, ['lane', '(shared key)']);
+  assert.deepEqual(overflowPolicy({ overflow: { apiClients: 'lane' } }).apiClients, [], 'a bare string names nobody');
+  assert.equal(overflowListed(overflowPolicy({ overflow: { apiClients: ['(shared key)'] } }), null), true);
+});
+
+test('url: the Anthropic API or loopback only', () => {
+  assert.equal(overflowUrlOk('https://api.anthropic.com/'), 'https://api.anthropic.com');
+  assert.equal(overflowUrlOk('https://api.anthropic.com:443'), 'https://api.anthropic.com');
+  assert.equal(overflowUrlOk('http://127.0.0.1:8080/'), 'http://127.0.0.1:8080');
+  assert.equal(overflowUrlOk('http://[::1]:9'), 'http://[::1]:9');
+  for (const bad of ['http://api.anthropic.com', 'https://api.anthropic.com.evil.example', 'https://u:p@api.anthropic.com',
+    'https://api.anthropic.com/v1', 'https://api.anthropic.com?x=1', 'https://bedrock-runtime.us-west-2.amazonaws.com',
+    'https://x.services.ai.azure.com', 'https://10.0.6.11:4000', 'file:///etc/passwd', 'not a url']) {
+    assert.equal(overflowUrlOk(bad), null, bad);
+  }
+});
+
+test('key file: regular, 0600 or tighter, not a symlink, not in a synced folder, one key', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tc-ovkey-'));
+  try {
+    const f = join(dir, 'k');
+    writeFileSync(f, FAKE_KEY + '\n'); chmodSync(f, 0o600);
+    assert.deepEqual(overflowKey(overflowPolicy({ overflow: { apiKeyFile: f } }), {}), { key: FAKE_KEY, why: null });
+    chmodSync(f, 0o640);
+    assert.match(String(overflowKey(overflowPolicy({ overflow: { apiKeyFile: f } }), {}).why), /0600/);
+    chmodSync(f, 0o600);
+    const l = join(dir, 'link'); symlinkSync(f, l);
+    assert.match(String(overflowKey(overflowPolicy({ overflow: { apiKeyFile: l } }), {}).why), /not a regular file/);
+    const two = join(dir, 'two'); writeFileSync(two, 'a b\n'); chmodSync(two, 0o600);
+    assert.match(String(overflowKey(overflowPolicy({ overflow: { apiKeyFile: two } }), {}).why), /one key/);
+    assert.match(String(overflowKey(overflowPolicy({ overflow: { apiKeyFile: join(dir, 'missing') } }), {}).why), /cannot be read/);
+    const synced = join(dir, 'synced'); mkdirSync(join(synced, '.stfolder'), { recursive: true }); mkdirSync(join(synced, 'sub'));
+    const sf = join(synced, 'sub', 'k'); writeFileSync(sf, FAKE_KEY); chmodSync(sf, 0o600);
+    assert.match(String(overflowKey(overflowPolicy({ overflow: { apiKeyFile: sf } }), {}).why), /synced folder/);
+    // A named file that fails does not fall back to the environment.
+    assert.equal(overflowKey(overflowPolicy({ overflow: { apiKeyFile: sf } }), { TEAMCLAUDE_OVERFLOW_API_KEY: 'e' }).key, null);
+    assert.equal(overflowKey(overflowPolicy({}), { TEAMCLAUDE_OVERFLOW_API_KEY: ' e ' }).key, 'e');
+    assert.match(String(overflowKey(overflowPolicy({}), {}).why), /^no API key configured/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('headers: the allow-list only, the OAuth beta dropped, the key set', () => {
+  const h = overflowHeaders({ 'content-type': 'application/json', authorization: CLIENT_AUTH, 'x-api-key': 'proxy-key', cookie: 'c',
+    'x-claude-code-session-id': 's', 'anthropic-beta': BETAS[0] }, FAKE_KEY);
+  assert.deepEqual(h, { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': FAKE_KEY });
+});
+
+test('usage tap: SSE split anywhere, and JSON', () => {
+  const sse = API_SSE(5, 8).map(([type, data]) => 'event: ' + type + '\r\ndata: ' + JSON.stringify(data) + '\r\n\r\n').join('');
+  const tap = createUsageTap(true);
+  for (let i = 0; i < sse.length; i += 7) tap.push(sse.slice(i, i + 7));
+  assert.deepEqual(tap.end(), { input: 5, output: 8, cacheCreation: 0, cacheRead: 0 });
+  const j = createUsageTap(false);
+  j.push('{"type":"message","usage":{"input_tokens":3,'); j.push('"output_tokens":4,"cache_read_input_tokens":2}}');
+  assert.deepEqual(j.end(), { input: 3, output: 4, cacheCreation: 0, cacheRead: 2 });
+  const big = createUsageTap(false, 10);
+  big.push('{"usage":{"input_tokens":3}}');
+  assert.deepEqual(big.end(), { input: 0, output: 0, cacheCreation: 0, cacheRead: 0 }, 'past the bound: nothing read, nothing held');
 });

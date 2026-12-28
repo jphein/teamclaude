@@ -1,0 +1,249 @@
+// API overflow (Flow 5ae86d30; the operator, 2026-12-26 07:34): "seats first, then the Anthropic API key as overflow, before any
+// seat cancellation". When no seat can serve a request's model, a client named in overflow.apiClients is sent to the
+// Anthropic API with the operator's API key instead of getting the 429 (or the local stand-in). Every other client
+// keeps today's answer.
+//
+// Guards, each for a way the route could cost or leak:
+//   * named clients only — overflow.apiClients, a positive list like failover.standInClients; default none;
+//   * seats first — only when no seat can serve this request's model AND none is back within minWaitSeconds (a short
+//     throttle is waited out, not paid for);
+//   * the Anthropic API only — overflow.url must be https://api.anthropic.com (the default) or a loopback URL (a test
+//     upstream, or a local relay the operator runs); never Bedrock, never Foundry (their Claude bills as Marketplace);
+//   * the key — from overflow.apiKeyFile (a regular file, mode 0600 or tighter, not inside a Syncthing folder) or the
+//     TEAMCLAUDE_OVERFLOW_API_KEY environment variable; never in the config itself. No key, no route, and the answer
+//     says why (x-teamclaude-overflow: off: <why>, and the 429's message);
+//   * capacity — at most maxConcurrent overflow requests at once;
+//   * the client's own credentials never travel: only an allow-list of request headers is sent, the OAuth beta
+//     dropped from anthropic-beta.
+// Visibility: x-teamclaude-overflow: anthropic-api on every answer the API gave, a log line per request, and the
+// api_overflow counters (requests and tokens, in total and per client) on /teamclaude/quota.
+
+import { lstatSync, readFileSync, existsSync } from 'node:fs';
+import { dirname, resolve, join } from 'node:path';
+
+export const OVERFLOW_ROUTE = 'anthropic-api';
+export const OVERFLOW_KEY_ENV = 'TEAMCLAUDE_OVERFLOW_API_KEY';
+const ANTHROPIC_API = 'https://api.anthropic.com';
+
+/** @param {unknown} v @returns {string[]} */
+const names = (v) => (Array.isArray(v) ? v.filter((c) => typeof c === 'string' && c) : []);
+
+/**
+ * Whether a configured overflow.url may receive the key: the Anthropic API itself, or loopback.
+ * @param {string} raw @returns {string|null} the URL without a trailing slash, or null
+ */
+export function overflowUrlOk(raw) {
+  let u;
+  try { u = new URL(raw); } catch { return null; }
+  if (u.username || u.password || u.search || u.hash) return null;
+  const path = u.pathname.replace(/\/+$/, '');
+  if (u.protocol === 'https:' && u.hostname === 'api.anthropic.com' && (u.port === '' || u.port === '443') && path === '') return ANTHROPIC_API;
+  const loop = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
+  if (loop && (u.protocol === 'http:' || u.protocol === 'https:')) return `${u.protocol}//${u.host}${path}`;
+  return null;
+}
+
+/** @param {any} config */
+export function overflowPolicy(config) {
+  const o = config?.overflow && typeof config.overflow === 'object' ? config.overflow : {};
+  const rawUrl = typeof o.url === 'string' && o.url.trim() ? o.url.trim() : ANTHROPIC_API;
+  const url = overflowUrlOk(rawUrl);
+  return {
+    apiClients: names(o.apiClients),
+    url,
+    urlProblem: url ? null : 'overflow.url is not https://api.anthropic.com (never Bedrock or Foundry)',
+    apiKeyFile: typeof o.apiKeyFile === 'string' && o.apiKeyFile.trim() ? o.apiKeyFile.trim() : null,
+    minWaitSeconds: Number.isFinite(o.minWaitSeconds) && o.minWaitSeconds >= 0 ? o.minWaitSeconds : 60,
+    maxConcurrent: Number.isInteger(o.maxConcurrent) && o.maxConcurrent >= 1 ? o.maxConcurrent : 4,
+    timeoutSeconds: Number.isFinite(o.timeoutSeconds) && o.timeoutSeconds > 0 ? o.timeoutSeconds : 600,
+  };
+}
+
+/** Whether `client` (a client-key name, or null for the shared key) is on overflow.apiClients. */
+export function overflowListed(/** @type {ReturnType<typeof overflowPolicy>} */ policy, /** @type {string|null|undefined} */ client) {
+  return policy.apiClients.includes(client || '(shared key)');
+}
+
+/** Whether a directory, or one above it, is a Syncthing folder (it holds .stfolder). @param {string} dir */
+function inSyncedTree(dir) {
+  let d = resolve(dir);
+  for (;;) {
+    if (existsSync(join(d, '.stfolder'))) return true;
+    const up = dirname(d);
+    if (up === d) return false;
+    d = up;
+  }
+}
+
+/**
+ * The overflow API key, or why there is none. Read on each use, so a rotated file applies without a restart; the
+ * value is never logged or returned in a message.
+ * @param {ReturnType<typeof overflowPolicy>} policy @param {Record<string, string|undefined>} [env]
+ * @returns {{ key: string, why: null } | { key: null, why: string }}
+ */
+export function overflowKey(policy, env = process.env) {
+  if (policy.apiKeyFile) {
+    const f = policy.apiKeyFile;
+    let st;
+    try { st = lstatSync(f); } catch { return { key: null, why: 'overflow.apiKeyFile cannot be read' }; }
+    if (!st.isFile()) return { key: null, why: 'overflow.apiKeyFile is not a regular file' };
+    if ((st.mode & 0o077) !== 0) return { key: null, why: 'overflow.apiKeyFile must be mode 0600 or tighter' };
+    if (inSyncedTree(dirname(f))) return { key: null, why: 'overflow.apiKeyFile sits in a synced folder' };
+    let text;
+    try { text = readFileSync(f, 'utf8'); } catch { return { key: null, why: 'overflow.apiKeyFile cannot be read' }; }
+    const key = text.trim();
+    if (!key || /\s/.test(key)) return { key: null, why: 'overflow.apiKeyFile does not hold one key' };
+    return { key, why: null };
+  }
+  const v = typeof env[OVERFLOW_KEY_ENV] === 'string' ? String(env[OVERFLOW_KEY_ENV]).trim() : '';
+  if (v && !/\s/.test(v)) return { key: v, why: null };
+  return { key: null, why: `no API key configured (overflow.apiKeyFile or ${OVERFLOW_KEY_ENV})` };
+}
+
+/**
+ * Whether this request may overflow now (the seats are already known out), and if not, why.
+ * @param {{ policy: ReturnType<typeof overflowPolicy>, state: OverflowState, method?: string, url?: string,
+ *   provider?: string, pinned?: boolean, contentEncoding?: string|null }} a
+ * @returns {{ ok: true } | { ok: false, why: string }}
+ */
+export function overflowEligibility(a) {
+  const { policy } = a;
+  if (a.method !== 'POST' || !/^\/v1\/messages(\?|$)/.test(a.url || '')) return { ok: false, why: 'not a messages request' };
+  if (a.provider && a.provider !== 'anthropic') return { ok: false, why: 'not an Anthropic request' };
+  if (a.pinned) return { ok: false, why: 'pinned to one account' };
+  if (!policy.url) return { ok: false, why: /** @type {string} */ (policy.urlProblem) };
+  if (a.contentEncoding && a.contentEncoding !== 'identity') return { ok: false, why: 'compressed body' };
+  if (a.state.inFlight >= policy.maxConcurrent) return { ok: false, why: `busy (${a.state.inFlight}/${policy.maxConcurrent})` };
+  return { ok: true };
+}
+
+/** Request headers the API gets (the client's own credentials and every proxy header stay behind). */
+const PASS_HEADERS = ['content-type', 'accept', 'anthropic-version', 'anthropic-beta'];
+
+/**
+ * The headers sent to the API: the allow-list, the OAuth beta dropped (it asks for OAuth auth, which an API key is
+ * not), and the key.
+ * @param {Record<string, any>} reqHeaders @param {string} key
+ */
+export function overflowHeaders(reqHeaders, key) {
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const h of PASS_HEADERS) {
+    const v = reqHeaders[h];
+    if (v == null) continue;
+    out[h] = Array.isArray(v) ? v.join(',') : String(v);
+  }
+  if (out['anthropic-beta'] != null) {
+    const kept = out['anthropic-beta'].split(',').map((s) => s.trim()).filter((s) => s && !/^oauth-/i.test(s));
+    if (kept.length) out['anthropic-beta'] = kept.join(','); else delete out['anthropic-beta'];
+  }
+  out['content-type'] ??= 'application/json';
+  out['anthropic-version'] ??= '2023-06-01';
+  out['x-api-key'] = key;
+  return out;
+}
+
+/** Whole-number token counts from a usage object. @param {any} u */
+function tokensOf(u) {
+  const n = (/** @type {unknown} */ v) => (Number.isSafeInteger(v) && /** @type {number} */ (v) >= 0 ? /** @type {number} */ (v) : 0);
+  if (!u || typeof u !== 'object') return { input: 0, output: 0, cacheCreation: 0, cacheRead: 0 };
+  return { input: n(u.input_tokens), output: n(u.output_tokens), cacheCreation: n(u.cache_creation_input_tokens), cacheRead: n(u.cache_read_input_tokens) };
+}
+
+/**
+ * Reads usage from an API answer as it passes, JSON or SSE, without holding more than one event (or, for JSON, the
+ * bounded whole). message_start carries the input side, message_delta the output total so far: the last one wins.
+ * @param {boolean} streamed
+ */
+export function createUsageTap(streamed, limit = 8 * 1024 * 1024) {
+  let pending = '';
+  let over = false;
+  let usage = { input: 0, output: 0, cacheCreation: 0, cacheRead: 0 };
+  /** @param {any} obj */
+  const take = (obj) => {
+    if (!obj || typeof obj !== 'object') return;
+    if (obj.type === 'message_start') usage = tokensOf(obj.message?.usage);
+    else if (obj.type === 'message_delta' && obj.usage) {
+      const d = tokensOf(obj.usage);
+      usage = { input: d.input || usage.input, output: d.output, cacheCreation: d.cacheCreation || usage.cacheCreation, cacheRead: d.cacheRead || usage.cacheRead };
+    }
+  };
+  /** @param {string} ev */
+  const event = (ev) => {
+    const data = ev.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).replace(/^ /, '')).join('\n');
+    if (!data) return;
+    try { take(JSON.parse(data)); } catch { /* not JSON */ }
+  };
+  return {
+    /** @param {string} text */
+    push(text) {
+      if (over) return;
+      pending = (pending + text).replace(/\r\n/g, '\n');
+      if (streamed) {
+        let i;
+        while ((i = pending.indexOf('\n\n')) >= 0) { event(pending.slice(0, i)); pending = pending.slice(i + 2); }
+      }
+      if (pending.length > limit) { over = true; pending = ''; }
+    },
+    end() {
+      if (!over && pending.trim()) {
+        if (streamed) event(pending);
+        else { try { usage = tokensOf(JSON.parse(pending)?.usage); } catch { /* not JSON */ } }
+      }
+      pending = '';
+      return usage;
+    },
+  };
+}
+
+/** Counters for one proxy. */
+export class OverflowState {
+  constructor(now = () => Date.now()) {
+    this._now = now;
+    this.since = now();
+    this.inFlight = 0;
+    this.requests = 0;
+    this.refused = 0;
+    this.inputTokens = 0;
+    this.outputTokens = 0;
+    this.cacheCreationTokens = 0;
+    this.cacheReadTokens = 0;
+    /** @type {number|null} */
+    this.lastAt = null;
+    /** @type {Map<string, { requests: number, input_tokens: number, output_tokens: number }>} */
+    this.byClient = new Map();
+    this.lastSkipLogAt = 0;
+  }
+  /** One answer the API gave, with its usage. @param {string|null} client @param {ReturnType<typeof tokensOf>} u */
+  note(client, u) {
+    this.requests++;
+    this.lastAt = this._now();
+    this.inputTokens += u.input;
+    this.outputTokens += u.output;
+    this.cacheCreationTokens += u.cacheCreation;
+    this.cacheReadTokens += u.cacheRead;
+    const who = client || '(shared key)';
+    const c = this.byClient.get(who) ?? { requests: 0, input_tokens: 0, output_tokens: 0 };
+    c.requests++; c.input_tokens += u.input; c.output_tokens += u.output;
+    // Bounded: names come from the configured client keys, but keep the map small whatever happens.
+    if (this.byClient.has(who) || this.byClient.size < 200) this.byClient.set(who, c);
+  }
+  /** For /teamclaude/quota (snake case, like the rest of it). @param {ReturnType<typeof overflowPolicy>} policy @param {boolean} hasKey */
+  snapshot(policy, hasKey) {
+    return {
+      enabled: policy.apiClients.length > 0 && !!policy.url && hasKey,
+      clients: policy.apiClients,
+      key: hasKey,
+      requests: this.requests,
+      refused: this.refused,
+      in_flight: this.inFlight,
+      input_tokens: this.inputTokens,
+      output_tokens: this.outputTokens,
+      cache_creation_input_tokens: this.cacheCreationTokens,
+      cache_read_input_tokens: this.cacheReadTokens,
+      by_client: Object.fromEntries(this.byClient),
+      since: new Date(this.since).toISOString(),
+      last_at: this.lastAt != null ? new Date(this.lastAt).toISOString() : null,
+    };
+  }
+}

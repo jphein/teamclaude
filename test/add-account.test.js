@@ -185,7 +185,7 @@ test('POST /teamclaude/add-account starts a session and returns the authUrl; GET
     const res = await post(port, '/teamclaude/add-account', { name: 'claude5' });
     assert.equal(res.status, 200);
     assert.equal((await res.json()).authUrl, 'https://claude.ai/oauth/authorize?x=1');
-    assert.deepEqual(started, { name: 'claude5' });
+    assert.deepEqual(started, { name: 'claude5', via: 'via UI' });
     const g = await fetch(`http://127.0.0.1:${port}/teamclaude/add-account`);
     assert.equal((await g.json()).state, 'pending');
   });

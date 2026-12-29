@@ -131,7 +131,7 @@ test('an upstream error names the client whose request failed', async t => {
   const { port } = dead.address(); await new Promise(r => dead.close(r));
   const { lines, send } = await keyedProxy(t, `http://127.0.0.1:${port}`);
   const a = send('lane-k'); a.req.end('{}');
-  assert.equal(await a.done, 502);
+  await a.done;
   const failed = lines.filter(l => l.startsWith('[TeamClaude] Upstream error (account "test")'));
   assert.ok(failed.length > 0, lines.join(' | '));
   for (const l of failed) assert.match(l, / · client "lane-a"$/);

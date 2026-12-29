@@ -10,6 +10,13 @@ import { join } from 'node:path';
 import { C, fresh } from '../test-helpers/checks-harness.js';
 import { build, weekSince } from '../scripts/checks/models-feed.mjs';
 
+// Flow 6cc03c85: the host these tests run on must not decide them. A lane host has umask 002 and sss accounts in its
+// nsswitch, where publish() trusts no group-writable directory on the way to the plan dir (r9.1); both are forced
+// here, so every host runs the case those hosts hit.
+process.umask(0o002);
+const NSS = join(fresh(), 'nsswitch.conf');
+writeFileSync(NSS, 'passwd: files sss\ngroup: files sss\n');
+
 const NOW = Date.parse('2026-12-23T23:00:00Z');
 const iso = (ms) => new Date(ms).toISOString();
 const route = {
@@ -143,7 +150,7 @@ test('models-feed: the spend week is the six UTC days before today and today', (
 });
 
 const script = (env) => new Promise((res) => execFile('node', [join(C, 'models-feed.mjs')], {
-  env: { PATH: process.env.PATH, MODELS_FEED_NOW_MS: String(NOW), ...env },
+  env: { PATH: process.env.PATH, MODELS_FEED_NOW_MS: String(NOW), CHECK_FM_NSSWITCH: NSS, ...env },
 }, (e, so) => res({ code: e ? e.code : 0, out: so })));
 
 test('models-feed: the script writes models.json 0640 from fixture inputs and prints one line (warn: a stale report, a gateway model with no report)', async () => {

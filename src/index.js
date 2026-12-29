@@ -46,6 +46,7 @@ import { ruleFor, atWall, outOfRotation, byEarliestExpiry } from './reset-rules.
 import { Warmer, warmApplicable } from './warmer.js';
 import { StaggerAnchors } from './warm-stagger.js';
 import { RoutingEvents } from './routing-events.js';
+import { stampConsole, wantsLogTime } from './log-time.js';
 import { formatWarmupScheduleConfirmation, resolveWarmupConfig } from './warmup-schedule.js';
 import { TUI, ACCOUNT_SORTS } from './tui.js';
 import { SessionTitles } from './session-titles.js';
@@ -356,6 +357,8 @@ async function serverCommand() {
   const tuiExpected = !(args.includes('--headless') || args.includes('--no-tui'))
     && process.stdout.isTTY && process.stdin.isTTY;
   const earlyConsole = tuiExpected ? captureEarlyConsole() : null;
+  // Before the activity log and the routing events wrap the console: they date their own lines.
+  if (!tuiExpected && wantsLogTime()) stampConsole();
 
   // Token writes below pair rows by entry id against a re-read of the file, so
   // the ids have to be on disk before the first refresh, not just in memory.

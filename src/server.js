@@ -784,6 +784,11 @@ function reauthOwner(req) {
   return req?.tcClient ? `client:${req.tcClient}` : 'operator';
 }
 
+/** How a request's log line names its client key, so an outage can be tied to a host. @param {string | null | undefined} client */
+function ofClient(client) {
+  return ` · client ${client ? `"${safeLine(client, 64)}"` : '(shared key)'}`;
+}
+
 /** How a control-plane log line names its caller. @param {any} req */
 function viaWhom(req) {
   if (req?.tcScoped) {
@@ -791,8 +796,8 @@ function viaWhom(req) {
     const d = typeof device === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(device) ? ` (device "${device}")` : '';
     return `via key "${safeLine(req.tcScoped, 40)}"${d}`;
   }
-  if (req?.tcSso) return `via SSO as "${req.tcSso}"`;
-  if (req?.tcClient) return `via client key "${req.tcClient}"`;
+  if (req?.tcSso) return `via SSO as "${safeLine(req.tcSso, 64)}"`;
+  if (req?.tcClient) return `via client key "${safeLine(req.tcClient, 64)}"`;
   return 'via UI';
 }
 
@@ -1534,7 +1539,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           if (!name) { json(res, 400, { error: 'Missing "name"' }); return; }
           // Strict for anyone but the key-holding operator: an entry with no
           // stored identity would accept any sign-in (security review, 2026-10-26).
-          const { authUrl } = await hooks.reauth.start(name, { strict: !!(req.tcClient || req.tcSso), owner: reauthOwner(req) });
+          const { authUrl } = await hooks.reauth.start(name, { strict: !!(req.tcClient || req.tcSso), owner: reauthOwner(req), via: viaWhom(req) });
           console.log(`[TeamClaude] Reauth started for "${name}" ${viaWhom(req)}`);
           emitActivity({ type: 'reauth', name });
           json(res, 200, { ok: true, authUrl });
@@ -1545,7 +1550,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         if (!hooks.reauth) { json(res, 501, { error: 'reauth not supported' }); return; }
         try {
           const { code } = JSON.parse((await readControlBody(req)) || '{}');
-          json(res, 200, await hooks.reauth.submitCode(code, { owner: reauthOwner(req) }));
+          json(res, 200, await hooks.reauth.submitCode(code, { owner: reauthOwner(req), via: viaWhom(req) }));
         } catch (err) { json(res, err.status || 500, { error: err.message }); }
         return;
       }
@@ -1588,7 +1593,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           if (name != null && typeof name !== 'string') { json(res, 400, { error: '"name" must be a string' }); return; }
           // Logged below and written to the config: one plain line or nothing.
           if (name && !validAccountName(name.trim())) { json(res, 400, { error: 'a name is at most 128 characters, without control characters' }); return; }
-          const { authUrl } = await hooks.addAccount.start({ name });
+          const { authUrl } = await hooks.addAccount.start({ name, via: viaWhom(req) });
           console.log(`[TeamClaude] Add account started ${viaWhom(req)}${name ? ` as "${name}"` : ''}`);
           emitActivity({ type: 'add-account', name: name || null });
           json(res, 200, { ok: true, authUrl });
@@ -1599,7 +1604,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         if (!hooks.addAccount) { json(res, 501, { error: 'add-account not supported' }); return; }
         try {
           const { code } = JSON.parse((await readControlBody(req)) || '{}');
-          json(res, 200, await hooks.addAccount.submitCode(code));
+          json(res, 200, await hooks.addAccount.submitCode(code, { via: viaWhom(req) }));
         } catch (err) { const e = /** @type {{ status?: number, message: string }} */ (err); json(res, e.status || 500, { error: e.message }); }
         return;
       }
@@ -3525,7 +3530,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // a bug (seven on the VM, 2026-10-20/21). Everything else still reports.
       if (isClientAbort(err)) {
         try {
-          console.log(`[TeamClaude] Client disconnected before sending its whole request (${safeLine(String(req.method), 10)} ${safeLine(String(req.url), 80)})`);
+          console.log(`[TeamClaude] Client disconnected before sending its whole request (${safeLine(String(req.method), 10)} ${safeLine(String(req.url), 80)})${ofClient(req.tcClient)}`);
         } catch { /* a broken console must not stop the recovery below */ }
       } else {
         reportFailure('[TeamClaude] Unhandled error:', err);
@@ -5402,7 +5407,7 @@ async function relayOnClientCredential(req, res, upstream, sx, route, ctx) {
     const code = /** @type {{ code?: string }|null} */ (err)?.code;
     if (code === 'TEAMCLAUDE_CLIENT_GONE') { ctx.abandoned = true; ctx.status = 499; return; }
     const overloaded = code === 'TEAMCLAUDE_UPSTREAM_OVERLOADED';
-    console.error('[TeamClaude] Client-credential relay error:', describeConnectError(err));
+    console.error(`[TeamClaude] Client-credential relay error: ${describeConnectError(err)}${ofClient(ctx.client)}`);
     ctx.status = overloaded ? 503 : 502;
     if (!res.headersSent && !clientGone(res)) {
       res.writeHead(ctx.status, overloaded
@@ -5866,7 +5871,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     (ctx.unrenewedAccounts ??= new Set()).add(account);
     (ctx.unrenewed ??= new Set()).add(account.name);
     ctx.tried.add(account);
-    console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": token expired and not renewed; not sending it upstream`);
+    console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": token expired and not renewed; not sending it upstream${ofClient(ctx.client)}`);
     if (ctx.pinnedIndex == null && retryCount < maxRetries) {
       return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
@@ -6625,7 +6630,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         ctx.serverErrorHopped = true;
         ctx.hopTo = alt;
         ctx.tried.add(account);
-        console.log(`[TeamClaude] Upstream ${upstreamRes.status} on "${account.name}" — failing over once to "${alt.name}"`);
+        console.log(`[TeamClaude] Upstream ${upstreamRes.status} on "${account.name}" — failing over once to "${alt.name}"${ofClient(ctx.client)}`);
         if (clientGone(res)) { ctx.abandoned = true; return; }
         return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
       }
@@ -6845,7 +6850,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
           ctx.streamFailureHopped = true;
           ctx.hopTo = alt;
           ctx.tried.add(account);
-          console.log(`[TeamClaude] Stream failed inside a ${upstreamRes.status} on "${account.name}" (${peeked.failureCode}) — failing over once to "${alt.name}"`);
+          console.log(`[TeamClaude] Stream failed inside a ${upstreamRes.status} on "${account.name}" (${peeked.failureCode}) — failing over once to "${alt.name}"${ofClient(ctx.client)}`);
           if (clientGone(res)) { ctx.abandoned = true; return; }
           return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
         }
@@ -6965,15 +6970,15 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // of rotation briefly so the requests behind this one do not each pay the
     // same connect failure, and fail this one over below (isTransientUpstreamError).
     const routingFailed = isRoutingFailure(err);
-    if (clientLeft) console.log(`[TeamClaude] Client disconnected while waiting on "${account.name}" — upstream request cancelled`);
-    else if (overloaded) console.error(`[TeamClaude] Upstream admission queue full (${describeConnectError(err)}) — 503 to the client, no account rotation`);
+    if (clientLeft) console.log(`[TeamClaude] Client disconnected while waiting on "${account.name}" — upstream request cancelled${ofClient(ctx.client)}`);
+    else if (overloaded) console.error(`[TeamClaude] Upstream admission queue full (${describeConnectError(err)}) — 503 to the client, no account rotation${ofClient(ctx.client)}`);
     else if (routingFailed) {
       const until = accountManager.markRoutingFailed(account.index);
       const hold = until ? `; out of rotation for ${Math.max(1, Math.round((until - Date.now()) / 1000))}s` : '';
       // err.message, not describeConnectError: that prefers the cause, which
       // is the bare socket error and does not say a routing proxy was involved.
-      console.error(`[TeamClaude] Routing proxy failed for account "${safeLine(account.name, 64)}" (${describeRouting(account.routing) || 'routing'}): ${safeLine(err instanceof Error ? err.message : String(err), 300)}${hold}`);
-    } else console.error(`[TeamClaude] Upstream error (account "${account.name}"):`, describeConnectError(err));
+      console.error(`[TeamClaude] Routing proxy failed for account "${safeLine(account.name, 64)}" (${describeRouting(account.routing) || 'routing'}): ${safeLine(err instanceof Error ? err.message : String(err), 300)}${hold}${ofClient(ctx.client)}`);
+    } else console.error(`[TeamClaude] Upstream error (account "${account.name}"): ${describeConnectError(err)}${ofClient(ctx.client)}`);
 
     logRequestHead();
     const l = getLog();

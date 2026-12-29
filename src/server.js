@@ -51,6 +51,7 @@ import { ConfigOpError, QUOTA_BUCKETS, setAccountThreshold, setBucketThresholds,
 import { envVar, legacyControlUrl } from './brand.js';
 import { parseRequestJson } from './request-json.js';
 import { createDrainState, DRAIN_RETRY_AFTER_SECONDS } from './drain.js';
+import { CALLER_KINDS } from './routing-events.js';
 import { isIP } from 'node:net';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
@@ -801,6 +802,14 @@ function viaWhom(req) {
   return 'via UI';
 }
 
+// GET routes a client key is refused (Flow aa3b789d): the service log names every client's sign-ins and requests,
+// so one tenant reading it reads the others'. Filtering it to the asking client's own lines would mean guessing,
+// line by line, which client a free-text line belongs to, and a line that names no client (a seat's sign-in) could
+// not be placed. So the log is the operator's alone.
+const CLIENT_KEY_REFUSED_READS = new Map([
+  ['/teamclaude/logs', 'a client key cannot read the service log (it names every client); use the proxy key (proxy.apiKey)'],
+]);
+
 // What an inference-scoped key is refused: every route under the control
 // prefixes. The wildcard is what callerView reports for it.
 const INFERENCE_REFUSED_PATHS = ['/teamclaude/*'];
@@ -835,7 +844,7 @@ export function callerView(client, sso = null, scope = undefined) {
   if (sso) return { kind: 'operator', client: null, refused: [...SSO_REFUSED_PATHS.keys()], sso };
   if (!client) return { kind: 'operator', client: null, refused: [] };
   if (scope === 'inference') return { kind: 'client', client, scope, refused: [...INFERENCE_REFUSED_PATHS] };
-  return { kind: 'client', client, refused: [...CLIENT_KEY_REFUSED_PATHS.keys()] };
+  return { kind: 'client', client, refused: [...CLIENT_KEY_REFUSED_PATHS.keys(), ...CLIENT_KEY_REFUSED_READS.keys()] };
 }
 
 /**
@@ -1198,6 +1207,14 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         res.end(JSON.stringify({ ok: false, error: clientKeyRefusal }));
         return;
       }
+      // And the reads a tenant must not make (the service log), on the path the route itself matches (the alias is
+      // already rewritten above); a query string does not change which route it is.
+      const clientKeyReadRefusal = req.method === 'GET' ? CLIENT_KEY_REFUSED_READS.get((req.url || '').split('?')[0]) : undefined;
+      if (req.tcClient && clientKeyReadRefusal) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: clientKeyReadRefusal }));
+        return;
+      }
       const ssoRefusal = sso && req.method === 'POST' ? SSO_REFUSED_PATHS.get(req.url || '') : undefined;
       if (ssoRefusal) { json(res, 403, { ok: false, error: ssoRefusal }); return; }
 
@@ -1277,13 +1294,16 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // switches, rebalances, 5h window starts and ends, the stagger's touches.
       // Same auth as status, which already shows every seat by name; read-only.
       // ?since=<ISO>&kind=<kind>&limit=<n>
+      // A client key gets no line that can name a caller (CALLER_KINDS: another client's key, an SSO user), dropped
+      // before ?kind and ?limit (Flow aa3b789d, oracle r1 on #245); the operator gets every kind.
       if (req.method === 'GET' && (req.url === '/teamclaude/events' || req.url?.startsWith('/teamclaude/events?'))) {
         const ev = /** @type {any} */ (hooks).routingEvents;
         if (!ev) { json(res, 501, { error: 'routing events not available' }); return; }
         const q = new URL(req.url, 'http://x').searchParams;
         const limit = q.has('limit') ? Number(q.get('limit')) : undefined;
+        const exclude = req.tcClient ? CALLER_KINDS : null;
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ events: ev.list({ since: q.get('since'), kind: q.get('kind'), limit }), max: ev.max }, null, 2));
+        res.end(JSON.stringify({ events: ev.list({ since: q.get('since'), kind: q.get('kind'), limit, exclude }), max: ev.max }, null, 2));
         return;
       }
 

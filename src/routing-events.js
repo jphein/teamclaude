@@ -30,6 +30,12 @@ const KINDS = /** @type {[string, RegExp][]} */ ([
   ['exhausted', /^(All accounts exhausted|No account can serve|FAILOVER: )/],
 ]);
 
+// The kinds whose lines can name their caller: 'via client key "<name>"' and 'via SSO as "<user>"' (reauth, account
+// and threshold changes), and the failover's 'for "<client>"' (exhausted). A client key (a tenant) never gets these,
+// so one tenant does not read another's name (Flow aa3b789d, oracle r1 on #245). The other kinds name seats only,
+// which status shows every caller anyway.
+export const CALLER_KINDS = new Set(['reauth', 'account', 'threshold', 'exhausted']);
+
 export class RoutingEvents {
   constructor(max = MAX_EVENTS, nowFn = Date.now) {
     this.max = max;
@@ -50,10 +56,14 @@ export class RoutingEvents {
     if (this.events.length > this.max) this.events.splice(0, this.events.length - this.max);
   }
 
-  /** Newest last. @param {{since?: string|null, kind?: string|null, limit?: number}} [q] */
-  list({ since = null, kind = null, limit = this.max } = {}) {
+  /**
+   * Newest last. `exclude` drops those kinds first, before `kind` and `limit`, so neither can reach past it.
+   * @param {{since?: string|null, kind?: string|null, limit?: number, exclude?: Set<string>|null}} [q]
+   */
+  list({ since = null, kind = null, limit = this.max, exclude = null } = {}) {
     const t = since ? Date.parse(since) : NaN;
     let out = this.events;
+    if (exclude) out = out.filter(e => !exclude.has(e.kind));
     if (Number.isFinite(t)) out = out.filter(e => Date.parse(e.ts) > t);
     if (kind) out = out.filter(e => e.kind === kind);
     const n = Math.max(1, Math.min(this.max, Number.isFinite(limit) ? Math.floor(limit) : this.max));

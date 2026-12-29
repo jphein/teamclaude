@@ -16,6 +16,8 @@ import { build, weekSince } from '../scripts/checks/models-feed.mjs';
 process.umask(0o002);
 const NSS = join(fresh(), 'nsswitch.conf');
 writeFileSync(NSS, 'passwd: files sss\ngroup: files sss\n');
+// A HOME the script may publish under: owner-only whatever the umask, as a real home is (fresh() takes the default mode).
+const home = () => { const d = fresh(); chmodSync(d, 0o700); return d; };
 
 const NOW = Date.parse('2026-12-23T23:00:00Z');
 const iso = (ms) => new Date(ms).toISOString();
@@ -154,7 +156,7 @@ const script = (env) => new Promise((res) => execFile('node', [join(C, 'models-f
 }, (e, so) => res({ code: e ? e.code : 0, out: so })));
 
 test('models-feed: the script writes models.json 0640 from fixture inputs and prints one line (warn: a stale report, a gateway model with no report)', async () => {
-  const d = fresh();
+  const d = home();
   const plan = join(d, 'plan'); mkdirSync(plan, { recursive: true, mode: 0o700 });
   const f = join(d, 'in.json'); writeFileSync(f, JSON.stringify(inp()));
   const { out } = await script({ HOME: d, MODELS_FEED_INPUTS: f, MODELS_FEED_PLAN: plan });
@@ -284,7 +286,7 @@ test('r1 #2: a local gateway model with no host report warns', () => {
 
 // the collection path: real files in a temp plan dir and a fake forge in the temp HOME, no MODELS_FEED_INPUTS
 function plantPlan({ hostFiles = hosts, extra = {}, hostsDir = true, r = { ...route, models: route.models.filter((m) => m.name !== 'local/familiar-nomic-embed') } } = {}) {
-  const d = fresh();
+  const d = home();
   const plan = join(d, 'plan'); mkdirSync(plan, { recursive: true, mode: 0o700 });
   if (hostsDir) {
     mkdirSync(join(plan, 'hosts'), { mode: 0o700 });
@@ -643,7 +645,7 @@ test('r3 #3: one report from a fourth host naming a model three gateway rows sha
 
 // ── publication: a failed write leaves the previous feed as it was ────────────────────────────────────────────────
 test('publish: a plan dir others can write fails the CHECK (exit 1) and leaves the previous models.json byte-identical', async () => {
-  const d = fresh();
+  const d = home();
   const plan = join(d, 'plan'); mkdirSync(plan, { recursive: true, mode: 0o700 });
   const prev = '{"schema":"forge.models/v1","previous":true}\n';
   writeFileSync(join(plan, 'models.json'), prev, { mode: 0o640 });

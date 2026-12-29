@@ -83,13 +83,13 @@ test('disconnect before upstream headers cancels upstream and closes activity pr
 // ── the log lines of a failed request name the client ─────────
 // An outage report names a host, not a seat; its client key is what ties the two.
 
-async function keyedProxy(t, upstreamUrl) {
+async function keyedProxy(t, upstreamUrl, name = 'lane-a', hooks = {}) {
   const lines = /** @type {string[]} */ ([]);
   const real = { log: console.log, error: console.error };
   console.log = console.error = (...a) => { lines.push(a.join(' ')); };
   t.after(() => { console.log = real.log; console.error = real.error; });
   const am = new AccountManager([{ name: 'test', type: 'apikey', apiKey: 'fake' }], .98);
-  const proxy = createProxyServer(am, { proxy: { apiKey: 'shared-k', clientKeys: [{ name: 'lane-a', key: 'lane-k' }] }, upstream: upstreamUrl }, {});
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'shared-k', clientKeys: [{ name, key: 'lane-k' }] }, upstream: upstreamUrl }, hooks);
   await new Promise(r => proxy.listen(0, '127.0.0.1', r));
   t.after(() => { proxy.closeAllConnections(); proxy.close(); });
   const send = (key) => {
@@ -98,7 +98,7 @@ async function keyedProxy(t, upstreamUrl) {
     t.after(() => req.destroy());
     return { req, done };
   };
-  return { lines, send };
+  return { lines, send, url: () => `http://127.0.0.1:${proxy.address().port}` };
 }
 
 test('a client that leaves while waiting is named on its line, and a shared-key caller is told apart', async t => {
@@ -135,4 +135,19 @@ test('an upstream error names the client whose request failed', async t => {
   const failed = lines.filter(l => l.startsWith('[TeamClaude] Upstream error (account "test")'));
   assert.ok(failed.length > 0, lines.join(' | '));
   for (const l of failed) assert.match(l, / · client "lane-a"$/);
+});
+
+test('a line break in a client key\'s name cannot start a log line of its own', async t => {
+  const starts = /** @type {any[]} */ ([]);
+  const hooks = { reauth: { start: async (_name, opts) => { starts.push(opts); return { authUrl: 'https://claude.ai/x' }; }, status: () => ({}) } };
+  const { lines, send, url } = await keyedProxy(t, 'http://127.0.0.1:9', 'lane\n[TeamClaude] forged', hooks);
+  const a = send('lane-k'); a.req.write('{');
+  await delay(50); a.req.destroy();
+  await until(() => lines.some(l => l.includes('Client disconnected before sending its whole request')));
+  const r = await fetch(`${url()}/teamclaude/reauth`, { method: 'POST', headers: { 'x-api-key': 'lane-k', 'content-type': 'application/json' }, body: '{"name":"test"}' });
+  assert.equal(r.status, 200);
+  const named = lines.filter(l => / · client "| via client key "/.test(l));
+  assert.ok(named.some(l => l.includes('before sending its whole request')) && named.some(l => l.includes('Reauth started')), lines.join(' | '));
+  for (const l of [...named, starts[0].via]) assert.doesNotMatch(l, /\n/);
+  assert.match(starts[0].via, /^via client key "lane.*forged"$/);
 });

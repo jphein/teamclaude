@@ -136,6 +136,18 @@ test('over plain HTTP with requireTls off: SSO is the operator on the dashboard 
   }, settings);
 });
 
+test('a control character in an SSO user is not written to the log', async () => {
+  const user = 'op\u009b2J';                     // a header can carry it: it is one Latin-1 byte
+  const starts = /** @type {any[]} */ ([]);
+  const hooks = { reauth: { start: async (_name, opts) => { starts.push(opts); return { authUrl: 'https://claude.ai/x' }; }, status: () => ({}) } };
+  await plain({ ...SSO, users: [user], requireTls: false }, async ({ call }) => {
+    const r = await call('/teamclaude/reauth', { method: 'POST', headers: { ...HOP, 'remote-user': user, 'content-type': 'application/json' }, body: '{"name":"a"}' });
+    assert.equal(r.status, 200);
+    assert.match(starts[0].via, /^via SSO as "op/);
+    assert.ok(!starts[0].via.includes('\u009b'));
+  }, hooks);
+});
+
 test('an SSO sign-in may not change danger settings or add accounts; the key still may', async () => {
   const saved = [];
   const reauthCalls = [];

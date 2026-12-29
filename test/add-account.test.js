@@ -84,6 +84,26 @@ test('a requested name is passed through to the save, trimmed; blank means unnam
   assert.equal(m2.mgr.status().name, null);
 });
 
+test('the saved line says who signed in and how the code came', async () => {
+  const lines = /** @type {string[]} */ ([]);
+  const sessions = [];
+  const mgr = createAddAccountManager({
+    createSession: async () => { const s = fakeSession(); sessions.push(s); return s.session; },
+    saveAccount: async () => ({ action: 'added', name: 'n' }),
+    reload: async () => {},
+    log: (/** @type {string} */ l) => { lines.push(l); },
+  });
+  await mgr.start({ via: 'via UI' });
+  sessions[0].resolveCode('C');
+  await until(() => mgr.status().state === 'done');
+  await mgr.start({ via: 'via UI' });
+  await mgr.submitCode('P', { via: 'via key "k"' });
+  assert.deepEqual(lines.filter(l => l.includes('Added')), [
+    '[TeamClaude] Added account "n" via UI (browser callback)',
+    '[TeamClaude] Added account "n" via key "k" (pasted code)',
+  ]);
+});
+
 test('pasted code completes the session and returns the final status', async () => {
   const { mgr, sessions } = makeManager();
   await mgr.start();

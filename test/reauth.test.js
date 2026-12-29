@@ -509,3 +509,52 @@ test('a cancelled start still creating its session no longer holds add-account o
   await assert.rejects(start, (e) => e.status === 409);
   assert.equal(mgr.pending(), false);
 });
+
+// ── the finished line says who signed in, and how the code came ─
+
+function loggingManager() {
+  const lines = /** @type {string[]} */ ([]);
+  const sessions = [];
+  const mgr = createReauthManager({
+    accountManager: { accounts: [OAUTH_ACCT()] },
+    createSession: async () => { const s = fakeSession(); sessions.push(s); return s.session; },
+    fetchProfileFn: async () => PROFILE_OK,
+    persistTokens: async () => {},
+    reload: async () => {},
+    log: (/** @type {string} */ l) => { lines.push(l); },
+  });
+  return { mgr, lines, sessions, done: () => lines.filter(l => l.includes('Reauthed')) };
+}
+
+test('a browser callback is logged under the caller who started the sign-in', async () => {
+  const { mgr, sessions, done } = loggingManager();
+  await mgr.start('jp@x.com', { owner: 'client:lane-a', via: 'via client key "lane-a"' });
+  sessions[0].resolveCode('C');
+  await until(() => mgr.status().state === 'done');
+  assert.deepEqual(done(), ['[TeamClaude] Reauthed "jp@x.com" via client key "lane-a" (browser callback)']);
+});
+
+test('a pasted code is logged under the caller who pasted it', async () => {
+  const { mgr, done } = loggingManager();
+  await mgr.start('jp@x.com', { owner: 'client:lane-a', via: 'via client key "lane-a"' });
+  await mgr.submitCode('code-ok', { via: 'via SSO as "op"' });
+  assert.deepEqual(done(), ['[TeamClaude] Reauthed "jp@x.com" via SSO as "op" (pasted code)']);
+});
+
+test('POST /teamclaude/reauth and its code route pass the caller on', async (t) => {
+  const seen = /** @type {any[]} */ ([]);
+  const am = new AccountManager([OAUTH_ACCT()], 0.98);
+  const server = createProxyServer(am, { proxy: { apiKey: 'shared-k', clientKeys: [{ name: 'lane-a', key: 'lane-k' }] }, upstream: 'http://127.0.0.1:9' }, {
+    reauth: {
+      start: async (/** @type {string} */ name, /** @type {any} */ o) => { seen.push(['start', name, o.via]); return { authUrl: 'https://x' }; },
+      submitCode: async (/** @type {string} */ code, /** @type {any} */ o) => { seen.push(['code', code, o.via]); return { state: 'done' }; },
+      status: () => ({ state: 'idle' }),
+    },
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const post = (/** @type {string} */ path, /** @type {object} */ body, /** @type {string} */ key) => fetch(`http://127.0.0.1:${server.address().port}${path}`, { method: 'POST', headers: { 'x-api-key': key, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  assert.equal((await post('/teamclaude/reauth', { account: 'jp@x.com', name: 'jp@x.com' }, 'lane-k')).status, 200);
+  assert.equal((await post('/teamclaude/reauth/code', { code: 'C' }, 'shared-k')).status, 200);
+  assert.deepEqual(seen, [['start', 'jp@x.com', 'via client key "lane-a"'], ['code', 'C', 'via UI']]);
+});

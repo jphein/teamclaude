@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, writeFileSync, chmodSync, rmSync, symlinkSync, mkdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync, chmodSync, rmSync, symlinkSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { overflowPolicy, overflowUrlOk, overflowKey, overflowHeaders, createUsageTap, overflowListed } from '../src/api-overflow.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
+import { applySettingsChanges, SettingsError, SSO_EDITABLE } from '../src/settings.js';
 
 // API overflow (Flow 5ae86d30; the operator, 2026-12-26 07:34: "seats first, then the Anthropic API key as overflow, before any
 // seat cancellation"; never Bedrock, never Foundry). When no seat can serve a request's model, a client named in
@@ -33,7 +34,7 @@ const API_SSE = (usageIn, usageOut) => [
  * optionally a fake local stand-in. Client keys: 'lane' (lk) and 'other' (ok); the shared key is 'k'.
  */
 async function setup({ overflow = {}, key = 'file', keyMode = 0o600, exhausted = true, apiStatus = 200, failover = null } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-overflow-'));
+  const dir = tmpDirSync('tc-overflow-');
   const keyFile = join(dir, 'anthropic-api.key');
   if (key === 'file') { writeFileSync(keyFile, `${FAKE_KEY}\n`); chmodSync(keyFile, keyMode); }
   const seatHits = []; const apiSeen = []; const localSeen = [];
@@ -285,7 +286,7 @@ test('url: the Anthropic API or loopback only', () => {
 });
 
 test('key file: regular, 0600 or tighter, not a symlink, not in a synced folder, one key', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tc-ovkey-'));
+  const dir = tmpDirSync('tc-ovkey-');
   try {
     const f = join(dir, 'k');
     writeFileSync(f, FAKE_KEY + '\n'); chmodSync(f, 0o600);
@@ -325,4 +326,20 @@ test('usage tap: SSE split anywhere, and JSON', () => {
   const big = createUsageTap(false, 10);
   big.push('{"usage":{"input_tokens":3}}');
   assert.deepEqual(big.end(), { input: 0, output: 0, cacheCreation: 0, cacheRead: 0 }, 'past the bound: nothing read, nothing held');
+});
+
+test('Settings: the overflow keys refuse what the route refuses, apply live, and stay off the SSO list', () => {
+  let err;
+  try {
+    applySettingsChanges({}, { set: { 'overflow.url': 'https://bedrock-runtime.us-west-2.amazonaws.com', 'overflow.apiKeyFile': 'rel/key',
+      'overflow.maxConcurrent': 0, 'overflow.minWaitSeconds': -1, 'overflow.apiClients': [1] } });
+  } catch (e) { err = e; }
+  assert.ok(err instanceof SettingsError, 'the save is refused');
+  const keys = err.problems.map((p) => p.split(':')[0]).sort();
+  assert.deepEqual(keys, ['overflow.apiClients', 'overflow.apiKeyFile', 'overflow.maxConcurrent', 'overflow.minWaitSeconds', 'overflow.url']);
+  const c = {};
+  const r = applySettingsChanges(c, { set: { 'overflow.apiClients': ['lane'], 'overflow.url': 'http://127.0.0.1:9', 'overflow.apiKeyFile': '/k', 'overflow.timeoutSeconds': 30 } });
+  assert.deepEqual(r.needsRestart, []);
+  assert.deepEqual(overflowPolicy(c), { ...overflowPolicy({}), apiClients: ['lane'], url: 'http://127.0.0.1:9', apiKeyFile: '/k', timeoutSeconds: 30 });
+  assert.deepEqual([...SSO_EDITABLE].filter((k) => k.startsWith('overflow.')), []);
 });

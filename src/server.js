@@ -796,8 +796,8 @@ function viaWhom(req) {
     const d = typeof device === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(device) ? ` (device "${device}")` : '';
     return `via key "${safeLine(req.tcScoped, 40)}"${d}`;
   }
-  if (req?.tcSso) return `via SSO as "${req.tcSso}"`;
-  if (req?.tcClient) return `via client key "${req.tcClient}"`;
+  if (req?.tcSso) return `via SSO as "${safeLine(req.tcSso, 64)}"`;
+  if (req?.tcClient) return `via client key "${safeLine(req.tcClient, 64)}"`;
   return 'via UI';
 }
 

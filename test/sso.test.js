@@ -181,9 +181,9 @@ test('an SSO sign-in may not change danger settings or add accounts; the key sti
       assert.equal((await post('/teamclaude/add-account', {})).status, 403);
       // Reauth is open to SSO, but strict: the hook is told so.
       assert.equal((await post('/teamclaude/reauth', { name: 'a' })).status, 200);
-      assert.deepEqual(reauthCalls.at(-1), ['a', { strict: true, owner: 'operator' }]);
+      assert.deepEqual(reauthCalls.at(-1), ['a', { strict: true, owner: 'operator', via: 'via SSO as "jp"' }]);
       assert.equal((await post('/teamclaude/reauth', { name: 'a' }, { 'x-api-key': 'shared-k' })).status, 200);
-      assert.deepEqual(reauthCalls.at(-1), ['a', { strict: false, owner: 'operator' }]);
+      assert.deepEqual(reauthCalls.at(-1), ['a', { strict: false, owner: 'operator', via: 'via UI' }]);
       // The shared key may do both.
       const keyed = { 'x-api-key': 'shared-k' };
       assert.equal((await post('/teamclaude/settings', { set: { upstream: 'https://api.anthropic.com' } }, keyed)).status, 200);

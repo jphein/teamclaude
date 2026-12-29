@@ -977,7 +977,9 @@
         if (!needKey) retry(3000);
         return;
       }
-      if (res.status === 501) {
+      // 501: not on this host; 403: not for this key (a client key and the service log). Neither changes by asking
+      // again, so the stream stops and says why instead of retrying every 10 s.
+      if (res.status === 501 || res.status === 403) {
         stopped = true;
         const data = await res.json().catch(() => ({}));
         onUnavailable?.(data.error || 'not available on this host');

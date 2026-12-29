@@ -50,7 +50,7 @@ import { removeAccountGuarded, RemovalError } from './account-removal.js';
 import { ConfigOpError, QUOTA_BUCKETS, setAccountThreshold, setBucketThresholds, thresholdRatio, thresholdTable } from './config-ops.js';
 import { envVar, legacyControlUrl } from './brand.js';
 import { parseRequestJson } from './request-json.js';
-import { createDrainState, DRAIN_RETRY_AFTER_SECONDS } from './drain.js';
+import { createDrainState, DRAIN_RETRY_AFTER_SECONDS, DRAIN_ERROR_TYPE } from './drain.js';
 import { isIP } from 'node:net';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
@@ -3017,7 +3017,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         res.end(JSON.stringify({
           type: 'error',
           error: {
-            type: 'overloaded_error',
+            type: DRAIN_ERROR_TYPE,
             message: 'The proxy is draining (maintenance). Retry shortly.',
             details: { error_code: 'draining' },
           },
@@ -5472,7 +5472,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // retry inside a request that was already admitted is part of an open exchange.
   if (/** @type {any} */ (accountManager).draining && !retryCount && !res.headersSent) {
     res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '2', Connection: 'close' });
-    res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'teamclaude is restarting; retry in a moment' } }));
+    res.end(JSON.stringify({ type: 'error', error: { type: DRAIN_ERROR_TYPE, message: 'teamclaude is restarting; retry in a moment' } }));
     return;
   }
   // This function is exported, so a caller may hand us a ctx built elsewhere.

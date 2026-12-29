@@ -103,6 +103,14 @@ export function drainMsFrom(config) {
 // draining, short enough that an undrain or a restart is picked up quickly.
 export const DRAIN_RETRY_AFTER_SECONDS = 5;
 
+// The `error.type` of a request refused while draining (the operator drain here, and the restart
+// drain in server.js forwardRequest). Not `overloaded_error`: that is Anthropic's word for a model out
+// of capacity, and Claude Code with a `fallbackModel` answers a few of those in a row by moving the
+// conversation to that model ("Switched to ... due to high demand"). A proxy that is draining or
+// restarting is no reason to change model, and the fallback model's request would be refused the
+// same way. `api_error` 503s are retried on the model the turn asked for (upstream 18b2508).
+export const DRAIN_ERROR_TYPE = 'api_error';
+
 /** @typedef {ReturnType<typeof createDrainState>} DrainState */
 
 /**

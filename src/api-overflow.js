@@ -67,6 +67,24 @@ export function overflowPolicy(config) {
   };
 }
 
+/** The gateway's federated Claude aliases (forge-gateway rules.go claudeAliases), by model family. */
+export const GATEWAY_ALIASES = Object.freeze({ haiku: 'claude-palace-haiku', sonnet: 'claude-palace-sonnet', opus: 'claude-palace-opus' });
+
+/**
+ * The gateway alias for a requested model, by family: a claude-* name with exactly one of haiku, sonnet or opus as a
+ * word, and neither fable nor mythos. Anything else (Fable, Mythos, an unknown or ambiguous name) has no route: null.
+ * @param {unknown} model @returns {string|null}
+ */
+export function overflowModel(model) {
+  if (typeof model !== 'string') return null;
+  const m = model.toLowerCase();
+  if (!m.startsWith('claude-')) return null;
+  const words = m.split(/[^a-z0-9]+/);
+  if (words.includes('fable') || words.includes('mythos')) return null;
+  const fams = Object.keys(GATEWAY_ALIASES).filter((f) => words.includes(f));
+  return fams.length === 1 ? GATEWAY_ALIASES[/** @type {keyof typeof GATEWAY_ALIASES} */ (fams[0])] : null;
+}
+
 /** Whether `client` (a client-key name, or null for the shared key) is on overflow.apiClients. */
 export function overflowListed(/** @type {ReturnType<typeof overflowPolicy>} */ policy, /** @type {string|null|undefined} */ client) {
   return policy.apiClients.includes(client || '(shared key)');

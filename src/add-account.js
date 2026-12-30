@@ -66,8 +66,8 @@ export function createAddAccountManager({
     ctx.session.close();
   }
 
-  /** @param {Ctx} ctx @param {string} code */
-  async function complete(ctx, code) {
+  /** @param {Ctx} ctx @param {string} code @param {string} how  who finished it and how the code came, for the log line */
+  async function complete(ctx, code, how) {
     if (ctx.settled) return;
     ctx.settled = true;
     try {
@@ -86,7 +86,7 @@ export function createAddAccountManager({
       ctx.action = outcome.action;
       ctx.email = outcome.email || null;
       ctx.session.close();
-      log(`[TeamClaude] ${outcome.action === 'updated' ? 'Updated' : 'Added'} account "${outcome.name}" via dashboard`);
+      log(`[TeamClaude] ${outcome.action === 'updated' ? 'Updated' : 'Added'} account "${outcome.name}" ${how}`);
     } catch (err) {
       fail(ctx, /** @type {any} */ (err)?.message || String(err));
     }
@@ -97,8 +97,8 @@ export function createAddAccountManager({
 
     pending: () => starting > 0 || status().state === 'pending',
 
-    /** @param {{ name?: string | null }} [opts] */
-    async start({ name = null } = {}) {
+    /** @param {{ name?: string | null, via?: string }} [opts]  via: how the log names the caller */
+    async start({ name = null, via = 'via dashboard' } = {}) {
       if (otherSessionPending()) throw httpError(409, 'a reauth is already waiting for a browser approval — finish or cancel it first');
       const requestedName = typeof name === 'string' && name.trim() ? name.trim() : null;
       if (requestedName && !validName(requestedName)) throw httpError(400, 'a name is at most 128 characters, without control characters');
@@ -125,7 +125,7 @@ export function createAddAccountManager({
       current = ctx;
 
       session.codePromise.then(
-        (/** @type {string} */ code) => { if (current === ctx && !ctx.settled) return complete(ctx, code); },
+        (/** @type {string} */ code) => { if (current === ctx && !ctx.settled) return complete(ctx, code, `${via} (browser callback)`); },
         (/** @type {any} */ err) => {
           if (current === ctx && !ctx.settled) {
             ctx.settled = true;
@@ -138,8 +138,8 @@ export function createAddAccountManager({
       return { authUrl: session.authUrl };
     },
 
-    /** @param {string} text */
-    async submitCode(text) {
+    /** @param {string} text @param {{ via?: string }} [opts] */
+    async submitCode(text, { via = 'via dashboard' } = {}) {
       const ctx = current;
       if (!ctx || ctx.state !== 'pending') throw httpError(409, 'no add-account session pending');
 
@@ -153,7 +153,7 @@ export function createAddAccountManager({
       }
       if (!code) throw httpError(400, 'no authorization code in input');
 
-      await complete(ctx, code);
+      await complete(ctx, code, `${via} (pasted code)`);
       return status();
     },
 

@@ -20,7 +20,7 @@ test('install: a complete merged commit is published and its timers enabled', ()
     assert.ok(exec, f);
     assert.ok(existsSync(exec.replace('%h', h)), `${f}: ${exec} was not installed`);
   }
-  assert.match(readFileSync(join(h, 'systemctl.log'), 'utf8'), /^--user enable --now teamclaude-check-pool-quota\.timer teamclaude-check-proxy-wrapper\.timer teamclaude-check-forge-keys\.timer teamclaude-check-fable-use\.timer teamclaude-check-resets-banked\.timer teamclaude-check-forge-models\.timer teamclaude-check-models-feed\.timer teamclaude-check-security-scan\.timer teamclaude-check-proxy-creds\.timer teamclaude-check-usage-sample\.timer teamclaude-check-usage-ledger\.timer teamclaude-check-master-red\.timer teamclaude-check-request-pull\.timer teamclaude-check-gate-host-disk\.timer$/m);
+  assert.match(readFileSync(join(h, 'systemctl.log'), 'utf8'), /^--user enable --now teamclaude-check-pool-quota\.timer teamclaude-check-proxy-wrapper\.timer teamclaude-check-forge-keys\.timer teamclaude-check-fable-use\.timer teamclaude-check-resets-banked\.timer teamclaude-check-forge-models\.timer teamclaude-check-models-feed\.timer teamclaude-check-security-scan\.timer teamclaude-check-proxy-creds\.timer teamclaude-check-usage-sample\.timer teamclaude-check-usage-ledger\.timer teamclaude-check-master-red\.timer teamclaude-check-request-pull\.timer teamclaude-check-gate-host-disk\.timer teamclaude-check-local-model-share\.timer$/m);
 });
 
 test('install: a commit missing a file publishes nothing over the existing install', () => {
@@ -171,7 +171,7 @@ test('install: an unexpected failure after the stop (daemon-reload) still starts
   const r = installWith(repoAt(payload()), h, RUNNING(h) + `\ncase "$2" in daemon-reload) if [ ! -e '${once}' ]; then : > '${once}'; exit 1; fi ;; esac`);
   assert.notEqual(r.status, 0);
   const log = readFileSync(join(h, 'systemctl.log'), 'utf8').trim().split('\n');
-  assert.equal(log[log.length - 1], '--user start teamclaude-check-pool-quota.timer teamclaude-check-proxy-wrapper.timer teamclaude-check-forge-keys.timer teamclaude-check-fable-use.timer teamclaude-check-resets-banked.timer teamclaude-check-forge-models.timer teamclaude-check-models-feed.timer teamclaude-check-security-scan.timer teamclaude-check-proxy-creds.timer teamclaude-check-usage-sample.timer teamclaude-check-usage-ledger.timer teamclaude-check-master-red.timer teamclaude-check-request-pull.timer teamclaude-check-gate-host-disk.timer', log.join(' | '));
+  assert.equal(log[log.length - 1], '--user start teamclaude-check-pool-quota.timer teamclaude-check-proxy-wrapper.timer teamclaude-check-forge-keys.timer teamclaude-check-fable-use.timer teamclaude-check-resets-banked.timer teamclaude-check-forge-models.timer teamclaude-check-models-feed.timer teamclaude-check-security-scan.timer teamclaude-check-proxy-creds.timer teamclaude-check-usage-sample.timer teamclaude-check-usage-ledger.timer teamclaude-check-master-red.timer teamclaude-check-request-pull.timer teamclaude-check-gate-host-disk.timer teamclaude-check-local-model-share.timer', log.join(' | '));
 });
 
 test('install: a second install while one holds the lock is refused', async () => {
@@ -270,7 +270,7 @@ test('install: a partial enable --now failure leaves no timer running that was n
   const enable = log.findIndex((l) => l.startsWith('--user enable --now '));
   assert.ok(enable >= 0, log.join(' | '));
   // stop all three timers first, then (after the wait) restore the files and reload; none was running before
-  assert.equal(log[enable + 1], '--user stop teamclaude-check-pool-quota.timer teamclaude-check-proxy-wrapper.timer teamclaude-check-forge-keys.timer teamclaude-check-fable-use.timer teamclaude-check-resets-banked.timer teamclaude-check-forge-models.timer teamclaude-check-models-feed.timer teamclaude-check-security-scan.timer teamclaude-check-proxy-creds.timer teamclaude-check-usage-sample.timer teamclaude-check-usage-ledger.timer teamclaude-check-master-red.timer teamclaude-check-request-pull.timer teamclaude-check-gate-host-disk.timer', log.join(' | '));
+  assert.equal(log[enable + 1], '--user stop teamclaude-check-pool-quota.timer teamclaude-check-proxy-wrapper.timer teamclaude-check-forge-keys.timer teamclaude-check-fable-use.timer teamclaude-check-resets-banked.timer teamclaude-check-forge-models.timer teamclaude-check-models-feed.timer teamclaude-check-security-scan.timer teamclaude-check-proxy-creds.timer teamclaude-check-usage-sample.timer teamclaude-check-usage-ledger.timer teamclaude-check-master-red.timer teamclaude-check-request-pull.timer teamclaude-check-gate-host-disk.timer teamclaude-check-local-model-share.timer', log.join(' | '));
   assert.ok(log.slice(enable + 2).includes('--user daemon-reload'), log.join(' | '));
   assert.equal(existsSync(join(h, '.local/libexec/teamclaude-checks/pool-quota.sh')), false, 'a first install that failed must not leave its files');
   assert.equal(log.slice(enable + 1).some((l) => l.startsWith('--user start ')), false);

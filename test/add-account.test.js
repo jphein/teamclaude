@@ -84,6 +84,26 @@ test('a requested name is passed through to the save, trimmed; blank means unnam
   assert.equal(m2.mgr.status().name, null);
 });
 
+test('the saved line says who signed in and how the code came', async () => {
+  const lines = /** @type {string[]} */ ([]);
+  const sessions = [];
+  const mgr = createAddAccountManager({
+    createSession: async () => { const s = fakeSession(); sessions.push(s); return s.session; },
+    saveAccount: async () => ({ action: 'added', name: 'n' }),
+    reload: async () => {},
+    log: (/** @type {string} */ l) => { lines.push(l); },
+  });
+  await mgr.start({ via: 'via UI' });
+  sessions[0].resolveCode('C');
+  await until(() => mgr.status().state === 'done');
+  await mgr.start({ via: 'via UI' });
+  await mgr.submitCode('P', { via: 'via key "k"' });
+  assert.deepEqual(lines.filter(l => l.includes('Added')), [
+    '[TeamClaude] Added account "n" via UI (browser callback)',
+    '[TeamClaude] Added account "n" via key "k" (pasted code)',
+  ]);
+});
+
 test('pasted code completes the session and returns the final status', async () => {
   const { mgr, sessions } = makeManager();
   await mgr.start();
@@ -165,7 +185,7 @@ test('POST /teamclaude/add-account starts a session and returns the authUrl; GET
     const res = await post(port, '/teamclaude/add-account', { name: 'claude5' });
     assert.equal(res.status, 200);
     assert.equal((await res.json()).authUrl, 'https://claude.ai/oauth/authorize?x=1');
-    assert.deepEqual(started, { name: 'claude5' });
+    assert.deepEqual(started, { name: 'claude5', via: 'via UI' });
     const g = await fetch(`http://127.0.0.1:${port}/teamclaude/add-account`);
     assert.equal((await g.json()).state, 'pending');
   });

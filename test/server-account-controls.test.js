@@ -243,10 +243,14 @@ test('status reports the caller, and its refused list is what the gate refuses',
     const client = await status({ 'x-api-key': CLIENT_KEY });
     assert.equal(client.kind, 'client');
     assert.equal(client.client, 'ci');
-    assert.deepEqual([...client.refused].sort(), ['/teamclaude/account', '/teamclaude/add-account', '/teamclaude/add-account/cancel', '/teamclaude/add-account/code', '/teamclaude/disable', '/teamclaude/drain', '/teamclaude/priority', '/teamclaude/resets/redeem', '/teamclaude/restart', '/teamclaude/seat', '/teamclaude/session-pin', '/teamclaude/threshold', '/teamclaude/ui-ticket', '/teamclaude/undrain']);
+    assert.deepEqual([...client.refused].sort(), ['/teamclaude/account', '/teamclaude/add-account', '/teamclaude/add-account/cancel', '/teamclaude/add-account/code', '/teamclaude/disable', '/teamclaude/drain', '/teamclaude/logs', '/teamclaude/priority', '/teamclaude/resets/redeem', '/teamclaude/restart', '/teamclaude/seat', '/teamclaude/session-pin', '/teamclaude/threshold', '/teamclaude/ui-ticket', '/teamclaude/undrain']);
     for (const path of client.refused) {
-      const res = await post(port, path, {}, { 'x-api-key': CLIENT_KEY });
+      // The service log is a read (Flow aa3b789d): refused as the GET it is; every other entry is a POST.
+      const res = path === '/teamclaude/logs'
+        ? await fetch(`http://127.0.0.1:${port}${path}`, { headers: { 'x-api-key': CLIENT_KEY } })
+        : await post(port, path, {}, { 'x-api-key': CLIENT_KEY });
       assert.equal(res.status, 403, path);
+      await res.body?.cancel();
     }
 
     assert.deepEqual(await status({ 'x-api-key': PROXY_KEY }), { kind: 'operator', client: null, refused: [] });

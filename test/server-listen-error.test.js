@@ -21,9 +21,9 @@ function close(server) {
   return new Promise(resolve => server.close(resolve));
 }
 
-function runServer(configPath) {
+function runServer(configPath, extraEnv = {}) {
   const child = spawn(process.execPath, [cliPath, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+    env: { ...process.env, JOURNAL_STREAM: undefined, TEAMCLAUDE_CONFIG: configPath, ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -72,6 +72,14 @@ test('server exits cleanly when configured port is already in use', async () => 
     assert.match(result.stderr, new RegExp(`Port ${port} is already in use`));
     assert.match(result.stderr, /teamclaude status/);
     assert.doesNotMatch(result.stderr, /Unhandled 'error' event/);
+    // Written to a pipe, as a supervisor's log file is: every line of ours is dated.
+    const ours = (r) => `${r.stdout}\n${r.stderr}`.split('\n').filter(l => l.includes('[TeamClaude]'));
+    assert.ok(ours(result).length > 0, 'the server printed no line of its own');
+    for (const l of ours(result)) assert.match(l, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z \[TeamClaude\] /);
+    // The journal dates its lines itself.
+    const journal = await runServer(configPath, { JOURNAL_STREAM: '8:123' });
+    assert.ok(ours(journal).length > 0);
+    for (const l of ours(journal)) assert.match(l, /^\[TeamClaude\] /);
   } finally {
     await close(occupied);
   }

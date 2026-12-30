@@ -10,11 +10,13 @@ import * as ov from '../src/api-overflow.js';   // what the rework adds, read by
 import { tmpDirSync } from '../test-helpers/tmp.js';
 import { applySettingsChanges, SettingsError, SSO_EDITABLE } from '../src/settings.js';
 
-// API overflow (Flow 5ae86d30; the operator, 2026-12-26 07:34: "seats first, then the Anthropic API key as overflow, before any
-// seat cancellation"; never Bedrock, never Foundry). When no seat can serve a request's model, a client named in
-// overflow.apiClients is sent to the Anthropic API with the operator's API key instead of the 429 (or the local
-// stand-in). Every other client keeps today's answer. With no key the route never engages, and the answer says so.
-// The key in these tests is a fake one, served to a fake API on loopback.
+// API overflow (Flow 5ae86d30, rework row 53815589; the operator, 2026-12-26 07:34: "seats first, then the API as overflow, before
+// any seat cancellation"; the 2026-12-30 15:20 ruling: through the forge gateway's federated Claude route, never
+// api.anthropic.com and never with a Console key, Cyber Verification 2b.i). When no seat can serve a request's model, a
+// client named in overflow.apiClients is sent to the gateway with its teamclaude-overflow virtual key instead of the
+// 429 (or the local stand-in); every other client, and Claude Code on any key, keeps today's answer. With no key the
+// route never engages, and the answer says so. The key in these tests is a fake one, served to a fake gateway on
+// loopback; no row reaches a real host.
 
 const FAKE_KEY = 'test-overflow-key-not-real';
 const CLIENT_AUTH = ['Bearer', 'x'].join(' ');   // the client's own credential, which must not travel
@@ -93,18 +95,19 @@ async function setup({ overflow = {}, key = 'file', keyMode = 0o600, exhausted =
   return {
     am, seatHits, apiSeen, localSeen, logs, keyFile,
     post: (body = MSG, k = 'lk', headers = {}) => fetch(`http://127.0.0.1:${port}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': k, ...headers }, body: JSON.stringify(body) }),
+    postTo: (path, body = MSG, k = 'lk') => fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': k }, body: JSON.stringify(body) }),
     quota: () => fetch(`http://127.0.0.1:${port}/teamclaude/quota`, { headers: { 'x-api-key': 'k' } }).then((r) => r.json()),
     close() { console.log = orig; proxy.close(); seat.close(); api.close(); local.close(); rmSync(dir, { recursive: true, force: true }); },
   };
 }
 
-test('no seat can serve the model: a listed client is served by the Anthropic API with the key, the route named', async () => {
+test('no seat can serve the model: a listed client is served by the forge gateway with its virtual key, the route named', async () => {
   const t = await setup();
   try {
     const res = await t.post();
     const body = await res.json();
     assert.equal(res.status, 200, JSON.stringify(body));
-    assert.equal(res.headers.get('x-teamclaude-overflow'), 'anthropic-api');
+    assert.equal(res.headers.get('x-teamclaude-overflow'), 'forge-gateway');
     assert.equal(body.content[0].text, 'from the api');
     assert.equal(t.apiSeen.length, 1);
     assert.equal(t.apiSeen[0].authorization, `Bearer ${FAKE_KEY}`, 'the gateway\'s overflow virtual key, read from overflow.gatewayKeyFile');
@@ -180,7 +183,17 @@ test('a Claude Code client never overflows, even when listed: it gets today\'s 4
   } finally { t.close(); }
 });
 
-test('seats first: while a seat can serve, a listed client goes to the seat and the API is never asked', async () => {
+test('the query string stays behind: the gateway gets /v1/messages alone', async () => {
+  const t = await setup();
+  try {
+    const res = await t.postTo('/v1/messages?beta=true');
+    await res.text();
+    assert.equal(res.status, 200);
+    assert.equal(t.apiSeen[0].url, '/v1/messages');
+  } finally { t.close(); }
+});
+
+test('seats first: while a seat can serve, a listed client goes to the seat and the gateway is never asked', async () => {
   const t = await setup({ exhausted: false });
   try {
     const res = await t.post();
@@ -308,8 +321,8 @@ test('the client\'s own credentials and its betas do not travel to the gateway: 
   } finally { t.close(); }
 });
 
-test('the API refusing (429, 401, 5xx) gives today\'s answer, never the API\'s error text', async () => {
-  for (const apiStatus of [429, 401, 529]) {
+test('the gateway refusing (402 lifetime cap, 403 palace gate, 429, 401, 5xx) gives today\'s answer, never its error text', async () => {
+  for (const apiStatus of [402, 403, 429, 401, 529]) {
     const t = await setup({ apiStatus });
     try {
       const res = await t.post();
@@ -321,13 +334,13 @@ test('the API refusing (429, 401, 5xx) gives today\'s answer, never the API\'s e
   }
 });
 
-test('a 400 from the API is Claude\'s answer: passed through, the route named', async () => {
+test('a 400 through the gateway is Claude\'s answer: passed through, the route named', async () => {
   const t = await setup({ apiStatus: 400 });
   try {
     const res = await t.post();
     await res.text();
     assert.equal(res.status, 400);
-    assert.equal(res.headers.get('x-teamclaude-overflow'), 'anthropic-api');
+    assert.equal(res.headers.get('x-teamclaude-overflow'), 'forge-gateway');
   } finally { t.close(); }
 });
 
@@ -350,13 +363,13 @@ test('counter: each overflow request adds its tokens, shown on /teamclaude/quota
   } finally { t.close(); }
 });
 
-test('order: a client on both lists is served by the API, not the local stand-in', async () => {
+test('order: a client on both lists is served by the gateway, not the local stand-in', async () => {
   const t = await setup({ failover: { standInClients: ['lane'] } });
   try {
     const res = await t.post();
     const body = await res.json();
     assert.equal(res.status, 200);
-    assert.equal(res.headers.get('x-teamclaude-overflow'), 'anthropic-api');
+    assert.equal(res.headers.get('x-teamclaude-overflow'), 'forge-gateway');
     assert.equal(res.headers.get('x-teamclaude-failover'), null);
     assert.equal(body.content[0].text, 'from the api');
     assert.equal(t.localSeen.length, 0);

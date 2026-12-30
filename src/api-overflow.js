@@ -10,12 +10,15 @@
 //   * the forge gateway only — overflow.url must be the gateway's edge, http://10.0.6.11:4000 (the default), or a
 //     loopback URL (a test upstream); never the Anthropic API (no static Console key after 12/15, Cyber Verification
 //     2b.i), never Bedrock, never Foundry (their Claude bills as Marketplace), never any other host;
-//   * the key — from overflow.apiKeyFile (a regular file, mode 0600 or tighter, not inside a Syncthing folder) or the
-//     TEAMCLAUDE_OVERFLOW_API_KEY environment variable; never in the config itself. No key, no route, and the answer
-//     says why (x-teamclaude-overflow: off: <why>, and the 429's message);
+//   * the key — the gateway's teamclaude-overflow virtual key (a gateway client credential, not a Console key), from
+//     overflow.gatewayKeyFile (a regular file, mode 0600 or tighter, not inside a Syncthing folder) or the
+//     TEAMCLAUDE_OVERFLOW_GATEWAY_KEY environment variable; never in the config itself; sent as Authorization: Bearer,
+//     never as x-api-key. No key, no route, and the answer says why (x-teamclaude-overflow: off: <why>, and the 429's
+//     message). The retired Console-key settings: a leftover overflow.apiKeyFile keeps the route off and says so, and
+//     TEAMCLAUDE_OVERFLOW_API_KEY is never read;
 //   * capacity — at most maxConcurrent overflow requests at once;
-//   * the client's own credentials never travel: only an allow-list of request headers is sent, the OAuth beta
-//     dropped from anthropic-beta.
+//   * the client's own credentials never travel: only an allow-list of request headers is sent (no anthropic-beta: a
+//     beta can change what is billed).
 // Visibility: x-teamclaude-overflow: anthropic-api on every answer the API gave, a log line per request, and the
 // api_overflow counters (requests and tokens, in total and per client) on /teamclaude/quota.
 
@@ -23,7 +26,7 @@ import { lstatSync, readFileSync, existsSync } from 'node:fs';
 import { dirname, resolve, join } from 'node:path';
 
 export const OVERFLOW_ROUTE = 'anthropic-api';
-export const OVERFLOW_KEY_ENV = 'TEAMCLAUDE_OVERFLOW_API_KEY';
+export const OVERFLOW_KEY_ENV = 'TEAMCLAUDE_OVERFLOW_GATEWAY_KEY';
 // The forge gateway's API edge (its federated Claude route; Cyber Verification 2b.i: no static Console key after 12/15).
 export const GATEWAY_URL = 'http://10.0.6.11:4000';
 
@@ -55,7 +58,9 @@ export function overflowPolicy(config) {
     apiClients: names(o.apiClients),
     url,
     urlProblem: url ? null : `overflow.url is not the forge gateway (${GATEWAY_URL}) or loopback (never the Anthropic API, Bedrock or Foundry)`,
-    apiKeyFile: typeof o.apiKeyFile === 'string' && o.apiKeyFile.trim() ? o.apiKeyFile.trim() : null,
+    gatewayKeyFile: typeof o.gatewayKeyFile === 'string' && o.gatewayKeyFile.trim() ? o.gatewayKeyFile.trim() : null,
+    // the retired Console-key file (no static Console key after 12/15): named at all, the route stays off
+    retiredKeyFile: o.apiKeyFile != null && o.apiKeyFile !== '',
     minWaitSeconds: Number.isFinite(o.minWaitSeconds) && o.minWaitSeconds >= 0 ? o.minWaitSeconds : 60,
     maxConcurrent: Number.isInteger(o.maxConcurrent) && o.maxConcurrent >= 1 ? o.maxConcurrent : 4,
     timeoutSeconds: Number.isFinite(o.timeoutSeconds) && o.timeoutSeconds > 0 ? o.timeoutSeconds : 600,
@@ -79,28 +84,30 @@ function inSyncedTree(dir) {
 }
 
 /**
- * The overflow API key, or why there is none. Read on each use, so a rotated file applies without a restart; the
- * value is never logged or returned in a message.
+ * The gateway's overflow virtual key, or why there is none. Read on each use, so a rotated file applies without a
+ * restart; the value is never logged or returned in a message. A named overflow.apiKeyFile (the retired Console key)
+ * refuses whatever else is set; TEAMCLAUDE_OVERFLOW_API_KEY is never read.
  * @param {ReturnType<typeof overflowPolicy>} policy @param {Record<string, string|undefined>} [env]
  * @returns {{ key: string, why: null } | { key: null, why: string }}
  */
 export function overflowKey(policy, env = process.env) {
-  if (policy.apiKeyFile) {
-    const f = policy.apiKeyFile;
+  if (policy.retiredKeyFile) return { key: null, why: 'overflow.apiKeyFile is retired (no static Console key after 12/15): remove it and name overflow.gatewayKeyFile' };
+  if (policy.gatewayKeyFile) {
+    const f = policy.gatewayKeyFile;
     let st;
-    try { st = lstatSync(f); } catch { return { key: null, why: 'overflow.apiKeyFile cannot be read' }; }
-    if (!st.isFile()) return { key: null, why: 'overflow.apiKeyFile is not a regular file' };
-    if ((st.mode & 0o077) !== 0) return { key: null, why: 'overflow.apiKeyFile must be mode 0600 or tighter' };
-    if (inSyncedTree(dirname(f))) return { key: null, why: 'overflow.apiKeyFile sits in a synced folder' };
+    try { st = lstatSync(f); } catch { return { key: null, why: 'overflow.gatewayKeyFile cannot be read' }; }
+    if (!st.isFile()) return { key: null, why: 'overflow.gatewayKeyFile is not a regular file' };
+    if ((st.mode & 0o077) !== 0) return { key: null, why: 'overflow.gatewayKeyFile must be mode 0600 or tighter' };
+    if (inSyncedTree(dirname(f))) return { key: null, why: 'overflow.gatewayKeyFile sits in a synced folder' };
     let text;
-    try { text = readFileSync(f, 'utf8'); } catch { return { key: null, why: 'overflow.apiKeyFile cannot be read' }; }
+    try { text = readFileSync(f, 'utf8'); } catch { return { key: null, why: 'overflow.gatewayKeyFile cannot be read' }; }
     const key = text.trim();
-    if (!key || /\s/.test(key)) return { key: null, why: 'overflow.apiKeyFile does not hold one key' };
+    if (!key || /\s/.test(key)) return { key: null, why: 'overflow.gatewayKeyFile does not hold one key' };
     return { key, why: null };
   }
   const v = typeof env[OVERFLOW_KEY_ENV] === 'string' ? String(env[OVERFLOW_KEY_ENV]).trim() : '';
   if (v && !/\s/.test(v)) return { key: v, why: null };
-  return { key: null, why: `no API key configured (overflow.apiKeyFile or ${OVERFLOW_KEY_ENV})` };
+  return { key: null, why: `no gateway key configured (overflow.gatewayKeyFile or ${OVERFLOW_KEY_ENV})` };
 }
 
 /**
@@ -120,12 +127,12 @@ export function overflowEligibility(a) {
   return { ok: true };
 }
 
-/** Request headers the API gets (the client's own credentials and every proxy header stay behind). */
-const PASS_HEADERS = ['content-type', 'accept', 'anthropic-version', 'anthropic-beta'];
+/** Request headers the gateway gets (the client's own credentials, its betas and every proxy header stay behind). */
+const PASS_HEADERS = ['content-type', 'accept', 'anthropic-version'];
 
 /**
- * The headers sent to the API: the allow-list, the OAuth beta dropped (it asks for OAuth auth, which an API key is
- * not), and the key.
+ * The headers sent to the gateway: the allow-list and the gateway key as a Bearer token (never x-api-key, the Anthropic
+ * API's Console-key header).
  * @param {Record<string, any>} reqHeaders @param {string} key
  */
 export function overflowHeaders(reqHeaders, key) {
@@ -136,13 +143,9 @@ export function overflowHeaders(reqHeaders, key) {
     if (v == null) continue;
     out[h] = Array.isArray(v) ? v.join(',') : String(v);
   }
-  if (out['anthropic-beta'] != null) {
-    const kept = out['anthropic-beta'].split(',').map((s) => s.trim()).filter((s) => s && !/^oauth-/i.test(s));
-    if (kept.length) out['anthropic-beta'] = kept.join(','); else delete out['anthropic-beta'];
-  }
   out['content-type'] ??= 'application/json';
   out['anthropic-version'] ??= '2023-06-01';
-  out['x-api-key'] = key;
+  out.authorization = `Bearer ${key}`;
   return out;
 }
 

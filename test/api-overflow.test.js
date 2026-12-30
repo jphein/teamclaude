@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { overflowPolicy, overflowUrlOk, overflowKey, overflowHeaders, createUsageTap, overflowListed } from '../src/api-overflow.js';
+import * as ov from '../src/api-overflow.js';   // what the rework adds, read by name: a red run fails those rows, not the import
 import { tmpDirSync } from '../test-helpers/tmp.js';
 import { applySettingsChanges, SettingsError, SSO_EDITABLE } from '../src/settings.js';
 
@@ -101,8 +102,29 @@ test('no seat can serve the model: a listed client is served by the Anthropic AP
     assert.equal(t.apiSeen[0].authorization, `Bearer ${FAKE_KEY}`, 'the gateway\'s overflow virtual key, read from overflow.gatewayKeyFile');
     assert.equal(t.apiSeen[0].key, null, 'never x-api-key (the Anthropic API\'s Console-key header)');
     assert.equal(t.apiSeen[0].url, '/v1/messages');
-    assert.equal(t.apiSeen[0].body.model, 'claude-opus-5-5', 'the model the client asked for, unchanged');
+    assert.equal(t.apiSeen[0].body.model, 'claude-palace-opus', 'an opus model goes to the gateway\'s opus alias');
     assert.equal(t.seatHits.length, 0);
+  } finally { t.close(); }
+});
+
+test('model map: haiku, sonnet and opus go to the gateway\'s palace aliases; any other model gets today\'s answer', async () => {
+  const t = await setup();
+  try {
+    for (const [model, alias] of [['claude-haiku-4-5', 'claude-palace-haiku'], ['claude-sonnet-4-6', 'claude-palace-sonnet'], ['claude-opus-5-5', 'claude-palace-opus']]) {
+      const before = t.apiSeen.length;
+      const res = await t.post({ ...MSG, model });
+      await res.text();
+      assert.equal(res.status, 200, model);
+      assert.equal(t.apiSeen.length, before + 1, model);
+      assert.equal(t.apiSeen.at(-1).body.model, alias, model);
+    }
+    const sent = t.apiSeen.length;
+    for (const model of ['claude-fable-5-2', 'claude-mythos-5', 'claude-instant-1']) {
+      const res = await t.post({ ...MSG, model });
+      await res.text();
+      assert.notEqual(res.status, 200, model);
+      assert.equal(t.apiSeen.length, sent, `${model} never reaches the gateway`);
+    }
   } finally { t.close(); }
 });
 
@@ -346,6 +368,22 @@ test('headers: the allow-list only, no beta, the gateway key as a Bearer token, 
   const h = overflowHeaders({ 'content-type': 'application/json', authorization: CLIENT_AUTH, 'x-api-key': 'proxy-key', cookie: 'c',
     'x-claude-code-session-id': 's', 'anthropic-beta': BETAS.join(',') }, FAKE_KEY);
   assert.deepEqual(h, { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', authorization: `Bearer ${FAKE_KEY}` });
+});
+
+test('model map: by family, one family word only; Fable, Mythos and the unknown have no gateway route', () => {
+  assert.equal(typeof ov.overflowModel, 'function', 'overflowModel is exported');
+  const m = ov.overflowModel;
+  assert.equal(m('claude-haiku-4-5'), 'claude-palace-haiku');
+  assert.equal(m('claude-haiku-4-5-20251001'), 'claude-palace-haiku');
+  assert.equal(m('claude-3-5-sonnet-20241022'), 'claude-palace-sonnet');
+  assert.equal(m('claude-sonnet-4-6'), 'claude-palace-sonnet');
+  assert.equal(m('claude-opus-5-5'), 'claude-palace-opus');
+  assert.equal(m('Claude-Opus-5-5'), 'claude-palace-opus');
+  assert.equal(m('claude-palace-opus'), 'claude-palace-opus');
+  for (const bad of ['claude-fable-5-2', 'claude-mythos-5', 'claude-opus-fable', 'claude-mythos-opus', 'claude-sonnet-opus', 'claude-instant-1',
+    'gpt-5', 'opus', 'my-claude-opus', '', null, undefined, 7, ['claude-opus-5-5']]) {
+    assert.equal(m(bad), null, String(bad));
+  }
 });
 
 test('usage tap: SSE split anywhere, and JSON', () => {

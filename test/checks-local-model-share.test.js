@@ -66,12 +66,25 @@ test('local-model-share: a call with no key alias counts under "(unknown)", not 
   assert.match(r.line, /\(unknown\) 1\/2 10\/50 33%\/16%; fleet total 1\/2 10\/50 33%\/16%/);
 });
 
-test('local-model-share: only mechanical calls count; a key with none is not listed; no calls at all is a zero total', () => {
-  let r = lms('CALL|sort-a|sort-a|job-a|3|30\nCALL|review-d|review-d|job-a|50|500\nCALL|claude-x|claude-x|job-b|9|90\nEND\n');
+test('local-model-share: only mechanical calls count; a key with none is not listed', () => {
+  const r = lms('CALL|sort-a|sort-a|job-a|3|30\nCALL|review-d|review-d|job-a|50|500\nCALL|claude-x|claude-x|job-b|9|90\nEND\n');
   assert.match(r.line, new RegExp(`^CHECK local-model-share ok · ${HEAD}job-a 3/0 30/0 100%/100%; fleet total 3/0 30/0 100%/100%, at `));
   assert.doesNotMatch(r.line, /job-b|review-d|claude-x/);
-  r = lms('END\n');
-  assert.match(r.line, new RegExp(`^CHECK local-model-share ok · ${HEAD}fleet total 0/0 0/0 -/-, at `));
+});
+
+test('local-model-share: no mechanical call in 7 days is a warn that says nothing was measured, never an ok zero', () => {
+  // an empty spend log, and a log whose calls are all on other aliases, are told apart
+  let r = lms('END\n');
+  assert.equal(r.status, 0);
+  assert.match(r.line, LINE);
+  assert.match(r.line, /^CHECK local-model-share warn · nothing measured: the gateway's spend log has no successful call in 7 days, at \d\d:\d\d · /);
+  assert.doesNotMatch(r.line, /%|fleet total|0\/0/);
+  r = lms('CALL|review-d|review-d|job-a|50|500\nCALL|claude-x|claude-x|job-b|9|90\nEND\n');
+  assert.match(r.line, LINE);
+  assert.match(r.line, /^CHECK local-model-share warn · nothing measured: none of the 59 successful calls in 7 days was on a mechanical alias, at \d\d:\d\d · /);
+  assert.doesNotMatch(r.line, /%|fleet total|0\/0/);
+  // rows that count no call measure nothing either
+  assert.match(lms('CALL|sort-a|sort-a|job-a|0|0\nEND\n').line, /^CHECK local-model-share warn · nothing measured: /);
 });
 
 test('local-model-share: a deployment the routing cannot place warns, named; its calls are neither local nor paid', () => {

@@ -19,6 +19,14 @@ import { applySettingsChanges, SettingsError, SSO_EDITABLE } from '../src/settin
 const FAKE_KEY = 'test-overflow-key-not-real';
 const CLIENT_AUTH = ['Bearer', 'x'].join(' ');   // the client's own credential, which must not travel
 const BETAS = [['oauth', '2025', '04', '20'].join('-'), 'interleaved-thinking'];   // Claude Code's OAuth beta (joined: a scanner reads the literal as a key), then any other
+const CLAUDE_CODE_MARKS = [
+  { 'user-agent': 'claude-cli/2.1.300 (external, cli)' },
+  { 'x-app': 'cli' },
+  { 'anthropic-beta': 'claude-code-20250219' },
+  { 'anthropic-beta': `interleaved-thinking-2025-05-14,claude-code-20250219` },
+  { 'anthropic-beta': BETAS[0] },
+  { 'x-claude-code-session-id': 's1' },
+];
 const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const MSG = { model: 'claude-opus-5-5', max_tokens: 20, messages: [{ role: 'user', content: 'hi' }] };
 const API_SSE = (usageIn, usageOut) => [
@@ -155,6 +163,20 @@ test('palace gate shape: cache_control is stripped everywhere before it is sent;
       assert.match(String(r.headers.get('x-teamclaude-overflow')), /^off: /, JSON.stringify(bad));
     }
     assert.equal(t.apiSeen.length, 1, 'none of the bodies that cannot fit reached the gateway');
+  } finally { t.close(); }
+});
+
+test('a Claude Code client never overflows, even when listed: it gets today\'s 429', async () => {
+  const t = await setup();
+  try {
+    for (const h of CLAUDE_CODE_MARKS) {
+      const res = await t.post(MSG, 'lk', h);
+      const body = await res.json();
+      assert.equal(res.status, 429, `${JSON.stringify(h)}: ${JSON.stringify(body)}`);
+      assert.equal(body.error.type, 'rate_limit_error', JSON.stringify(h));
+      assert.notEqual(res.headers.get('x-teamclaude-overflow'), 'forge-gateway', JSON.stringify(h));
+    }
+    assert.equal(t.apiSeen.length, 0, 'no Claude Code request reached the gateway');
   } finally { t.close(); }
 });
 
@@ -445,6 +467,17 @@ test('palace gate shape: max_tokens alone as the cap, no extra_body, no cache_co
   const d = b({ ...base, messages: [{ role: 'user', content: [deep] }] });
   assert.equal(d.body, null, 'nested past the gate\'s depth: the gate would fail closed, so it is not sent');
   assert.match(String(d.why), /deep/);
+});
+
+test('Claude Code markers: the user-agent, x-app: cli, a claude-code-* or oauth-* beta, the session header', () => {
+  assert.equal(typeof ov.isClaudeCodeClient, 'function', 'isClaudeCodeClient is exported');
+  for (const h of CLAUDE_CODE_MARKS) assert.equal(ov.isClaudeCodeClient(h), true, JSON.stringify(h));
+  assert.equal(ov.isClaudeCodeClient({ 'x-claude-code-session-id': '' }), true, 'present, even empty');
+  assert.equal(ov.isClaudeCodeClient({ 'anthropic-beta': ['interleaved-thinking-2025-05-14', 'Claude-Code-20250219'] }), true, 'a list, any case');
+  assert.equal(ov.isClaudeCodeClient({ 'X-App': 'CLI' }), false, 'node lowercases header names; a raw object with capitals is not read');
+  for (const h of [{}, { 'user-agent': 'node' }, { 'user-agent': 'python-httpx/0.27' }, { 'x-app': 'web' }, { 'anthropic-beta': 'interleaved-thinking-2025-05-14' }]) {
+    assert.equal(ov.isClaudeCodeClient(h), false, JSON.stringify(h));
+  }
 });
 
 test('usage tap: SSE split anywhere, and JSON', () => {

@@ -1,10 +1,14 @@
 [Unit]
-Description=CHECK gate-host-disk timer (hourly at :41)
+Description=CHECK gate-host-disk timer (every 4 min, at :01, :05 ... :57)
 
+# Flow 5b1015ba: an hourly reading missed serialhub falling from 20.6 G to 7 G free within half an hour. A run is one
+# df per host (consumers are read only at warn or worse), so it runs every 4 min; AccuracySec keeps the worst gap
+# between two runs at 4 min 15 s (systemd's default of 1 min would let it reach 5). No RandomizedDelaySec: it would
+# widen the gap too. Off the even minutes plan-gate-hosts reads the same hosts at.
 [Timer]
-OnCalendar=*:41
+OnCalendar=*:1/4
+AccuracySec=15s
 Persistent=true
-RandomizedDelaySec=60
 
 [Install]
 WantedBy=timers.target

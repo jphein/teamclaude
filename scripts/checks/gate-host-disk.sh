@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# CHECK gate-host-disk: root free space on the gate hosts (docs/CHECKS.md; Flow e6539510). Hourly at :41.
+# CHECK gate-host-disk: root free space on the gate hosts (docs/CHECKS.md; Flow e6539510). Every 4 min, at :01, :05 ... :57
+# (Flow 5b1015ba: an hourly reading saw serialhub at 20.6 G and nothing more until it was at 7 G). A run reads one df per
+# host; the consumers below are read only on a host at warn or worse.
 #   fail: a host has under 10 G free on /, or no host could be read at all
 #   warn: a host has under 25 G free, or a host did not answer (UNREAD: never counted as ok)
 # A host that warns or fails is named with its top three consumers, read on that host by gate-host-disk-probe.sh:
@@ -23,7 +25,7 @@ set -uo pipefail
 here=$(dirname "$0")
 . "$here/lib.sh"
 NAME=gate-host-disk
-NEXT="next run in 1 h · owner teamclaude lane"
+NEXT="next run in 4 min · owner teamclaude lane"
 # a host's answer holds at most 64 consumer lines, and each label's sum stays below 10^15 KiB (xreview #216 r1)
 USES_MAX=64 SUM_MAX=1000000000000000
 ANSWER_MAX=65536   # bytes of a host's answer read at most (row d200a7a2); a full answer is far under 8 KiB
@@ -206,12 +208,14 @@ for h in "${hosts[@]}"; do
 done
 
 # keep this run's readings (an unread host keeps its last one) for the next run's rate: a new file renamed into place,
-# never written through a symlink; a failed write only costs the next run its rate
+# never written through a symlink; a failed write only costs the next run its rate. A stored reading under RATE_MIN_S
+# old is kept, not replaced (Flow 5b1015ba): runs 4 min apart would otherwise always leave a reading too young to rate
+# from, and the runway would never speak. It is replaced by the first reading 10 min or more after it.
 if [ "$have_state" = 1 ] && [ ! -L "$free_file" ] && tmpf=$(mktemp "$state_dir/$NAME.free.XXXXXX" 2>/dev/null); then
   declare -A put=()
   for h in "${hosts[@]}"; do
     [ -z "${put[$h]-}" ] || continue; put[$h]=1
-    if [ -n "${now_f[$h]-}" ] && ! { [ -n "${prev_t[$h]-}" ] && [ "${prev_t[$h]}" -gt "${now_t[$h]}" ]; }; then
+    if [ -n "${now_f[$h]-}" ] && ! { [ -n "${prev_t[$h]-}" ] && [ "$((now_t[$h] - prev_t[$h]))" -lt "$RATE_MIN_S" ]; }; then
       printf '%s %s %s\n' "$h" "${now_t[$h]}" "${now_f[$h]}"
     elif [ -n "${prev_t[$h]-}" ]; then printf '%s %s %s\n' "$h" "${prev_t[$h]}" "${prev_f[$h]}"; fi
   done > "$tmpf" && mv -f -T -- "$tmpf" "$free_file" || rm -f -- "$tmpf"   # -T: never into a dir a link names (r1 #4)

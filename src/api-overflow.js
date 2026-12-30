@@ -7,8 +7,9 @@
 //   * named clients only — overflow.apiClients, a positive list like failover.standInClients; default none;
 //   * seats first — only when no seat can serve this request's model AND none is back within minWaitSeconds (a short
 //     throttle is waited out, not paid for);
-//   * the Anthropic API only — overflow.url must be https://api.anthropic.com (the default) or a loopback URL (a test
-//     upstream, or a local relay the operator runs); never Bedrock, never Foundry (their Claude bills as Marketplace);
+//   * the forge gateway only — overflow.url must be the gateway's edge, http://10.0.6.11:4000 (the default), or a
+//     loopback URL (a test upstream); never the Anthropic API (no static Console key after 12/15, Cyber Verification
+//     2b.i), never Bedrock, never Foundry (their Claude bills as Marketplace), never any other host;
 //   * the key — from overflow.apiKeyFile (a regular file, mode 0600 or tighter, not inside a Syncthing folder) or the
 //     TEAMCLAUDE_OVERFLOW_API_KEY environment variable; never in the config itself. No key, no route, and the answer
 //     says why (x-teamclaude-overflow: off: <why>, and the 429's message);
@@ -23,21 +24,23 @@ import { dirname, resolve, join } from 'node:path';
 
 export const OVERFLOW_ROUTE = 'anthropic-api';
 export const OVERFLOW_KEY_ENV = 'TEAMCLAUDE_OVERFLOW_API_KEY';
-const ANTHROPIC_API = 'https://api.anthropic.com';
+// The forge gateway's API edge (its federated Claude route; Cyber Verification 2b.i: no static Console key after 12/15).
+export const GATEWAY_URL = 'http://10.0.6.11:4000';
 
 /** @param {unknown} v @returns {string[]} */
 const names = (v) => (Array.isArray(v) ? v.filter((c) => typeof c === 'string' && c) : []);
 
 /**
- * Whether a configured overflow.url may receive the key: the Anthropic API itself, or loopback.
+ * Whether a configured overflow.url may receive the key: the forge gateway's edge exactly (http, its port, no path),
+ * or loopback (a test upstream). Never the Anthropic API, Bedrock, Foundry or any other host.
  * @param {string} raw @returns {string|null} the URL without a trailing slash, or null
  */
 export function overflowUrlOk(raw) {
   let u;
   try { u = new URL(raw); } catch { return null; }
-  if (u.username || u.password || u.search || u.hash) return null;
+  if (u.username || u.password || u.search || u.hash || /[?#]/.test(raw)) return null;
   const path = u.pathname.replace(/\/+$/, '');
-  if (u.protocol === 'https:' && u.hostname === 'api.anthropic.com' && (u.port === '' || u.port === '443') && path === '') return ANTHROPIC_API;
+  if (`${u.protocol}//${u.host}` === GATEWAY_URL && path === '') return GATEWAY_URL;
   const loop = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
   if (loop && (u.protocol === 'http:' || u.protocol === 'https:')) return `${u.protocol}//${u.host}${path}`;
   return null;
@@ -46,12 +49,12 @@ export function overflowUrlOk(raw) {
 /** @param {any} config */
 export function overflowPolicy(config) {
   const o = config?.overflow && typeof config.overflow === 'object' ? config.overflow : {};
-  const rawUrl = typeof o.url === 'string' && o.url.trim() ? o.url.trim() : ANTHROPIC_API;
+  const rawUrl = typeof o.url === 'string' && o.url.trim() ? o.url.trim() : GATEWAY_URL;
   const url = overflowUrlOk(rawUrl);
   return {
     apiClients: names(o.apiClients),
     url,
-    urlProblem: url ? null : 'overflow.url is not https://api.anthropic.com (never Bedrock or Foundry)',
+    urlProblem: url ? null : `overflow.url is not the forge gateway (${GATEWAY_URL}) or loopback (never the Anthropic API, Bedrock or Foundry)`,
     apiKeyFile: typeof o.apiKeyFile === 'string' && o.apiKeyFile.trim() ? o.apiKeyFile.trim() : null,
     minWaitSeconds: Number.isFinite(o.minWaitSeconds) && o.minWaitSeconds >= 0 ? o.minWaitSeconds : 60,
     maxConcurrent: Number.isInteger(o.maxConcurrent) && o.maxConcurrent >= 1 ? o.maxConcurrent : 4,

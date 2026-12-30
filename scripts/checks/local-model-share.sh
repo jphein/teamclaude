@@ -5,7 +5,8 @@
 #   local model served and those a paid provider served, and the local share of each; then the fleet total.
 #   ok:   no mechanical call was served by a paid provider. A fallback to a credit provider (nebius, bedrock) lowers
 #         the local shares; it is neither local nor paid.
-#   warn: a call was served by a deployment the routing cannot place (no provider/ prefix, not an alias it knows).
+#   warn: a call was served by a deployment the routing cannot place (no provider/ prefix, not an alias it knows); or
+#         nothing was measured: no successful call at all, or none on a mechanical alias. No calls is never "ok".
 #   fail: a mechanical call was served by a paid provider (anthropic, foundry), directly or through an alias whose
 #         chain starts on one; the line names each key (its key alias) as "key→alias ×n calls, t tokens paid". Also
 #         fail: the database cannot be read, answers cut off or malformed; the routing names no mechanical alias (an
@@ -92,10 +93,12 @@ provider_of() { # served name -> its provider, or "" when the routing cannot pla
 }
 declare -A kc=() kt=() klc=() klt=() kpc=() kpt=() pcalls=() ptoks=() ucalls=()
 keys=(); paidpairs=(); unknownpairs=()   # first-seen; sorted below
-fc=0; ft=0; flc=0; flt=0; fpc=0; fpt=0
+fc=0; ft=0; flc=0; flt=0; fpc=0; fpt=0; seen=0   # seen: every successful call, on any alias
 while IFS='|' read -r tag asked served key n t; do
-  [ "$tag" = CALL ] && [ -n "${mech[$asked]:-}" ] || continue
-  n=$((10#$n)); t=$((10#$t)); key=${key:-(unknown)}
+  [ "$tag" = CALL ] || continue
+  n=$((10#$n)); t=$((10#$t)); seen=$(( seen + n ))
+  [ -n "${mech[$asked]:-}" ] || continue
+  key=${key:-(unknown)}
   if [ -z "${kc[$key]+x}" ]; then keys+=("$key"); kc[$key]=0; kt[$key]=0; klc[$key]=0; klt[$key]=0; kpc[$key]=0; kpt[$key]=0; fi
   kc[$key]=$(( ${kc[$key]} + n )); kt[$key]=$(( ${kt[$key]} + t )); fc=$(( fc + n )); ft=$(( ft + t ))
   p=$(provider_of "$served")
@@ -109,6 +112,13 @@ while IFS='|' read -r tag asked served key n t; do
     pcalls[$k]=$(( ${pcalls[$k]:-0} + n )); ptoks[$k]=$(( ${ptoks[$k]:-0} + t ))
   fi
 done <<<"$out"
+
+# no call to judge: say so. A share of nothing is not a zero and not an ok
+if [ "$fc" -eq 0 ]; then
+  if [ "$seen" -eq 0 ]; then why="the gateway's spend log has no successful call in 7 days"
+  else why="none of the $seen successful calls in 7 days was on a mechanical alias"; fi
+  check_emit "$NAME" warn "nothing measured: $why, at $(check_now)" "$NEXT"
+fi
 
 short() { # a number, shortened: exact below 100000, then k, then M (rounded down)
   local v=$1

@@ -19,12 +19,14 @@ aliases:
 `;
 const bytes = (s) => Buffer.byteLength(s, 'utf8');
 
-function lms(out, { rc = 0, routing = ROUTING, env = {} } = {}) {
+// producers: the callers that send the failed-local tag. The tests of what the check does once one is listed use a
+// stand-in; null runs the script's own list (empty today).
+function lms(out, { rc = 0, routing = ROUTING, producers = 'some-caller', env = {} } = {}) {
   const d = fresh(); const p = join(d, 'psql'); const sql = join(d, 'sql'); const rt = join(d, 'routing.yaml');
   writeFileSync(join(d, 'out'), out);
   writeFileSync(rt, routing);
   writeFileSync(p, `#!/bin/sh\ncat > '${sql}'\ncat '${join(d, 'out')}'\nexit ${rc}\n`); chmodSync(p, 0o755);
-  const r = run('local-model-share.sh', { CHECK_LMS_PSQL: p, CHECK_LMS_ROUTING: rt, ...env });
+  const r = run('local-model-share.sh', { CHECK_LMS_PSQL: p, CHECK_LMS_ROUTING: rt, ...(producers === null ? {} : { CHECK_LMS_PRODUCERS: producers }), ...env });
   let q = ''; try { q = readFileSync(sql, 'utf8'); } catch { /* the script may refuse before it asks */ }
   return { ...r, sql: q };
 }
@@ -139,6 +141,50 @@ test('local-model-share: the failed-local record is the request tag local-failed
   assert.match(q, /jsonb_typeof\(s\.request_tags::jsonb\) = 'array'/);   // a null or an object is no record, never an error
 });
 
+const NOPRODUCER = 'no caller sends local-failed:<check> yet';
+
+test('local-model-share: no producer yet: a week with no paid call is a warn that says so, never a silent ok', () => {
+  const r = lms('CALL|sort-a|sort-a|job-a|90|9000\nEND\n', { producers: null });
+  assert.match(r.line, LINE);
+  assert.match(r.line, new RegExp(`^CHECK local-model-share warn · ${HEAD}job-a 90/0 9000/0 100%/100%; fleet total 90/0 9000/0 100%/100%; ${NOPRODUCER}, at \\d\\d:\\d\\d, forge-models: absent \\(Azure off\\) · `));
+  // with a producer listed the same week is ok and does not say it
+  assert.match(lms('CALL|sort-a|sort-a|job-a|90|9000\nEND\n').line, /^CHECK local-model-share ok · (?!.*no caller sends)/);
+});
+
+test('local-model-share: no producer yet: untagged paid calls warn, still naming key→alias; once one is listed they fail', () => {
+  const rows = 'CALL|sort-a|sort-a|job-a|9|900\nCALL|sort-a|anthropic/claude-model|job-b|40|1800\nEND\n';
+  const r = lms(rows, { producers: null });
+  assert.match(r.line, LINE);
+  assert.match(r.line, new RegExp(`^CHECK local-model-share warn · paid calls on a mechanical alias: job-b→sort-a ×40 calls, 1800 tokens paid; .*fleet total 9/40 900/1800 18%/33%; ${NOPRODUCER}, at `));
+  assert.match(lms(rows).line, /^CHECK local-model-share fail · paid calls on a mechanical alias: job-b→sort-a ×40 calls, 1800 tokens paid; (?!.*no caller sends)/);
+});
+
+test('local-model-share: no producer yet: an unknown provider and an unreadable answer still fail', () => {
+  const r = lms('CALL|sort-a|openai/some-model|job-a|4|40\nCALL|sort-a|sort-a|job-a|4|60\nEND\n', { producers: null });
+  assert.match(r.line, new RegExp(`^CHECK local-model-share fail · served by a deployment of unknown provider: sort-a→openai/some-model ×4; .*${NOPRODUCER}, at `));
+  assert.match(lms('', { rc: 2, producers: null }).line, /^CHECK local-model-share fail · cannot read the gateway database/);
+  assert.match(lms('END\n', { producers: null }).line, /^CHECK local-model-share warn · nothing measured: /);
+});
+
+test('local-model-share: no producer yet, but a paid call has the tag: a warn that an unlisted caller sends it', () => {
+  const r = lms('CALL|sort-a|sort-a|job-a|9|900\nFAILED|sort-a|anthropic/claude-model|job-a|1|100\nEND\n', { producers: null });
+  assert.match(r.line, LINE);
+  assert.match(r.line, /^CHECK local-model-share warn · paid after a failed local check: job-a→sort-a ×1 calls, 100 tokens; .*; an unlisted caller sends local-failed:<check>, at /);
+  assert.doesNotMatch(r.line, /no caller sends/);
+});
+
+test('local-model-share: no producer yet: within 300 bytes with 40 long key names, who paid, the fleet total and the note all show', () => {
+  for (const served of ['anthropic/claude-model', 'sort-a', 'nebius/tier-fast', 'openai/some-model']) {
+    const rows = []; for (let i = 0; i < 40; i++) rows.push(`CALL|sort-a|${served}|a-long-key-alias-number-${String(i).padStart(2, '0')}|99999|${99999000 + i}`);
+    const r = lms(rows.join('\n') + '\nEND\n', { producers: null });
+    assert.ok(bytes(r.line) <= 300, `${bytes(r.line)} bytes: ${r.line}`);
+    assert.match(r.line, LINE);
+    assert.match(r.line, new RegExp(`fleet total \\S+ \\S+ \\S+; ${NOPRODUCER}, at `));
+    if (served.startsWith('anthropic')) assert.match(r.line, /: a-long-key-alias-number-39→sort-a ×99999 calls, 99999039 tokens paid \+39 more; /);
+    if (served.startsWith('openai')) assert.match(r.line, /sort-a→openai\/some-model ×3999960/);
+  }
+});
+
 test('local-model-share: large numbers are shortened (k, M) per key and in the total; the paid list stays exact', () => {
   const r = lms('CALL|sort-a|sort-a|job-a|99999|12345678\nCALL|sort-a|anthropic/claude-model|job-b|1|123456\nEND\n');
   assert.match(r.line, /job-b→sort-a ×1 calls, 123456 tokens paid/);
@@ -202,7 +248,7 @@ function viaSsh({ hostFile, env = {} } = {}) {
   if (hostFile !== undefined) writeFileSync(join(home, '.config/teamclaude-checks/forge-db-host'), hostFile);
   writeFileSync(join(bin, 'ssh'), `#!/bin/sh\nprintf '%s\\n' "$@" > '${join(d, 'argv')}'\ncat >/dev/null\nprintf 'CALL|sort-a|sort-a|job-a|5|50\\nEND\\n'\n`);
   chmodSync(join(bin, 'ssh'), 0o755);
-  const r = run('local-model-share.sh', { CHECK_LMS_ROUTING: rt, HOME: home, PATH: `${bin}:${process.env.PATH}`, ...env });
+  const r = run('local-model-share.sh', { CHECK_LMS_ROUTING: rt, HOME: home, PATH: `${bin}:${process.env.PATH}`, CHECK_LMS_PRODUCERS: 'some-caller', ...env });
   let argv = []; try { argv = readFileSync(join(d, 'argv'), 'utf8').split('\n'); } catch { /* ssh never ran */ }
   return { ...r, argv };
 }

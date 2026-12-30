@@ -185,6 +185,16 @@ test('local-model-share: no producer yet: within 300 bytes with 40 long key name
   }
 });
 
+test('local-model-share: no producer yet: a week with nothing measured says so too', () => {
+  for (const out of ['END\n', 'CALL|review-d|review-d|job-a|50|500\nEND\n']) {
+    const r = lms(out, { producers: null });
+    assert.match(r.line, LINE);
+    assert.match(r.line, new RegExp(`^CHECK local-model-share warn · nothing measured: .*; ${NOPRODUCER}, at \\d\\d:\\d\\d, forge-models: absent \\(Azure off\\) · `));
+    assert.ok(bytes(r.line) <= 300, `${bytes(r.line)} bytes: ${r.line}`);
+    assert.doesNotMatch(lms(out).line, /no caller sends/);   // with a producer listed, not said
+  }
+});
+
 test('local-model-share: large numbers are shortened (k, M) per key and in the total; the paid list stays exact', () => {
   const r = lms('CALL|sort-a|sort-a|job-a|99999|12345678\nCALL|sort-a|anthropic/claude-model|job-b|1|123456\nEND\n');
   assert.match(r.line, /job-b→sort-a ×1 calls, 123456 tokens paid/);

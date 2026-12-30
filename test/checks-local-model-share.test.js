@@ -5,7 +5,7 @@
 //   CALL|<alias asked>|<served>|<key alias>|<calls>|<tokens>
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, chmodSync, mkdirSync } from 'node:fs';
+import { writeFileSync, readFileSync, chmodSync, mkdirSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { fresh, run, LINE } from '../test-helpers/checks-harness.js';
 
@@ -38,7 +38,7 @@ test('local-model-share: all-local mechanical work is ok; per key local/paid cal
   const r = lms('CALL|sort-a|sort-a|job-a|90|9000\nCALL|sort-a|local/box-coder|job-b|10|1000\nCALL|sum-b|sum-b|job-a|40|4000\nCALL|vec-c|vec-c|job-c|7|0\nEND\n');
   assert.equal(r.status, 0);
   assert.match(r.line, LINE);
-  assert.match(r.line, new RegExp(`^CHECK local-model-share ok · ${HEAD}job-a 130/0 13000/0 100%/100%; job-b 10/0 1000/0 100%/100%; job-c 7/0 0/0 100%/-; fleet total 147/0 14000/0 100%/100%, at \\d\\d:\\d\\d · `));
+  assert.match(r.line, new RegExp(`^CHECK local-model-share ok · ${HEAD}job-a 130/0 13000/0 100%/100%; job-b 10/0 1000/0 100%/100%; job-c 7/0 0/0 100%/-; fleet total 147/0 14000/0 100%/100%, at \\d\\d:\\d\\d, forge-models: absent \\(Azure off\\) · `));
 });
 
 test('local-model-share: a fallback to a credit provider lowers the local share but is neither local nor paid', () => {
@@ -77,11 +77,11 @@ test('local-model-share: no mechanical call in 7 days is a warn that says nothin
   let r = lms('END\n');
   assert.equal(r.status, 0);
   assert.match(r.line, LINE);
-  assert.match(r.line, /^CHECK local-model-share warn · nothing measured: the gateway's spend log has no successful call in 7 days, at \d\d:\d\d · /);
+  assert.match(r.line, /^CHECK local-model-share warn · nothing measured: the gateway's spend log has no successful call in 7 days, at \d\d:\d\d, forge-models: absent \(Azure off\) · /);
   assert.doesNotMatch(r.line, /%|fleet total|0\/0/);
   r = lms('CALL|review-d|review-d|job-a|50|500\nCALL|claude-x|claude-x|job-b|9|90\nEND\n');
   assert.match(r.line, LINE);
-  assert.match(r.line, /^CHECK local-model-share warn · nothing measured: none of the 59 successful calls in 7 days was on a mechanical alias, at \d\d:\d\d · /);
+  assert.match(r.line, /^CHECK local-model-share warn · nothing measured: none of the 59 successful calls in 7 days was on a mechanical alias, at \d\d:\d\d, forge-models: absent \(Azure off\) · /);
   assert.doesNotMatch(r.line, /%|fleet total|0\/0/);
   // rows that count no call measure nothing either
   assert.match(lms('CALL|sort-a|sort-a|job-a|0|0\nEND\n').line, /^CHECK local-model-share warn · nothing measured: /);
@@ -208,4 +208,27 @@ test('local-model-share: the SQL groups by key alias, sums total_tokens, and rea
 test('local-model-share: a | or newline cannot come from a name (the protocol is checked before any number is used)', () => {
   const r = lms('CALL|sort-a|sort-a|job-a|2|3|extra\nEND\n');
   assert.match(r.line, /fail · gateway database answered incompletely or malformed/);
+});
+
+test('local-model-share: forge-models is read only if it is present and fresh; else the line says it is absent, never a zero', () => {
+  const rows = 'CALL|sort-a|sort-a|job-a|3|30\nEND\n';
+  const at = (text, ageDays = 0) => {
+    const state = fresh();
+    if (text !== undefined) {
+      const p = join(state, 'forge-models.line'); writeFileSync(p, text);
+      const t = Date.now() / 1000 - ageDays * 86400; utimesSync(p, t, t);
+    }
+    return lms(rows, { env: { CHECK_STATE_DIR: state } }).line;
+  };
+  const absent = /^CHECK local-model-share ok · .*, forge-models: absent \(Azure off\) · next /;
+  assert.match(at(), absent);
+  assert.match(at(''), absent);
+  assert.match(at('not a check line\n'), absent);
+  assert.match(at('CHECK forge-keys ok · other · x\n'), absent);
+  assert.match(at('CHECK forge-models ok · 60 listed · next\n', 3), absent);   // its timer is off: an old line is no reading
+  for (const v of ['ok', 'warn', 'fail']) {
+    const line = at(`CHECK forge-models ${v} · 60 listed, other text · next\n`);
+    assert.match(line, new RegExp(`^CHECK local-model-share ok · .*, forge-models: ${v} · next `));   // named, never this check's verdict
+    assert.doesNotMatch(line, /listed|other text/);
+  }
 });

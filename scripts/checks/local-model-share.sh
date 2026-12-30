@@ -25,6 +25,10 @@
 # The host is not in this public repo: FORGE_DB_HOST, else the one line of ~/.config/teamclaude-checks/forge-db-host.
 # Only a host name is read from that file (letters, digits, . and -, not starting with -), never shell or environment,
 # so it cannot set a test seam (the units take no variables from outside; test/checks-install.test.js).
+# forge-models (the daily CHECK of what the gateway can reach) is named beside the counts, for its verdict only, when its
+# line is there and under 2 days old. Its timer is off while Azure is off (2026-12-26, until 2027-03): the line then
+# says "forge-models: absent (Azure off)". It never changes this check's counts or verdict, and a line that names paid
+# calls leaves it out: the 300 bytes are for who paid.
 # Inputs: CHECK_LMS_ROUTING (default: the gateway checkout's registry/routing.yaml, the seed of the live routing), and
 #         for tests CHECK_LMS_PSQL (a command that reads SQL on stdin and prints psql -At -F '|' output).
 set -uo pipefail
@@ -113,11 +117,18 @@ while IFS='|' read -r tag asked served key n t; do
   fi
 done <<<"$out"
 
+# forge-models' verdict, or absent: a missing, malformed or old line (its timer is off) is no reading
+fm="absent (Azure off)"
+fm_file=${CHECK_STATE_DIR:-$HOME/.local/state/checks}/forge-models.line
+if [ -f "$fm_file" ] && [ -n "$(find "$fm_file" -mmin -2880 2>/dev/null)" ] \
+  && [[ "$(head -c 400 "$fm_file" 2>/dev/null | head -n 1)" =~ ^CHECK\ forge-models\ (ok|warn|fail)\ ·\  ]]; then fm=${BASH_REMATCH[1]}; fi
+at=", at $(check_now), forge-models: $fm"
+
 # no call to judge: say so. A share of nothing is not a zero and not an ok
 if [ "$fc" -eq 0 ]; then
   if [ "$seen" -eq 0 ]; then why="the gateway's spend log has no successful call in 7 days"
   else why="none of the $seen successful calls in 7 days was on a mechanical alias"; fi
-  check_emit "$NAME" warn "nothing measured: $why, at $(check_now)" "$NEXT"
+  check_emit "$NAME" warn "nothing measured: $why$at" "$NEXT"
 fi
 
 short() { # a number, shortened: exact below 100000, then k, then M (rounded down)
@@ -141,13 +152,12 @@ FLEET="fleet total $(short "$flc")/$(short "$fpc") $(short "$flt")/$(short "$fpt
 KHEAD="by key, local/paid calls tokens, local %: "
 status=ok
 [ ${#unknown[@]} -gt 0 ] && status=warn
-[ ${#paid[@]} -gt 0 ] && status=fail
+[ ${#paid[@]} -gt 0 ] && { status=fail; at=${at%%, forge-models:*}; }
 
 # the fact, within the line's byte budget. Each section is "<head><item><sep><item>..."; one that runs out of room
 # ends in " +N more" (N = the items not named), and one with no room at all is left out. The by-key section and its
 # fleet total always show, with at least its first key: the sections before it keep room for them.
 nbytes() { local LC_ALL=C s=$1; printf '%s' "${#s}"; }
-at=", at $(check_now)"
 room=$(( LINE_MAX - $(nbytes "CHECK $NAME $status · ") - $(nbytes "$at · $NEXT") ))
 fact=""; ADDED=0
 section() { # head sep reserve items...

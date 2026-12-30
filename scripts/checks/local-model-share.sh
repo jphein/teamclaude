@@ -3,17 +3,20 @@
 #   Over the last 7 days' successful calls on every alias the gateway's routing marks `mechanical: true` (its chain
 #   must start on a local model): per key (its key alias; "(unknown)" when a call has none) the calls and tokens a
 #   local model served and those a paid provider served, and the local share of each; then the fleet total.
-#   ok:   a local model served some of the mechanical calls, and every paid call carried a failed-local record (below);
-#         those are shown as "paid after a failed local check". A fallback to a credit provider (nebius, bedrock) lowers
-#         the local shares; it is neither local nor paid.
-#   warn: no local model served any call; or nothing was measured: no successful call at all, or none on a mechanical
-#         alias. No calls is never "ok".
-#   fail: a mechanical call was served by a paid provider (anthropic, foundry, vertex_ai) without a failed-local record,
-#         directly or through an alias whose chain starts on one; the line names each key (its key alias) as
-#         "key→alias ×n calls, t tokens paid". Or by a deployment of unknown provider, record or not: a provider in none
-#         of the three lists below, or a name with no provider/ prefix that is not an alias the routing knows. Also
-#         fail: the database cannot be read, answers cut off or malformed; the routing names no mechanical alias (an
-#         unreadable file reads the same); or no gateway host is configured.
+#   ok:   a producer of the failed-local record (below) is listed; a local model served some of the mechanical calls;
+#         and every paid call carried the record: those show as "paid after a failed local check". A fallback to a
+#         credit provider (nebius, bedrock) lowers the local shares; it is neither local nor paid. No producer is
+#         listed yet, so no week reads ok today.
+#   warn: no producer is listed: the line says "no caller sends local-failed:<check> yet", and a paid call without the
+#         record is named as below but is not red, since it could not have had one. Or no local model served any call.
+#         Or nothing was measured: no successful call at all, or none on a mechanical alias. No calls is never "ok".
+#   fail: a producer is listed and a mechanical call was served by a paid provider (anthropic, foundry, vertex_ai)
+#         without the record, directly or through an alias whose chain starts on one; the line names each key (its key
+#         alias) as "key→alias ×n calls, t tokens paid". Or, producer and record or not, a call was served by a
+#         deployment of unknown provider: a provider in none of the three lists below, or a name with no provider/
+#         prefix that is not an alias the routing knows. Also fail: the database cannot be read, answers cut off or
+#         malformed; the routing names no mechanical alias (an unreadable file reads the same); or no gateway host is
+#         configured.
 # Which alias a call asked for: model_group, or, for a call the router moved on by fallback, original_model_group.
 # Both are router-owned (LiteLLM strips them from a client's request body; see forge-keys.sh), and the origin is
 # trusted only when attempted_fallbacks >= 1, as in forge-keys. What served it: model_group, a deployment named
@@ -44,6 +47,11 @@ NEXT="next Mon 05:20 · owner: gateway checks"
 LOCAL_PROVIDERS=" local "
 PAID_PROVIDERS=" anthropic foundry vertex_ai "   # vertex_ai: the gateway has no credit on record for it, so it bills
 CREDIT_PROVIDERS=" nebius bedrock "
+# The callers that send the failed-local record, by script name. Empty: nothing sends it yet (2026-12-29). Expected first:
+# local-jobs.sh, the job runner that calls these aliases through local-model.sh. Add a name here in the change that makes
+# that caller send the tag, not before: from then on a paid call without it is red. (CHECK_LMS_PRODUCERS: tests only.)
+PRODUCERS=""
+producers=${CHECK_LMS_PRODUCERS-$PRODUCERS}
 LINE_MAX=300
 routing=${CHECK_LMS_ROUTING:-${FORGE_GATEWAY_DIR:-$HOME/Projects/forge-gateway}/registry/routing.yaml}
 
@@ -169,7 +177,15 @@ KHEAD="by key, local/paid calls tokens, local %: "
 status=ok
 nolocal=()
 [ "$flc" -eq 0 ] && { status=warn; nolocal=("no call was served by a local model"); }
-[ $(( ${#paid[@]} + ${#unknown[@]} )) -gt 0 ] && { status=fail; nolocal=(); at=${at%%, forge-models:*}; }
+named=$(( ${#paid[@]} + ${#unknown[@]} ))
+[ "$named" -gt 0 ] && { status=fail; nolocal=(); at=${at%%, forge-models:*}; }
+note=""
+if [ -z "$producers" ]; then   # nobody can have sent the record: say so, and do not blame a caller for its absence
+  [ ${#unknown[@]} -gt 0 ] || status=warn
+  note="no caller sends local-failed:<check> yet"
+  [ ${#recorded[@]} -gt 0 ] && note="an unlisted caller sends local-failed:<check>"
+  at="; $note$at"   # part of the line's fixed end, so it always shows
+fi
 
 # the fact, within the line's byte budget. Each section is "<head><item><sep><item>..."; one that runs out of room
 # ends in " +N more" (N = the items not named), and one with no room at all is left out. The by-key section and its
@@ -194,6 +210,8 @@ section() { # head sep reserve items...
 }
 keep="; $KHEAD"   # room kept for the by-key section: its first (most paid) key, a count of the rest, the total
 if [ ${#kitems[@]} -gt 0 ]; then keep+=${kitems[0]}; [ ${#kitems[@]} -gt 1 ] && keep+=" +$(( ${#kitems[@]} - 1 )) more"; keep+="; "; fi
+# with the note, a line that names calls has no room for the keys too: only the fleet total follows
+[ -n "$note" ] && [ $(( named + ${#recorded[@]} )) -gt 0 ] && { kitems=(); KHEAD=""; keep="; "; }
 keep=$(nbytes "$keep$FLEET")
 section "paid calls on a mechanical alias: " "; " "$keep" "${paid[@]}"
 section "served by a deployment of unknown provider: " ", " "$keep" "${unknown[@]}"

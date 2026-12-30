@@ -1,0 +1,9 @@
+[Unit]
+Description=CHECK local-model-share: mechanical aliases served locally, never by a paid provider (teamclaude docs/CHECKS.md)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/libexec/teamclaude-checks/local-model-share.sh
+TimeoutStartSec=300
+Nice=10

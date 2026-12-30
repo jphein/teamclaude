@@ -183,8 +183,9 @@ test('a key file others can read is refused: the route stays off and says why', 
   } finally { t.close(); }
 });
 
-test('never Bedrock, never Foundry: an overflow.url other than the Anthropic API (or loopback) keeps the route off', async () => {
-  for (const url of ['https://bedrock-runtime.us-east-1.amazonaws.com', 'https://x.services.ai.azure.com/anthropic', 'http://api.anthropic.com']) {
+test('only the forge gateway: an overflow.url elsewhere (Bedrock, Foundry, another host) keeps the route off', async () => {
+  // (the Anthropic API itself is in the url unit row: a red run of this row must never call a real host)
+  for (const url of ['https://bedrock-runtime.us-east-1.amazonaws.com', 'https://x.services.ai.azure.com/anthropic', 'http://api.anthropic.com', 'http://10.0.6.11:4001']) {
     const t = await setup({ overflow: { url } });
     try {
       const res = await t.post();
@@ -265,22 +266,24 @@ test('order: a client on both lists is served by the API, not the local stand-in
 
 // ── units ────────────────────────────────────────────────────────────────
 
-test('policy: off for everyone by default; names only; the url defaults to the Anthropic API', () => {
+test('policy: off for everyone by default; names only; the url defaults to the forge gateway', () => {
   const p = overflowPolicy({});
-  assert.deepEqual([p.apiClients, p.url, p.minWaitSeconds, p.maxConcurrent], [[], 'https://api.anthropic.com', 60, 4]);
+  assert.deepEqual([p.apiClients, p.url, p.minWaitSeconds, p.maxConcurrent], [[], 'http://10.0.6.11:4000', 60, 4]);
   assert.deepEqual(overflowPolicy({ overflow: { apiClients: ['lane', 3, '', null, '(shared key)'] } }).apiClients, ['lane', '(shared key)']);
   assert.deepEqual(overflowPolicy({ overflow: { apiClients: 'lane' } }).apiClients, [], 'a bare string names nobody');
   assert.equal(overflowListed(overflowPolicy({ overflow: { apiClients: ['(shared key)'] } }), null), true);
 });
 
-test('url: the Anthropic API or loopback only', () => {
-  assert.equal(overflowUrlOk('https://api.anthropic.com/'), 'https://api.anthropic.com');
-  assert.equal(overflowUrlOk('https://api.anthropic.com:443'), 'https://api.anthropic.com');
+test('url: the forge gateway or loopback only; never the Anthropic API, Bedrock or Foundry', () => {
+  assert.equal(overflowUrlOk('http://10.0.6.11:4000'), 'http://10.0.6.11:4000');
+  assert.equal(overflowUrlOk('http://10.0.6.11:4000/'), 'http://10.0.6.11:4000');
   assert.equal(overflowUrlOk('http://127.0.0.1:8080/'), 'http://127.0.0.1:8080');
   assert.equal(overflowUrlOk('http://[::1]:9'), 'http://[::1]:9');
-  for (const bad of ['http://api.anthropic.com', 'https://api.anthropic.com.evil.example', 'https://u:p@api.anthropic.com',
-    'https://api.anthropic.com/v1', 'https://api.anthropic.com?x=1', 'https://bedrock-runtime.us-west-2.amazonaws.com',
-    'https://x.services.ai.azure.com', 'https://10.0.6.11:4000', 'file:///etc/passwd', 'not a url']) {
+  for (const bad of ['https://api.anthropic.com', 'https://api.anthropic.com/', 'https://api.anthropic.com:443', 'http://api.anthropic.com',
+    'https://bedrock-runtime.us-west-2.amazonaws.com', 'https://x.services.ai.azure.com', 'https://x.services.ai.azure.com/anthropic',
+    'https://10.0.6.11:4000', 'http://10.0.6.11', 'http://10.0.6.11:4001', 'http://10.0.6.12:4000', 'http://10.0.6.11:4000/v1',
+    'http://10.0.6.11:4000/anthropic', 'http://u:p@10.0.6.11:4000', 'http://10.0.6.11:4000?x=1', 'http://10.0.6.11:4000#x',
+    'http://10.0.6.11.example:4000', 'file:///etc/passwd', 'not a url']) {
     assert.equal(overflowUrlOk(bad), null, bad);
   }
 });
@@ -342,4 +345,7 @@ test('Settings: the overflow keys refuse what the route refuses, apply live, and
   assert.deepEqual(r.needsRestart, []);
   assert.deepEqual(overflowPolicy(c), { ...overflowPolicy({}), apiClients: ['lane'], url: 'http://127.0.0.1:9', apiKeyFile: '/k', timeoutSeconds: 30 });
   assert.deepEqual([...SSO_EDITABLE].filter((k) => k.startsWith('overflow.')), []);
+  for (const url of ['https://api.anthropic.com', 'https://api.anthropic.com/']) {
+    assert.throws(() => applySettingsChanges({}, { set: { 'overflow.url': url } }), SettingsError, `a save refuses ${url}`);
+  }
 });

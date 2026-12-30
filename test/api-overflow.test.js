@@ -35,8 +35,8 @@ const API_SSE = (usageIn, usageOut) => [
  */
 async function setup({ overflow = {}, key = 'file', keyMode = 0o600, exhausted = true, apiStatus = 200, failover = null } = {}) {
   const dir = tmpDirSync('tc-overflow-');
-  const keyFile = join(dir, 'anthropic-api.key');
-  if (key === 'file') { writeFileSync(keyFile, `${FAKE_KEY}\n`); chmodSync(keyFile, keyMode); }
+  const keyFile = join(dir, 'gateway-overflow.key');
+  if (key === 'file' || key === 'console') { writeFileSync(keyFile, `${FAKE_KEY}\n`); chmodSync(keyFile, keyMode); }
   const seatHits = []; const apiSeen = []; const localSeen = [];
   const seat = http.createServer((req, res) => {
     let raw = ''; req.on('data', (c) => { raw += c; }); req.on('end', () => {
@@ -75,7 +75,7 @@ async function setup({ overflow = {}, key = 'file', keyMode = 0o600, exhausted =
   const config = {
     proxy: { apiKey: 'k', clientKeys: [{ name: 'lane', key: 'lk' }, { name: 'other', key: 'ok' }] },
     upstream: `http://127.0.0.1:${sp}`,
-    overflow: { apiClients: ['lane'], url: `http://127.0.0.1:${ap}`, ...(key === 'file' ? { apiKeyFile: keyFile } : {}), ...overflow },
+    overflow: { apiClients: ['lane'], url: `http://127.0.0.1:${ap}`, ...(key === 'file' ? { gatewayKeyFile: keyFile } : {}), ...(key === 'console' ? { apiKeyFile: keyFile } : {}), ...overflow },
     ...(failover ? { failover: { enabled: true, url: `http://127.0.0.1:${lp}`, afterSeconds: 0, ...failover } } : {}),
   };
   const logs = []; const orig = console.log; console.log = (...a) => { logs.push(a.join(' ')); };
@@ -98,7 +98,8 @@ test('no seat can serve the model: a listed client is served by the Anthropic AP
     assert.equal(res.headers.get('x-teamclaude-overflow'), 'anthropic-api');
     assert.equal(body.content[0].text, 'from the api');
     assert.equal(t.apiSeen.length, 1);
-    assert.equal(t.apiSeen[0].key, FAKE_KEY, 'the operator\'s API key, read from overflow.apiKeyFile');
+    assert.equal(t.apiSeen[0].authorization, `Bearer ${FAKE_KEY}`, 'the gateway\'s overflow virtual key, read from overflow.gatewayKeyFile');
+    assert.equal(t.apiSeen[0].key, null, 'never x-api-key (the Anthropic API\'s Console-key header)');
     assert.equal(t.apiSeen[0].url, '/v1/messages');
     assert.equal(t.apiSeen[0].body.model, 'claude-opus-5-5', 'the model the client asked for, unchanged');
     assert.equal(t.seatHits.length, 0);
@@ -142,33 +143,57 @@ test('a client not on overflow.apiClients still gets today\'s 429', async () => 
   } finally { t.close(); }
 });
 
+/** Run `fn` with these environment variables set (a value) or unset (undefined), then put them back. */
+async function withEnv(vars, fn) {
+  const before = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+  for (const [k, v] of Object.entries(vars)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  try { return await fn(); } finally {
+    for (const [k, v] of Object.entries(before)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+}
+
 test('no key configured: the route never engages, and the answer says so', async () => {
-  const before = process.env.TEAMCLAUDE_OVERFLOW_API_KEY;
-  delete process.env.TEAMCLAUDE_OVERFLOW_API_KEY;
-  const t = await setup({ key: 'none' });
-  try {
-    const res = await t.post();
-    const body = await res.json();
-    assert.equal(res.status, 429, JSON.stringify(body));
-    assert.match(String(res.headers.get('x-teamclaude-overflow')), /^off: no API key/);
-    assert.match(body.error.message, /API overflow: no API key configured/);
-    assert.equal(t.apiSeen.length, 0);
-  } finally { t.close(); if (before !== undefined) process.env.TEAMCLAUDE_OVERFLOW_API_KEY = before; }
+  await withEnv({ TEAMCLAUDE_OVERFLOW_GATEWAY_KEY: undefined, TEAMCLAUDE_OVERFLOW_API_KEY: undefined }, async () => {
+    const t = await setup({ key: 'none' });
+    try {
+      const res = await t.post();
+      const body = await res.json();
+      assert.equal(res.status, 429, JSON.stringify(body));
+      assert.match(String(res.headers.get('x-teamclaude-overflow')), /^off: no gateway key/);
+      assert.match(body.error.message, /API overflow: no gateway key configured/);
+      assert.equal(t.apiSeen.length, 0);
+    } finally { t.close(); }
+  });
 });
 
-test('the key from the environment when no file is named', async () => {
-  const before = process.env.TEAMCLAUDE_OVERFLOW_API_KEY;
-  process.env.TEAMCLAUDE_OVERFLOW_API_KEY = `${FAKE_KEY}-env`;
-  const t = await setup({ key: 'none' });
-  try {
-    const res = await t.post();
-    await res.text();
-    assert.equal(res.status, 200);
-    assert.equal(t.apiSeen[0].key, `${FAKE_KEY}-env`);
-  } finally {
-    t.close();
-    if (before === undefined) delete process.env.TEAMCLAUDE_OVERFLOW_API_KEY; else process.env.TEAMCLAUDE_OVERFLOW_API_KEY = before;
-  }
+test('the gateway key from the environment when no file is named, sent as a Bearer token', async () => {
+  await withEnv({ TEAMCLAUDE_OVERFLOW_GATEWAY_KEY: `${FAKE_KEY}-env`, TEAMCLAUDE_OVERFLOW_API_KEY: undefined }, async () => {
+    const t = await setup({ key: 'none' });
+    try {
+      const res = await t.post();
+      await res.text();
+      assert.equal(res.status, 200);
+      assert.equal(t.apiSeen[0].authorization, `Bearer ${FAKE_KEY}-env`);
+      assert.equal(t.apiSeen[0].key, null);
+    } finally { t.close(); }
+  });
+});
+
+test('no Console key, ever: the retired overflow.apiKeyFile and TEAMCLAUDE_OVERFLOW_API_KEY never reach a request', async () => {
+  // Cyber Verification 2b.i: no static Console key after 12/15. A leftover apiKeyFile keeps the route off and says so;
+  // the old environment variable is never read.
+  await withEnv({ TEAMCLAUDE_OVERFLOW_GATEWAY_KEY: undefined, TEAMCLAUDE_OVERFLOW_API_KEY: `${FAKE_KEY}-console` }, async () => {
+    for (const key of ['console', 'none']) {
+      const t = await setup({ key });
+      try {
+        const res = await t.post();
+        const body = await res.json();
+        assert.equal(res.status, 429, `${key}: ${JSON.stringify(body)}`);
+        assert.match(String(res.headers.get('x-teamclaude-overflow')), key === 'console' ? /^off: overflow\.apiKeyFile is retired/ : /^off: no gateway key/);
+        assert.equal(t.apiSeen.length, 0, key);
+      } finally { t.close(); }
+    }
+  });
 });
 
 test('a key file others can read is refused: the route stays off and says why', async () => {
@@ -197,15 +222,15 @@ test('only the forge gateway: an overflow.url elsewhere (Bedrock, Foundry, anoth
   }
 });
 
-test('the client\'s own credentials and the OAuth beta do not travel to the API', async () => {
+test('the client\'s own credentials and its betas do not travel to the gateway: only the gateway key does', async () => {
   const t = await setup();
   try {
-    const res = await t.post(MSG, 'lk', { authorization: CLIENT_AUTH, 'anthropic-beta': BETAS.join(',') });
+    const res = await t.post(MSG, 'lk', { authorization: CLIENT_AUTH, 'anthropic-beta': BETAS[1] });
     await res.text();
     assert.equal(res.status, 200);
-    assert.equal(t.apiSeen[0].authorization, null);
-    assert.equal(t.apiSeen[0].key, FAKE_KEY);
-    assert.equal(t.apiSeen[0].beta, BETAS[1], 'the OAuth beta is dropped, the rest kept');
+    assert.equal(t.apiSeen[0].authorization, `Bearer ${FAKE_KEY}`, 'the gateway key, never the client\'s Authorization');
+    assert.equal(t.apiSeen[0].key, null, 'the client\'s proxy key (x-api-key) stays behind');
+    assert.equal(t.apiSeen[0].beta, null, 'no anthropic-beta reaches the gateway (a beta can change what is billed)');
   } finally { t.close(); }
 });
 
@@ -293,29 +318,34 @@ test('key file: regular, 0600 or tighter, not a symlink, not in a synced folder,
   try {
     const f = join(dir, 'k');
     writeFileSync(f, FAKE_KEY + '\n'); chmodSync(f, 0o600);
-    assert.deepEqual(overflowKey(overflowPolicy({ overflow: { apiKeyFile: f } }), {}), { key: FAKE_KEY, why: null });
+    assert.deepEqual(overflowKey(overflowPolicy({ overflow: { gatewayKeyFile: f } }), {}), { key: FAKE_KEY, why: null });
     chmodSync(f, 0o640);
-    assert.match(String(overflowKey(overflowPolicy({ overflow: { apiKeyFile: f } }), {}).why), /0600/);
+    assert.match(String(overflowKey(overflowPolicy({ overflow: { gatewayKeyFile: f } }), {}).why), /0600/);
     chmodSync(f, 0o600);
     const l = join(dir, 'link'); symlinkSync(f, l);
-    assert.match(String(overflowKey(overflowPolicy({ overflow: { apiKeyFile: l } }), {}).why), /not a regular file/);
+    assert.match(String(overflowKey(overflowPolicy({ overflow: { gatewayKeyFile: l } }), {}).why), /not a regular file/);
     const two = join(dir, 'two'); writeFileSync(two, 'a b\n'); chmodSync(two, 0o600);
-    assert.match(String(overflowKey(overflowPolicy({ overflow: { apiKeyFile: two } }), {}).why), /one key/);
-    assert.match(String(overflowKey(overflowPolicy({ overflow: { apiKeyFile: join(dir, 'missing') } }), {}).why), /cannot be read/);
+    assert.match(String(overflowKey(overflowPolicy({ overflow: { gatewayKeyFile: two } }), {}).why), /one key/);
+    assert.match(String(overflowKey(overflowPolicy({ overflow: { gatewayKeyFile: join(dir, 'missing') } }), {}).why), /cannot be read/);
     const synced = join(dir, 'synced'); mkdirSync(join(synced, '.stfolder'), { recursive: true }); mkdirSync(join(synced, 'sub'));
     const sf = join(synced, 'sub', 'k'); writeFileSync(sf, FAKE_KEY); chmodSync(sf, 0o600);
-    assert.match(String(overflowKey(overflowPolicy({ overflow: { apiKeyFile: sf } }), {}).why), /synced folder/);
+    assert.match(String(overflowKey(overflowPolicy({ overflow: { gatewayKeyFile: sf } }), {}).why), /synced folder/);
     // A named file that fails does not fall back to the environment.
-    assert.equal(overflowKey(overflowPolicy({ overflow: { apiKeyFile: sf } }), { TEAMCLAUDE_OVERFLOW_API_KEY: 'e' }).key, null);
-    assert.equal(overflowKey(overflowPolicy({}), { TEAMCLAUDE_OVERFLOW_API_KEY: ' e ' }).key, 'e');
-    assert.match(String(overflowKey(overflowPolicy({}), {}).why), /^no API key configured/);
+    assert.equal(overflowKey(overflowPolicy({ overflow: { gatewayKeyFile: sf } }), { TEAMCLAUDE_OVERFLOW_GATEWAY_KEY: 'e' }).key, null);
+    assert.equal(overflowKey(overflowPolicy({}), { TEAMCLAUDE_OVERFLOW_GATEWAY_KEY: ' e ' }).key, 'e');
+    assert.match(String(overflowKey(overflowPolicy({}), {}).why), /^no gateway key configured/);
+    // The retired Console-key settings: a named apiKeyFile is refused whatever else is set; the old variable is never read.
+    const retired = overflowKey(overflowPolicy({ overflow: { apiKeyFile: f, gatewayKeyFile: f } }), { TEAMCLAUDE_OVERFLOW_API_KEY: 'e' });
+    assert.equal(retired.key, null);
+    assert.match(String(retired.why), /overflow\.apiKeyFile is retired/);
+    assert.equal(overflowKey(overflowPolicy({}), { TEAMCLAUDE_OVERFLOW_API_KEY: 'e' }).key, null);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('headers: the allow-list only, the OAuth beta dropped, the key set', () => {
+test('headers: the allow-list only, no beta, the gateway key as a Bearer token, never x-api-key', () => {
   const h = overflowHeaders({ 'content-type': 'application/json', authorization: CLIENT_AUTH, 'x-api-key': 'proxy-key', cookie: 'c',
-    'x-claude-code-session-id': 's', 'anthropic-beta': BETAS[0] }, FAKE_KEY);
-  assert.deepEqual(h, { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': FAKE_KEY });
+    'x-claude-code-session-id': 's', 'anthropic-beta': BETAS.join(',') }, FAKE_KEY);
+  assert.deepEqual(h, { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', authorization: `Bearer ${FAKE_KEY}` });
 });
 
 test('usage tap: SSE split anywhere, and JSON', () => {
@@ -334,18 +364,19 @@ test('usage tap: SSE split anywhere, and JSON', () => {
 test('Settings: the overflow keys refuse what the route refuses, apply live, and stay off the SSO list', () => {
   let err;
   try {
-    applySettingsChanges({}, { set: { 'overflow.url': 'https://bedrock-runtime.us-west-2.amazonaws.com', 'overflow.apiKeyFile': 'rel/key',
+    applySettingsChanges({}, { set: { 'overflow.url': 'https://bedrock-runtime.us-west-2.amazonaws.com', 'overflow.gatewayKeyFile': 'rel/key',
       'overflow.maxConcurrent': 0, 'overflow.minWaitSeconds': -1, 'overflow.apiClients': [1] } });
   } catch (e) { err = e; }
   assert.ok(err instanceof SettingsError, 'the save is refused');
   const keys = err.problems.map((p) => p.split(':')[0]).sort();
-  assert.deepEqual(keys, ['overflow.apiClients', 'overflow.apiKeyFile', 'overflow.maxConcurrent', 'overflow.minWaitSeconds', 'overflow.url']);
+  assert.deepEqual(keys, ['overflow.apiClients', 'overflow.gatewayKeyFile', 'overflow.maxConcurrent', 'overflow.minWaitSeconds', 'overflow.url']);
   const c = {};
-  const r = applySettingsChanges(c, { set: { 'overflow.apiClients': ['lane'], 'overflow.url': 'http://127.0.0.1:9', 'overflow.apiKeyFile': '/k', 'overflow.timeoutSeconds': 30 } });
+  const r = applySettingsChanges(c, { set: { 'overflow.apiClients': ['lane'], 'overflow.url': 'http://127.0.0.1:9', 'overflow.gatewayKeyFile': '/k', 'overflow.timeoutSeconds': 30 } });
   assert.deepEqual(r.needsRestart, []);
-  assert.deepEqual(overflowPolicy(c), { ...overflowPolicy({}), apiClients: ['lane'], url: 'http://127.0.0.1:9', apiKeyFile: '/k', timeoutSeconds: 30 });
+  assert.deepEqual(overflowPolicy(c), { ...overflowPolicy({}), apiClients: ['lane'], url: 'http://127.0.0.1:9', gatewayKeyFile: '/k', timeoutSeconds: 30 });
   assert.deepEqual([...SSO_EDITABLE].filter((k) => k.startsWith('overflow.')), []);
   for (const url of ['https://api.anthropic.com', 'https://api.anthropic.com/']) {
     assert.throws(() => applySettingsChanges({}, { set: { 'overflow.url': url } }), SettingsError, `a save refuses ${url}`);
   }
+  assert.throws(() => applySettingsChanges({}, { set: { 'overflow.apiKeyFile': '/k' } }), SettingsError, 'the Console-key file is no setting any more');
 });

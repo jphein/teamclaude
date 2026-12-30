@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { validName as validAccountName } from './add-account.js';
-import { overflowPolicy, overflowListed, overflowKey, overflowEligibility, overflowHeaders, overflowModel, overflowBody, createUsageTap, OverflowState, OVERFLOW_ROUTE } from './api-overflow.js';
+import { overflowPolicy, overflowListed, overflowKey, overflowEligibility, overflowHeaders, overflowModel, overflowBody, isClaudeCodeClient, createUsageTap, OverflowState, OVERFLOW_ROUTE } from './api-overflow.js';
 import { failoverPolicy, failoverEligibility, bodyForFailover, prepareForClaude, countLocalTokens, estimateInputTokens, MIN_ANSWER_TOKENS, FailoverState, createFailoverRewriter, rewriteFailoverJson, FAILOVER_JSON_LIMIT } from './failover.js';
 import { FableStats } from './fable-policy.js';
 import { TunnelStats } from './tunnel-stats.js';
@@ -4699,6 +4699,8 @@ async function maybeOverflow(req, res, body, ctx, accountManager, retryAfter) {
     }
     return false;
   };
+  // Claude Code never overflows, even on a listed key: it gets today's answer (isClaudeCodeClient).
+  if (isClaudeCodeClient(req.headers)) return off('a Claude Code client (it never overflows)');
   const el = overflowEligibility({
     policy: p, state: st, method: req.method, url: req.url, provider: ctx.provider, pinned: ctx.pinnedIndex != null,
     contentEncoding: /** @type {string|undefined} */ (req.headers['content-encoding']) ?? null,

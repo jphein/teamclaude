@@ -131,6 +131,21 @@ export function overflowBody(msg) {
   return { body, why: null };
 }
 
+/**
+ * Whether a request comes from Claude Code, which never overflows, listed or not: a user-agent claude-cli/..., an
+ * x-claude-code-session-id header present (empty included), x-app: cli, or an anthropic-beta naming a claude-code-* or
+ * oauth-* beta. Wider than failover.js isClaudeCode on purpose: here a false positive costs a 429, a false negative
+ * spends the overflow credit on an agent lane. Header names as node gives them (lowercase).
+ * @param {Record<string, any>} h
+ */
+export function isClaudeCodeClient(h) {
+  const one = (/** @type {unknown} */ v) => (Array.isArray(v) ? v.join(',') : v == null ? '' : String(v));
+  if (/^claude-cli\//i.test(one(h['user-agent']).trim())) return true;
+  if (h['x-claude-code-session-id'] != null) return true;
+  if (one(h['x-app']).trim().toLowerCase() === 'cli') return true;
+  return one(h['anthropic-beta']).split(',').some((b) => /^(claude-code-|oauth-)/i.test(b.trim()));
+}
+
 /** Whether `client` (a client-key name, or null for the shared key) is on overflow.apiClients. */
 export function overflowListed(/** @type {ReturnType<typeof overflowPolicy>} */ policy, /** @type {string|null|undefined} */ client) {
   return policy.apiClients.includes(client || '(shared key)');

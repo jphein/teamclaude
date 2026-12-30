@@ -128,6 +128,36 @@ test('model map: haiku, sonnet and opus go to the gateway\'s palace aliases; any
   } finally { t.close(); }
 });
 
+test('palace gate shape: cache_control is stripped everywhere before it is sent; a body without max_tokens is not sent', async () => {
+  const t = await setup();
+  try {
+    const cc = { type: 'ephemeral' };
+    const body = {
+      ...MSG,
+      system: [{ type: 'text', text: 'sys', cache_control: cc }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', cache_control: cc }, { type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text: 'r', cache_control: cc }] }] }],
+      tools: [{ name: 'x', description: 'd', input_schema: { type: 'object' }, cache_control: cc }],
+      metadata: { user_id: 'u1' },
+    };
+    const res = await t.post(body);
+    await res.text();
+    assert.equal(res.status, 200);
+    assert.equal(t.apiSeen.length, 1);
+    assert.doesNotMatch(JSON.stringify(t.apiSeen[0].body), /cache_control/, 'no cache_control anywhere in what the gateway got');
+    assert.equal(t.apiSeen[0].body.max_tokens, MSG.max_tokens);
+    assert.equal(t.apiSeen[0].body.metadata, undefined, 'metadata stays behind (the gateway reads routing fields from it)');
+    assert.equal(t.apiSeen[0].body.messages[0].content[0].text, 'hi', 'the content itself is untouched');
+    const { max_tokens: _, ...noCap } = MSG;
+    for (const bad of [noCap, { ...MSG, max_tokens: 0 }, { ...MSG, max_completion_tokens: 5 }, { ...MSG, extra_body: {} }, { ...MSG, fallbacks: ['x'] }]) {
+      const r = await t.post(bad);
+      await r.text();
+      assert.notEqual(r.status, 200, JSON.stringify(bad));
+      assert.match(String(r.headers.get('x-teamclaude-overflow')), /^off: /, JSON.stringify(bad));
+    }
+    assert.equal(t.apiSeen.length, 1, 'none of the bodies that cannot fit reached the gateway');
+  } finally { t.close(); }
+});
+
 test('seats first: while a seat can serve, a listed client goes to the seat and the API is never asked', async () => {
   const t = await setup({ exhausted: false });
   try {
@@ -384,6 +414,37 @@ test('model map: by family, one family word only; Fable, Mythos and the unknown 
     'gpt-5', 'opus', 'my-claude-opus', '', null, undefined, 7, ['claude-opus-5-5']]) {
     assert.equal(m(bad), null, String(bad));
   }
+});
+
+test('palace gate shape: max_tokens alone as the cap, no extra_body, no cache_control, known fields only', () => {
+  assert.equal(typeof ov.overflowBody, 'function', 'overflowBody is exported');
+  const b = ov.overflowBody;
+  const ok = b({ model: 'claude-palace-opus', max_tokens: 9, messages: [{ role: 'user', content: [{ type: 'text', text: 'x', cache_control: { type: 'ephemeral' } }] }],
+    system: 's', stream: true, temperature: 0.5, top_p: 1, top_k: 5, stop_sequences: ['z'], tools: [], tool_choice: { type: 'auto' },
+    thinking: { type: 'enabled', budget_tokens: 4 }, metadata: { user_id: 'u' } });
+  assert.equal(ok.why, null);
+  assert.doesNotMatch(JSON.stringify(ok.body), /cache_control/);
+  assert.equal(ok.body.metadata, undefined);
+  assert.deepEqual(Object.keys(ok.body).sort(), ['max_tokens', 'messages', 'model', 'stop_sequences', 'stream', 'system', 'temperature', 'thinking', 'tool_choice', 'tools', 'top_k', 'top_p']);
+  const base = { model: 'claude-palace-opus', max_tokens: 9, messages: [] };
+  const { max_tokens: _, ...noCap } = base;
+  for (const [bad, re] of [
+    [noCap, /max_tokens/], [{ ...base, max_tokens: 0 }, /max_tokens/], [{ ...base, max_tokens: -1 }, /max_tokens/], [{ ...base, max_tokens: 1.5 }, /max_tokens/],
+    [{ ...base, max_tokens: true }, /max_tokens/], [{ ...base, max_tokens: '9' }, /max_tokens/], [{ ...base, max_tokens: 2 ** 53 }, /max_tokens/],
+    [{ ...base, max_completion_tokens: 9 }, /cap/], [{ ...base, max_output_tokens: 9 }, /cap/], [{ ...base, maxTokens: 9 }, /cap/],
+    [{ ...base, inferenceConfig: {} }, /cap/], [{ ...base, generationConfig: {} }, /cap/],
+    [{ ...base, extra_body: {} }, /extra_body/],
+    [{ ...base, fallbacks: [] }, /field/], [{ ...base, model_group: 'x' }, /field/], [{ ...base, mock_response: 'x' }, /field/], [{ ...base, api_base: 'x' }, /field/],
+  ]) {
+    const r = b(bad);
+    assert.equal(r.body, null, JSON.stringify(bad));
+    assert.match(String(r.why), re, JSON.stringify(bad));
+  }
+  let deep = { type: 'text', text: 'x' };
+  for (let i = 0; i < 70; i++) deep = { type: 'wrap', content: [deep] };
+  const d = b({ ...base, messages: [{ role: 'user', content: [deep] }] });
+  assert.equal(d.body, null, 'nested past the gate\'s depth: the gate would fail closed, so it is not sent');
+  assert.match(String(d.why), /deep/);
 });
 
 test('usage tap: SSE split anywhere, and JSON', () => {

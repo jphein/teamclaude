@@ -1,7 +1,8 @@
-// API overflow (Flow 5ae86d30; the operator, 2026-12-26 07:34): "seats first, then the Anthropic API key as overflow, before any
-// seat cancellation". When no seat can serve a request's model, a client named in overflow.apiClients is sent to the
-// Anthropic API with the operator's API key instead of getting the 429 (or the local stand-in). Every other client
-// keeps today's answer.
+// API overflow (Flow 5ae86d30, rework row 53815589; the operator, 2026-12-26 07:34: "seats first, then the API as overflow,
+// before any seat cancellation"; the 2026-12-30 15:20 ruling: through the forge gateway's federated Claude route, never
+// api.anthropic.com and never with a Console key, Cyber Verification 2b.i). When no seat can serve a request's model, a
+// client named in overflow.apiClients is sent to the forge gateway with its teamclaude-overflow virtual key instead of
+// getting the 429 (or the local stand-in). Every other client, and Claude Code on any key, keeps today's answer.
 //
 // Guards, each for a way the route could cost or leak:
 //   * named clients only — overflow.apiClients, a positive list like failover.standInClients; default none;
@@ -19,13 +20,15 @@
 //   * capacity — at most maxConcurrent overflow requests at once;
 //   * the client's own credentials never travel: only an allow-list of request headers is sent (no anthropic-beta: a
 //     beta can change what is billed).
-// Visibility: x-teamclaude-overflow: anthropic-api on every answer the API gave, a log line per request, and the
+//   * the gateway's own rules — the model goes as its palace alias by family (overflowModel), the body in the palace
+//     gate's shape (overflowBody), Claude Code never (isClaudeCodeClient);
+// Visibility: x-teamclaude-overflow: forge-gateway on every answer the gateway gave, a log line per request, and the
 // api_overflow counters (requests and tokens, in total and per client) on /teamclaude/quota.
 
 import { lstatSync, readFileSync, existsSync } from 'node:fs';
 import { dirname, resolve, join } from 'node:path';
 
-export const OVERFLOW_ROUTE = 'anthropic-api';
+export const OVERFLOW_ROUTE = 'forge-gateway';
 export const OVERFLOW_KEY_ENV = 'TEAMCLAUDE_OVERFLOW_GATEWAY_KEY';
 // The forge gateway's API edge (its federated Claude route; Cyber Verification 2b.i: no static Console key after 12/15).
 export const GATEWAY_URL = 'http://10.0.6.11:4000';

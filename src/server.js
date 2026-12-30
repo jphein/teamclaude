@@ -4672,8 +4672,8 @@ function withOverflowNote(ctx, message) {
 
 /**
  * API overflow (api-overflow.js): when no seat can serve this request's model and none is back within
- * overflow.minWaitSeconds, a client on overflow.apiClients is served by the Anthropic API on the operator's key.
- * Returns true when the API answered (the response is written); false leaves today's handling in place, with the
+ * overflow.minWaitSeconds, a client on overflow.apiClients is served by the forge gateway on its overflow virtual key.
+ * Returns true when the gateway answered (the response is written); false leaves today's handling in place, with the
  * reason on the answer (x-teamclaude-overflow: off: <why>, and withOverflowNote).
  * @param {any} req @param {any} res @param {Buffer} body @param {any} ctx @param {any} accountManager
  * @param {number|null} retryAfter  the wait the caller already measured, or null to measure it here
@@ -4722,10 +4722,11 @@ async function maybeOverflow(req, res, body, ctx, accountManager, retryAfter) {
 }
 
 /**
- * One request served by the Anthropic API on the overflow key. Returns false, having written nothing, when the API
- * cannot be reached or refuses (401, 403, 429, 5xx): the caller then gives today's answer, never the API's error text.
- * Any other answer (2xx, and a 4xx such as 400, which is Claude's own verdict on the request) is passed through with
- * x-teamclaude-overflow: anthropic-api. Once headers are sent it returns true: a stream that fails midway is cut.
+ * One request served by the forge gateway on the overflow key. Returns false, having written nothing, when the gateway
+ * cannot be reached or refuses (401, 402 its lifetime cap, 403 its palace gate, 429, 5xx): the caller then gives
+ * today's answer, never the gateway's error text. Any other answer (2xx, and a 4xx such as 400, which is Claude's own
+ * verdict on the request) is passed through with x-teamclaude-overflow: forge-gateway. Once headers are sent it
+ * returns true: a stream that fails midway is cut. The gateway gets /v1/messages alone (no query string).
  * @param {any} req @param {any} res @param {Buffer} body @param {any} ctx @param {string} key
  * @param {(why: string) => false} off
  */
@@ -4736,23 +4737,22 @@ async function serveFromOverflow(req, res, body, ctx, key, off) {
     const signals = [AbortSignal.timeout(p.timeoutSeconds * 1000)];
     if (ctx.signal) signals.push(ctx.signal);
     const signal = AbortSignal.any(signals);
-    const q = String(req.url).indexOf('?');
-    const target = `${p.url}/v1/messages${q >= 0 ? String(req.url).slice(q) : ''}`;
+    const target = `${p.url}/v1/messages`;   // the client's query string stays behind
     let r;
     try {
-      // redirect: 'error': the key goes to the configured API only, never where a redirect points.
+      // redirect: 'error': the key goes to the configured gateway only, never where a redirect points.
       r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key), body: /** @type {any} */ (body), signal, redirect: 'error' });
     } catch (err) {
       st.refused++;
-      console.error(`[TeamClaude] API overflow: the API could not be reached (${safeLine(String(/** @type {any} */ (err).cause?.code || /** @type {Error} */ (err).message || 'error'), 80)})`);
-      return off('the API could not be reached');
+      console.error(`[TeamClaude] API overflow: the forge gateway could not be reached (${safeLine(String(/** @type {any} */ (err).cause?.code || /** @type {Error} */ (err).message || 'error'), 80)})`);
+      return off('the forge gateway could not be reached');
     }
-    if (r.status === 401 || r.status === 403 || r.status === 429 || r.status >= 500) {
+    if (r.status === 401 || r.status === 402 || r.status === 403 || r.status === 429 || r.status >= 500) {
       await r.body?.cancel().catch(() => {});
       st.refused++;
-      // Status only: the API's error text is not passed on.
-      console.error(`[TeamClaude] API overflow: the API answered ${r.status}; today's answer instead`);
-      return off(`the API answered ${r.status}`);
+      // Status only: the gateway's error text is not passed on.
+      console.error(`[TeamClaude] API overflow: the forge gateway answered ${r.status}; today's answer instead`);
+      return off(`the forge gateway answered ${r.status}`);
     }
     const contentType = r.headers.get('content-type') || 'application/json';
     const streamed = /text\/event-stream/i.test(contentType);
@@ -4787,10 +4787,10 @@ async function serveFromOverflow(req, res, body, ctx, key, off) {
       if (ctx.abandoned) await r.body?.cancel().catch(() => {});
     }
     const u = tap.end();
-    // Counted when the API took the request (2xx): a 4xx is Claude refusing it, not a billed answer.
+    // Counted when the gateway took the request (2xx): a 4xx is Claude refusing it, not a billed answer.
     if (r.ok) st.note(ctx.client ?? null, u);
     const who = ctx.client ? `"${safeLine(ctx.client, 64)}"` : '(shared key)';
-    console.log(`[TeamClaude] API OVERFLOW: no seat can serve ${safeLine(String(ctx.model ?? 'this model'), 64)} — served by the Anthropic API for ${who} (${r.status}; ${u.input} in, ${u.output} out)`);
+    console.log(`[TeamClaude] API OVERFLOW: no seat can serve ${safeLine(String(ctx.model ?? 'this model'), 64)} — served by the forge gateway for ${who} (${r.status}; ${u.input} in, ${u.output} out)`);
     return true;
   } finally {
     st.inFlight--;
@@ -6011,7 +6011,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // Not on a usage-credits wall, and not after the terminal re-check (W3x r2
     // #2): every seat that could serve sits the family out, so the answer is
     // the pool's 429 below at once, as promised above, never a stand-in turn.
-    // API overflow (api-overflow.js) first: a client on overflow.apiClients is served by Claude on the API key,
+    // API overflow (api-overflow.js) first: a client on overflow.apiClients is served by Claude through the forge gateway,
     // which beats the tool-less stand-in; it is tried after the banked-reset offer above, like the stand-in.
     if (!familyWall && !ctx.creditsRechecked && await maybeOverflow(req, res, body, ctx, accountManager, null)) return;
     if (!familyWall && !ctx.creditsRechecked

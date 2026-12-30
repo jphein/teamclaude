@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# CHECK local-model-share: local-first on the forge gateway (LiteLLM), weekly (docs/CHECKS.md; Flow 208a8b03).
+# CHECK local-model-share: local-first on the forge gateway (LiteLLM), weekly (docs/CHECKS.md; Flow 50167443).
 #   Over the last 7 days' successful calls on every alias the gateway's routing marks `mechanical: true` (its chain
 #   must start on a local model): per key (its key alias; "(unknown)" when a call has none) the calls and tokens a
 #   local model served and those a paid provider served, and the local share of each; then the fleet total.
-#   ok:   no mechanical call was served by a paid provider. A fallback to a credit provider (nebius, bedrock) lowers
-#         the local shares; it is neither local nor paid.
-#   warn: a call was served by a deployment the routing cannot place (no provider/ prefix, not an alias it knows); or
-#         nothing was measured: no successful call at all, or none on a mechanical alias. No calls is never "ok".
-#   fail: a mechanical call was served by a paid provider (anthropic, foundry), directly or through an alias whose
+#   ok:   a local model served some of the mechanical calls and no paid provider any. A fallback to a credit provider
+#         (nebius, bedrock) lowers the local shares; it is neither local nor paid.
+#   warn: a call was served by a deployment that cannot be placed (no provider/ prefix and not an alias the routing
+#         knows, or a provider in none of the three lists below); or no local model served any call; or nothing was
+#         measured: no successful call at all, or none on a mechanical alias. No calls is never "ok".
+#   fail: a mechanical call was served by a paid provider (anthropic, foundry, vertex_ai), directly or through an alias whose
 #         chain starts on one; the line names each key (its key alias) as "key→alias ×n calls, t tokens paid". Also
 #         fail: the database cannot be read, answers cut off or malformed; the routing names no mechanical alias (an
 #         unreadable file reads the same); or no gateway host is configured.
@@ -36,7 +37,8 @@ set -uo pipefail
 NAME=local-model-share
 NEXT="next Mon 05:20 · owner: gateway checks"
 LOCAL_PROVIDERS=" local "
-PAID_PROVIDERS=" anthropic foundry "
+PAID_PROVIDERS=" anthropic foundry vertex_ai "   # vertex_ai: the gateway has no credit on record for it, so it bills
+CREDIT_PROVIDERS=" nebius bedrock "
 LINE_MAX=300
 routing=${CHECK_LMS_ROUTING:-${FORGE_GATEWAY_DIR:-$HOME/Projects/forge-gateway}/registry/routing.yaml}
 
@@ -90,7 +92,7 @@ N='[0-9]{1,15}'
   && ! grep -vqE "^(END|CALL\|[^|]+\|[^|]+\|[^|]*\|$N\|$N)$" <<<"$out"; } \
   || check_emit "$NAME" fail "gateway database answered incompletely or malformed at $(check_now)" "$NEXT"
 
-provider_of() { # served name -> its provider, or "" when the routing cannot place it
+provider_of() { # served name -> its provider, or "" when the routing cannot place it (the caller judges the provider)
   local s=$1
   case $s in */*) printf '%s' "${s%%/*}"; return ;; esac
   [ -n "${first[$s]:-}" ] && case ${first[$s]} in */*) printf '%s' "${first[$s]%%/*}" ;; esac
@@ -106,14 +108,14 @@ while IFS='|' read -r tag asked served key n t; do
   if [ -z "${kc[$key]+x}" ]; then keys+=("$key"); kc[$key]=0; kt[$key]=0; klc[$key]=0; klt[$key]=0; kpc[$key]=0; kpt[$key]=0; fi
   kc[$key]=$(( ${kc[$key]} + n )); kt[$key]=$(( ${kt[$key]} + t )); fc=$(( fc + n )); ft=$(( ft + t ))
   p=$(provider_of "$served")
-  if [ -z "$p" ]; then
-    k="$asked→$served"; [ -n "${ucalls[$k]:-}" ] || unknownpairs+=("$k"); ucalls[$k]=$(( ${ucalls[$k]:-0} + n ))
-  elif [[ "$LOCAL_PROVIDERS" == *" $p "* ]]; then
+  if [[ "$LOCAL_PROVIDERS" == *" $p "* ]]; then
     klc[$key]=$(( ${klc[$key]} + n )); klt[$key]=$(( ${klt[$key]} + t )); flc=$(( flc + n )); flt=$(( flt + t ))
   elif [[ "$PAID_PROVIDERS" == *" $p "* ]]; then
     kpc[$key]=$(( ${kpc[$key]} + n )); kpt[$key]=$(( ${kpt[$key]} + t )); fpc=$(( fpc + n )); fpt=$(( fpt + t ))
     k="$key→$asked"; [ -n "${pcalls[$k]:-}" ] || paidpairs+=("$k")
     pcalls[$k]=$(( ${pcalls[$k]:-0} + n )); ptoks[$k]=$(( ${ptoks[$k]:-0} + t ))
+  elif [ -z "$p" ] || [[ "$CREDIT_PROVIDERS" != *" $p "* ]]; then   # a provider nobody classed is said, never skipped
+    k="$asked→$served"; [ -n "${ucalls[$k]:-}" ] || unknownpairs+=("$k"); ucalls[$k]=$(( ${ucalls[$k]:-0} + n ))
   fi
 done <<<"$out"
 
@@ -151,8 +153,10 @@ done < <(for k in "${keys[@]}"; do printf '%s\t%s\t%s\n' "${kpt[$k]}" "${kt[$k]}
 FLEET="fleet total $(short "$flc")/$(short "$fpc") $(short "$flt")/$(short "$fpt") $(pct "$flc" "$fc")/$(pct "$flt" "$ft")"
 KHEAD="by key, local/paid calls tokens, local %: "
 status=ok
+nolocal=()
+[ "$flc" -eq 0 ] && { status=warn; nolocal=("no call was served by a local model"); }
 [ ${#unknown[@]} -gt 0 ] && status=warn
-[ ${#paid[@]} -gt 0 ] && { status=fail; at=${at%%, forge-models:*}; }
+[ ${#paid[@]} -gt 0 ] && { status=fail; nolocal=(); at=${at%%, forge-models:*}; }
 
 # the fact, within the line's byte budget. Each section is "<head><item><sep><item>..."; one that runs out of room
 # ends in " +N more" (N = the items not named), and one with no room at all is left out. The by-key section and its
@@ -180,6 +184,7 @@ if [ ${#kitems[@]} -gt 0 ]; then keep+=${kitems[0]}; [ ${#kitems[@]} -gt 1 ] && 
 keep=$(nbytes "$keep$FLEET")
 section "paid calls on a mechanical alias: " "; " "$keep" "${paid[@]}"
 section "served by a deployment of unknown provider: " ", " "$keep" "${unknown[@]}"
+section "" "" "$keep" "${nolocal[@]}"
 section "$KHEAD" "; " "$(nbytes "; $FLEET")" "${kitems[@]}"
 if [ "$ADDED" = 1 ]; then fact+="; $FLEET"; else fact="${fact:+$fact; }$KHEAD$FLEET"; fi
 check_emit "$NAME" "$status" "$fact$at" "$NEXT"

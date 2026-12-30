@@ -92,6 +92,29 @@ test('local-model-share: a deployment the routing cannot place warns, named; its
   assert.match(r.line, new RegExp(`^CHECK local-model-share warn · served by a deployment of unknown provider: sort-a→mystery-model ×4; ${HEAD}job-a 4/0 60/0 50%/60%; fleet total`));
 });
 
+test('local-model-share: a provider in no list is unknown, never silently ok: direct, or first in an alias\'s chain', () => {
+  let r = lms('CALL|sort-a|openai/some-model|job-a|4|40\nCALL|sort-a|sort-a|job-a|4|60\nEND\n');
+  assert.match(r.line, LINE);
+  assert.match(r.line, new RegExp(`^CHECK local-model-share warn · served by a deployment of unknown provider: sort-a→openai/some-model ×4; ${HEAD}job-a 4/0 60/0 50%/60%; fleet total`));
+  r = lms('CALL|sort-a|other-e|job-a|2|20\nCALL|sort-a|sort-a|job-a|2|20\nEND\n',
+    { routing: `${ROUTING}  other-e:     {mechanical: false, chain: [openai/some-model]}\n` });
+  assert.match(r.line, /^CHECK local-model-share warn · served by a deployment of unknown provider: sort-a→other-e ×2; /);
+});
+
+test('local-model-share: vertex_ai is paid (the gateway has no credit for it)', () => {
+  const r = lms('CALL|sort-a|vertex_ai/gemini-x|job-a|1|70\nCALL|sort-a|sort-a|job-a|9|30\nEND\n');
+  assert.match(r.line, /^CHECK local-model-share fail · paid calls on a mechanical alias: job-a→sort-a ×1 calls, 70 tokens paid; .*fleet total 9\/1 30\/70 90%\/30%/);
+});
+
+test('local-model-share: a week in which no local model served anything is a warn that says so, not an ok 0%', () => {
+  const r = lms('CALL|sort-a|nebius/tier-fast|job-a|20|6000\nCALL|sort-a|bedrock/tier-micro|job-b|5|1000\nEND\n');
+  assert.match(r.line, LINE);
+  assert.match(r.line, new RegExp(`^CHECK local-model-share warn · no call was served by a local model; ${HEAD}job-a 0/0 0/0 0%/0%; job-b 0/0 0/0 0%/0%; fleet total 0/0 0/0 0%/0%, at `));
+  // one local call is enough to leave it out; a paid line stays about who paid
+  assert.doesNotMatch(lms('CALL|sort-a|nebius/tier-fast|job-a|20|6000\nCALL|sort-a|sort-a|job-a|1|1\nEND\n').line, /no call was served/);
+  assert.match(lms('CALL|sort-a|anthropic/claude-model|job-a|1|1\nEND\n').line, /^CHECK local-model-share fail · paid calls (?!.*no call was served)/);
+});
+
 test('local-model-share: large numbers are shortened (k, M) per key and in the total; the paid list stays exact', () => {
   const r = lms('CALL|sort-a|sort-a|job-a|99999|12345678\nCALL|sort-a|anthropic/claude-model|job-b|1|123456\nEND\n');
   assert.match(r.line, /job-b→sort-a ×1 calls, 123456 tokens paid/);

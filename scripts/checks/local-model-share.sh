@@ -36,8 +36,8 @@
 # so it cannot set a test seam (the units take no variables from outside; test/checks-install.test.js).
 # forge-models (the daily CHECK of what the gateway can reach) is named beside the counts, for its verdict only, when its
 # line is there and under 2 days old. Its timer is off while Azure is off (2026-12-26, until 2027-03): the line then
-# says "forge-models: absent (Azure off)". It never changes this check's counts or verdict, and a red line that
-# names calls leaves it out: the 300 bytes are for whose calls they are.
+# says "forge-models: absent (Azure off)". It never changes this check's counts or verdict, and a line that
+# names paid or unplaced calls leaves it out: the 300 bytes are for whose calls they are.
 # Inputs: CHECK_LMS_ROUTING (default: the gateway checkout's registry/routing.yaml, the seed of the live routing), and
 #         for tests CHECK_LMS_PSQL (a command that reads SQL on stdin and prints psql -At -F '|' output).
 set -uo pipefail
@@ -146,11 +146,14 @@ if [ -f "$fm_file" ] && [ -n "$(find "$fm_file" -mmin -2880 2>/dev/null)" ] \
   && [[ "$(head -c 400 "$fm_file" 2>/dev/null | head -n 1)" =~ ^CHECK\ forge-models\ (ok|warn|fail)\ ·\  ]]; then fm=${BASH_REMATCH[1]}; fi
 at=", at $(check_now), forge-models: $fm"
 
+note=""
+[ -n "$producers" ] || note="no caller sends local-failed:<check> yet"
+
 # no call to judge: say so. A share of nothing is not a zero and not an ok
 if [ "$fc" -eq 0 ]; then
   if [ "$seen" -eq 0 ]; then why="the gateway's spend log has no successful call in 7 days"
   else why="none of the $seen successful calls in 7 days was on a mechanical alias"; fi
-  check_emit "$NAME" warn "nothing measured: $why$at" "$NEXT"
+  check_emit "$NAME" warn "nothing measured: $why${note:+; $note}$at" "$NEXT"
 fi
 
 short() { # a number, shortened: exact below 100000, then k, then M (rounded down)
@@ -179,10 +182,8 @@ nolocal=()
 [ "$flc" -eq 0 ] && { status=warn; nolocal=("no call was served by a local model"); }
 named=$(( ${#paid[@]} + ${#unknown[@]} ))
 [ "$named" -gt 0 ] && { status=fail; nolocal=(); at=${at%%, forge-models:*}; }
-note=""
-if [ -z "$producers" ]; then   # nobody can have sent the record: say so, and do not blame a caller for its absence
+if [ -n "$note" ]; then   # nobody can have sent the record: say so, and do not blame a caller for its absence
   [ ${#unknown[@]} -gt 0 ] || status=warn
-  note="no caller sends local-failed:<check> yet"
   [ ${#recorded[@]} -gt 0 ] && note="an unlisted caller sends local-failed:<check>"
   at="; $note$at"   # part of the line's fixed end, so it always shows
 fi

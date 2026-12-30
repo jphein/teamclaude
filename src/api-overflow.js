@@ -85,6 +85,52 @@ export function overflowModel(model) {
   return fams.length === 1 ? GATEWAY_ALIASES[/** @type {keyof typeof GATEWAY_ALIASES} */ (fams[0])] : null;
 }
 
+// The gateway's palace gate (forge-gateway internal/forge/palace_gate.py shape_refusal): max_tokens a positive integer
+// and no other cap field, no extra_body, no cache_control anywhere (a cache write bills above what the budget hold
+// prices). Here also: only the Messages fields below travel (a LiteLLM routing or test field such as fallbacks,
+// model_group, mock_response or api_base would steer the gateway), metadata stays behind, and a body nested past the
+// gate's depth (it fails closed past 64 levels) is not sent.
+const OTHER_CAP_FIELDS = ['max_completion_tokens', 'max_output_tokens', 'maxTokens', 'inferenceConfig', 'generationConfig'];
+const BODY_FIELDS = new Set(['model', 'messages', 'system', 'max_tokens', 'stream', 'temperature', 'top_p', 'top_k', 'stop_sequences', 'tools', 'tool_choice', 'thinking']);
+const DROPPED_FIELDS = new Set(['metadata']);
+const MAX_DEPTH = 60;
+
+/** A copy of `v` with every cache_control key removed, at any depth; throws past MAX_DEPTH. @param {unknown} v @param {number} depth @returns {unknown} */
+function withoutCacheControl(v, depth) {
+  if (v === null || typeof v !== 'object') return v;
+  if (depth > MAX_DEPTH) throw new RangeError('too deep');
+  if (Array.isArray(v)) return v.map((x) => withoutCacheControl(x, depth + 1));
+  /** @type {Record<string, unknown>} */
+  const out = {};
+  for (const [k, x] of Object.entries(v)) if (k !== 'cache_control') out[k] = withoutCacheControl(x, depth + 1);
+  return out;
+}
+
+/**
+ * The body as the gateway's palace gate takes it, or why it cannot be made to fit. Never echoes a client string into
+ * the reason except a plain field name.
+ * @param {any} msg @returns {{ body: Record<string, unknown>, why: null } | { body: null, why: string }}
+ */
+export function overflowBody(msg) {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return { body: null, why: 'the body is not a JSON object' };
+  if (OTHER_CAP_FIELDS.some((f) => Object.hasOwn(msg, f))) return { body: null, why: 'an output cap other than max_tokens (the gateway prices max_tokens alone)' };
+  if (!Number.isSafeInteger(msg.max_tokens) || msg.max_tokens <= 0) return { body: null, why: 'max_tokens must be a positive integer (the gateway prices exactly that output)' };
+  if (Object.hasOwn(msg, 'extra_body')) return { body: null, why: 'extra_body (the gateway refuses it)' };
+  const odd = Object.keys(msg).filter((k) => !BODY_FIELDS.has(k) && !DROPPED_FIELDS.has(k));
+  if (odd.length) {
+    const named = odd.filter((k) => /^[A-Za-z0-9_]{1,40}$/.test(k)).slice(0, 3);
+    return { body: null, why: `a body field the gateway route does not take (${named.length ? named.join(', ') : 'unnamed'})` };
+  }
+  /** @type {Record<string, unknown>} */
+  const body = {};
+  try {
+    for (const [k, v] of Object.entries(msg)) if (BODY_FIELDS.has(k)) body[k] = withoutCacheControl(v, 1);
+  } catch {
+    return { body: null, why: 'the body is nested too deep for the gateway (it fails closed past 64 levels)' };
+  }
+  return { body, why: null };
+}
+
 /** Whether `client` (a client-key name, or null for the shared key) is on overflow.apiClients. */
 export function overflowListed(/** @type {ReturnType<typeof overflowPolicy>} */ policy, /** @type {string|null|undefined} */ client) {
   return policy.apiClients.includes(client || '(shared key)');

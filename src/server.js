@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { validName as validAccountName } from './add-account.js';
-import { overflowPolicy, overflowListed, overflowKey, overflowEligibility, overflowHeaders, overflowModel, createUsageTap, OverflowState, OVERFLOW_ROUTE } from './api-overflow.js';
+import { overflowPolicy, overflowListed, overflowKey, overflowEligibility, overflowHeaders, overflowModel, overflowBody, createUsageTap, OverflowState, OVERFLOW_ROUTE } from './api-overflow.js';
 import { failoverPolicy, failoverEligibility, bodyForFailover, prepareForClaude, countLocalTokens, estimateInputTokens, MIN_ANSWER_TOKENS, FailoverState, createFailoverRewriter, rewriteFailoverJson, FAILOVER_JSON_LIMIT } from './failover.js';
 import { FableStats } from './fable-policy.js';
 import { TunnelStats } from './tunnel-stats.js';
@@ -4704,17 +4704,19 @@ async function maybeOverflow(req, res, body, ctx, accountManager, retryAfter) {
     contentEncoding: /** @type {string|undefined} */ (req.headers['content-encoding']) ?? null,
   });
   if (!el.ok) return off('why' in el ? el.why : 'refused');
-  // The body as the gateway gets it: the model is the gateway's alias for its family (overflowModel), or no route.
+  // The body as the gateway gets it: the model is the gateway's alias for its family (overflowModel), the shape is the
+  // palace gate's (overflowBody: max_tokens alone, no extra_body, no cache_control), or no route.
   /** @type {any} */
   let msg = null;
   try { msg = JSON.parse(Buffer.isBuffer(body) ? body.toString('utf8') : String(body)); } catch { /* not JSON */ }
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return off('the body is not a JSON object');
   const alias = overflowModel(msg.model);
   if (!alias) return off('no gateway route for this model (haiku, sonnet and opus only)');
-  msg.model = alias;
+  const shaped = overflowBody({ ...msg, model: alias });
+  if (shaped.body == null) return off(/** @type {string} */ (shaped.why));
   const k = overflowKey(p);
   if (k.key == null) return off(/** @type {string} */ (k.why));
-  return serveFromOverflow(req, res, Buffer.from(JSON.stringify(msg)), ctx, k.key, off);
+  return serveFromOverflow(req, res, Buffer.from(JSON.stringify(shaped.body)), ctx, k.key, off);
 }
 
 /**

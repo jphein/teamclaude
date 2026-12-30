@@ -2,7 +2,7 @@
 // gateway's routing, last 7 days: per key (the key alias, one per caller) local and paid calls and tokens and the local
 // share, then the fleet total; red when any was served by a paid provider, naming key→alias.
 // Fixtures: a routing.yaml in the gateway's flow style and canned psql output (the CHECK_LMS_PSQL test input), rows
-//   CALL|<alias asked>|<served>|<key alias>|<calls>|<tokens>
+//   CALL|<alias asked>|<served>|<key alias>|<calls>|<tokens>, or FAILED|... for calls that carry a failed-local record
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, chmodSync, mkdirSync, utimesSync } from 'node:fs';
@@ -87,18 +87,21 @@ test('local-model-share: no mechanical call in 7 days is a warn that says nothin
   assert.match(lms('CALL|sort-a|sort-a|job-a|0|0\nEND\n').line, /^CHECK local-model-share warn · nothing measured: /);
 });
 
-test('local-model-share: a deployment the routing cannot place warns, named; its calls are neither local nor paid', () => {
+test('local-model-share: a deployment the routing cannot place is red, named; its calls are neither local nor paid', () => {
   const r = lms('CALL|sort-a|mystery-model|job-a|4|40\nCALL|sort-a|sort-a|job-a|4|60\nEND\n');
-  assert.match(r.line, new RegExp(`^CHECK local-model-share warn · served by a deployment of unknown provider: sort-a→mystery-model ×4; ${HEAD}job-a 4/0 60/0 50%/60%; fleet total`));
+  assert.match(r.line, new RegExp(`^CHECK local-model-share fail · served by a deployment of unknown provider: sort-a→mystery-model ×4; ${HEAD}job-a 4/0 60/0 50%/60%; fleet total`));
 });
 
-test('local-model-share: a provider in no list is unknown, never silently ok: direct, or first in an alias\'s chain', () => {
+test('local-model-share: a provider in no list is unknown and fails closed: direct, or first in an alias\'s chain', () => {
   let r = lms('CALL|sort-a|openai/some-model|job-a|4|40\nCALL|sort-a|sort-a|job-a|4|60\nEND\n');
   assert.match(r.line, LINE);
-  assert.match(r.line, new RegExp(`^CHECK local-model-share warn · served by a deployment of unknown provider: sort-a→openai/some-model ×4; ${HEAD}job-a 4/0 60/0 50%/60%; fleet total`));
+  assert.match(r.line, new RegExp(`^CHECK local-model-share fail · served by a deployment of unknown provider: sort-a→openai/some-model ×4; ${HEAD}job-a 4/0 60/0 50%/60%; fleet total`));
   r = lms('CALL|sort-a|other-e|job-a|2|20\nCALL|sort-a|sort-a|job-a|2|20\nEND\n',
     { routing: `${ROUTING}  other-e:     {mechanical: false, chain: [openai/some-model]}\n` });
-  assert.match(r.line, /^CHECK local-model-share warn · served by a deployment of unknown provider: sort-a→other-e ×2; /);
+  assert.match(r.line, /^CHECK local-model-share fail · served by a deployment of unknown provider: sort-a→other-e ×2; /);
+  // a failed-local record does not vouch for a provider nobody classed
+  r = lms('FAILED|sort-a|openai/some-model|job-a|4|40\nCALL|sort-a|sort-a|job-a|4|60\nEND\n');
+  assert.match(r.line, /^CHECK local-model-share fail · served by a deployment of unknown provider: sort-a→openai\/some-model ×4; /);
 });
 
 test('local-model-share: vertex_ai is paid (the gateway has no credit for it)', () => {
@@ -113,6 +116,27 @@ test('local-model-share: a week in which no local model served anything is a war
   // one local call is enough to leave it out; a paid line stays about who paid
   assert.doesNotMatch(lms('CALL|sort-a|nebius/tier-fast|job-a|20|6000\nCALL|sort-a|sort-a|job-a|1|1\nEND\n').line, /no call was served/);
   assert.match(lms('CALL|sort-a|anthropic/claude-model|job-a|1|1\nEND\n').line, /^CHECK local-model-share fail · paid calls (?!.*no call was served)/);
+});
+
+test('local-model-share: a paid call that carries a failed-local record is allowed and shown; one without is red', () => {
+  let r = lms('CALL|sort-a|sort-a|job-a|9|900\nFAILED|sort-a|anthropic/claude-model|job-a|1|100\nEND\n');
+  assert.match(r.line, LINE);
+  assert.match(r.line, new RegExp(`^CHECK local-model-share ok · paid after a failed local check: job-a→sort-a ×1 calls, 100 tokens; ${HEAD}job-a 9/1 900/100 90%/90%; fleet total 9/1 900/100 90%/90%, at `));
+  // the same pair with and without: only the calls without a record are red, and they are named first
+  r = lms('CALL|sort-a|sort-a|job-a|9|900\nFAILED|sort-a|anthropic/claude-model|job-a|1|100\nCALL|sort-a|anthropic/claude-model|job-a|2|50\nEND\n');
+  assert.match(r.line, LINE);
+  assert.match(r.line, /^CHECK local-model-share fail · paid calls on a mechanical alias: job-a→sort-a ×2 calls, 50 tokens paid; /);
+  assert.match(r.line, /fleet total 9\/3 900\/150 75%\/85%/);
+  // a record on a local call, or on another alias, changes nothing
+  r = lms('FAILED|sort-a|sort-a|job-a|3|30\nFAILED|claude-x|claude-x|job-b|9|90\nEND\n');
+  assert.match(r.line, new RegExp(`^CHECK local-model-share ok · ${HEAD}job-a 3/0 30/0 100%/100%; fleet total 3/0 30/0 100%/100%, at `));
+});
+
+test('local-model-share: the failed-local record is the request tag local-failed:<check>, read exactly and only as a yes or no', () => {
+  const q = lms('END\n').sql;
+  assert.match(q, /CASE WHEN .*request_tags.* THEN 'FAILED' ELSE 'CALL' END/s);
+  assert.match(q, /'\^local-failed:\[a-z0-9\]\[a-z0-9-\]\{0,39\}\$'/);
+  assert.match(q, /jsonb_typeof\(s\.request_tags::jsonb\) = 'array'/);   // a null or an object is no record, never an error
 });
 
 test('local-model-share: large numbers are shortened (k, M) per key and in the total; the paid list stays exact', () => {
@@ -219,10 +243,10 @@ test('local-model-share: the SQL groups by key alias, sums total_tokens, and rea
   const q = lms('END\n').sql;
   assert.match(q, /regexp_replace\(coalesce\(s\.metadata::jsonb ->> 'user_api_key_alias', ''\), '\[\^A-Za-z0-9\._:\/-\]', '\?', 'g'\)/);
   assert.match(q, /coalesce\(sum\(s\.total_tokens\), 0\)/);
-  assert.match(q, /GROUP BY 2, 3, 4;/);
+  assert.match(q, /GROUP BY 1, 2, 3, 4;/);
   // every column and metadata field it reads, from an allowlist: nothing that holds a key or its hash
   const cols = new Set([...q.matchAll(/\bs\.("?[A-Za-z_]+"?)/g)].map((m) => m[1].replace(/"/g, '')));
-  assert.deepEqual([...cols].sort(), ['metadata', 'model_group', 'startTime', 'status', 'total_tokens']);
+  assert.deepEqual([...cols].sort(), ['metadata', 'model_group', 'request_tags', 'startTime', 'status', 'total_tokens']);
   const fields = new Set([...q.matchAll(/->> '([A-Za-z_]+)'/g)].map((m) => m[1]));
   assert.deepEqual([...fields].sort(), ['attempted_fallbacks', 'original_model_group', 'user_api_key_alias']);
   assert.doesNotMatch(q, /\b(api_key|hashed\w*|user_api_key_hash|token)\b|LiteLLM_VerificationToken/);

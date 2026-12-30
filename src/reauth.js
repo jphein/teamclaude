@@ -71,7 +71,8 @@ export function createReauthManager({
     return true; // unverifiable legacy entry — accept and backfill
   }
 
-  async function complete(ctx, code) {
+  /** @param {any} ctx @param {string} code @param {string} how  who finished it and how the code came, for the log line */
+  async function complete(ctx, code, how) {
     if (ctx.settled) return;
     ctx.settled = true;
     try {
@@ -92,7 +93,7 @@ export function createReauthManager({
       ctx.state = 'done';
       ctx.email = profile.email || null;
       ctx.session.close();
-      log(`[TeamClaude] Reauthed "${ctx.name}" via dashboard`);
+      log(`[TeamClaude] Reauthed "${ctx.name}" ${how}`);
     } catch (err) {
       fail(ctx, err.message || String(err));
     }
@@ -137,12 +138,12 @@ export function createReauthManager({
 
     /**
      * @param {string} name
-     * @param {{ strict?: boolean, owner?: string }} [opts]  strict: the caller is
+     * @param {{ strict?: boolean, owner?: string, via?: string }} [opts]  strict: the caller is
      *   not the key-holding operator (a client key, or a dashboard SSO sign-in),
      *   so an account whose identity cannot be checked is refused. owner: who is
-     *   starting it — OPERATOR, or `client:<name>`.
+     *   starting it — OPERATOR, or `client:<name>`. via: how the log names them.
      */
-    async start(name, { strict = false, owner = OPERATOR } = {}) {
+    async start(name, { strict = false, owner = OPERATOR, via = 'via dashboard' } = {}) {
       if (otherSessionPending()) throw httpError(409, 'an add-account sign-in is already waiting for a browser approval — finish or cancel it first');
       const account = accountManager.accounts.find(a => a.name === name);
       if (!account) throw httpError(404, `account "${name}" not found`);
@@ -171,7 +172,7 @@ export function createReauthManager({
       // Browser-callback completion path. A session that was superseded or
       // cancelled (current !== ctx) must never complete against the manager.
       session.codePromise.then(
-        code => { if (current === ctx && !ctx.settled) return complete(ctx, code); },
+        code => { if (current === ctx && !ctx.settled) return complete(ctx, code, `${via} (browser callback)`); },
         err => {
           if (current === ctx && !ctx.settled) {
             ctx.settled = true;
@@ -184,8 +185,8 @@ export function createReauthManager({
       return { authUrl: session.authUrl };
     },
 
-    /** @param {string} text @param {{ owner?: string }} [opts] */
-    async submitCode(text, { owner = OPERATOR } = {}) {
+    /** @param {string} text @param {{ owner?: string, via?: string }} [opts] */
+    async submitCode(text, { owner = OPERATOR, via = 'via dashboard' } = {}) {
       const ctx = current;
       if (!ctx || ctx.state !== 'pending') throw httpError(409, 'no reauth session pending');
       if (!mayTouch(owner)) throw busy();
@@ -202,7 +203,7 @@ export function createReauthManager({
       }
       if (!code) throw httpError(400, 'no authorization code in input');
 
-      await complete(ctx, code);
+      await complete(ctx, code, `${via} (pasted code)`);
       return status();
     },
 

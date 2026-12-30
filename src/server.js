@@ -51,6 +51,7 @@ import { ConfigOpError, QUOTA_BUCKETS, setAccountThreshold, setBucketThresholds,
 import { envVar, legacyControlUrl } from './brand.js';
 import { parseRequestJson } from './request-json.js';
 import { createDrainState, DRAIN_RETRY_AFTER_SECONDS } from './drain.js';
+import { CALLER_KINDS } from './routing-events.js';
 import { isIP } from 'node:net';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
@@ -386,8 +387,9 @@ const CONNECTION_SPECIFIC_HEADERS = new Set([
 // anthropic-ratelimit-unified-upgrade-paths) is removed, and only from the
 // client-bound copy. The plan-quota headers (5h, 7d and 7d_oi status,
 // utilization and reset, the overall status, representative-claim, fallback)
-// always pass through: the client needs them for its usage readout, and they
-// describe the account that actually served the request. updateQuota receives
+// are not this switch's: on the pooled path they reach the client as the
+// pool's verdict while a seat is live (poolUnifiedHeaders below), and
+// unchanged otherwise and on the relay paths. updateQuota receives
 // the unfiltered headers either way and does not persist the overage family.
 // The default (false) passes everything through unchanged.
 // relayHttpForward (absolute-form relay) is filtered too, for consistency:
@@ -403,6 +405,73 @@ const OVERAGE_HEADER_NAMES = new Set(['anthropic-ratelimit-unified-upgrade-paths
 export function isOverageHeader(name) {
   const lk = String(name).toLowerCase();
   return lk.startsWith(OVERAGE_HEADER_PREFIX) || OVERAGE_HEADER_NAMES.has(lk);
+}
+
+// The POOL's verdict, not the serving seat's. Claude Code walls a session from
+// the anthropic-ratelimit-unified-* headers of whichever seat served it: one
+// seat near the end of its 5h window makes the client print "Usage limit
+// reached · resets <time>" (or its grace and cut-off notices) while other seats
+// can still serve. So whenever the request's model family has a live seat
+// (AccountManager.liveSeatsForModel), the client-bound copy of a successful
+// response says `anthropic-ratelimit-unified-status: allowed` and carries none
+// of the per-seat names below. At zero live seats it is a real wall and the
+// upstream headers pass unchanged; an error response (4xx/5xx) always passes
+// unchanged, and so does a hard-pinned request (/tc-acct/, TC_ACCT, `switch
+// --session`), which rotation cannot move. No config: this is the fleet rule. updateQuota has already read
+// the unfiltered set by the time the client copy is built.
+//
+// The names upstream sends for one seat's plan quota. updateQuota reads the
+// overall status, and each window's (5h, 7d, 7d_oi) status, utilization and
+// reset. The rest are what the client reads for its own limit notices: the
+// overall reset, a window's surpassed-threshold, representative-claim,
+// fallback, fallback-percentage and a warning. Utilization is dropped too: the
+// client derives its own "approaching the limit" warning from it. Any other
+// name of the per-seat shape (a window this list does not name yet, such as a
+// new family's 7d bucket) is dropped by isPoolDroppedHeader's shape rule. The
+// overage family is not touched here; stripOverageHeaders governs it.
+export const POOL_DROPPED_UNIFIED_HEADERS = Object.freeze([
+  'anthropic-ratelimit-unified-reset',
+  ...['5h', '7d', '7d_oi'].flatMap((w) => ['status', 'utilization', 'reset', 'surpassed-threshold']
+    .map((f) => `anthropic-ratelimit-unified-${w}-${f}`)),
+  'anthropic-ratelimit-unified-representative-claim',
+  'anthropic-ratelimit-unified-fallback',
+  'anthropic-ratelimit-unified-fallback-percentage',
+  'anthropic-ratelimit-unified-warning',
+]);
+const POOL_STATUS_HEADER = 'anthropic-ratelimit-unified-status';
+const UNIFIED_PREFIX = 'anthropic-ratelimit-unified-';
+
+/**
+ * A per-seat plan-quota header: a listed name, or any unified header other than
+ * the overall status and the overage family.
+ * @param {string} name
+ * @returns {boolean}
+ */
+function isPoolDroppedHeader(name) {
+  const lk = String(name).toLowerCase();
+  return lk.startsWith(UNIFIED_PREFIX) && lk !== POOL_STATUS_HEADER && !isOverageHeader(lk);
+}
+
+/**
+ * The client-bound headers with the pool's verdict in place of the seat's: the
+ * overall status `allowed`, every per-seat quota header dropped, the rest kept.
+ * A response with no unified quota header is returned as it is. Never modifies
+ * its argument.
+ * @param {Record<string, string>} headers
+ * @returns {Record<string, string>}
+ */
+export function poolUnifiedHeaders(headers) {
+  const names = Object.keys(headers);
+  if (!names.some((k) => { const lk = k.toLowerCase(); return lk === POOL_STATUS_HEADER || isPoolDroppedHeader(lk); })) return { ...headers };
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.toLowerCase();
+    if (lk === POOL_STATUS_HEADER || isPoolDroppedHeader(lk)) continue;
+    out[k] = v;
+  }
+  out[POOL_STATUS_HEADER] = 'allowed';
+  return out;
 }
 
 // Read off the shared config object (like eventLogging) when a request is
@@ -784,6 +853,11 @@ function reauthOwner(req) {
   return req?.tcClient ? `client:${req.tcClient}` : 'operator';
 }
 
+/** How a request's log line names its client key, so an outage can be tied to a host. @param {string | null | undefined} client */
+function ofClient(client) {
+  return ` · client ${client ? `"${safeLine(client, 64)}"` : '(shared key)'}`;
+}
+
 /** How a control-plane log line names its caller. @param {any} req */
 function viaWhom(req) {
   if (req?.tcScoped) {
@@ -791,10 +865,18 @@ function viaWhom(req) {
     const d = typeof device === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(device) ? ` (device "${device}")` : '';
     return `via key "${safeLine(req.tcScoped, 40)}"${d}`;
   }
-  if (req?.tcSso) return `via SSO as "${req.tcSso}"`;
-  if (req?.tcClient) return `via client key "${req.tcClient}"`;
+  if (req?.tcSso) return `via SSO as "${safeLine(req.tcSso, 64)}"`;
+  if (req?.tcClient) return `via client key "${safeLine(req.tcClient, 64)}"`;
   return 'via UI';
 }
+
+// GET routes a client key is refused (Flow aa3b789d): the service log names every client's sign-ins and requests,
+// so one tenant reading it reads the others'. Filtering it to the asking client's own lines would mean guessing,
+// line by line, which client a free-text line belongs to, and a line that names no client (a seat's sign-in) could
+// not be placed. So the log is the operator's alone.
+const CLIENT_KEY_REFUSED_READS = new Map([
+  ['/teamclaude/logs', 'a client key cannot read the service log (it names every client); use the proxy key (proxy.apiKey)'],
+]);
 
 // What an inference-scoped key is refused: every route under the control
 // prefixes. The wildcard is what callerView reports for it.
@@ -830,7 +912,7 @@ export function callerView(client, sso = null, scope = undefined) {
   if (sso) return { kind: 'operator', client: null, refused: [...SSO_REFUSED_PATHS.keys()], sso };
   if (!client) return { kind: 'operator', client: null, refused: [] };
   if (scope === 'inference') return { kind: 'client', client, scope, refused: [...INFERENCE_REFUSED_PATHS] };
-  return { kind: 'client', client, refused: [...CLIENT_KEY_REFUSED_PATHS.keys()] };
+  return { kind: 'client', client, refused: [...CLIENT_KEY_REFUSED_PATHS.keys(), ...CLIENT_KEY_REFUSED_READS.keys()] };
 }
 
 /**
@@ -1193,6 +1275,14 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         res.end(JSON.stringify({ ok: false, error: clientKeyRefusal }));
         return;
       }
+      // And the reads a tenant must not make (the service log), on the path the route itself matches (the alias is
+      // already rewritten above); a query string does not change which route it is.
+      const clientKeyReadRefusal = req.method === 'GET' ? CLIENT_KEY_REFUSED_READS.get((req.url || '').split('?')[0]) : undefined;
+      if (req.tcClient && clientKeyReadRefusal) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: clientKeyReadRefusal }));
+        return;
+      }
       const ssoRefusal = sso && req.method === 'POST' ? SSO_REFUSED_PATHS.get(req.url || '') : undefined;
       if (ssoRefusal) { json(res, 403, { ok: false, error: ssoRefusal }); return; }
 
@@ -1272,13 +1362,16 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // switches, rebalances, 5h window starts and ends, the stagger's touches.
       // Same auth as status, which already shows every seat by name; read-only.
       // ?since=<ISO>&kind=<kind>&limit=<n>
+      // A client key gets no line that can name a caller (CALLER_KINDS: another client's key, an SSO user), dropped
+      // before ?kind and ?limit (Flow aa3b789d, oracle r1 on #245); the operator gets every kind.
       if (req.method === 'GET' && (req.url === '/teamclaude/events' || req.url?.startsWith('/teamclaude/events?'))) {
         const ev = /** @type {any} */ (hooks).routingEvents;
         if (!ev) { json(res, 501, { error: 'routing events not available' }); return; }
         const q = new URL(req.url, 'http://x').searchParams;
         const limit = q.has('limit') ? Number(q.get('limit')) : undefined;
+        const exclude = req.tcClient ? CALLER_KINDS : null;
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ events: ev.list({ since: q.get('since'), kind: q.get('kind'), limit }), max: ev.max }, null, 2));
+        res.end(JSON.stringify({ events: ev.list({ since: q.get('since'), kind: q.get('kind'), limit, exclude }), max: ev.max }, null, 2));
         return;
       }
 
@@ -1534,7 +1627,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           if (!name) { json(res, 400, { error: 'Missing "name"' }); return; }
           // Strict for anyone but the key-holding operator: an entry with no
           // stored identity would accept any sign-in (security review, 2026-10-26).
-          const { authUrl } = await hooks.reauth.start(name, { strict: !!(req.tcClient || req.tcSso), owner: reauthOwner(req) });
+          const { authUrl } = await hooks.reauth.start(name, { strict: !!(req.tcClient || req.tcSso), owner: reauthOwner(req), via: viaWhom(req) });
           console.log(`[TeamClaude] Reauth started for "${name}" ${viaWhom(req)}`);
           emitActivity({ type: 'reauth', name });
           json(res, 200, { ok: true, authUrl });
@@ -1545,7 +1638,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         if (!hooks.reauth) { json(res, 501, { error: 'reauth not supported' }); return; }
         try {
           const { code } = JSON.parse((await readControlBody(req)) || '{}');
-          json(res, 200, await hooks.reauth.submitCode(code, { owner: reauthOwner(req) }));
+          json(res, 200, await hooks.reauth.submitCode(code, { owner: reauthOwner(req), via: viaWhom(req) }));
         } catch (err) { json(res, err.status || 500, { error: err.message }); }
         return;
       }
@@ -1588,7 +1681,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           if (name != null && typeof name !== 'string') { json(res, 400, { error: '"name" must be a string' }); return; }
           // Logged below and written to the config: one plain line or nothing.
           if (name && !validAccountName(name.trim())) { json(res, 400, { error: 'a name is at most 128 characters, without control characters' }); return; }
-          const { authUrl } = await hooks.addAccount.start({ name });
+          const { authUrl } = await hooks.addAccount.start({ name, via: viaWhom(req) });
           console.log(`[TeamClaude] Add account started ${viaWhom(req)}${name ? ` as "${name}"` : ''}`);
           emitActivity({ type: 'add-account', name: name || null });
           json(res, 200, { ok: true, authUrl });
@@ -1599,7 +1692,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         if (!hooks.addAccount) { json(res, 501, { error: 'add-account not supported' }); return; }
         try {
           const { code } = JSON.parse((await readControlBody(req)) || '{}');
-          json(res, 200, await hooks.addAccount.submitCode(code));
+          json(res, 200, await hooks.addAccount.submitCode(code, { via: viaWhom(req) }));
         } catch (err) { const e = /** @type {{ status?: number, message: string }} */ (err); json(res, e.status || 500, { error: e.message }); }
         return;
       }
@@ -3525,7 +3618,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // a bug (seven on the VM, 2026-10-20/21). Everything else still reports.
       if (isClientAbort(err)) {
         try {
-          console.log(`[TeamClaude] Client disconnected before sending its whole request (${safeLine(String(req.method), 10)} ${safeLine(String(req.url), 80)})`);
+          console.log(`[TeamClaude] Client disconnected before sending its whole request (${safeLine(String(req.method), 10)} ${safeLine(String(req.url), 80)})${ofClient(req.tcClient)}`);
         } catch { /* a broken console must not stop the recovery below */ }
       } else {
         reportFailure('[TeamClaude] Unhandled error:', err);
@@ -5402,7 +5495,7 @@ async function relayOnClientCredential(req, res, upstream, sx, route, ctx) {
     const code = /** @type {{ code?: string }|null} */ (err)?.code;
     if (code === 'TEAMCLAUDE_CLIENT_GONE') { ctx.abandoned = true; ctx.status = 499; return; }
     const overloaded = code === 'TEAMCLAUDE_UPSTREAM_OVERLOADED';
-    console.error('[TeamClaude] Client-credential relay error:', describeConnectError(err));
+    console.error(`[TeamClaude] Client-credential relay error: ${describeConnectError(err)}${ofClient(ctx.client)}`);
     ctx.status = overloaded ? 503 : 502;
     if (!res.headersSent && !clientGone(res)) {
       res.writeHead(ctx.status, overloaded
@@ -5866,7 +5959,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     (ctx.unrenewedAccounts ??= new Set()).add(account);
     (ctx.unrenewed ??= new Set()).add(account.name);
     ctx.tried.add(account);
-    console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": token expired and not renewed; not sending it upstream`);
+    console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": token expired and not renewed; not sending it upstream${ofClient(ctx.client)}`);
     if (ctx.pinnedIndex == null && retryCount < maxRetries) {
       return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
@@ -6625,7 +6718,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         ctx.serverErrorHopped = true;
         ctx.hopTo = alt;
         ctx.tried.add(account);
-        console.log(`[TeamClaude] Upstream ${upstreamRes.status} on "${account.name}" — failing over once to "${alt.name}"`);
+        console.log(`[TeamClaude] Upstream ${upstreamRes.status} on "${account.name}" — failing over once to "${alt.name}"${ofClient(ctx.client)}`);
         if (clientGone(res)) { ctx.abandoned = true; return; }
         return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
       }
@@ -6845,7 +6938,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
           ctx.streamFailureHopped = true;
           ctx.hopTo = alt;
           ctx.tried.add(account);
-          console.log(`[TeamClaude] Stream failed inside a ${upstreamRes.status} on "${account.name}" (${peeked.failureCode}) — failing over once to "${alt.name}"`);
+          console.log(`[TeamClaude] Stream failed inside a ${upstreamRes.status} on "${account.name}" (${peeked.failureCode}) — failing over once to "${alt.name}"${ofClient(ctx.client)}`);
           if (clientGone(res)) { ctx.abandoned = true; return; }
           return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
         }
@@ -6865,7 +6958,19 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
 
     // Build response headers (see relayableHeaders). updateQuota above already
     // saw the full header set.
-    const responseHeaders = relayableHeaders(upstreamRes.headers, ctx);
+    let responseHeaders = relayableHeaders(upstreamRes.headers, ctx);
+    // The pool's verdict, not this seat's (see poolUnifiedHeaders): while the
+    // request's family has a live seat, the client is told `allowed` with no
+    // per-seat reset or warning. Counted only when a unified header is present,
+    // and after updateQuota above, so this seat's own response is in the count.
+    // A hard pin (/tc-acct/, TC_ACCT, `switch --session`) is left alone: rotation
+    // cannot move it, so its seat's own limit is the true one for it.
+    if (upstreamRes.status < 400
+        && ctx.pinnedIndex == null
+        && Object.keys(responseHeaders).some((k) => k === POOL_STATUS_HEADER || isPoolDroppedHeader(k))
+        && accountManager.liveSeatsForModel(ctx.model) > 0) {
+      responseHeaders = poolUnifiedHeaders(responseHeaders);
+    }
 
     // A headerless stream is told it is one (see `streamAssumed` above).
     if (streamAssumed) responseHeaders['content-type'] = contentType;
@@ -6965,15 +7070,15 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // of rotation briefly so the requests behind this one do not each pay the
     // same connect failure, and fail this one over below (isTransientUpstreamError).
     const routingFailed = isRoutingFailure(err);
-    if (clientLeft) console.log(`[TeamClaude] Client disconnected while waiting on "${account.name}" — upstream request cancelled`);
-    else if (overloaded) console.error(`[TeamClaude] Upstream admission queue full (${describeConnectError(err)}) — 503 to the client, no account rotation`);
+    if (clientLeft) console.log(`[TeamClaude] Client disconnected while waiting on "${account.name}" — upstream request cancelled${ofClient(ctx.client)}`);
+    else if (overloaded) console.error(`[TeamClaude] Upstream admission queue full (${describeConnectError(err)}) — 503 to the client, no account rotation${ofClient(ctx.client)}`);
     else if (routingFailed) {
       const until = accountManager.markRoutingFailed(account.index);
       const hold = until ? `; out of rotation for ${Math.max(1, Math.round((until - Date.now()) / 1000))}s` : '';
       // err.message, not describeConnectError: that prefers the cause, which
       // is the bare socket error and does not say a routing proxy was involved.
-      console.error(`[TeamClaude] Routing proxy failed for account "${safeLine(account.name, 64)}" (${describeRouting(account.routing) || 'routing'}): ${safeLine(err instanceof Error ? err.message : String(err), 300)}${hold}`);
-    } else console.error(`[TeamClaude] Upstream error (account "${account.name}"):`, describeConnectError(err));
+      console.error(`[TeamClaude] Routing proxy failed for account "${safeLine(account.name, 64)}" (${describeRouting(account.routing) || 'routing'}): ${safeLine(err instanceof Error ? err.message : String(err), 300)}${hold}${ofClient(ctx.client)}`);
+    } else console.error(`[TeamClaude] Upstream error (account "${account.name}"): ${describeConnectError(err)}${ofClient(ctx.client)}`);
 
     logRequestHead();
     const l = getLog();

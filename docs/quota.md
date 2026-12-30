@@ -73,7 +73,7 @@ dreamteam's `quota_resume` reads two texts, so their shape is a contract.
 
 Changing either text changes what every lane does at a wall: change `quota_resume`'s patterns (`ERR`, `RESET`, `FAILOVER`) and its tests in the same wave.
 
-`GET /teamclaude/events` (fork) lists the last 300 routing decisions as JSON, newest last: `{ts, kind, text}`. Kinds are `switch`, `rebalance`, `refresh-routing`, `window-start`, `window-spent`, `session-reset`, `near-limit`, `stagger`, `keep-warm`, `threshold`, `account`, `reauth`, `quota-429` and `exhausted`. Filter with `?since=<ISO>&kind=<kind>&limit=<n>`. It takes the same key as `/teamclaude/status` and is kept in memory, so a restart empties it.
+`GET /teamclaude/events` (fork) lists the last 300 routing decisions as JSON, newest last: `{ts, kind, text}`. Kinds are `switch`, `rebalance`, `refresh-routing`, `window-start`, `window-spent`, `session-reset`, `near-limit`, `stagger`, `keep-warm`, `threshold`, `account`, `reauth`, `quota-429` and `exhausted`. Filter with `?since=<ISO>&kind=<kind>&limit=<n>`. It takes the same key as `/teamclaude/status` and is kept in memory, so a restart empties it. A client key (`proxy.clientKeys`) never gets the `reauth`, `account`, `threshold` and `exhausted` kinds, whose lines name their caller (another client's key, an SSO user); they are dropped before `kind` and `limit` (Flow aa3b789d). The operator gets every kind.
 
 The optional quota probe also fills missing tier metadata on its first successful refresh. Tier metadata is persisted with observed quota in `teamclaude.state.json`, so it survives subsequent restarts.
 

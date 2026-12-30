@@ -960,3 +960,83 @@ test('RUNWAY: each reading is stamped when its host is read: a slow host before 
   assert.match(check(g, { CHECK_STATE_DIR: fresh(), CHECK_DISK_NOW: `@${clk}` }).line, /^CHECK gate-host-disk fail · bad clock/);
   assert.deepEqual(sshCalls(g), [], 'ssh ran');
 });
+
+// Flow 5b1015ba (Sen 2026-12-30 06:18): serialhub had 20.6 G free at the hourly 05:41 reading and 7 G at 06:14, and
+// the CHECK said nothing until the next hour. The reading is cheap (one df per host; consumers are read only at warn
+// or worse), so it runs every few minutes: the timer's worst gap between two runs is at most 5 min.
+const timerText = () => readFileSync(join(import.meta.dirname, '..', 'scripts', 'checks', 'systemd', 'teamclaude-check-gate-host-disk.timer'), 'utf8');
+// the longest time between two runs the timer allows, in seconds: the largest gap between the minutes OnCalendar
+// names (a `*:M` or `*:M/S` hour pattern; anything else is refused), plus AccuracySec (systemd's default is 1 min)
+// and RandomizedDelaySec (either may delay a run, never bring it forward)
+const sec = (v) => { const m = /^(\d+)(s|min|m)?$/.exec(v.trim()); assert.ok(m, `a time span this test reads: ${v}`); return Number(m[1]) * (m[2] === 'min' || m[2] === 'm' ? 60 : 1); };
+function worstGap(text) {
+  const keys = [...text.matchAll(/^(\w+)=(.*)$/gm)].map((m) => [m[1], m[2]]);
+  const get = (k) => keys.filter(([n]) => n === k).map(([, v]) => v);
+  assert.deepEqual(get('OnUnitActiveSec'), [], 'one schedule: OnCalendar');
+  const cal = get('OnCalendar');
+  assert.equal(cal.length, 1, 'exactly one OnCalendar');
+  const m = /^\*:(\d{1,2})(?:\/(\d{1,2}))?$/.exec(cal[0]);
+  assert.ok(m, `an hour pattern this test reads: ${cal[0]}`);
+  const start = Number(m[1]); const step = m[2] === undefined ? 60 : Number(m[2]);
+  const mins = []; for (let x = start; x < 60; x += step) mins.push(x);
+  let gap = 0; for (let i = 0; i < mins.length; i++) gap = Math.max(gap, ((mins[(i + 1) % mins.length] - mins[i] + 59) % 60) + 1);
+  const acc = get('AccuracySec'); const rnd = get('RandomizedDelaySec');
+  return gap * 60 + (acc.length ? sec(acc[0]) : 60) + (rnd.length ? sec(rnd[0]) : 0);
+}
+test('CADENCE: the timer runs the CHECK at least every 5 min: a 20 G to 7 G fall is read within 5 min, not at the next hour', () => {
+  // the instrument first: an hourly timer (master before this row) is read as a 61 min gap, a 4 min one as 4 min 15 s
+  assert.equal(worstGap('[Timer]\nOnCalendar=*:41\nPersistent=true\nRandomizedDelaySec=60\n'), 62 * 60);
+  assert.equal(worstGap('[Timer]\nOnCalendar=*:1/4\nAccuracySec=15s\n'), 4 * 60 + 15);
+  assert.equal(worstGap('[Timer]\nOnCalendar=*:0/7\nAccuracySec=1s\n'), 7 * 60 + 1);   // :56 to :00 is the short gap, 7 min the long
+  const w = worstGap(timerText());
+  assert.ok(w <= 300, `the timer allows ${w} s between runs (at most 300)`);
+  assert.match(timerText(), /^Persistent=true$/m);
+});
+test('CADENCE: the line names the cadence the timer runs at, and the service ends before two runs could pile up', () => {
+  const f = fleet({ gpu0: { free: 56 * G } });
+  const line = check(f).line;
+  assert.match(line, / · next run in 4 min · owner teamclaude lane$/, line);
+  assert.match(timerText(), /^OnCalendar=\*:1\/4$/m);
+  const svc = readFileSync(join(import.meta.dirname, '..', 'scripts', 'checks', 'systemd', 'teamclaude-check-gate-host-disk.service'), 'utf8');
+  assert.match(svc, /^TimeoutStartSec=1000$/m, 'three hosts at 300 s each still fit (a run still going is never started twice)');  const doc = readFileSync(join(import.meta.dirname, '..', 'docs', 'CHECKS.md'), 'utf8');
+  const row = doc.split('\n').find((l) => l.startsWith('| `gate-host-disk` |'));
+  assert.ok(row, 'the CHECKS.md table row');
+  assert.match(row, /\| every 4 min \(:01, :05 \.\.\. :57\) \|/, row);
+  assert.doesNotMatch(row, /hourly/);
+});
+test('CADENCE: readings 4 min apart still give the runway: the reading it rates from is kept until it is 10 min old', () => {
+  // 40 G, then 37 G 4 min later (no rate yet: under 10 min), then 34 G 8 min after the first and 31 G at 12 min.
+  // Each run replacing the stored reading (master) would leave only a 4-minute-old one, and never rate a fall.
+  const state = fresh(); const free = join(state, 'gate-host-disk.free');
+  seed(state, T0, { gpu0: { free: 40 * G } });
+  const at = (t, g) => check(fleet({ gpu0: { free: g * G } }), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(t), CHECK_DISK_DIRS: '~/.cache' }).line;
+  assert.match(at(T0 + 240, 37), /^CHECK gate-host-disk ok · gpu0 37\.0G free, at /);
+  assert.equal(readFileSync(free, 'utf8'), `gpu0 ${T0} ${40 * G}\n`, 'the 4-minute reading replaced the one a rate needs');
+  assert.match(at(T0 + 480, 34), /^CHECK gate-host-disk ok · gpu0 34\.0G free, at /);
+  assert.equal(readFileSync(free, 'utf8'), `gpu0 ${T0} ${40 * G}\n`);
+  // 9 G in 720 s is 45 G/h: the 10 G floor in about 28 min
+  const c = at(T0 + 720, 31);
+  assert.match(c, /^CHECK gate-host-disk warn · gpu0 31\.0G free: no consumer read, falling 45\.0G\/h \(10G floor in about 28 min\), at /, c);
+  // a reading 10 min old or more is replaced, so the next rate is taken from this one, never from an hour ago
+  assert.equal(readFileSync(free, 'utf8'), `gpu0 ${T0 + 720} ${31 * G}\n`);
+});
+test('CADENCE: a run every 4 min reads consumers only at warn or worse; the 06:14 fall to 7 G is a fail on the next run', () => {
+  const state = fresh();
+  seed(state, T0, { serialhub: { free: 30 * G } });
+  const img = [{ id: 1, repo: 'r', size: '1GB' }];
+  const at = (t, g) => { const f = fleet({ serialhub: { free: g * G, docker: img, du: { '~/.cache': 2 * G } } });
+    return { f, line: check(f, { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(t), CHECK_DISK_DIRS: '~/.cache' }).line }; };
+  // above the warn line, falling slowly: one df per host per run, nothing else
+  for (const [i, g] of [[1, 29.9], [2, 29.8]]) {
+    const r = at(T0 + 240 * i, g);
+    assert.match(r.line, /^CHECK gate-host-disk ok · /, r.line);
+    assert.equal(ranDu(r.f, 'serialhub'), false, `run ${i}: du ran above the warn line`);
+    assert.deepEqual(dockerCalls(r.f, 'serialhub'), [], `run ${i}: docker ran above the warn line`);
+  }
+  const w = at(T0 + 720, 20.6);
+  assert.match(w.line, /^CHECK gate-host-disk warn · serialhub 20\.6G free, under 25G: ~\/\.cache 2\.0G, docker images 1\.0G/, w.line);
+  assert.ok(ranDu(w.f, 'serialhub') && dockerCalls(w.f, 'serialhub').length >= 2, 'a warn reads the consumers');
+  const x = at(T0 + 960, 7);
+  assert.match(x.line, /^CHECK gate-host-disk fail · serialhub 7\.0G free, under 10G: ~\/\.cache 2\.0G, docker images 1\.0G/, x.line);
+  assert.ok(ranDu(x.f, 'serialhub'), 'a fail reads the consumers');
+});

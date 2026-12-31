@@ -299,6 +299,7 @@ yaml_flag() { # owner/repo path base-sha head-sha -> nodep|dep
 GH_TIMEOUT=${CHECK_SCAN_GH_TIMEOUT:-60}
 gh_read() { # gh api args -> its output; without the proxy, under GH_TIMEOUT, tried twice. Fails with the reason in
   # $tmp/gh.why: gh's first error line (quoted spans and scheme://... words dropped, as in fetch_one) or the timeout.
+  # A URL stops at a ')' too, so "Bad Gateway (https://...)" leaves "()", which goes (else a lone "(" was left).
   # A failed try's output is never kept (row 6680d717: the 12-31 06:44 run said only "open PRs unreadable").
   local _ rc
   for _ in 1 2; do
@@ -307,7 +308,7 @@ gh_read() { # gh api args -> its output; without the proxy, under GH_TIMEOUT, tr
   done
   if [ "$rc" = 124 ]; then echo "timed out after $GH_TIMEOUT s"
   else { grep -m1 '[^[:space:]]' "$tmp/gh.err" || echo "exit $rc"; } \
-    | sed -E "s/'[^']*'//g; s#[A-Za-z][A-Za-z0-9+.-]*://[^ ]*##g; s/[(] *[)]//g" | clean | tr -s ' ' | sed 's/ *$//' | cut -c1-100
+    | sed -E "s/'[^']*'//g; s#[A-Za-z][A-Za-z0-9+.-]*://[^ )]*##g; s/[(] *[)]//g" | clean | tr -s ' ' | sed 's/ *$//' | cut -c1-100
   fi >"$tmp/gh.why"
   return 1
 }

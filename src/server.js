@@ -52,6 +52,8 @@ import { envVar, legacyControlUrl } from './brand.js';
 import { parseRequestJson } from './request-json.js';
 import { createDrainState, DRAIN_RETRY_AFTER_SECONDS } from './drain.js';
 import { CALLER_KINDS } from './routing-events.js';
+import { getCallbackAuthPath } from './callback-auth.js';
+import { refuseOffhost } from './offhost-refusal.js';
 import { isIP } from 'node:net';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
@@ -932,6 +934,8 @@ export function callerView(client, sso = null, scope = undefined) {
  *   in one that resolves their stand-in hosts.
  */
 export function createProxyServer(accountManager, config, hooks = {}, sx = null, clientUsage = null, dimensionUsage = null, { bindHost = null, requestLedger = null, drain: sharedDrain = null, dialLookup = undefined } = {}) {
+  // Checked here as well as by the CLI: whatever starts a listener, it is made here.
+  refuseOffhost({ args: process.argv.slice(2), env: process.env, config, syncFile: getCallbackAuthPath() });
   const boundHost = () => bindHost || config.proxy?.host;
   // POST /teamclaude/drain flips it; the plain, TLS and MITM listeners all check and count against it.
   const drain = sharedDrain ?? createDrainState();

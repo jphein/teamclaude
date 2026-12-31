@@ -10,7 +10,7 @@ It is a **self-hosted local proxy**. You run it on your own machine, it holds *y
 
 Two things it has never been for, on any provider:
 
-- **Sharing accounts between people.** Not a pool for a group, a family or a company, and not something to resell access through. If several people need the tool, each uses their own subscription, or the organization buys the plan or API access made for that. Features such as `proxy.clientKeys`, a non-loopback `proxy.host` and the callback.net token sync exist so that *your* machines and agents can reach *your* proxy; none of them is a way to hand the pool to someone else.
+- **Sharing accounts between people.** Not a pool for a group, a family or a company, and not something to resell access through. If several people need the tool, each uses their own subscription, or the organization buys the plan or API access made for that. Features such as `proxy.clientKeys` and a non-loopback `proxy.host` exist so that *your* machines and agents can reach *your* proxy; neither is a way to hand the pool to someone else.
 - **Driving a subscription from another harness.** Claude accounts serve Claude Code; Codex accounts serve the Codex CLI. The proxy is not a bridge that lets a different client spend a subscription login.
 
 ## The same stance for every provider

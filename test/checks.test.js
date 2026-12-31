@@ -240,6 +240,18 @@ test('pool-quota: the proxy switches 5 hours at 100 %: a seat at 5h 98 %, week 6
   assert.doesNotMatch(r.line, /proxy reports|reads it|unreadable/, r.line);
 });
 
+test('pool-quota: a week-spent seat\'s return reads the proxy\'s 5h threshold, not a copy of the old 97 %', () => {
+  // the week resets first (wk), its 5 hours later (f5): the return waits for f5 only when the 5 hours are full by the
+  // proxy's own unified5h, so a fixed 0.97 is wrong both ways: at 100 % a 98 % 5h does not delay the return, at 93 %
+  // a 95 % 5h does
+  const wk = NOW + 2 * PQH, f5 = NOW + 6 * PQH;
+  const spent = (five) => at(at(seat('sp', five, 1), 'weeklyShared', wk), 'fiveHour', f5);
+  let r = pq(quota(0.4, 0.3, [seat('a', 0.1, 0.2), spent(0.98)]), {}, { ...LIVE_1228, accounts: [] });
+  assert.match(r.line, new RegExp(`week-spent, back: sp ${hm(wk)}; `), `5h switch at 100 %: a 98 % 5h does not hold the return: ${r.line}`);
+  r = pq(quota(0.4, 0.3, [seat('a', 0.1, 0.2), spent(0.95)]), {}, { switchThreshold: 0.93, switchThresholds: { default: 0.93 }, accounts: [] });
+  assert.match(r.line, new RegExp(`week-spent, back: sp ${hm(f5)}; `), `5h switch at 93 %: a 95 % 5h holds the return to its reset: ${r.line}`);
+});
+
 test('pool-quota: the proxy switches 5 hours at 97 %: the same seat is 5h-full (serving 0, a wall)', () => {
   const pool = quota(0.4, 0.3, [at(seat('s1', 0.98, 0.6), 'fiveHour', NOW + PQH)]);
   const r = pq(pool, {}, { switchThreshold: 0.93, switchThresholds: { default: 0.93, unified7d: 1, unified5h: 0.97 }, accounts: [] });

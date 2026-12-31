@@ -204,15 +204,23 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 - **Cadence** (Flow 5b1015ba). The timer runs it every 4 min, at :01, :05 ... :57, with `AccuracySec=15s` and no
   random delay, so two runs are at most 4 min 15 s apart (test: CADENCE). It was hourly at :41 until serialhub fell
   from 20.6 G free (05:41) to 7 G (06:14) on 2026-12-30 between two readings. The cheap part, one `df` per host, runs
-  every time; the consumer read (docker, `du`) runs only on a host at warn or worse, so a host below the warn line has
-  its consumers read every run, each read bounded and at idle I/O priority. A run that is still going when the timer
+  every time; the consumer read (docker, `du`) runs only on a host at warn or worse, and at most once an hour per host
+  (below). A run that is still going when the timer
   fires again is not started twice (a oneshot service). The summary calls the result stale after 20 min: one run
   reading three hung hosts takes about 16 min. The 2-min `plan-gate-hosts` reading was looked at and not used: its
   disk figure is heavy-run's `df` of the filesystem its queue command runs in (the home dir, not `/` by contract) in
   0.1 G steps, in another project's data file; the check's own ssh already reads `/` with one `df`, so the faster
   cadence adds no ssh connection of a new kind.
 - **What it reads.** On each host, `df -Pk /`: the Available column, the space a non-root build can use.
-- **When it reads consumers.** Only on a host under the warn line, so a healthy run costs one `df` per host. Each
+- **When it reads consumers.** Only on a host under the warn line, so a healthy run costs one `df` per host, and at
+  most once every `CHECK_DISK_CONSUMERS_MIN` minutes (60) per host (#251 C1: at the 4-min cadence the read ran 15
+  times an hour on exactly the hosts that are tight, 66 to 103 s a run). A host is read again sooner only when its
+  level worsens into a worse band: runway, then under 25 G, then under 10 G. In between, the line repeats the last
+  read's top three and its notes, and says when it was taken: `~/.cache 9.0G (consumers at 10:42)`. The reads are
+  kept in `<state>/gate-host-disk.consumers`, one tab-separated line per host (host, epoch, band 1-3, note flags, up
+  to three KiB/label pairs), under the readings' lock and read as strictly as they are. Each label must be one the
+  probe prints. A missing, corrupt, duplicated or future entry, or a run without the lock, reads now (test:
+  CONSUMERS). Each
   consumer read is bounded (`timeout` with a KILL 5 s later) and runs at nice 15 and idle I/O priority (`ionice
   -c3`); a host without ionice says "(no idle I/O priority)". For docker that priority is the client's: the work
   the running daemon does for it runs at the daemon's own priority. They are:

@@ -1,0 +1,9 @@
+[Unit]
+Description=usage-line timer (daily 08:00, before the lead's 08:11 pass)
+
+[Timer]
+OnCalendar=*-*-* 08:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

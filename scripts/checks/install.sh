@@ -4,8 +4,9 @@
 # Every file is extracted into a staging directory and checked first; only a complete payload is
 # published (scripts to ~/.local/libexec/teamclaude-checks/, units to ~/.config/systemd/user/), each
 # file moved into place. A commit missing any file publishes nothing. The reviewed claude wrapper
-# goes beside the scripts as the reference proxy-wrapper compares each host's wrapper against.
-# Rollback: systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,models-feed,security-scan,proxy-creds,local-model-share}.timer
+# goes beside the scripts as the reference proxy-wrapper compares each host's wrapper against, and so does
+# the daily usage line (scripts/usage-line.mjs, not a check: its own timer at 08:00, Flow 5ae86d30).
+# Rollback: systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,models-feed,security-scan,proxy-creds,usage-sample,usage-ledger,master-red,request-pull,gate-host-disk,local-model-share,usage-line}.timer
 set -euo pipefail
 [ $# -eq 1 ] || { echo "usage: scripts/checks/install.sh <commit>" >&2; exit 22; }
 cd "$(dirname "$0")/../.."
@@ -111,8 +112,9 @@ for f in "${scripts[@]}"; do
   git show "$sha:scripts/checks/$f" > "$stage/lib/$f" || { echo "install.sh: $f missing at $sha; nothing installed" >&2; exit 4; }
 done
 git show "$sha:scripts/claude-wrapper.sh" > "$stage/lib/claude-wrapper.sh" || { echo "install.sh: claude-wrapper.sh missing at $sha; nothing installed" >&2; exit 4; }
+git show "$sha:scripts/usage-line.mjs" > "$stage/lib/usage-line.mjs" || { echo "install.sh: usage-line.mjs missing at $sha; nothing installed" >&2; exit 4; }
 # exactly these units (two per check), nothing more: an extra file is refused, not installed or enabled
-checks=(pool-quota proxy-wrapper forge-keys fable-use resets-banked forge-models models-feed security-scan proxy-creds usage-sample usage-ledger master-red request-pull gate-host-disk local-model-share)
+checks=(pool-quota proxy-wrapper forge-keys fable-use resets-banked forge-models models-feed security-scan proxy-creds usage-sample usage-ledger master-red request-pull gate-host-disk local-model-share usage-line)
 want_units=(); timers=()
 for n in "${checks[@]}"; do want_units+=("teamclaude-check-$n.service" "teamclaude-check-$n.timer"); timers+=("teamclaude-check-$n.timer"); done
 have_units=$(git ls-tree --name-only "$sha" scripts/checks/systemd/ | xargs -rn1 basename | sort)
@@ -130,6 +132,7 @@ for f in "$stage"/lib/*.sh; do bash -n "$f" || { echo "install.sh: $(basename "$
 node --check "$stage/lib/forge-models.mjs" 2>/dev/null || { echo "install.sh: forge-models.mjs does not parse; nothing installed" >&2; exit 4; }
 node --check "$stage/lib/usage-sample.mjs" 2>/dev/null || { echo "install.sh: usage-sample.mjs does not parse; nothing installed" >&2; exit 4; }
 node --check "$stage/lib/models-feed.mjs" 2>/dev/null || { echo "install.sh: models-feed.mjs does not parse; nothing installed" >&2; exit 4; }
+node --check "$stage/lib/usage-line.mjs" 2>/dev/null || { echo "install.sh: usage-line.mjs does not parse; nothing installed" >&2; exit 4; }
 node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$stage/lib/forge-direct.json" 2>/dev/null \
   || { echo "install.sh: forge-direct.json is not JSON; nothing installed" >&2; exit 4; }
 # quiesce: stop the timers and wait for a running check to finish, so no check runs while its files

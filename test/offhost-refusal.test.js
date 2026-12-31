@@ -210,7 +210,10 @@ for (const signedIn of [undefined, true]) {
     assert.deepEqual(sent, []);
     if (signedIn) return;
     // Not signed in, a token refresh is the plain one: the seats still renew.
-    assert.equal(await make().coordinateRefresh(/** @type {any} */ (account), /** @type {any} */ (async () => 'renewed')), 'renewed');
+    const renewed = { accessToken: 'at-3', refreshToken: 'rt-3', expiresAt: 4102444800000 };
+    const got = await make().coordinateRefresh(/** @type {any} */ (account), /** @type {any} */ (async () => renewed));
+    assert.deepEqual({ accessToken: got.accessToken, refreshToken: got.refreshToken, expiresAt: got.expiresAt }, renewed);
+    assert.deepEqual(sent, []);
   });
 }
 

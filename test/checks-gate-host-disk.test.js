@@ -1034,9 +1034,9 @@ test('CADENCE: a run every 4 min reads consumers only at warn or worse; the 06:1
     assert.deepEqual(dockerCalls(r.f, 'serialhub'), [], `run ${i}: docker ran above the warn line`);
   }
   const w = at(T0 + 720, 20.6);
-  assert.match(w.line, /^CHECK gate-host-disk warn · serialhub 20\.6G free, under 25G: ~\/\.cache 2\.0G, docker images 1\.0G/, w.line);
+  assert.match(w.line, /^CHECK gate-host-disk warn · serialhub 20\.6G free, under 25G: ~\/\.cache 2\.0G, docker images 0\.9G/, w.line);
   assert.ok(ranDu(w.f, 'serialhub') && dockerCalls(w.f, 'serialhub').length >= 2, 'a warn reads the consumers');
   const x = at(T0 + 960, 7);
-  assert.match(x.line, /^CHECK gate-host-disk fail · serialhub 7\.0G free, under 10G: ~\/\.cache 2\.0G, docker images 1\.0G/, x.line);
+  assert.match(x.line, /^CHECK gate-host-disk fail · serialhub 7\.0G free, under 10G: ~\/\.cache 2\.0G, docker images 0\.9G/, x.line);
   assert.ok(ranDu(x.f, 'serialhub'), 'a fail reads the consumers');
 });

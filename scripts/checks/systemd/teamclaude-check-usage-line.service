@@ -1,0 +1,11 @@
+[Unit]
+Description=usage-line: the daily seat and API usage line for the 08:11 pass (teamclaude docs/CHECKS.md)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env node %h/.local/libexec/teamclaude-checks/usage-line.mjs
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+# one quota read from the local proxy and two small files; it always exits 0
+TimeoutStartSec=120
+Nice=10

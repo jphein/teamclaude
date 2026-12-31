@@ -8,6 +8,7 @@ import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync, readdirS
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fresh, run, LINE } from '../test-helpers/checks-harness.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 const G = 1024 * 1024; // KiB per GiB
 const SIZE = 120 * G;
@@ -20,8 +21,14 @@ function exe(f, body) { writeFileSync(f, `#!/bin/bash\n${body}\n`); chmodSync(f,
  * (build cache Size string), du: { dir: KiB, or a shell body that answers in du's place ($2 is the dir) } }.
  */
 const sha = (n) => `sha256:${String(n).repeat(64).slice(0, 64)}`;
+// Flow bc9dd414: a fleet's fixtures live in their own short private dir (0700, removed at exit), whatever TMPDIR is.
+// The rows put absolute dirs under a fixture home into CHECK_DISK_DIRS, which the check caps at 100 chars, so under a
+// long TMPDIR (a gate's run dir) they read "bad dir entry" and failed.
+const SHORT = tmpDirSync('/tmp/tcd-');
+let fixtures = 0;
+const fixture = () => { const d = join(SHORT, `f${fixtures++}`); mkdirSync(d, { recursive: true }); return d; };
 function fleet(spec) {
-  const d = fresh();
+  const d = fixture();
   for (const [h, s] of Object.entries(spec)) {
     const bin = join(d, 'bin', h); const home = join(d, 'home', h);
     mkdirSync(bin, { recursive: true }); mkdirSync(home, { recursive: true });

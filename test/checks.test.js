@@ -783,6 +783,14 @@ test('units: every check has a service and a timer; services run the installed c
   // the ledger's sampler is node, every 5 minutes
   assert.match(readFileSync(join(C, 'systemd', 'teamclaude-check-usage-sample.service'), 'utf8'), /^ExecStart=\/usr\/bin\/env node %h\/\.local\/libexec\/teamclaude-checks\/usage-sample\.mjs$/m);
   assert.match(readFileSync(join(C, 'systemd', 'teamclaude-check-usage-sample.timer'), 'utf8'), /^OnCalendar=\*:00\/5$/m);
+  // the daily usage line (#226) is node, daily at 08:00 before the lead's 08:11 pass, and catches up after a missed day
+  const ul = readFileSync(join(C, 'systemd', 'teamclaude-check-usage-line.service'), 'utf8');
+  assert.match(ul, /^ExecStart=\/usr\/bin\/env node %h\/\.local\/libexec\/teamclaude-checks\/usage-line\.mjs$/m);
+  assert.match(ul, /^Environment=PATH=.*\/usr\/bin/m);
+  const ult = readFileSync(join(C, 'systemd', 'teamclaude-check-usage-line.timer'), 'utf8');
+  assert.match(ult, /^OnCalendar=\*-\*-\* 08:00:00$/m);
+  assert.match(ult, /^Persistent=true$/m);
+  assert.match(ult, /^WantedBy=timers\.target$/m);
 });
 
 // ---------- proxy-creds (Flow 0d1ee709: no client key in a proxy URL, nor the forwarder key out of its file, on any fleet host)

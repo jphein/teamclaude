@@ -20,8 +20,10 @@ export function repoAt(files) {
 export const payload = (omit = []) => {
   const files = {};
   for (const f of ['lib.sh', 'models-feed.sh', 'models-feed.mjs', 'pool-quota.sh', 'proxy-probe.sh', 'proxy-wrapper.sh', 'forge-keys.sh', 'fable-use.sh', 'resets-banked.sh', 'summary.sh', 'install.sh', 'forge-models.sh', 'forge-models.mjs', 'forge-direct.json', 'security-scan.sh', 'proxy-creds.sh', 'proxy-creds-probe.sh', 'compose-diff.py', 'usage-sample.mjs', 'usage-ledger.sh', 'master-red.sh', 'request-pull.sh', 'gate-host-disk.sh', 'gate-host-disk-probe.sh', 'local-model-share.sh']) if (!omit.includes(f)) files[`scripts/checks/${f}`] = readFileSync(join(C, f), 'utf8');
-  for (const n of ['pool-quota', 'proxy-wrapper', 'forge-keys', 'fable-use', 'resets-banked', 'forge-models', 'models-feed', 'security-scan', 'proxy-creds', 'usage-sample', 'usage-ledger', 'master-red', 'request-pull', 'gate-host-disk', 'local-model-share']) for (const ext of ['service', 'timer']) files[`scripts/checks/systemd/teamclaude-check-${n}.${ext}`] = readFileSync(join(C, 'systemd', `teamclaude-check-${n}.${ext}`), 'utf8');
+  for (const n of ['pool-quota', 'proxy-wrapper', 'forge-keys', 'fable-use', 'resets-banked', 'forge-models', 'models-feed', 'security-scan', 'proxy-creds', 'usage-sample', 'usage-ledger', 'master-red', 'request-pull', 'gate-host-disk', 'local-model-share', 'usage-line']) for (const ext of ['service', 'timer']) files[`scripts/checks/systemd/teamclaude-check-${n}.${ext}`] = readFileSync(join(C, 'systemd', `teamclaude-check-${n}.${ext}`), 'utf8');
   files['scripts/claude-wrapper.sh'] = NEW_WRAPPER;
+  // the daily usage line (#226) lives at scripts/usage-line.mjs and is installed beside the checks
+  files['scripts/usage-line.mjs'] = readFileSync(join(C, '..', 'usage-line.mjs'), 'utf8');
   return files;
 };
 export function install(repo, h) {

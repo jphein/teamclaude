@@ -65,6 +65,12 @@ Python tools that reach `api.anthropic.com` through `HTTPS_PROXY` meet TeamClaud
 - **Still failing on Python ≥ 3.13:** "Missing Authority Key Identifier". Python verifies in strict X.509 mode, and the MITM chain (CA issued 2026-06-23) predates #19, which added SKI/AKI only to certificates issued after it. The fix is reissuing the MITM CA with key identifiers. That is a planned migration: every MITM client trusts the current CA (familiar's and katana's `NODE_EXTRA_CA_CERTS`, the forwarder's lanes), so all must move to the new CA together.
 - **Not set anywhere yet:** `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` are not in any settings file. Setting them alone would not fix the review (strict mode, above).
 
+## Refused: callback.net
+
+No upstream commit reaches master unread: upstream syncs come only from a pinned, read upstream sha on a read branch, never upstream's moving master as a PR head. Anything that ships prompts, responses, account names or hostnames off-host is refused by code (fix/refuse-offhost-upload).
+
+That covers upstream's request-log upload (`--log-upload`) and its credential sync. See [accounts.md](accounts.md#syncing-accounts-across-machines-callbacknet).
+
 ## Adding a backend
 
 One adapter per idle slot, through the normal gates: fixtures from the provider's real replies, a red perturbation, one independent review (Foundry xreview for anything security-relevant), CI, deploy at zero in-flight. Then update the table above with the date measured.

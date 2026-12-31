@@ -1040,3 +1040,97 @@ test('CADENCE: a run every 4 min reads consumers only at warn or worse; the 06:1
   assert.match(x.line, /^CHECK gate-host-disk fail · serialhub 7\.0G free, under 10G: ~\/\.cache 2\.0G, docker images 0\.9G/, x.line);
   assert.ok(ranDu(x.f, 'serialhub'), 'a fail reads the consumers');
 });
+
+// #251 C1 (the 4-min cadence ran the consumer read 15 times an hour on the tight hosts): the df every run, the consumers
+// at most once an hour per host, sooner only when the level worsens into a worse band; between reads the line repeats
+// the last read and says when it was taken. A missing or corrupt entry reads (fails toward seeing).
+const CONS = (state) => join(state, 'gate-host-disk.consumers');
+const cadence = (state) => (t, g, extra = {}) => {
+  const f = fleet({ gpu0: { free: g * G, docker: [{ id: 1, repo: 'r', size: '1GB' }], du: { '~/.cache': 3 * G } } });
+  const line = check(f, { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(t), CHECK_DISK_DIRS: '~/.cache', ...extra }).line;
+  return { line, read: ranDu(f, 'gpu0') || dockerCalls(f, 'gpu0').length > 0 };
+};
+test('CONSUMERS: a host held at warn reads its consumers once inside the hour; the runs between repeat the read with its time', () => {
+  const state = fresh(); const at = cadence(state);
+  const a = at(T0, 18);
+  assert.ok(a.read, 'the first warn reads the consumers');
+  assert.match(a.line, /^CHECK gate-host-disk warn · gpu0 18\.0G free, under 25G: ~\/\.cache 3\.0G, docker images 0\.9G, at /, a.line);
+  for (const [i, g] of [[1, 17.8], [2, 17.6], [3, 17.4]]) {
+    const r = at(T0 + 240 * i, g);
+    assert.equal(r.read, false, `run ${i}: du or docker ran again inside the hour at the same level`);
+    assert.match(r.line, new RegExp(`^CHECK gate-host-disk warn · gpu0 ${g.toFixed(1).replace('.', '\\.')}G free, under 25G: ~/\\.cache 3\\.0G, docker images 0\\.9G \\(consumers at \\d\\d:\\d\\d\\), at `), r.line);
+  }
+  // the control: no state kept (a state dir per run) reads every run, as before
+  assert.ok(cadence(fresh())(T0 + 240, 17.8).read, 'a run with no entry did not read');
+});
+test('CONSUMERS: a worse band reads at once (runway -> under 25 G -> under 10 G); a better or equal one does not', () => {
+  const state = fresh(); const at = cadence(state);
+  assert.ok(at(T0, 18).read);
+  const f = at(T0 + 240, 9);
+  assert.ok(f.read, 'warn -> fail did not read the consumers');
+  assert.match(f.line, /^CHECK gate-host-disk fail · gpu0 9\.0G free, under 10G: ~\/\.cache 3\.0G, docker images 0\.9G, at /, f.line);
+  const g = at(T0 + 480, 8.5);
+  assert.equal(g.read, false, 'fail -> fail read again inside the hour');
+  assert.match(g.line, /under 10G: ~\/\.cache 3\.0G, docker images 0\.9G \(consumers at \d\d:\d\d\), at /, g.line);
+  const b = at(T0 + 720, 15);
+  assert.equal(b.read, false, 'fail -> warn (better) read again inside the hour');
+  assert.match(b.line, /^CHECK gate-host-disk warn · gpu0 15\.0G free, under 25G: ~\/\.cache 3\.0G, docker images 0\.9G \(consumers at /, b.line);
+  // runway (band 1) -> under 25 G (band 2): 40 G, then 28 G an hour later warns by its runway and reads; 24 G 4 min on reads
+  const s2 = fresh(); const at2 = cadence(s2);
+  assert.equal(at2(T0, 40).read, false);
+  const r = at2(T0 + 3600, 28);
+  assert.ok(r.read && /falling/.test(r.line), r.line);
+  const w = at2(T0 + 3840, 24);
+  assert.ok(w.read, 'runway -> under 25 G did not read the consumers');
+  assert.doesNotMatch(w.line, /consumers at/, w.line);
+});
+test('CONSUMERS: a read an hour or more after the last one reads again; 1 s short of it does not', () => {
+  const s1 = fresh(); const a = cadence(s1);
+  assert.ok(a(T0, 18).read);
+  assert.equal(a(T0 + 3599, 18).read, false, 'read again before the hour');
+  const s2 = fresh(); const b = cadence(s2);
+  assert.ok(b(T0, 18).read);
+  const r = b(T0 + 3600, 18);
+  assert.ok(r.read, 'no read after the hour');
+  assert.doesNotMatch(r.line, /consumers at/, r.line);
+  // CHECK_DISK_CONSUMERS_MIN sets the interval; a bad value fails the run before any ssh
+  const s3 = fresh(); const c = cadence(s3);
+  assert.ok(c(T0, 18, { CHECK_DISK_CONSUMERS_MIN: '10' }).read);
+  assert.ok(c(T0 + 600, 18, { CHECK_DISK_CONSUMERS_MIN: '10' }).read, 'the 10-minute interval did not read at 10 min');
+  for (const bad of ['0', '1441', 'x', '-5']) {
+    assert.match(c(T0 + 900, 18, { CHECK_DISK_CONSUMERS_MIN: bad }).line, /^CHECK gate-host-disk fail · bad consumer interval/, bad);
+  }
+});
+test('CONSUMERS: a missing, corrupt, duplicated, future or foreign entry reads (fails toward seeing); a valid one does not', () => {
+  const valid = `gpu0\t${T0}\t2\t-\t${3 * G}\t~/.cache\n`;
+  const run1 = (content, opts = {}) => {
+    const state = fresh();
+    if (opts.link) { writeFileSync(join(state, 'real'), content); symlinkSync(join(state, 'real'), CONS(state)); }
+    else if (content !== null) writeFileSync(CONS(state), content);
+    return cadence(state)(T0 + 240, 18);
+  };
+  const v = run1(valid);
+  assert.equal(v.read, false, 'the control: a valid entry 4 min old was read again');
+  assert.match(v.line, /under 25G: ~\/\.cache 3\.0G \(consumers at \d\d:\d\d\), at /, v.line);
+  const cases = {
+    missing: [null],
+    'empty file': [''],
+    'stamp not a number': [`gpu0\tx\t2\t-\t${3 * G}\t~/.cache\n`],
+    'stamp blank': [`gpu0\t\t2\t-\t${3 * G}\t~/.cache\n`],
+    'stamp in the future': [`gpu0\t${T0 + 9999}\t2\t-\t${3 * G}\t~/.cache\n`],
+    'bad band': [`gpu0\t${T0}\t7\t-\t${3 * G}\t~/.cache\n`],
+    'bad flags': [`gpu0\t${T0}\t2\tzz\t${3 * G}\t~/.cache\n`],
+    'odd pairs': [`gpu0\t${T0}\t2\t-\t${3 * G}\n`],
+    'a label not configured': [`gpu0\t${T0}\t2\t-\t${3 * G}\tregistry.example/team/app\n`],
+    unterminated: [valid.slice(0, -1)],
+    duplicated: [valid + valid],
+    'a NUL': [`gpu0\t${T0}\0\t2\t-\t${3 * G}\t~/.cache\n`],
+    'over 16 KiB': [valid + `#${'x'.repeat(17000)}\n`],
+    symlink: [valid, { link: true }],
+  };
+  for (const [name, [content, opts]] of Object.entries(cases)) {
+    const r = run1(content, opts);
+    assert.ok(r.read, `${name}: the entry was trusted and no read ran`);
+    assert.doesNotMatch(r.line, /consumers at/, `${name}: ${r.line}`);
+  }
+});

@@ -5,6 +5,8 @@
 # published (scripts to ~/.local/libexec/teamclaude-checks/, units to ~/.config/systemd/user/), each
 # file moved into place. A commit missing any file publishes nothing. The reviewed claude wrapper
 # goes beside the scripts as the reference proxy-wrapper compares each host's wrapper against.
+# Each timer keeps its enablement: a disabled one is updated but not enabled, a masked one stays masked, a new
+# one is enabled (Flow 396fabc5).
 # Rollback: systemctl --user disable --now teamclaude-check-{pool-quota,proxy-wrapper,forge-keys,fable-use,resets-banked,forge-models,models-feed,security-scan,proxy-creds,local-model-share}.timer
 set -euo pipefail
 [ $# -eq 1 ] || { echo "usage: scripts/checks/install.sh <commit>" >&2; exit 22; }
@@ -135,13 +137,25 @@ node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$stag
 # quiesce: stop the timers and wait for a running check to finish, so no check runs while its files
 # are half replaced (a check started mid-publish could load a new lib.sh with an old script)
 for n in "${checks[@]}"; do services+=("teamclaude-check-$n.service"); done
-# remember which timers run now (an unreadable state refuses before anything is stopped)
+# remember which timers run now and whether each is enabled (an unreadable state refuses before anything is
+# stopped). A timer keeps the enablement it had (Flow 396fabc5): one disabled on purpose (forge-models, off while
+# Azure spend is held) is installed and updated but never enabled or started, a masked one stays masked, and a new
+# one (not-found: never installed) is enabled.
+declare -A keep=()   # timer -> disabled | masked: this install does not enable it
+enable=()
 for t in "${timers[@]}"; do
   st=$($SYSTEMCTL --user is-active "$t" 2>/dev/null) || true
   case $st in
     active|activating|reloading) was_running+=("$t") ;;
     inactive|failed|unknown) ;;
     *) echo "install.sh: cannot read the state of $t (${st:-no answer}); nothing installed" >&2; exit 6 ;;
+  esac
+  en=$($SYSTEMCTL --user is-enabled "$t" 2>/dev/null) || true   # 1 = disabled or masked, 4 = not-found
+  case $en in
+    enabled|enabled-runtime|alias|static|indirect|linked|linked-runtime|not-found) enable+=("$t") ;;
+    disabled) keep[$t]=disabled ;;
+    masked|masked-runtime) keep[$t]=masked ;;
+    *) echo "install.sh: cannot read whether $t is enabled (${en:-no answer}); nothing installed" >&2; exit 6 ;;
   esac
 done
 quiesced=1
@@ -170,7 +184,13 @@ chmod 755 "$stage"/lib/*; chmod 644 "$stage"/units/*
 mkdir "$stage/old"
 # sources and destinations in two arrays (no delimiter, so any character in $HOME is fine)
 for f in "$stage"/lib/*; do srcs+=("$f"); dsts+=("$lib/$(basename "$f")"); done
-for f in "$stage"/units/*; do srcs+=("$f"); dsts+=("$units/$(basename "$f")"); done
+masked_links=()
+for f in "$stage"/units/*; do
+  b=$(basename "$f")
+  # a mask link in the unit directory is the mask itself: replacing it would unmask the timer, so it stays
+  if [ "${keep[$b]:-}" = masked ] && [ -L "$units/$b" ]; then masked_links+=("$b"); continue; fi
+  srcs+=("$f"); dsts+=("$units/$b")
+done
 for i in "${!dsts[@]}"; do
   dst=${dsts[$i]}
   if [ -e "$dst" ] || [ -L "$dst" ]; then
@@ -189,6 +209,16 @@ for i in "${!dsts[@]}"; do
   fi
 done
 $SYSTEMCTL --user daemon-reload
-$SYSTEMCTL --user enable --now "${timers[@]}"
+[ ${#enable[@]} -eq 0 ] || $SYSTEMCTL --user enable --now "${enable[@]}"
+# a disabled timer that was running before (started by hand) runs again, still not enabled
+restart=()
+for t in "${was_running[@]}"; do [ "${keep[$t]:-}" = disabled ] && restart+=("$t"); done
+[ ${#restart[@]} -eq 0 ] || $SYSTEMCTL --user start "${restart[@]}"
 finished=1
 echo "installed $(git rev-parse --short "$sha"): ${timers[*]}"
+for t in "${timers[@]}"; do
+  case ${keep[$t]:-} in
+    disabled) echo "kept disabled: $t (installed and updated, not enabled)" ;;
+    masked) echo "kept masked: $t (not enabled or started$(for b in "${masked_links[@]}"; do [ "$b" = "$t" ] && printf '; its mask link left in place'; done))" ;;
+  esac
+done

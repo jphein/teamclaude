@@ -24,8 +24,10 @@ export const payload = (omit = []) => {
   files['scripts/claude-wrapper.sh'] = NEW_WRAPPER;
   return files;
 };
+// every timer reads enabled unless a test's body answers is-enabled itself (as on a host where the checks run)
+export const ENABLED = '[ "$2" = is-enabled ] && { echo enabled; exit 0; }';
 export function install(repo, h) {
-  const fake = join(fresh(), 'systemctl'); writeFileSync(fake, `#!/bin/sh\necho "$@" >> '${join(h, 'systemctl.log')}'\n[ "$2" = is-active ] && { echo inactive; exit 3; }\nexit 0\n`); chmodSync(fake, 0o755);
+  const fake = join(fresh(), 'systemctl'); writeFileSync(fake, `#!/bin/sh\necho "$@" >> '${join(h, 'systemctl.log')}'\n[ "$2" = is-active ] && { echo inactive; exit 3; }\n${ENABLED}\nexit 0\n`); chmodSync(fake, 0o755);
   return spawnSync('bash', [join(repo.dir, 'scripts', 'checks', 'install.sh'), repo.head], { cwd: repo.dir, env: { PATH: process.env.PATH, HOME: h, CHECK_SYSTEMCTL: fake }, encoding: 'utf8' });
 }
 
@@ -33,6 +35,6 @@ export function install(repo, h) {
 export const RUNNING = (h) => `case "$2:$3" in stop:*) : > '${join(h, 'stopped')}' ;; is-active:*.timer) if [ -e '${join(h, 'stopped')}' ]; then echo inactive; exit 3; else echo active; exit 0; fi ;; esac`;
 export function installWith(repo, h, systemctlBody, extraEnv = {}) {
   const fake = join(fresh(), 'systemctl');
-  writeFileSync(fake, `#!/bin/sh\necho "$@" >> '${join(h, 'systemctl.log')}'\n${systemctlBody}\n[ "$2" = is-active ] && { echo inactive; exit 3; }\nexit 0\n`); chmodSync(fake, 0o755);
+  writeFileSync(fake, `#!/bin/sh\necho "$@" >> '${join(h, 'systemctl.log')}'\n${systemctlBody}\n[ "$2" = is-active ] && { echo inactive; exit 3; }\n${ENABLED}\nexit 0\n`); chmodSync(fake, 0o755);
   return spawnSync('bash', [join(repo.dir, 'scripts', 'checks', 'install.sh'), repo.head], { cwd: repo.dir, env: { PATH: process.env.PATH, HOME: h, CHECK_SYSTEMCTL: fake, CHECK_INSTALL_WAIT_STEP: '0', ...extraEnv }, encoding: 'utf8' });
 }

@@ -4,7 +4,7 @@
 // (CHECK_DISK_SSH) that runs the real probe script locally with a per-host PATH of fake df, docker and du.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync, readdirSync, symlinkSync, readlinkSync } from 'node:fs';
+import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync, readdirSync, symlinkSync, readlinkSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fresh, run, LINE } from '../test-helpers/checks-harness.js';
@@ -959,4 +959,13 @@ test('RUNWAY: each reading is stamped when its host is read: a slow host before 
   const g = fleet({ a: { free: 40 * G } });
   assert.match(check(g, { CHECK_STATE_DIR: fresh(), CHECK_DISK_NOW: `@${clk}` }).line, /^CHECK gate-host-disk fail · bad clock/);
   assert.deepEqual(sshCalls(g), [], 'ssh ran');
+});
+
+// Flow bc9dd414: the fixtures do not depend on TMPDIR's length: the deepest absolute dir a row configures stays far
+// under the check's 100-char cap, and the fixtures' dir is private
+test('DISK: fixture dirs are short and private whatever TMPDIR is', () => {
+  const f = fleet({ gpu1: { free: 30 * G } });
+  const deepest = join(f.d, 'home', 'gpu1', 'absent', 'models');
+  assert.ok(deepest.length <= 60, `a fixture dir of ${deepest.length} chars (TMPDIR ${process.env.TMPDIR ?? 'unset'}): ${deepest}`);
+  assert.equal(statSync(join(f.d, '..')).mode & 0o777, 0o700, 'the fixtures dir is not private');
 });

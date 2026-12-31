@@ -1134,3 +1134,10 @@ test('CONSUMERS: a missing, corrupt, duplicated, future or foreign entry reads (
     assert.doesNotMatch(r.line, /consumers at/, `${name}: ${r.line}`);
   }
 });
+test('CONSUMERS: a repeated read keeps the notes of the read it repeats', () => {
+  const state = fresh();
+  writeFileSync(CONS(state), `gpu0\t${T0}\t2\tdri\t${3 * G}\t~/.cache\t${G}\tdocker images\n`);
+  const r = cadence(state)(T0 + 240, 18);
+  assert.equal(r.read, false, r.line);
+  assert.match(r.line, /under 25G: ~\/\.cache 3\.0G, docker images 1\.0G \(consumers at \d\d:\d\d\) \(docker unreadable\) \(dir unreadable\) \(no idle I\/O priority\), at /, r.line);
+});

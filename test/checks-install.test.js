@@ -2,11 +2,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, spawn } from 'node:child_process';
-import { writeFileSync, readFileSync, chmodSync, mkdirSync, rmSync, existsSync, symlinkSync, readdirSync } from 'node:fs';
+import { writeFileSync, readFileSync, chmodSync, mkdirSync, rmSync, existsSync, symlinkSync, readdirSync, readlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { C, fresh, run } from '../test-helpers/checks-harness.js';
 import { SELF, pw, OK, withServer, home, probe, NEW_WRAPPER } from '../test-helpers/checks-probe.js';
-import { repoAt, payload, install, RUNNING, installWith } from '../test-helpers/checks-install-harness.js';
+import { repoAt, payload, install, RUNNING, installWith, ENABLED } from '../test-helpers/checks-install-harness.js';
 
 test('install: a complete merged commit is published and its timers enabled', () => {
   const h = fresh(); const r = install(repoAt(payload()), h);
@@ -79,7 +79,7 @@ test('install: a move that fails mid-publish restores every file already moved',
   const changed = payload();
   changed['scripts/checks/pool-quota.sh'] = before + '\n# changed\n';
   changed['scripts/checks/systemd/teamclaude-check-pool-quota.timer'] = unitBefore + '\n# changed\n';
-  const fake = join(fresh(), 'systemctl'); writeFileSync(fake, '#!/bin/sh\n[ "$2" = is-active ] && { echo inactive; exit 3; }\nexit 0\n'); chmodSync(fake, 0o755);
+  const fake = join(fresh(), 'systemctl'); writeFileSync(fake, `#!/bin/sh\n[ "$2" = is-active ] && { echo inactive; exit 3; }\n${ENABLED}\nexit 0\n`); chmodSync(fake, 0o755);
   const repo = repoAt(changed);
   const r = spawnSync('bash', [join(repo.dir, 'scripts', 'checks', 'install.sh'), repo.head], { cwd: repo.dir, env: { PATH: process.env.PATH, HOME: h, CHECK_SYSTEMCTL: fake, CHECK_INSTALL_FAIL_AT: 'teamclaude-check-proxy-wrapper.timer' }, encoding: 'utf8' });
   assert.equal(r.status, 5, r.stderr);
@@ -371,4 +371,93 @@ test('install: no check unit sets a test seam (CHECK_FM_*, CHECK_SCAN_*, LEDGER_
   }
   const fm = readFileSync(join(dir, 'teamclaude-check-forge-models.service'), 'utf8');
   assert.doesNotMatch(fm, /CHECK_FM_/, 'the forge-models unit names a CHECK_FM_* seam');
+});
+
+// Flow 396fabc5: install.sh used to `enable --now` every timer, so one disabled on purpose (forge-models, off while
+// Azure spend is held) came back on and, Persistent=true, fired at once. A timer keeps the enablement it had.
+const FM = 'teamclaude-check-forge-models.timer', LMS = 'teamclaude-check-local-model-share.timer';
+const enableLine = (h) => readFileSync(join(h, 'systemctl.log'), 'utf8').split('\n').find((l) => l.startsWith('--user enable --now ')) || '';
+const startLines = (h) => readFileSync(join(h, 'systemctl.log'), 'utf8').split('\n').filter((l) => l.startsWith('--user start '));
+const changedPayload = (h) => {
+  const files = payload();
+  files['scripts/checks/forge-models.sh'] = readFileSync(join(h, '.local/libexec/teamclaude-checks/forge-models.sh'), 'utf8') + '\n# changed\n';
+  files[`scripts/checks/systemd/${FM}`] = readFileSync(join(C, 'systemd', FM), 'utf8') + '\n# changed\n';
+  return files;
+};
+
+test('install: a timer disabled before the run is installed and updated but stays disabled and stopped', () => {
+  const h = fresh();
+  assert.equal(install(repoAt(payload()), h).status, 0);
+  rmSync(join(h, 'systemctl.log'));
+  const files = changedPayload(h);
+  const r = installWith(repoAt(files), h, `case "$2:$3" in is-enabled:${FM}) echo disabled; exit 1 ;; esac`);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(join(h, '.config/systemd/user', FM), 'utf8'), files[`scripts/checks/systemd/${FM}`], 'the disabled timer was not updated');
+  assert.equal(readFileSync(join(h, '.local/libexec/teamclaude-checks/forge-models.sh'), 'utf8'), files['scripts/checks/forge-models.sh']);
+  const en = enableLine(h);
+  assert.match(en, /teamclaude-check-pool-quota\.timer/, 'the enabled timers were not enabled again');
+  assert.doesNotMatch(en, /forge-models/, 'the disabled timer was enabled');
+  assert.equal(startLines(h).some((l) => l.includes('forge-models')), false, 'the disabled timer was started');
+  assert.match(r.stdout, /kept disabled: teamclaude-check-forge-models\.timer/, 'the install does not say it kept a timer disabled');
+});
+
+test('install: a new timer (not installed before) is enabled, beside a disabled one that is not', () => {
+  const h = fresh();
+  assert.equal(install(repoAt(payload()), h).status, 0);
+  rmSync(join(h, 'systemctl.log')); rmSync(join(h, '.config/systemd/user', LMS));
+  const r = installWith(repoAt(payload()), h, `case "$2:$3" in is-enabled:${LMS}) echo not-found; exit 4 ;; is-enabled:${FM}) echo disabled; exit 1 ;; esac`);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(existsSync(join(h, '.config/systemd/user', LMS)));
+  const en = enableLine(h);
+  assert.match(en, /teamclaude-check-local-model-share\.timer/, 'a new timer was not enabled');
+  assert.doesNotMatch(en, /forge-models/, 'the disabled timer was enabled');
+});
+
+test('install: a masked timer (runtime mask) stays masked: never enabled or started; the install succeeds', () => {
+  const h = fresh();
+  assert.equal(install(repoAt(payload()), h).status, 0);
+  rmSync(join(h, 'systemctl.log'));
+  const files = changedPayload(h);
+  // as systemd does: enabling or starting a masked unit fails
+  const r = installWith(repoAt(files), h, `case "$2:$3" in is-enabled:${FM}) echo masked-runtime; exit 1 ;; esac\ncase " $* " in *" ${FM} "*) case "$2" in enable|start) exit 1 ;; esac ;; esac`);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(join(h, '.local/libexec/teamclaude-checks/forge-models.sh'), 'utf8'), files['scripts/checks/forge-models.sh']);
+  assert.doesNotMatch(enableLine(h), /forge-models/);
+  assert.match(enableLine(h), /teamclaude-check-pool-quota\.timer/);
+  assert.match(r.stdout, /kept masked: teamclaude-check-forge-models\.timer/);
+});
+
+test('install: a timer masked in the unit directory keeps its mask (the link is not replaced); the rest installs', () => {
+  const h = fresh();
+  assert.equal(install(repoAt(payload()), h).status, 0);
+  rmSync(join(h, 'systemctl.log'));
+  const unit = join(h, '.config/systemd/user', FM);
+  rmSync(unit); symlinkSync('/dev/null', unit);
+  const files = changedPayload(h);
+  const r = installWith(repoAt(files), h, `case "$2:$3" in is-enabled:${FM}) echo masked; exit 1 ;; esac`);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readlinkSync(unit), '/dev/null', 'the mask was replaced');
+  assert.equal(readFileSync(join(h, '.local/libexec/teamclaude-checks/forge-models.sh'), 'utf8'), files['scripts/checks/forge-models.sh']);
+  assert.doesNotMatch(enableLine(h), /forge-models/);
+});
+
+test('install: a timer whose enablement cannot be read refuses before anything is stopped or installed', () => {
+  for (const body of [`case "$2:$3" in is-enabled:${FM}) exit 1 ;; esac`, `case "$2:$3" in is-enabled:${FM}) echo bad; exit 1 ;; esac`]) {
+    const h = fresh();
+    const r = installWith(repoAt(payload()), h, body);
+    assert.equal(r.status, 6, `${body}: ${r.stderr}`);
+    assert.match(r.stderr, /cannot read whether teamclaude-check-forge-models\.timer is enabled \((no answer|bad)\); nothing installed/);
+    assert.equal(existsSync(join(h, '.local/libexec/teamclaude-checks/pool-quota.sh')), false);
+    assert.doesNotMatch(readFileSync(join(h, 'systemctl.log'), 'utf8'), /^--user (stop|enable|start) /m);
+  }
+});
+
+test('install: a disabled timer that was running before (started by hand) is started again, still not enabled', () => {
+  const h = fresh();
+  assert.equal(install(repoAt(payload()), h).status, 0);
+  rmSync(join(h, 'systemctl.log'));
+  const r = installWith(repoAt(payload()), h, RUNNING(h) + `\ncase "$2:$3" in is-enabled:${FM}) echo disabled; exit 1 ;; esac`);
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(enableLine(h), /forge-models/, 'the disabled timer was enabled');
+  assert.ok(startLines(h).some((l) => l.split(' ').includes(FM)), 'a running disabled timer was left stopped');
 });

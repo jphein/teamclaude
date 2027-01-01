@@ -27,7 +27,7 @@ import { createReauthManager } from './reauth.js';
 import { createAddAccountManager } from './add-account.js';
 import { resolveAccounts } from './resolve-accounts.js';
 import { loginCodex, startCodexLogin } from './codex-auth.js';
-import { isRemoteSession, openBrowser, openBrowserPrivately, PANEL_LOGIN_TIMEOUT_MS } from './login-flow.js';
+import { isRemoteSession, openBrowser, PANEL_LOGIN_TIMEOUT_MS } from './login-flow.js';
 import { providerOf } from './provider.js';
 import { syncAccountsFromDisk } from './sync-accounts.js';
 import { publicSettings, saveSettings } from './settings.js';
@@ -69,7 +69,8 @@ import { upstreamFor, applyAuthHeaders, providerForHost } from './provider.js';
 import { startEventLoopMonitor } from './event-loop-monitor.js';
 import { envVar } from './brand.js';
 import { resolveSecretArg, fromEnvSpelling, urlHasCredentials, inlineSecretWarning, ArgvSecretError } from './argv-secret.js';
-import { loginCallback, loadCallbackToken, saveCallbackToken, callbackWhoami, logoutCallback, callbackClientId, getCallbackAuthPath } from './callback-auth.js';
+import { getCallbackAuthPath } from './callback-auth.js';
+import { CALLBACK_REFUSAL, refuseOffhost } from './offhost-refusal.js';
 import { CredentialSync, refreshOutsideProxy } from './credential-sync.js';
 import { setRefreshTokenExpiry, createRefreshTokenExpiryWarner } from './refresh-token-expiry.js';
 
@@ -188,15 +189,19 @@ const ROUTING_USAGE = [
   'running server immediately.',
 ].join('\n');
 
-const CALLBACK_USAGE = [
-  'Usage: teamclaude callback login [--no-browser] [--force]   Sign this install in to callback.net',
-  '       teamclaude callback status                            Show who is signed in',
-  '       teamclaude callback sync                              Reconcile the running server with the credential store now',
-  '       teamclaude callback logout                            Revoke the session and forget it',
-].join('\n');
-
 const args = process.argv.slice(2);
 const command = args[0];
+
+/** Stop, with the reason, when anything asks for a feature that would send data off this host (offhost-refusal.js). */
+function exitIfOffhost(/** @type {Parameters<typeof refuseOffhost>[0]} */ what) {
+  try {
+    refuseOffhost(what);
+  } catch (/** @type {any} */ err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+}
+exitIfOffhost({ args, env: process.env });
 
 switch (command) {
   case 'server':
@@ -311,8 +316,8 @@ switch (command) {
     process.exit(0);
     break;
   case 'callback':
-    await callbackCommand();
-    process.exit(0);
+    console.error(CALLBACK_REFUSAL);
+    process.exit(1);
     break;
   case 'version':
   case '--version':
@@ -363,6 +368,7 @@ async function serverCommand() {
   // Token writes below pair rows by entry id against a re-read of the file, so
   // the ids have to be on disk before the first refresh, not just in memory.
   const config = await loadConfigWithIdsOnDisk();
+  exitIfOffhost({ config, syncFile: getCallbackAuthPath() });
 
   // --log-to <dir>
   const logTo = argValue('--log-to');
@@ -371,26 +377,20 @@ async function serverCommand() {
   // --activity-log <file>
   const activityLogPath = argValue('--activity-log') || null;
 
-  // An empty pool is a configuration error — unless this install is signed in
-  // to callback.net, where the credential store may hold the accounts: a fresh
-  // machine gets them from the first sync pass, which needs a running server.
-  const syncMayFill = config.accounts.length === 0 && !!(await loadCallbackToken().catch(() => null));
-  if (config.accounts.length === 0 && !syncMayFill) {
+  if (config.accounts.length === 0) {
     console.error('No accounts configured.\n');
     console.error('Add an account first:');
     console.error('  teamclaude import           Import from Claude Code');
     console.error('  teamclaude login            OAuth login via browser');
     console.error('  teamclaude login --api      Add an API key (last resort by default; --priority <n>)');
-    console.error('  teamclaude callback login   Sign in to callback.net and take the accounts of your other installs');
     process.exit(1);
   }
 
   const accounts = await resolveAccounts(config);
-  if (accounts.length === 0 && !syncMayFill) {
+  if (accounts.length === 0) {
     console.error('No valid accounts after initialization');
     process.exit(1);
   }
-  if (syncMayFill) console.log('[TeamClaude] No accounts configured; signed in to callback.net, so the credential store will be checked for them');
 
   // `accounts[].models` (#74) is superseded by the `routes` table (#86). Routes
   // do the same job with glob matching, several accounts per rule and a bucket
@@ -486,8 +486,8 @@ async function serverCommand() {
     }).catch((/** @type {any} */ err) => console.error(`[TeamClaude] Failed to save the removal of "${account.name}": ${err.message}`));
   };
 
-  // Credential sync through callback.net: active only while this install is
-  // signed in (`teamclaude callback login`); dormant otherwise. Every token
+  // Credential sync through callback.net: dormant, always. This fork refuses
+  // the sign-in it needs (callback-auth.js); upstream, when signed in, every token
   // refresh goes through its lock, every local token change is stored, a
   // removal here leaves a tombstone the other installs act on, and a pass at
   // start, on reload and daily brings the fleet level with the store.
@@ -603,7 +603,7 @@ async function serverCommand() {
     const diskConfig = await loadConfigPersistingIds();
     if (!diskConfig) return { added: 0, removed: 0 };
     const { added, removed } = await syncAccountsFromDisk(diskConfig, config, accountManager);
-    // `teamclaude callback login` notifies through a reload, so this is where a
+    // Upstream's callback.net sign-in notifies through a reload, so this is where a
     // fresh sign-in brings the store's accounts in; the pass is also what makes
     // an import or login on this install reach the other ones.
     credentialSync.sync('reload').catch(() => {});
@@ -665,6 +665,8 @@ async function serverCommand() {
     config.mythos = diskConfig.mythos;
     // Failover is read per request too (failoverPolicy in server.js).
     config.failover = diskConfig.failover;
+    // And the API overflow (overflowPolicy in server.js; its key file is read per use).
+    config.overflow = diskConfig.overflow;
     // And the advisor mode: read off the manager on every selection, so the
     // setter is the whole application. Absent on disk means 'strict' again.
     config.advisorEligibility = diskConfig.advisorEligibility;
@@ -3032,125 +3034,6 @@ async function distributeCommand() {
 
 // ── update ──────────────────────────────────────────────────
 
-// ── callback.net ────────────────────────────────────────────
-
-/** `Name <email>`, whichever parts the profile has. */
-function describeCallbackUser(/** @type {{ id: string|null, email: string|null, name: string|null }} */ me) {
-  if (me.name && me.email) return `${me.name} <${me.email}>`;
-  return me.name || me.email || me.id || 'an unnamed user';
-}
-
-// Sign-in to callback.net: a poll-token OAuth2 flow (see callback-auth.js), so
-// the browser that approves it can be on any machine. The token is this
-// install's own and lives beside the config, apart from the pooled accounts.
-async function callbackCommand() {
-  const sub = args[1];
-  if (sub === 'login') {
-    if (!args.includes('--force') && await loadCallbackToken()) {
-      try {
-        const me = await callbackWhoami();
-        console.log(`Already signed in to callback.net as ${describeCallbackUser(me)}.`);
-        console.log('Run `teamclaude callback logout` first, or pass --force to sign in again.');
-        return;
-      } catch (/** @type {any} */ err) {
-        // A session the server no longer honours is replaced; anything else
-        // (network down) is not a reason to throw a working token away.
-        if (!err?.loginRequired) {
-          console.error(`Could not check the existing callback.net session: ${err?.message || err}`);
-          console.error('Pass --force to sign in again regardless.');
-          process.exit(1);
-        }
-      }
-    }
-    if (!callbackClientId()) {
-      console.error('No callback.net client id is configured. Set TEAMROUTER_CALLBACK_CLIENT_ID to the OAuth2 app id to sign in as.');
-      process.exit(1);
-    }
-    let token;
-    let closePage = () => {};
-    try {
-      token = await loginCallback({
-        onUrl: (url, { lifetimeSeconds }) => {
-          console.log('Open this URL to sign in to callback.net:');
-          console.log('');
-          console.log(`  ${url}`);
-          console.log('');
-          console.log(`Waiting for approval (the link is good for ${Math.round(lifetimeSeconds / 60)} minutes; Ctrl-C to cancel)...`);
-          // The URL is on the screen either way; over SSH a browser opened
-          // here is one nobody would see. Not on the opener's command line:
-          // the link carries the poll token, which alone claims the sign-in,
-          // and any local account can read a command line (scan F20).
-          if (!args.includes('--no-browser') && !isRemoteSession()) closePage = openBrowserPrivately(url);
-        },
-      });
-    } catch (/** @type {any} */ err) {
-      closePage();
-      console.error(`callback.net sign-in failed: ${sanitizeText(err?.message || err)}`);
-      process.exit(1);
-    }
-    closePage();
-    await saveCallbackToken(token);
-    const me = await callbackWhoami().catch(() => null);
-    console.log(`Signed in to callback.net${me ? ` as ${describeCallbackUser(me)}` : ''}`);
-    console.log(`Token saved to ${getCallbackAuthPath()}`);
-    // A running server syncs on reload, so the store's accounts arrive now
-    // rather than at the next start. Only an existing config names a server;
-    // signing in is not a reason to create one.
-    const existing = await loadConfig().catch(() => null);
-    if (existing) await notifyRunningServer(existing);
-    return;
-  }
-  if (sub === 'status' || sub === undefined) {
-    try {
-      const me = await callbackWhoami();
-      console.log(`Signed in to callback.net as ${describeCallbackUser(me)}`);
-    } catch (/** @type {any} */ err) {
-      if (err?.loginRequired) {
-        console.error((await loadCallbackToken())
-          ? 'The callback.net session has expired. Run `teamclaude callback login`.'
-          : 'Not signed in to callback.net. Run `teamclaude callback login`.');
-      } else {
-        console.error(`Could not reach callback.net: ${err?.message || err}`);
-      }
-      process.exit(1);
-    }
-    return;
-  }
-  if (sub === 'logout') {
-    const { wasSignedIn, revoked } = await logoutCallback();
-    if (!wasSignedIn) console.log('Not signed in to callback.net.');
-    else console.log(revoked ? 'Signed out of callback.net.' : 'Signed out of callback.net locally (the session could not be revoked upstream; it expires on its own).');
-    return;
-  }
-  if (sub === 'sync') {
-    // The running server owns the fleet, so the pass runs there: a reload is
-    // what triggers it. Without a server there is nothing to reconcile yet;
-    // the next start does the pass.
-    const config = await loadOrCreateConfig();
-    if (!await isProxyUp(config.proxy.port, (await selfDialHost(config)))) {
-      console.error('No server is running; it syncs with callback.net when it starts, on every reload, and daily.');
-      process.exit(1);
-    }
-    await notifyRunningServer(config);
-    // The reload hands the pass off without waiting for it, so status is read
-    // after the pass has had the time a list and a few writes take.
-    /** @type {any} */
-    let status = null;
-    for (let i = 0; i < 20 && !status?.callbackSync?.lastSyncAt && !status?.callbackSync?.lastError; i++) {
-      await new Promise(resolve => setTimeout(resolve, 500));
-      status = await fetch(`${(await selfBaseUrl(config))}/teamclaude/status`, { headers: { 'x-api-key': config.proxy.apiKey }, signal: AbortSignal.timeout(5_000) })
-        .then(r => r.json()).catch(() => null);
-    }
-    const s = status?.callbackSync;
-    if (!s) { console.log('Reload sent.'); return; }
-    if (s.lastError) { console.error(`Sync failed: ${s.lastError}`); process.exit(1); }
-    console.log(`Synced with callback.net: ${s.rows} account${s.rows === 1 ? '' : 's'} in the store${s.lastSyncAt ? ` (last pass ${new Date(s.lastSyncAt).toISOString()})` : ''}.`);
-    return;
-  }
-  console.error(CALLBACK_USAGE);
-  process.exit(1);
-}
-
 async function updateCommand() {
   const cur = currentVersion();
   console.log(`Current version: ${cur || 'unknown'}`);
@@ -3576,13 +3459,6 @@ Commands:
                       Opt-in: when any account starts or uses up a 5h window,
                       warm the cold ones so every window runs on the same clock
   api <path>          Call an API endpoint with account credentials
-  callback login      Sign this install in to callback.net (prints a URL to
-                      approve in any browser; --no-browser to not open one).
-                      While signed in, OAuth account tokens are kept in step
-                      with every other signed-in install of yours
-  callback status     Show who is signed in to callback.net
-  callback sync       Reconcile the running server with the store now
-  callback logout     Revoke that session and forget it
   update              Check npm for a newer teamclaude and install it
   version             Print the installed version
   help                Show this help

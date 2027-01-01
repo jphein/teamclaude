@@ -12,6 +12,7 @@ Terms: TeamClaude pools **your own** accounts for **your own** agents. It is not
 |---|---|---|---|---|---|---|
 | **Anthropic (Claude Team/Max seats)** | `oauth`, provider `anthropic` | A Claude seat per account (JP's TechEMPOWER Team org). Added by **＋ Add account** on /ui or `teamclaude login`. Re-auth by **Reauth** on /ui, which files an ask (key `claude-auth:<seat>`) | Core; thousands of tests | **Yes — 7 seats** (claude, claude2–6, jp) | per-seat OAuth access + refresh token (`accounts[].credential`, type `oauth`), sent as `Authorization: Bearer` | none: subscription seats are OAuth by design |
 | **Anthropic API key** | `apikey`, provider `anthropic` | An API key (pay-as-you-go billing on the console org) | Yes | No | `accounts[].credential` (type `apikey`), sent as `x-api-key` | none found (not verified) |
+| **Claude overflow through the forge gateway** (Flow 5ae86d30) | `overflow.*` (not an account) | The forge gateway's federated Claude route and its `teamclaude-overflow` virtual key (a gateway client credential with its own lifetime budget; no Console key) in `overflow.gatewayKeyFile` (0600) or `TEAMCLAUDE_OVERFLOW_GATEWAY_KEY` | Yes (test/api-overflow.test.js) | No (not deployed) | `overflow.gatewayKeyFile`, sent to the gateway as `Authorization: Bearer` | remove the file or the variable: the route stays off and says so |
 | **Codex (ChatGPT plan seats)** | `oauth`, provider `codex` | A ChatGPT plan with Codex; `teamclaude login --codex`. Serves the **Codex CLI only** (compliance.md) | Yes (58 test files mention it) | No | Codex OAuth token (`accounts[].credential`) + `chatgpt-account-id` header | none |
 | **Anthropic-compatible third parties** (`accounts[].upstream`) | `apikey` with an `upstream` URL | That provider's key and plan | Routing: yes. Quota adapters: below | No | that provider's key in `accounts[].credential` (`x-api-key`) | none found (not verified per provider) |
 | **Local failover — qwen36-coder** (llama-server on familiar:8091, Anthropic-native) | `failover.*` | familiar up with the model loaded | Yes (17 test files) | **Yes** — only when no seat can serve; labelled `qwen (failover)`, tool-less; `familiar` lanes excluded (#39) | optional `failover.apiKey` | already local |
@@ -64,6 +65,12 @@ Python tools that reach `api.anthropic.com` through `HTTPS_PROXY` meet TeamClaud
 - **Trust:** Python does not read `NODE_EXTRA_CA_CERTS`. `~/.config/teamclaude-python-ca-bundle.pem` on familiar is the system CA bundle plus `teamclaude-ca.pem`. Rebuild it after a ca-certificates update with `cat /etc/ssl/certs/ca-certificates.crt ~/.config/teamclaude-ca.pem > ~/.config/teamclaude-python-ca-bundle.pem`. With `SSL_CERT_FILE` pointing at it, ordinary HTTPS through the proxy verifies (pypi.org: 200).
 - **Still failing on Python ≥ 3.13:** "Missing Authority Key Identifier". Python verifies in strict X.509 mode, and the MITM chain (CA issued 2026-06-23) predates #19, which added SKI/AKI only to certificates issued after it. The fix is reissuing the MITM CA with key identifiers. That is a planned migration: every MITM client trusts the current CA (familiar's and katana's `NODE_EXTRA_CA_CERTS`, the forwarder's lanes), so all must move to the new CA together.
 - **Not set anywhere yet:** `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` are not in any settings file. Setting them alone would not fix the review (strict mode, above).
+
+## Refused: callback.net
+
+No upstream commit reaches master unread: upstream syncs come only from a pinned, read upstream sha on a read branch, never upstream's moving master as a PR head. Anything that ships prompts, responses, account names or hostnames off-host is refused by code (fix/refuse-offhost-upload).
+
+That covers upstream's request-log upload (`--log-upload`) and its credential sync. See [accounts.md](accounts.md#syncing-accounts-across-machines-callbacknet).
 
 ## Adding a backend
 

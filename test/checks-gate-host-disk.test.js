@@ -4,10 +4,11 @@
 // (CHECK_DISK_SSH) that runs the real probe script locally with a per-host PATH of fake df, docker and du.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync, readdirSync, symlinkSync, readlinkSync } from 'node:fs';
+import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync, readdirSync, symlinkSync, readlinkSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fresh, run, LINE } from '../test-helpers/checks-harness.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 const G = 1024 * 1024; // KiB per GiB
 const SIZE = 120 * G;
@@ -20,8 +21,14 @@ function exe(f, body) { writeFileSync(f, `#!/bin/bash\n${body}\n`); chmodSync(f,
  * (build cache Size string), du: { dir: KiB, or a shell body that answers in du's place ($2 is the dir) } }.
  */
 const sha = (n) => `sha256:${String(n).repeat(64).slice(0, 64)}`;
+// Flow bc9dd414: a fleet's fixtures live in their own short private dir (0700, removed at exit), whatever TMPDIR is.
+// The rows put absolute dirs under a fixture home into CHECK_DISK_DIRS, which the check caps at 100 chars, so under a
+// long TMPDIR (a gate's run dir) they read "bad dir entry" and failed.
+const SHORT = tmpDirSync('/tmp/tcd-');
+let fixtures = 0;
+const fixture = () => { const d = join(SHORT, `f${fixtures++}`); mkdirSync(d, { recursive: true }); return d; };
 function fleet(spec) {
-  const d = fresh();
+  const d = fixture();
   for (const [h, s] of Object.entries(spec)) {
     const bin = join(d, 'bin', h); const home = join(d, 'home', h);
     mkdirSync(bin, { recursive: true }); mkdirSync(home, { recursive: true });
@@ -959,6 +966,15 @@ test('RUNWAY: each reading is stamped when its host is read: a slow host before 
   const g = fleet({ a: { free: 40 * G } });
   assert.match(check(g, { CHECK_STATE_DIR: fresh(), CHECK_DISK_NOW: `@${clk}` }).line, /^CHECK gate-host-disk fail · bad clock/);
   assert.deepEqual(sshCalls(g), [], 'ssh ran');
+});
+
+// Flow bc9dd414: the fixtures do not depend on TMPDIR's length: the deepest absolute dir a row configures stays far
+// under the check's 100-char cap, and the fixtures' dir is private
+test('DISK: fixture dirs are short and private whatever TMPDIR is', () => {
+  const f = fleet({ gpu1: { free: 30 * G } });
+  const deepest = join(f.d, 'home', 'gpu1', 'absent', 'models');
+  assert.ok(deepest.length <= 60, `a fixture dir of ${deepest.length} chars (TMPDIR ${process.env.TMPDIR ?? 'unset'}): ${deepest}`);
+  assert.equal(statSync(join(f.d, '..')).mode & 0o777, 0o700, 'the fixtures dir is not private');
 });
 
 // Flow 5b1015ba (Sen 2026-12-30 06:18): serialhub had 20.6 G free at the hourly 05:41 reading and 7 G at 06:14, and

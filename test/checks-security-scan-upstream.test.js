@@ -275,3 +275,81 @@ f='${api}'/$(printf '%s' "$url" | tr '/?&=' '____'); [ -e "$f" ] || exit 1; jq -
   r = scan(fx(), { env: { PATH: stubs(d, { gh }) } });
   assert.match(r.line, /^CHECK security-scan warn · .*forge-gateway open PRs unreadable/, r.line);
 });
+
+test('security-scan [stub gh]: each PR read is retried once without the proxy and under a timeout; one that fails twice warns with the PR and the reason (Flow 6680d717)', () => {
+  // The 12-31 06:44 run said only "teamclaude open PRs unreadable": the three gh calls ran through the proxy, with no
+  // timeout and no retry, and their stderr was thrown away.
+  const d = fresh(); const api = join(d, 'api'); const plan = join(d, 'plan'); const count = join(d, 'count');
+  mkdirSync(api); mkdirSync(plan); mkdirSync(count);
+  const key = (url) => url.replace(/[/?&=]/g, '_');
+  const put = (url, v) => writeFileSync(join(api, key(url)), JSON.stringify(v));
+  const LIST = 'repos/jphein/teamclaude/pulls?state=open&per_page=100';
+  const META = 'repos/jphein/teamclaude/pulls/61';
+  const FILES = 'repos/jphein/teamclaude/pulls/61/files?per_page=100';
+  put(LIST, [{ number: 61 }]);
+  put(META, { changed_files: 1, head: { sha: 'h61' }, base: { sha: 'b61' } });
+  put(FILES, [{ filename: 'package.json', patch: '@@ -1 +1 @@\n-a\n+b' }]);
+  // plan file per URL: line 1 = how many calls fail, line 2 = how (an error line on stderr, or "SLEEP"), line 3 = stdout
+  // a failed call still prints (a retry must not keep a failed call's partial output)
+  const fail = (url, times, how, out = '') => writeFileSync(join(plan, key(url)), `${times}\n${how}\n${out}\n`);
+  const calls = (url) => { try { return Number(readFileSync(join(count, key(url)), 'utf8').trim()); } catch { return 0; } };
+  const reset = () => { for (const x of [plan, count]) { rmSync(x, { recursive: true, force: true }); mkdirSync(x); } };
+  const gh = `url=; q=; while [ $# -gt 0 ]; do case $1 in repos/*) url=$1 ;; --jq) shift; q=$1 ;; esac; shift; done
+k=$(printf '%s' "$url" | tr '/?&=' '____')
+if [ -n "$HTTPS_PROXY$https_proxy$HTTP_PROXY$http_proxy$ALL_PROXY" ]; then echo "error connecting to proxy" >&2; exit 1; fi
+n=$(cat '${count}'/"$k" 2>/dev/null || echo 0); echo $((n + 1)) > '${count}'/"$k"
+p='${plan}'/"$k"
+if [ -e "$p" ] && [ "$n" -lt "$(sed -n 1p "$p")" ]; then
+  how=$(sed -n 2p "$p"); [ "$how" = SLEEP ] && { sleep 5; exit 0; }
+  sed -n 3p "$p"; printf '%s\\n' "$how" 'a second line that is not the reason' >&2; exit 1
+fi
+f='${api}'/"$k"; [ -e "$f" ] || exit 1; jq -r "$q" "$f"`;
+  const fx = () => scanFixtures({ 'prs-teamclaude.txt': null });
+  const env = (more = {}) => ({ env: { PATH: stubs(d, { gh }), ...more } });
+  const ERR = 'HTTP 502: Bad Gateway (https://api.github.com/repos/jphein/teamclaude/pulls/61/files)';
+
+  // control: every call answers
+  let r = scan(fx(), env());
+  assert.match(r.line, /teamclaude dependency PRs open: #61; /, r.line);
+  assert.doesNotMatch(r.line, /open PRs unreadable/, r.line);
+
+  // each of the three calls failing once: retried, read, no warn (the list's failed call printed a stray number)
+  for (const [url, out] of [[LIST, '999'], [META, ''], [FILES, 'stray.json']]) {
+    reset(); fail(url, 1, ERR, out);
+    r = scan(fx(), env());
+    const why = `${url}: ${r.line}`;
+    assert.doesNotMatch(r.line, /open PRs unreadable/, why);
+    assert.match(r.line, /teamclaude dependency PRs open: #61; /, why);
+    assert.doesNotMatch(r.line, /#999/, why);
+    assert.equal(calls(url), 2, `${url}: called once more after the failure`);
+  }
+
+  // failing twice: a warn and a row that name the PR and the first error line, its URL removed
+  reset(); fail(FILES, 2, ERR);
+  r = scan(fx(), env());
+  assert.match(r.line, /^CHECK security-scan warn · .*teamclaude open PRs unreadable \(#61 files: HTTP 502: Bad Gateway\)/, r.line);
+  assert.doesNotMatch(r.line, /api\.github\.com|a second line/, r.line);
+  assert.ok(r.rows.some((x) => /could not see: teamclaude open PRs unreadable \(#61 files: HTTP 502: Bad Gateway\)/.test(x)), r.rows.join('\n'));
+  assert.equal(calls(FILES), 2, 'tried twice, not more');
+  reset(); fail(META, 2, 'gh: Not Found (HTTP 404)');
+  r = scan(fx(), env());
+  assert.match(r.line, /teamclaude open PRs unreadable \(#61: gh: Not Found \(HTTP 404\)\)/, r.line);
+  reset(); fail(LIST, 2, 'gh: Server Error (HTTP 500)', '999');
+  r = scan(fx(), env());
+  assert.match(r.line, /teamclaude open PRs unreadable \(list: gh: Server Error \(HTTP 500\)\)/, r.line);
+  assert.doesNotMatch(r.line, /#999/, r.line);
+
+  // the proxy is never used for these reads
+  reset();
+  r = scan(fx(), env({ HTTPS_PROXY: 'http://127.0.0.1:9', https_proxy: 'http://127.0.0.1:9' }));
+  assert.doesNotMatch(r.line, /open PRs unreadable/, r.line);
+
+  // a hung call is cut at the timeout and retried; hung twice, the reason says so
+  reset(); fail(FILES, 1, 'SLEEP');
+  r = scan(fx(), env({ CHECK_SCAN_GH_TIMEOUT: '1' }));
+  assert.doesNotMatch(r.line, /open PRs unreadable/, r.line);
+  assert.equal(calls(FILES), 2);
+  reset(); fail(FILES, 2, 'SLEEP');
+  r = scan(fx(), env({ CHECK_SCAN_GH_TIMEOUT: '1' }));
+  assert.match(r.line, /teamclaude open PRs unreadable \(#61 files: timed out after 1 s\)/, r.line);
+});

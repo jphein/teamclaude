@@ -296,13 +296,30 @@ yaml_flag() { # owner/repo path base-sha head-sha -> nodep|dep
   rm -rf "$d"
   if [ "$r" = nodep ]; then echo nodep; else echo dep; fi
 }
-prs() { # owner/repo gated-regex -> "number<TAB>file<TAB>dep|nodep|nopatch" per file of every open PR; "number<TAB>(truncated)"; "ERR" when unreadable
+GH_TIMEOUT=${CHECK_SCAN_GH_TIMEOUT:-60}
+gh_read() { # gh api args -> its output; without the proxy, under GH_TIMEOUT, tried twice. Fails with the reason in
+  # $tmp/gh.why: gh's first error line (quoted spans and scheme://... words dropped, as in fetch_one) or the timeout.
+  # A URL stops at a ')' too, so "Bad Gateway (https://...)" leaves "()", which goes (else a lone "(" was left).
+  # A failed try's output is never kept (row 6680d717: the 12-31 06:44 run said only "open PRs unreadable").
+  local _ rc
+  for _ in 1 2; do
+    noproxy timeout "$GH_TIMEOUT" gh api "$@" >"$tmp/gh.out" 2>"$tmp/gh.err"; rc=$?
+    [ "$rc" = 0 ] && { cat "$tmp/gh.out"; return 0; }
+  done
+  if [ "$rc" = 124 ]; then echo "timed out after $GH_TIMEOUT s"
+  else { grep -m1 '[^[:space:]]' "$tmp/gh.err" || echo "exit $rc"; } \
+    | sed -E "s/'[^']*'//g; s#[A-Za-z][A-Za-z0-9+.-]*://[^ )]*##g; s/[(] *[)]//g" | clean | tr -s ' ' | sed 's/ *$//' | cut -c1-100
+  fi >"$tmp/gh.why"
+  return 1
+}
+prs() { # owner/repo gated-regex -> "number<TAB>file<TAB>dep|nodep|nopatch" per file of every open PR; "number<TAB>(truncated)";
+  # "ERR<TAB>list: reason", "ERR<TAB>#N: reason" or "ERR<TAB>#N files: reason" for a read that failed twice
   local n nums files meta want hsha bsha f flag
-  nums=$(gh api --paginate "repos/$1/pulls?state=open&per_page=100" --jq '.[].number' 2>/dev/null) || { echo ERR; return; }
+  nums=$(gh_read --paginate "repos/$1/pulls?state=open&per_page=100" --jq '.[].number') || { printf 'ERR\tlist: %s\n' "$(cat "$tmp/gh.why")"; return; }
   for n in $nums; do
-    meta=$(gh api "repos/$1/pulls/$n" --jq '[.changed_files, .head.sha, .base.sha] | @tsv' 2>/dev/null) || { echo ERR; continue; }
+    meta=$(gh_read "repos/$1/pulls/$n" --jq '[.changed_files, .head.sha, .base.sha] | @tsv') || { printf 'ERR\t#%s: %s\n' "$n" "$(cat "$tmp/gh.why")"; continue; }
     IFS=$'\t' read -r want hsha bsha <<<"$meta"
-    files=$(gh api --paginate "repos/$1/pulls/$n/files?per_page=100" --jq "$PR_FILE_JQ" 2>/dev/null) || { echo ERR; continue; }
+    files=$(gh_read --paginate "repos/$1/pulls/$n/files?per_page=100" --jq "$PR_FILE_JQ") || { printf 'ERR\t#%s files: %s\n' "$n" "$(cat "$tmp/gh.why")"; continue; }
     [ "$(grep -c . <<<"$files")" -lt "${want:-0}" ] && printf '%s\t(truncated)\n' "$n"
     while IFS=$'\t' read -r f flag; do
       [ -n "$f" ] || continue
@@ -317,7 +334,9 @@ prs() { # owner/repo gated-regex -> "number<TAB>file<TAB>dep|nodep|nopatch" per 
 for pair in "teamclaude:jphein/teamclaude:^(package[.]json|package-lock[.]json)$:" "forge-gateway:jphein/forge-gateway:^(deploy/compose[.]yaml|go[.]mod|go[.]sum)$:^deploy/compose[.]yaml$"; do
   repo=${pair%%:*}; rest=${pair#*:}; slug=${rest%%:*}; rest=${rest#*:}; pat=${rest%:*}; gated=${rest##*:}
   out=$(probe "prs-$repo.txt" prs "$slug" "$gated")
-  grep -qx ERR <<<"$out" && blind warn "prs:$repo" "$repo open PRs unreadable"
+  # the first unreadable read is named: "open PRs unreadable (#N files: reason)"; a bare ERR (a fixture) names nothing
+  err=$(grep -m1 -E $'^ERR($|\t)' <<<"$out"); err=${err#ERR}; err=${err#$'\t'}
+  grep -qE $'^ERR($|\t)' <<<"$out" && blind warn "prs:$repo" "$repo open PRs unreadable${err:+ ($err)}"
   # a gated file counts unless its flag is exactly nodep: a missing or odd flag counts (fail toward a row)
   hits=$(awk -F'\t' -v p="$pat" -v g="$gated" '($2 ~ p && !(g != "" && $2 ~ g && $3 == "nodep")) || $2 == "(truncated)" {print $1}' <<<"$out" | grep -E '^[0-9]+$' | sort -un | tr '\n' ' ' | sed 's/ $//')
   if [ -n "$hits" ]; then

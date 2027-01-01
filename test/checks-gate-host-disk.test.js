@@ -1135,6 +1135,25 @@ test('CONSUMERS: a missing, corrupt, duplicated, future or foreign entry reads (
     assert.doesNotMatch(r.line, /consumers at/, `${name}: ${r.line}`);
   }
 });
+test('CONSUMERS: a band outside 1-3 is no entry, also on a host warned by its runway alone', () => {
+  // A host above 25 G but falling toward the floor is read under its runway threshold. An entry from inside the hour
+  // holds a read back only by its band: band 1 (runway) waits for the next worse band. A band the check never writes
+  // must count as no entry, and read, not stand in for band 1. (The warn-level case above reads either way.)
+  const run = (band) => {
+    const state = fresh(); const at = cadence(state);
+    assert.equal(at(T0, 40).read, false, 'the first reading, 40 G, is above every line');
+    writeFileSync(CONS(state), `gpu0\t${T0 + 3360}\t${band}\t-\t${3 * G}\t~/.cache\n`);
+    const r = at(T0 + 3600, 28);
+    assert.match(r.line, /falling/, `band ${band}: the host is not warned by its runway: ${r.line}`);
+    return r;
+  };
+  assert.equal(run('1').read, false, 'the control: a valid band-1 entry 4 min old was read again');
+  for (const band of ['0', '4', '7', '9']) {
+    const r = run(band);
+    assert.ok(r.read, `band ${band}: the entry was trusted and no read ran`);
+    assert.doesNotMatch(r.line, /consumers at/, `band ${band}: ${r.line}`);
+  }
+});
 test('CONSUMERS: a repeated read keeps the notes of the read it repeats', () => {
   const state = fresh();
   writeFileSync(CONS(state), `gpu0\t${T0}\t2\tdri\t${3 * G}\t~/.cache\t${G}\tdocker images\n`);

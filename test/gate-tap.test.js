@@ -15,6 +15,7 @@ function repo(t, { testsPass }) {
   mkdirSync(join(d, 'scripts'));
   copyFileSync(GATE, join(d, 'scripts/gate.sh'));
   writeFileSync(join(d, 'scripts/typecheck-strict.mjs'), '');
+  writeFileSync(join(d, 'scripts/upstream-sync-check.mjs'), '');
   // a TAP stream whose detail lines (the file-level not-ok's stderr) the gate's own summary never prints
   writeFileSync(join(d, 't.js'), `console.log('TAP version 13');
 console.log('# Subtest: test/a.test.js');

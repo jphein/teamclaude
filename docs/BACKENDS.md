@@ -15,6 +15,7 @@ Terms: TeamClaude pools **your own** accounts for **your own** agents. It is not
 | **Codex (ChatGPT plan seats)** | `oauth`, provider `codex` | A ChatGPT plan with Codex; `teamclaude login --codex`. Serves the **Codex CLI only** (compliance.md) | Yes (58 test files mention it) | No | Codex OAuth token (`accounts[].credential`) + `chatgpt-account-id` header | none |
 | **Anthropic-compatible third parties** (`accounts[].upstream`) | `apikey` with an `upstream` URL | That provider's key and plan | Routing: yes. Quota adapters: below | No | that provider's key in `accounts[].credential` (`x-api-key`) | none found (not verified per provider) |
 | **Local failover — qwen36-coder** (llama-server on familiar:8091, Anthropic-native) | `failover.*` | familiar up with the model loaded | Yes (17 test files) | **Yes** — only when no seat can serve; labelled `qwen (failover)`, tool-less; `familiar` lanes excluded (#39) | optional `failover.apiKey` | already local |
+| **API-key overflow** (the Anthropic API) | `overflow.*` (not an account) | An Anthropic API key in a 0600 file named by `overflow.keyFile` (pay-as-you-go on the console org) | Yes (`test/api-overflow*.test.js`, `scripts/perturb-api-overflow.sh`) | No — the key is not placed yet | `overflow.keyFile` (a file path; the key never sits in the config) | remove `overflow` or set `enabled: false` |
 
 ### Quota adapters for third-party upstreams (`src/backend-quota.js`)
 

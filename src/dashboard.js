@@ -470,6 +470,24 @@ export function seatRequest(name, minutes, key) {
   };
 }
 
+/**
+ * The pool vs API-key overflow line (api-overflow.js, `overflow` in /teamclaude/status): requests and tokens
+ * each route served today and since start, and the API's share. Null when the overflow is off and nothing
+ * went to the API, so a proxy without it shows nothing new.
+ * @param {any} o
+ */
+export function overflowText(o) {
+  if (!o || (!o.enabled && !(o.since_start && o.since_start.api && o.since_start.api.requests))) return null;
+  /** @param {any} b */
+  function part(b) {
+    var p = (b && b.pool) || {}; var a = (b && b.api) || {};
+    var tok = function (/** @type {any} */ x) { var n = (x.input_tokens || 0) + (x.output_tokens || 0); return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n); };
+    return 'pool ' + (p.requests || 0) + ' req / ' + tok(p) + ' tok, API ' + (a.requests || 0) + ' req / ' + tok(a) + ' tok (' + Math.round(((b && b.api_share) || 0) * 100) + '% API)';
+  }
+  var head = o.enabled ? (o.key_file_ok ? 'API overflow on' : 'API overflow on, key file unusable') : 'API overflow off';
+  return head + ' · today ' + part(o.today) + ' · since start ' + part(o.since_start);
+}
+
 // The status summary's words for a seat override, or '' when there is none.
 /** @param {{ account: string, minutesLeft: number, inEffect: boolean, reason?: string, until?: string } | null} o */
 export function seatOverrideText(o) {
@@ -868,7 +886,7 @@ export const CARD_NOTE_MAX_AGE_MS = 60 * 1000;
 
 const SHARED_HELPERS = [
   scopedWeeklyRows, accountTokens, modelLabel, recentModelLabels, providerLabel, thresholdBadgeText, accountBadges,
-  sessionRows, sessionPinsText, filterSessionRows, sortRows, uniqSorted, switchRequest, switchOutcome, seatRequest, seatOverrideText,
+  sessionRows, sessionPinsText, filterSessionRows, sortRows, uniqSorted, switchRequest, switchOutcome, seatRequest, seatOverrideText, overflowText,
   accountControlRequest, accountControlOutcome, thresholdRequest, thresholdPercentText, thresholdOutcome, routeRows,
   problems, usageFor, outsideSpendText, forecastText, showSessionRow, showWeeklyRow, callerCan, callerNotice,
   cardNoteKey, cardNoteFor, backendQuotaRows, withKey, sseFrames, rotationView, orderControls,
@@ -1628,6 +1646,8 @@ ${SHARED_HELPERS}
     sum.appendChild(el('span', '', ' · ' + (sess.active || 0) + ' active / ' + (sess.known || 0) + ' known conversations' + (up ? ' · ' + up : '')));
     var pinsText = sessionPinsText(s.sessionPins);
     if (pinsText) sum.appendChild(el('span', 'pin', ' · ' + pinsText));
+    var oflText = overflowText(s.overflow);
+    if (oflText) sum.appendChild(el('span', '', ' · ' + oflText));
     var ovText = seatOverrideText(s.seatOverride);
     if (ovText) {
       sum.appendChild(el('span', 'pin', ' · ' + ovText + ' '));

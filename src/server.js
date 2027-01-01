@@ -2,6 +2,7 @@ import http from 'node:http';
 import { validName as validAccountName } from './add-account.js';
 import { failoverPolicy, failoverEligibility, bodyForFailover, prepareForClaude, countLocalTokens, estimateInputTokens, MIN_ANSWER_TOKENS, FailoverState, createFailoverRewriter, rewriteFailoverJson, FAILOVER_JSON_LIMIT } from './failover.js';
 import { FableStats } from './fable-policy.js';
+import { overflowPolicy, overflowAllowsClient, overflowAllowsModel, overflowModelFor, readOverflowKey, isOverflowPath, overflowHeaders, overflowFailure, plainJsonBody, UsageTap, RouteStats, API_ORIGIN, OVERFLOW_HEADER } from './api-overflow.js';
 import { TunnelStats } from './tunnel-stats.js';
 import { FAMILIES, familyPolicy, rewriteFamilyBody, familyModelIn, isFamilyModel, clientAllowed, FamilyStats, isFamilyRefusal, requestModelAsRead } from './family-policy.js';
 import https from 'node:https';
@@ -22,7 +23,7 @@ import { patchAccountUuid } from './account-uuid-rewrite.js';
 import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
 import { sanitizeContentBlocks, contentBlockTypesToStrip } from './content-block-sanitize.js';
-import { parseRequestModel, parseAdvisorModel, isoOrNull } from './account-manager.js';
+import { parseRequestModel, parseAdvisorModel, isoOrNull, OPERATOR_CAP_REASONS } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
 import { TopLevelFieldFinder, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
 import { creditsRequiredRefusal } from './credits-required.js';
@@ -945,6 +946,8 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   // into it.
   const familyStats = familyStatsOn(hooks);
   const failoverState = /** @type {any} */ (hooks).failoverState ||= new FailoverState();
+  // Requests and tokens by route, pool vs API-key overflow (api-overflow.js), shared like failoverState.
+  const routeStats = /** @type {any} */ (hooks).routeStats ||= new RouteStats();
   // Blind third-party tunnels per client, open now and at peak (tunnel-stats.js).
   const tunnelStats = /** @type {any} */ (hooks).tunnelStats ||= new TunnelStats();
   const holdMs = (config.holdSeconds || 0) * 1000;
@@ -1358,7 +1361,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         const fable = familyStatus(config, 'fable', familyStats.fable);
         const mythos = familyStatus(config, 'mythos', familyStats.mythos);
         const failover = failoverState.snapshot(failoverPolicy(config));
-        res.end(JSON.stringify({ ...extra, ...status, caller: callerView(req.tcClient, sso, auth.scope), fable, mythos, failover, tunnels: tunnelStats.snapshot(), upstreamPool: upstreamPoolStatus(), mitm: { servedCa: servedMitmCa }, drain: drain.status() }, null, 2));
+        res.end(JSON.stringify({ ...extra, ...status, caller: callerView(req.tcClient, sso, auth.scope), fable, mythos, failover, overflow: routeStats.snapshot(overflowPolicy(config)), tunnels: tunnelStats.snapshot(), upstreamPool: upstreamPoolStatus(), mitm: { servedCa: servedMitmCa }, drain: drain.status() }, null, 2));
         return;
       }
 
@@ -1395,7 +1398,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       if (req.method === 'GET' && req.url === '/teamclaude/quota') {
         const extra = hooks.getQuotaExtra?.() || {};
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ...accountManager.getQuotaSummary(), ...extra }, null, 2));
+        res.end(JSON.stringify({ ...accountManager.getQuotaSummary(), ...extra, overflow: routeStats.snapshot(overflowPolicy(config)) }, null, 2));
         return;
       }
 
@@ -3040,6 +3043,11 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
   // built on its own (tests, embedders) keeps a private one.
   const familyStats = familyStatsOn(hooks);
   const failoverState = /** @type {any} */ (hooks).failoverState ||= new FailoverState();
+  const routeStats = /** @type {any} */ (hooks).routeStats ||= new RouteStats();
+  warnOverflowUncapped(config);
+  // The API origin the overflow key goes to: a constant; a code hook (tests) may point it at a stub, configuration never.
+  // The test seam only; otherwise overflow.baseUrl or the API origin decides (serveFromApi).
+  const overflowOrigin = typeof (/** @type {any} */ (hooks).apiOverflowOrigin) === 'string' ? /** @type {any} */ (hooks).apiOverflowOrigin : null;
   return async (req, res) => {
     // Set before anything else, so every response from this listener carries the
     // id, the refusals below included. setHeader rather than an object in a later
@@ -3459,6 +3467,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // off for a turn whose last assistant tool_use came from the local model).
       // Only sessions failover actually served — every other body is untouched.
       const failover = failoverPolicy(config);
+      const overflow = overflowPolicy(config);
       const reqEncoding = String(req.headers['content-encoding'] ?? 'identity').trim().toLowerCase();
       if (failover.enabled && (reqEncoding === 'identity' || reqEncoding === '') && failoverState.servedLocally(sessionId)) {
         const fixed = prepareForClaude(body, (id) => failoverState.localToolIds.has(id));
@@ -3547,7 +3556,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // retries and holds of this request keep them, and a reload applies to
       // subsequent requests. `tried` and `reauthed` collect accounts, not
       // indices (indicesOf).
-      const ctx = { startedAt: Date.now(), tokens: /** @type {Record<string, number>|null} */ (null), onTokens: /** @type {(u: Record<string, any>) => void} */ ((u) => addTokens(ctx, u)), account: null, callerRequestId: callerId, status: null, attempt: 0, proxyConfig: /** @type {any} */ (config).proxy, tried: new Set(), reauthed: new Set(), failover, failoverState, families, familyDropEncoding, familyCap, sessionId, model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), errorType: /** @type {string|null} */ (null) };
+      const ctx = { startedAt: Date.now(), tokens: /** @type {Record<string, number>|null} */ (null), onTokens: /** @type {(u: Record<string, any>) => void} */ ((u) => addTokens(ctx, u)), account: null, callerRequestId: callerId, status: null, attempt: 0, proxyConfig: /** @type {any} */ (config).proxy, tried: new Set(), reauthed: new Set(), failover, failoverState, overflow, routeStats, overflowOrigin, route: /** @type {string|null} */ (null), families, familyDropEncoding, familyCap, sessionId, model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, apiBilled: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), errorType: /** @type {string|null} */ (null) };
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -3603,6 +3612,16 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         // marked open would send the outer catch to call that same throwing hook
         // a second time for one request.
         openEntry = null;
+        // Pool vs API-key overflow share (api-overflow.js): one count per answered completion, by the route that served it.
+        // A stand-in answer (failover) is neither; it has its own counters.
+        // An API answer counts however it ended (serveFromApi sets apiBilled on a 2xx it answered, delivered or not): a
+        // dropped or cut stream was billed too, and the daily cap reads this count.
+        if (isCompletionPath(classificationPath(req.url)) && ctx.route === 'api') {
+          if (ctx.apiBilled) routeStats.record('api', ctx.tokens, ctx.model ?? null);
+        } else if (isCompletionPath(classificationPath(req.url)) && ctx.delivered && typeof ctx.status === 'number' && ctx.status >= 200 && ctx.status < 300) {
+          const seat = /** @type {unknown} */ (ctx.account);
+          if (typeof seat === 'string' && seat && !seat.startsWith('(')) routeStats.record('pool', ctx.tokens);
+        }
         // The request ledger (row ea2a3877): one durable record per finished request, written BEFORE the activity
         // hook (which can throw) and guarded, so a failing ledger costs the request nothing.
         if (requestLedger && !hideActivity) {
@@ -4717,6 +4736,197 @@ async function maybeFailover(req, res, body, ctx, accountManager, { immediate })
     return false;
   }
   return serveFromFailover(req, res, body, ctx);
+}
+
+/**
+ * Seats that could serve THIS request now: the verdict live_seats counts (unavailableReason == null), over the
+ * Claude seats, for this request's model (and advisor model). Asked per request, so a seat that comes back wins the
+ * next request. One exception to live_seats: a seat that answered THIS request a rate-limit 429 whose retry-after is
+ * past the inline-absorb cap (`notLive`, the request's own record) is not one that can serve it. The 429 path pauses
+ * it for at most that cap and never marks it throttled, so selection still offers it and live_seats still counts it:
+ * counting it here would answer 429 for up to an hour with the key unused. A short retry-after (a burst limit of a few
+ * seconds) is no wall: the seat still counts, and the request takes today's path.
+ * @param {any} am @param {string|null|undefined} model @param {string|null|undefined} [advisorModel]
+ * @param {Set<any>|null} [notLive]
+ */
+export function liveSeatsFor(am, model, advisorModel = null, notLive = null, capsAreWalls = false) {
+  let live = 0;
+  for (const a of am.accounts || []) {
+    if (!canServeProvider(a, DEFAULT_PROVIDER)) continue;
+    if (notLive?.has(a)) continue;
+    const why = am.unavailableReason(a, model || null, advisorModel || null);
+    // A seat stopped ONLY by the operator's cap (maxUsage, maxSpend) is a decision not to spend there, not an empty
+    // pool: it holds the overflow back unless includeCapped. A capped seat that its own quota (or any other reason)
+    // also stops is a wall whatever the cap says, so it is asked again with the cap set aside. An unknown reading
+    // still reads available there, so such a seat stays live (no overflow on a guess).
+    if (why == null) live++;
+    else if (!capsAreWalls && OPERATOR_CAP_REASONS.has(why)
+      && am.unavailableReason(a, model || null, advisorModel || null, { ignoreCap: true }) == null) live++;
+  }
+  return live;
+}
+
+/** Configs already warned about (once per loaded config, so a reload that still lacks it warns again). */
+const overflowCapWarned = new WeakSet();
+/** @param {any} config */
+function warnOverflowUncapped(config) {
+  if (!config || typeof config !== 'object' || overflowCapWarned.has(config)) return;
+  overflowCapWarned.add(config);
+  const p = overflowPolicy(config);
+  if (p.enabled && p.dailyUsdCap == null) {
+    console.error('[TeamClaude] WARNING: API overflow is on and overflow.dailyUsdCap is not set: nothing limits what the overflow key spends in a day');
+  }
+  if (p.disabledReason) console.error(`[TeamClaude] WARNING: API overflow is OFF: ${safeLine(p.disabledReason, 200)}`);
+}
+
+/**
+ * API-key overflow (api-overflow.js): when no Claude seat can serve this request (live seats for it = 0), send it
+ * to the Anthropic API on the configured key. Returns true when the response was written (the API's answer,
+ * success or a 4xx about this request); false leaves today's handling (the stand-in, a hold, the 429) in place.
+ * @param {any} req @param {any} res @param {Buffer} body @param {any} ctx @param {any} am
+ */
+async function maybeApiOverflow(req, res, body, ctx, am) {
+  const p = ctx.overflow;
+  if (!p?.enabled || res.headersSent || clientGone(res)) return false;
+  if ((ctx.provider || DEFAULT_PROVIDER) !== DEFAULT_PROVIDER || ctx.pinnedIndex != null) return false;
+  if (!isOverflowPath(req.method, req.url) || !overflowAllowsClient(p, ctx.client) || !overflowAllowsModel(p, ctx.model)) return false;
+  // overflow.modelMap: the model to send, or null for no overflow (an unmapped model, and Fable or Mythos always).
+  const sendModel = overflowModelFor(p, ctx.model);
+  if (sendModel == null) return false;
+  if (liveSeatsFor(am, ctx.model, ctx.advisorModel, ctx.longLimited, p.includeCapped) > 0) return false;
+  const st = ctx.routeStats;
+  if (p.dailyUsdCap != null && st && st.todayApiUsd() >= p.dailyUsdCap) {
+    if (st.cappedLoggedDay !== st.day) {
+      st.cappedLoggedDay = st.day;
+      console.error(`[TeamClaude] API overflow: overflow.dailyUsdCap reached ($${st.todayApiUsd().toFixed(2)} of $${p.dailyUsdCap} today at list price); no overflow until midnight, requests take the usual path`);
+    }
+    return false;
+  }
+  const k = readOverflowKey(p.keyFile);
+  if ('why' in k) {
+    if (st) { st.apiFailed++; st.lastRefusal = k.why; }
+    if (!st || st.shouldLog(`refused:${k.why}`)) console.error(`[TeamClaude] API overflow refused: ${safeLine(k.why, 200)}; the request takes the usual path`);
+    return false;
+  }
+  let sendBody = body;
+  if (p.modelMap != null && sendModel !== ctx.model) {
+    // The body names the alias instead. Only a plain JSON body can be rewritten; anything else takes the usual path.
+    let msg = null;
+    try { msg = plainJsonBody(body) ? JSON.parse(body.toString('utf8')) : null; } catch { msg = null; }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+      if (!st || st.shouldLog('unmappable-body')) console.error('[TeamClaude] API overflow: the request body is not plain JSON, so overflow.modelMap cannot rename its model; the request takes the usual path');
+      return false;
+    }
+    sendBody = Buffer.from(JSON.stringify({ ...msg, model: sendModel }));
+    ctx.overflowRewritten = true;
+  }
+  ctx.overflowSendModel = sendModel;
+  return serveFromApi(req, res, sendBody, ctx, k.key);
+}
+
+/**
+ * Relay one request to the API on the key. Before any header goes to the client, a failure of the key or the API
+ * (unreachable, 401/403/429/5xx) returns false, writing nothing. Any other status is relayed as it came, body and
+ * all. Once headers are out it always returns true: a stream that fails midway is cut, never answered twice.
+ * @param {any} req @param {any} res @param {Buffer} body @param {any} ctx @param {string} key
+ */
+async function serveFromApi(req, res, body, ctx, key) {
+  const st = ctx.routeStats;
+  const base = ctx.overflow?.baseUrl ?? null;
+  const target = `${ctx.overflowOrigin || base || API_ORIGIN}${req.url}`;
+  let r;
+  try {
+    // redirect: 'error': the key goes to the configured upstream only, never to where a redirect points.
+    const decoded = (!!ctx.familyDropEncoding || !!ctx.overflowRewritten) && plainJsonBody(body);
+    r = await fetch(target, { method: 'POST', headers: overflowHeaders(req.headers, key, { decoded, bearer: base != null }), body: /** @type {any} */ (body), signal: ctx.signal, redirect: 'error' });
+  } catch (err) {
+    // The client left while the fetch waited for the API's headers (round 3 B3 of #227): for a plain request that is
+    // the whole generation. The body was on its way, so the API may bill it: count it as an API request at the body's
+    // size estimate, as a 2xx cut before any usage is (the daily cap reads it), and stop (nobody is left to answer).
+    // An abort before the body went out is counted too, erring on the cap's side. An API that refuses or cannot be
+    // reached, the client still there, is not counted and the request takes the usual path.
+    if (ctx.signal?.aborted) {
+      ctx.route = 'api'; ctx.account = '(api overflow)'; ctx.apiBilled = true;
+      ctx.onTokens?.({ input_tokens: estimateInputTokens(body?.length ?? 0) });
+      if (!st || st.shouldLog('dropped-before-headers')) console.error('[TeamClaude] API overflow: the client left before the API answered; counted at the request body\'s size estimate');
+      return true;
+    }
+    if (st) st.apiFailed++;
+    if (!st || st.shouldLog('unreachable')) console.error(`[TeamClaude] API overflow: the API could not be reached (${safeLine(String(/** @type {any} */ (err).cause?.code || /** @type {any} */ (err).cause?.message || /** @type {Error} */ (err).message || 'error'), 80)}); the request takes the usual path`);
+    return false;
+  }
+  // A 400 or 402 may say the key is out of credit, and a gateway's 422 or 429 that its budget is spent: read its
+  // (small) body to tell, and relay it as read when it does not.
+  /** @type {string|null} */
+  let errText = null;
+  if (r.status === 400 || r.status === 402 || r.status === 422 || r.status === 429) errText = await readBounded(r, 64 * 1024, ctx.signal || AbortSignal.timeout(30_000)).catch(() => null);
+  const failure = overflowFailure(r.status, errText ?? '');
+  if (failure || (errText == null && (r.status === 400 || r.status === 402 || r.status === 422 || r.status === 429))) {
+    if (errText == null) await r.body?.cancel().catch(() => {});
+    const credit = failure?.kind === 'credit';
+    if (st) { st.apiFailed++; st.lastRefusal = credit ? `the overflow key is out of credit (the API answered ${r.status})` : `the API answered ${r.status}`; }
+    // Status (and the error type) only: an error body can echo the request.
+    if (!st || st.shouldLog(`status:${r.status}:${credit}`)) {
+      console.error(credit
+        ? `[TeamClaude] API overflow: the overflow key is out of credit (the API answered ${r.status}); the request takes the usual path`
+        : `[TeamClaude] API overflow: the API answered ${r.status}; the request takes the usual path`);
+    }
+    return false;
+  }
+  const contentType = r.headers.get('content-type') || 'application/json';
+  const streamed = /text\/event-stream/i.test(contentType);
+  /** @type {Record<string, string>} */
+  const headers = { 'Content-Type': contentType, [OVERFLOW_HEADER]: 'api', 'Cache-Control': 'no-cache' };
+  const rid = r.headers.get('request-id');
+  if (rid) headers['request-id'] = rid;
+  ctx.route = 'api'; ctx.status = r.status; ctx.account = '(api overflow)';
+  const who = ctx.client ? `"${safeLine(ctx.client, 64)}"` : '(shared key)';
+  console.log(`[TeamClaude] API OVERFLOW: no Claude seat can serve — sent to the API on the overflow key for ${who} (${safeLine(String(ctx.model || 'model?'), 64)}${ctx.overflowSendModel && ctx.overflowSendModel !== ctx.model ? ` as ${safeLine(String(ctx.overflowSendModel), 64)}` : ''}), answered ${r.status}`);
+  res.writeHead(r.status, headers);
+  const tap = new UsageTap();
+  const decoder = new TextDecoder();
+  let whole = '';
+  // A 2xx answer is billed upstream however it ends (delivered, dropped by the client, cut midway), so its usage is
+  // counted on every one of those paths: what the tap has read so far, and the request body's size estimate for the
+  // input when the tap read none (no message_start yet), never 0 (the daily cap reads it). Once per request.
+  const settleUsage = () => {
+    if (ctx.apiBilled || r.status < 200 || r.status >= 300) return;
+    ctx.apiBilled = true;
+    const u = tap.usage();
+    if (!(u.input_tokens > 0 || u.cache_read_input_tokens > 0 || u.cache_creation_input_tokens > 0)) {
+      u.input_tokens = estimateInputTokens(body?.length ?? 0);
+    }
+    ctx.onTokens?.(u);
+  };
+  try {
+    if (errText != null) {
+      tap.takeJson(errText);
+      if (!clientGone(res)) res.write(errText);
+    } else if (r.body) {
+      for await (const chunk of r.body) {
+        if (clientGone(res)) { ctx.abandoned = true; break; }
+        const text = decoder.decode(chunk, { stream: true });
+        if (streamed) tap.pushSse(text); else if (whole.length < 8 * 1024 * 1024) whole += text;
+        if (!res.write(chunk)) {
+          await waitForDrain(res, ctx.signal || AbortSignal.timeout(600_000));
+          if (clientGone(res)) { ctx.abandoned = true; break; }
+        }
+      }
+    }
+    const tail = decoder.decode();
+    if (streamed) tap.pushSse(tail + '\n'); else tap.takeJson(whole + tail);
+    if (!res.writableEnded && !clientGone(res)) res.end();
+    if (!ctx.abandoned) ctx.delivered = true;
+    settleUsage();
+  } catch (err) {
+    settleUsage(); // a 2xx cut midway, or dropped by the client (the request signal), was billed too
+    ctx.status = 502;
+    console.error(`[TeamClaude] API overflow: the stream failed midway (${safeLine(String(/** @type {any} */ (err).cause?.code || /** @type {any} */ (err).cause?.message || /** @type {Error} */ (err).message || 'error'), 80)}); closing the response`);
+    res.destroy();
+  } finally {
+    if (ctx.abandoned) await r.body?.cancel().catch(() => {});
+  }
+  return true;
 }
 
 /**
@@ -5874,6 +6084,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // Not on a usage-credits wall, and not after the terminal re-check (W3x r2
     // #2): every seat that could serve sits the family out, so the answer is
     // the pool's 429 below at once, as promised above, never a stand-in turn.
+    // API-key overflow (api-overflow.js) before the stand-in: Claude on a key beats a local model. Also on a
+    // family wall: a family no seat serves is exactly what the key is for.
+    if (await maybeApiOverflow(req, res, body, ctx, accountManager)) return;
     if (!familyWall && !ctx.creditsRechecked
         && await maybeFailover(req, res, body, ctx, accountManager, { immediate: !!ctx.failoverImmediate })) return;
 
@@ -6661,6 +6874,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         ctx.failoverImmediate = retryAfter > RATE_LIMIT_ABSORB_MAX_SECONDS;
         return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, nextUseSx);
       }
+      // A long retry-after takes this seat out of the overflow's live count for the rest of THIS request (liveSeatsFor).
+      if (retryAfter > RATE_LIMIT_ABSORB_MAX_SECONDS) (ctx.longLimited ||= new Set()).add(account);
+      if (await maybeApiOverflow(req, res, body, ctx, accountManager)) return;
       if (await maybeFailover(req, res, body, ctx, accountManager, { immediate: retryAfter > RATE_LIMIT_ABSORB_MAX_SECONDS })) return;
       console.log(`[TeamClaude] Rate-limit 429 on "${account.name}" — retry-after ${retryAfter}s over inline cap; returning 429 to client (no switch)`);
       ctx.status = 429;

@@ -55,6 +55,25 @@ const httpUrlCheck = (v) => { try { const u = new URL(v); return u.protocol === 
 /** @param {any} v */
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 /** @param {any} v */
+const absPathCheck = (v) => (v === '' || v.startsWith('/') ? null : 'must be an absolute path');
+// 0 is refused, not read as "no ceiling" the way the overflow policy reads it: unset is the only way to have none.
+/** @param {any} v */
+const positiveCheck = (v) => (v > 0 ? null : 'must be above 0 (leave it unset for no ceiling)');
+// The rules overflowPolicy applies (api-overflow.js parseBaseUrl): a value it would refuse turns the overflow off.
+/** @param {any} v */
+const overflowBaseCheck = (v) => {
+  if (v === '') return null;
+  let u;
+  try { u = new URL(v); } catch { return 'must be a URL'; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return 'must be http or https';
+  if (u.username || u.password) return 'must not carry credentials (the key comes from overflow.keyFile)';
+  if (u.search || u.hash || v.includes('?') || v.includes('#')) return 'must have no query or fragment';
+  return null;
+};
+/** @param {any} v */
+const modelMapCheck = (v) => (isObj(v) && Object.entries(v).every(([k, a]) => k && typeof a === 'string' && a.trim())
+  ? null : 'must be an object of requested model (or glob*) → model to send');
+/** @param {any} v */
 const thresholdCheck = (v) => {
   /** @param {any} n */
   const ok = (n) => typeof n === 'number' && Number.isFinite(n) && n > 0 && n <= 1;
@@ -159,6 +178,28 @@ export const FIELDS = [
     help: 'Tokens added to the local count for the chat template\'s framing when deciding whether a request fits the local window.' },
   { key: 'failover.timeoutSeconds', group: 'Failover', label: 'Local timeout (s)', type: 'int', apply: 'hot', def: 600, min: 10,
     help: 'Longest a failover request may take before it is abandoned and answered with a 429.' },
+
+  // ── API-key overflow ────────────────────────────────────────────────────
+  // Read off the startup config (a reload does not refresh config.overflow), so every key needs a restart. None is in
+  // SSO_EDITABLE: each one spends money or names where the key goes.
+  { key: 'overflow.enabled', group: 'API overflow', label: 'Overflow to the API key', type: 'bool', apply: 'restart', def: false, danger: true,
+    help: 'When no Claude seat can serve a request, send it to the Anthropic API (or overflow.baseUrl) on the overflow key instead of a 429; this spends money.' },
+  { key: 'overflow.keyFile', group: 'API overflow', label: 'Overflow key file', type: 'text', apply: 'restart', def: null, danger: true, check: absPathCheck,
+    help: 'Absolute path of the file holding the API key (one token, mode 0600, not a symlink). Empty = teamclaude-api-overflow.key beside the config file.' },
+  { key: 'overflow.clients', group: 'API overflow', label: 'Overflow only for', type: 'list', apply: 'restart', def: null, danger: true,
+    help: 'The only client-key names (or "(shared key)") the overflow may serve. Unset = every client; an empty list = none.' },
+  { key: 'overflow.excludeClients', group: 'API overflow', label: 'Never overflow for', type: 'list', apply: 'restart', def: [], danger: true,
+    help: 'Client-key names (or "(shared key)") the overflow never serves: they get the usual 429.' },
+  { key: 'overflow.dailyUsdCap', group: 'API overflow', label: 'Daily overflow cap (USD)', type: 'number', apply: 'restart', def: null, danger: true, check: positiveCheck,
+    help: 'The most the overflow key may spend in a local day at list prices (src/api-prices.js); reached, the overflow stops until midnight. Unset = no ceiling (warned at start).' },
+  { key: 'overflow.includeCapped', group: 'API overflow', label: 'Capped seats count as walled', type: 'bool', apply: 'restart', def: false, danger: true,
+    help: 'Let a seat stopped only by the operator\'s own cap (maxUsage, maxSpend, the advisor family cap) count towards the wall. Off: such a seat holds the overflow back.' },
+  { key: 'overflow.models', group: 'API overflow', label: 'Overflow models', type: 'list', apply: 'restart', def: null, danger: true,
+    help: 'Model ids the overflow key may serve (a trailing [1m]-style tag is ignored). Unset = every model, Fable and Mythos at their price included.' },
+  { key: 'overflow.baseUrl', group: 'API overflow', label: 'Overflow upstream', type: 'text', apply: 'restart', def: null, danger: true, check: overflowBaseCheck,
+    help: 'An http(s) origin with an optional path (e.g. a LiteLLM gateway), reached with the key as a Bearer token. Unset = https://api.anthropic.com with x-api-key.' },
+  { key: 'overflow.modelMap', group: 'API overflow', label: 'Overflow model map', type: 'json', apply: 'restart', def: null, danger: true, check: modelMapCheck,
+    help: 'Requested model → model to send, as {"exact-id or glob*": "target"}; exact ids first. A model no pair maps, and every Fable or Mythos model, gets no overflow.' },
 
   // ── Fable / Mythos (family-policy.js) ───────────────────────────────────
   ...familyFields('fable', 'Fable'),

@@ -299,6 +299,7 @@ yaml_flag() { # owner/repo path base-sha head-sha -> nodep|dep
 GH_TIMEOUT=${CHECK_SCAN_GH_TIMEOUT:-60}
 gh_read() { # gh api args -> its output; without the proxy, under GH_TIMEOUT, tried twice. Fails with the reason in
   # $tmp/gh.why: gh's first error line (quoted spans and scheme://... words dropped, as in fetch_one) or the timeout.
+  # A token shape (ghp_ gho_ ghu_ ghs_ ghr_ github_pat_) or the value after Authorization/Bearer never goes in it.
   # A URL stops at a ')' too, so "Bad Gateway (https://...)" leaves "()", which goes (else a lone "(" was left).
   # A failed try's output is never kept (row 6680d717: the 12-31 06:44 run said only "open PRs unreadable").
   local _ rc
@@ -308,7 +309,9 @@ gh_read() { # gh api args -> its output; without the proxy, under GH_TIMEOUT, tr
   done
   if [ "$rc" = 124 ]; then echo "timed out after $GH_TIMEOUT s"
   else { grep -m1 '[^[:space:]]' "$tmp/gh.err" || echo "exit $rc"; } \
-    | sed -E "s/'[^']*'//g; s#[A-Za-z][A-Za-z0-9+.-]*://[^ )]*##g; s/[(] *[)]//g" | clean | tr -s ' ' | sed 's/ *$//' | cut -c1-100
+    | sed -E "s/'[^']*'//g; s#[A-Za-z][A-Za-z0-9+.-]*://[^ )]*##g; s/[(] *[)]//g" \
+    | sed -E 's/(gh[pousr]|github_pat)_[A-Za-z0-9_]+/[token]/g; s/(authorization|bearer)([:= ]+)(token +|bearer +)?[^ ;,]+/\1\2[redacted]/Ig' \
+    | clean | tr -s ' ' | sed 's/ *$//' | cut -c1-100
   fi >"$tmp/gh.why"
   return 1
 }
@@ -344,12 +347,14 @@ for pair in "teamclaude:jphein/teamclaude:^(package[.]json|package-lock[.]json)$
     for n in $hits; do find_ "pr:$repo:$n" "security-scan: $slug PR $n changes dependencies (or has more files than the API lists): read the upstream diff of each bump before it merges"; done
   fi
 done
-upstream_prs() { # PR numbers whose commits include an upstream commit (or cannot all be listed); "ERR" when unreadable
+upstream_prs() { # PR numbers whose commits include an upstream commit (or cannot all be listed); "ERR<TAB>list: reason",
+  # "ERR<TAB>#N: reason" or "ERR<TAB>#N commits: reason" for a read that failed twice (gh_read: retried once, no proxy,
+  # under GH_TIMEOUT; 2027-01-01 06:43 one transient failure read as a blind check)
   local n nums shas want
-  nums=$(gh api --paginate "repos/jphein/teamclaude/pulls?state=open&per_page=100" --jq '.[].number' 2>/dev/null) || { echo ERR; return; }
+  nums=$(gh_read --paginate "repos/jphein/teamclaude/pulls?state=open&per_page=100" --jq '.[].number') || { printf 'ERR\tlist: %s\n' "$(cat "$tmp/gh.why")"; return; }
   for n in $nums; do
-    want=$(gh api "repos/jphein/teamclaude/pulls/$n" --jq '.commits' 2>/dev/null) || { echo ERR; continue; }
-    shas=$(gh api --paginate "repos/jphein/teamclaude/pulls/$n/commits?per_page=100" --jq '.[].sha' 2>/dev/null) || { echo ERR; continue; }
+    want=$(gh_read "repos/jphein/teamclaude/pulls/$n" --jq '.commits') || { printf 'ERR\t#%s: %s\n' "$n" "$(cat "$tmp/gh.why")"; continue; }
+    shas=$(gh_read --paginate "repos/jphein/teamclaude/pulls/$n/commits?per_page=100" --jq '.[].sha') || { printf 'ERR\t#%s commits: %s\n' "$n" "$(cat "$tmp/gh.why")"; continue; }
     # the commits endpoint stops at 250: a longer PR counts as bringing upstream in until read by hand
     if [ "$(grep -c . <<<"$shas")" -lt "${want:-0}" ]; then echo "$n"; continue; fi
     while read -r s; do
@@ -358,7 +363,9 @@ upstream_prs() { # PR numbers whose commits include an upstream commit (or canno
   done
 }
 upr=$(probe upstream-prs.txt upstream_prs)
-grep -qx ERR <<<"$upr" && blind warn upstream-prs "teamclaude upstream-PR check unreadable"
+# the first unreadable read is named, as for the PR lists; a bare ERR (a fixture) names nothing
+uerr=$(grep -m1 -E $'^ERR($|\t)' <<<"$upr"); uerr=${uerr#ERR}; uerr=${uerr#$'\t'}
+grep -qE $'^ERR($|\t)' <<<"$upr" && blind warn upstream-prs "teamclaude upstream-PR check unreadable${uerr:+ ($uerr)}"
 for n in $(grep -E '^[0-9]+$' <<<"$upr" | sort -un); do
   bump warn; facts+=("teamclaude PR #$n brings upstream commits")
   find_ "upr:$n" "security-scan: jphein/teamclaude PR $n brings upstream commits in (or has more than the API lists): read the whole upstream diff before it merges"

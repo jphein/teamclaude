@@ -337,7 +337,7 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 - `gitleaks git --redact` over each main history. It honours the `.gitleaksignore` committed on that main, which holds fingerprints only, never values.
 - `npm audit --package-lock-only` on teamclaude's master `package.json` and committed `package-lock.json`, in a temp dir. Nothing is resolved or installed and no scripts run. CI installs exactly that lockfile with `npm ci --ignore-scripts` (`.github/workflows/ci.yml`), so what is audited **is the graph CI tests** (row 5bb792b5). A master without a lockfile is a blind audit: fail.
 - An OSV query for the LiteLLM version written on the compose image line (`# vX.Y.Z`).
-- `gh api --paginate` for open PRs, with their files and commits.
+- `gh api --paginate` for open PRs, with their files and commits. Each read of the dependency-PR probe goes around the proxy, under a timeout (`CHECK_SCAN_GH_TIMEOUT`, default 60 s), and is tried once more when it fails.
 - On the VM, a script that prints the git mode and blob id (`git hash-object --no-filters`, a hash of the bytes) of every file in the checkout except `.git`, dotfiles included, and the node's start time (from `/proc/<pid>/stat`). This side lists the same for the merged commit the VM names, with `git ls-tree -r`. The VM's index and HEAD are never trusted for the comparison.
 - On ubox0, each `forge-` container's compose service label, image id, and that image's runtime `RepoDigests`.
 
@@ -372,7 +372,7 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
   - or brings upstream commits in;
 - a VM file newer than the running node, meaning what runs is not what is on disk;
 - a failed fetch. A remote that fails is fetched once more after `CHECK_SCAN_FETCH_RETRY_S` (default 60 s), so a boot-time miss does not leave the day blind. One that still fails is named with its exit status (124 is the 120 s timeout) and git's first `fatal:`/`error:` line, with any quoted path, URL and userinfo removed. Example: `fetch failed: upstream, tried twice 60 s apart (upstream exit 128: fatal: unable to access : Could not resolve host: github.com), compared against the last fetched refs`. Row 29bba0ff: the 12-04 boot run lost all three remotes and said only "fetch failed";
-- an unreadable VM, ubox0, PR list or upstream list;
+- an unreadable VM, ubox0, PR list or upstream list. A PR read that failed twice is named with the PR and gh's first error line (quoted spans and URLs removed) or the timeout. Example: `teamclaude open PRs unreadable (#61 files: HTTP 502: Bad Gateway)`. Row 6680d717: the 12-31 06:44 run said only "open PRs unreadable";
 - a row that couldn't be filed.
 
 **Rows:** every warn or fail files one row with `flow order` under the teamclaude lane, once per finding key (kept in `security-scan.filed`). A failed filing is retried on the next run.

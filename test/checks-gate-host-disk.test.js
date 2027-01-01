@@ -1055,10 +1055,11 @@ test('CONSUMERS: a host held at warn reads its consumers once inside the hour; t
   const a = at(T0, 18);
   assert.ok(a.read, 'the first warn reads the consumers');
   assert.match(a.line, /^CHECK gate-host-disk warn · gpu0 18\.0G free, under 25G: ~\/\.cache 3\.0G, docker images 0\.9G, at /, a.line);
+  // by run 3 the readings span 12 min, so the line may carry the runway clause (falling ...) after the repeated read
   for (const [i, g] of [[1, 17.8], [2, 17.6], [3, 17.4]]) {
     const r = at(T0 + 240 * i, g);
     assert.equal(r.read, false, `run ${i}: du or docker ran again inside the hour at the same level`);
-    assert.match(r.line, new RegExp(`^CHECK gate-host-disk warn · gpu0 ${g.toFixed(1).replace('.', '\\.')}G free, under 25G: ~/\\.cache 3\\.0G, docker images 0\\.9G \\(consumers at \\d\\d:\\d\\d\\), at `), r.line);
+    assert.match(r.line, new RegExp(`^CHECK gate-host-disk warn · gpu0 ${g.toFixed(1).replace('.', '\\.')}G free, under 25G: ~/\\.cache 3\\.0G, docker images 0\\.9G \\(consumers at \\d\\d:\\d\\d\\)(, falling [^,]+)?, at `), r.line);
   }
   // the control: no state kept (a state dir per run) reads every run, as before
   assert.ok(cadence(fresh())(T0 + 240, 17.8).read, 'a run with no entry did not read');

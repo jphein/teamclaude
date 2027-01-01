@@ -5,6 +5,7 @@ import { removedAccountIds, addedAccountIds, configIndexFor } from './account-pa
 import { ensureAccountIds } from './account-id.js';
 import { accountSwitchThreshold, accountAllowsExtraUsage, accountRouting } from './account-manager.js';
 import { localListener } from './upstream-proxy.js';
+import { parseCancelAt, noteCancelAt } from './cancel-at.js';
 
 // Mirror a disk row onto its memConfig entry: the TUI save stencil rebuilds
 // diskConfig.accounts from config.accounts as `{ ...diskAcct, ...live }`,
@@ -20,6 +21,7 @@ function mirrorRowOntoEntry(cfgAcct, diskAcct) {
   if (diskAcct.messageThreads === true) cfgAcct.messageThreads = true; else delete cfgAcct.messageThreads;
   if (diskAcct.maxUsage != null) cfgAcct.maxUsage = diskAcct.maxUsage; else delete cfgAcct.maxUsage;
   if (diskAcct.maxSpend != null) cfgAcct.maxSpend = diskAcct.maxSpend; else delete cfgAcct.maxSpend;
+  if (diskAcct.cancelAt != null) cfgAcct.cancelAt = diskAcct.cancelAt; else delete cfgAcct.cancelAt;
   if (diskAcct.switchThreshold != null) cfgAcct.switchThreshold = diskAcct.switchThreshold; else delete cfgAcct.switchThreshold;
   if (diskAcct.routing) cfgAcct.routing = diskAcct.routing; else delete cfgAcct.routing;
   if (diskAcct.priority != null) cfgAcct.priority = diskAcct.priority; else delete cfgAcct.priority;
@@ -171,6 +173,9 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     // honour a budget defeats the budget.
     mgr.maxUsage = diskAcct.maxUsage ?? null;
     mgr.maxSpend = diskAcct.maxSpend ?? null;
+    // A cancellation date edit re-ranks on the next selection, as a cap edit applies.
+    mgr.cancelAt = parseCancelAt(diskAcct.cancelAt);
+    noteCancelAt(mgr, diskAcct.name ?? mgr.name, diskAcct.cancelAt);
     // Same for a per-account switch threshold (#409): thresholdFor() reads it
     // straight off the account, so a disk edit takes effect on the very next
     // selection without a restart, exactly like the fleet-wide setting does.

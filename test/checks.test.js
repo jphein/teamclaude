@@ -600,11 +600,11 @@ test('forge-keys: a clean gateway is ok and reports refused calls by inactive ke
 });
 
 test('forge-keys: spend outside an allowlist, an idle key or an unknown spender warns, naming aliases', () => {
-  let r = fk(`KEYS|3\nOUT|ha-ember-2|donkey|2\n${END}`);
+  let r = fk(`KEYS|3\nOUT|ha-ember-2|donkey|2|1798400000\n${END}`);
   assert.match(r.line, /^CHECK forge-keys warn · 3 active keys, spend outside allowlist: ha-ember-2→donkey ×2, /);
   r = fk(`KEYS|1\nIDLE|\n${END}`);
   assert.match(r.line, /^CHECK forge-keys warn · .*unused 30 days \(prune candidates\): \(no alias\)/);
-  r = fk(`KEYS|1\nOUT||ember|1\n${END}`);
+  r = fk(`KEYS|1\nOUT||ember|1|1798400000\n${END}`);
   assert.match(r.line, /^CHECK forge-keys warn · .*spend outside allowlist: \(no alias\)→ember ×1/);
   r = fk(`KEYS|3\nIDLE|mail-sort\nIDLE|star-route\n${END}`);
   assert.match(r.line, /unused 30 days \(prune candidates\): mail-sort star-route/);
@@ -678,6 +678,7 @@ test('forge-keys: an unreadable or cut-off database answer fails, never reads as
   for (const bad of ['UNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nEND\n', 'KEYS|1\nEND\n', 'KEYS|1\nUNKNOWN|garbled|1\nREFUSED|0|0\nPROBE|0\nEND\n',
     'KEYS|1\nUNKNOWN|0|0\nUNKNOWN|5|1\nREFUSED|0|0\nPROBE|0\nEND\n', 'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nWHAT|x\nEND\n',
     'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nOUT|a|b|many\nEND\n',
+    'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nOUT|a|b|2\nEND\n',   // an OUT row without its newest call: an older query (Flow bb66d6c8)
     'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nEND\nEND\n', 'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nEND\nOUT|a|b|1\n',
     'KEYS|1\nUNKNOWN|9223372036854775808|1\nREFUSED|0|0\nPROBE|0\nEND\n', 'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nFALLBACK|a|b|c|x\nEND\n']) {
     r = fk(bad);

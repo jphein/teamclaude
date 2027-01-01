@@ -10,6 +10,13 @@
 #         _ROUTER_RESERVED_METADATA_FIELDS, read in v1.110.4 on 2026-12-10). In case a later image stops
 #         doing that, each excused call is still printed (info: alias, asked, served, count), never dropped.
 #         Flow 5ca54580: dreamteam asked brief-summary, katana was down, b60-qwen36-coder served it.
+#         Azure off (Flow bb66d6c8): a foundry/* model group whose newest call in the window is before AZURE_OFF
+#         (the decision to turn Azure off, 2026-12-26 09:27 PST) is old history, not spend outside the allowlist:
+#         the 01-01 warn listed forge-probe->foundry/* x36, all 12-02..12-26. It is printed as info (alias,
+#         model, count), never dropped, and it ages out of the 30-day window by itself. A foundry call at or
+#         after the moment warns as before; so does every other OUT row, however old. Each OUT row carries its
+#         group's newest call (epoch seconds), so the count of a group with calls on both sides is its whole
+#         30 days, and it warns.
 #   info: refused calls in 7 days by keys that are not active, and how many by deleted keys (someone
 #         trying a revoked key shows here); this alone does not warn. The status page's wrong-token probe
 #         (status.realm.watch checks.json: Bearer wrong on /v1/models every 5 min, proving the edge
@@ -35,7 +42,8 @@ psql_cmd() {
 out=$(psql_cmd <<'SQL' 2>/dev/null
 SELECT 'KEYS', count(*) FROM "LiteLLM_VerificationToken";
 SELECT 'OUT', regexp_replace(coalesce(t.key_alias, ''), '[^A-Za-z0-9._:/-]', '?', 'g'),
-       regexp_replace(s.model_group, '[^A-Za-z0-9._:/-]', '?', 'g'), count(*)
+       regexp_replace(s.model_group, '[^A-Za-z0-9._:/-]', '?', 'g'), count(*),
+       extract(epoch FROM max(s."startTime"))::bigint       -- the group's newest call (AZURE_OFF above)
   FROM "LiteLLM_SpendLogs" s JOIN "LiteLLM_VerificationToken" t ON t.token = s.api_key
  WHERE s."startTime" > now() - interval '30 days' AND coalesce(s.model_group, '') <> '' AND s.status = 'success'
    AND coalesce(array_length(t.models, 1), 0) > 0           -- an empty list is unrestricted in LiteLLM
@@ -77,15 +85,19 @@ SELECT 'END';
 SQL
 ) || check_emit "$NAME" fail "cannot read the gateway database (forge-db-1 on ubox0) at $(check_now)" "$NEXT"
 # a cut-off answer must not read as "nothing wrong": END exactly once and last; exactly one KEYS, UNKNOWN, REFUSED and
-# PROBE row; every other row OUT|…|…|n, FALLBACK|…|…|…|n or IDLE|…; every count at most 18 digits, so bash compares
+# PROBE row; every other row OUT|…|…|n|epoch, FALLBACK|…|…|…|n or IDLE|…; every count at most 18 digits, so bash compares
 # it as a number (a 19-digit value overflows [ -gt ] and would leave status ok; xreview r1 of PR 129)
 N='[0-9]{1,18}'
 one() { [ "$(grep -cE "$1" <<<"$out")" = 1 ]; }
 { [ "$(tail -n 1 <<<"$out")" = END ] && [ "$(grep -cx 'END' <<<"$out")" = 1 ] \
   && one "^KEYS\|$N$" && one "^UNKNOWN\|$N\|$N$" && one "^REFUSED\|$N\|$N$" && one "^PROBE\|$N$" \
-  && ! grep -vqE "^(END|KEYS\|$N|UNKNOWN\|$N\|$N|REFUSED\|$N\|$N|PROBE\|$N|OUT\|[^|]*\|[^|]*\|$N|FALLBACK\|[^|]*\|[^|]*\|[^|]*\|$N|IDLE\|[^|]*)$" <<<"$out"; } \
+  && ! grep -vqE "^(END|KEYS\|$N|UNKNOWN\|$N\|$N|REFUSED\|$N\|$N|PROBE\|$N|OUT\|[^|]*\|[^|]*\|$N\|$N|FALLBACK\|[^|]*\|[^|]*\|[^|]*\|$N|IDLE\|[^|]*)$" <<<"$out"; } \
   || check_emit "$NAME" fail "gateway database answered incompletely or malformed at $(check_now)" "$NEXT"
 keys=$(sed -n 's/^KEYS|//p' <<<"$out")
+AZURE_OFF=1798306020   # 2026-12-26 09:27 PST, when Azure was turned off: foundry/* calls before it are history (see the header)
+AZURE_OFF_TEXT="2026-12-26 09:27 PST"
+azoff=$(awk -F'|' -v off="$AZURE_OFF" '$1=="OUT" && $3 ~ /^foundry\// && $5 + 0 < off {printf "%s%s→%s ×%s", (n++ ? ", " : ""), ($2 == "" ? "(no alias)" : $2), $3, $4}' <<<"$out")
+out=$(awk -F'|' -v off="$AZURE_OFF" '!($1=="OUT" && $3 ~ /^foundry\// && $5 + 0 < off)' <<<"$out")
 # rows are counted, not inferred from their text: an empty alias still counts, and gets a label
 n_out=$(grep -c '^OUT|' <<<"$out"); n_idle=$(grep -c '^IDLE|' <<<"$out")
 outside=$(awk -F'|' '$1=="OUT" {printf "%s%s→%s ×%s", (n++ ? ", " : ""), ($2 == "" ? "(no alias)" : $2), ($3 == "" ? "(no model)" : $3), $4}' <<<"$out")
@@ -104,5 +116,6 @@ fact="$keys active keys"
 if [ ${#why[@]} -gt 0 ]; then fact+=", $(IFS=';'; echo "${why[*]}" | sed 's/;/; /g')"
 else fact+=", none outside its allowlist, none idle 30 days, no unknown spenders"; fi
 [ -n "$fallback" ] && fact+=", served by fallback in 30 days: $fallback"
+[ -n "$azoff" ] && fact+=", foundry spend before Azure was turned off ($AZURE_OFF_TEXT), not counted: $azoff"
 fact+=", refused calls by inactive keys in 7 days: ${ref_all:-?} (${ref_del:-?} by deleted keys), plus $probe using the known wrong token (the status page probe sends it)"
 check_emit "$NAME" "$status" "$fact, at $(check_now)" "$NEXT"

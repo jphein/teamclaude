@@ -24,6 +24,7 @@ import { normalizeStagger } from './warm-stagger.js';
 import { parseProxyUrl } from './upstream-proxy.js';
 import { resolveLogSource, resolveRestartMethod } from './service-control.js';
 import { SHARED_KEY_ENTRY, fallbackAllowed } from './family-policy.js';
+import { parseCancelAt } from './cancel-at.js';
 
 /** Sent in place of a secret, and accepted back on a save as "unchanged". */
 export const MASK = '••••••••';
@@ -322,6 +323,9 @@ export const ACCOUNT_FIELDS = [
     help: 'Let this account keep serving PAST its quota on Anthropic\'s paid extra usage. This spends real money.' },
   { key: 'maxSpend', label: 'Money cap', type: 'number', apply: 'hot', def: null, min: 0,
     help: 'Hard monthly extra-usage cap in the account\'s billing currency; at the cap it receives no requests. 0 = not one cent.' },
+  { key: 'cancelAt', label: 'Cancellation date', type: 'text', apply: 'hot', def: null,
+    help: 'When this seat is cancelled, as an ISO instant with a zone (2027-01-15T08:00:00-08:00). Ranking treats it as the seat\'s expiry when it comes before the weekly reset, so the seat burns first. Empty = none.',
+    check: (v) => (v == null || v === '' || parseCancelAt(v) != null ? null : 'must be an ISO 8601 instant with a time and a zone, e.g. 2027-01-15T08:00:00-08:00') },
   { key: 'autoRedeemReset', label: 'May redeem reset credits', type: 'bool', apply: 'hot', def: true,
     help: 'Set false to exempt this account from auto-redeeming reset credits.' },
 ];

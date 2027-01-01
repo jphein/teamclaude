@@ -9,7 +9,10 @@ import { SessionTracker } from './session-tracker.js';
 import { SessionPins } from './session-pins.js';
 import { buildQuotaSummary, quotaTier } from './quota-summary.js';
 import { ROLLOVER_MIN_JUMP_MS, remapHeld, findHeld, dropHeld, newObservation } from './rollover.js';
-import { decideBand, pressureOf, pressureRank, assertNever } from './band-decision.js';
+import { decideBand, pressureOf, pressureRank, assertNever, spendableFraction } from './band-decision.js';
+import { parseCancelAt } from './cancel-at.js';
+
+export { parseCancelAt };
 import { BurnRateLearner, ConcurrencyLearner, scoreCandidate } from './adaptive-distribution.js';
 import { OutsideSpendTracker, OUTSIDE_SPEND_STATES, OUTSIDE_SPEND_SETTLE_MS, outsideSpendKey } from './outside-spend.js';
 import { forecastWindow } from './forecast.js';
@@ -747,6 +750,10 @@ function makeAccount(acct, index, listener = null) {
     // Money cap in the account's currency (accounts[].maxSpend). Like maxUsage a
     // total, not a preference: at the cap the account receives nothing.
     maxSpend: acct.maxSpend ?? null,
+    // When the seat stops existing (accounts[].cancelAt, epoch ms; null = never).
+    // Ranking reads min(governing weekly reset, this) as the seat's expiry: quota
+    // still unspent at the cancellation is lost as surely as at a reset.
+    cancelAt: parseCancelAt(acct.cancelAt),
     // Per-account switchThreshold override (issue #409) — a rotation
     // PREFERENCE like the fleet setting, not the hard cap maxUsage is. See
     // thresholdFor() for the resolution order.
@@ -2812,6 +2819,7 @@ export class AccountManager {
     let bestInFlight = Infinity;
     let bestPressure = Infinity;
     let bestReset = Infinity;
+    let bestTie = Infinity;
     candidates.forEach((account, i) => {
       const priority = account.priority || 0;
       const heldOff = spent[i];
@@ -2823,6 +2831,7 @@ export class AccountManager {
       const inFlight = account.inFlight || 0;
       const pressure = pressures[i];
       const reset = this._rankedReset(account, model);
+      const tie = this._cancelTieKey(account, model);
       const samePriority = priority === bestPriority;
       const sameHeld = samePriority && heldOff === bestSpent;
       const sameSpend = sameHeld && refresh === bestRefresh;
@@ -2834,7 +2843,8 @@ export class AccountManager {
         || (sameLoad && sessions < bestSessions)
         || (sameLoad && sessions === bestSessions && inFlight < bestInFlight)
         || (sameLoad && sessions === bestSessions && inFlight === bestInFlight && pressure < bestPressure)
-        || (sameLoad && sessions === bestSessions && inFlight === bestInFlight && pressure === bestPressure && reset < bestReset)) {
+        || (sameLoad && sessions === bestSessions && inFlight === bestInFlight && pressure === bestPressure && reset < bestReset)
+        || (sameLoad && sessions === bestSessions && inFlight === bestInFlight && pressure === bestPressure && reset === bestReset && tie < bestTie)) {
         best = account;
         bestPriority = priority;
         bestSpent = heldOff;
@@ -2844,6 +2854,7 @@ export class AccountManager {
         bestInFlight = inFlight;
         bestPressure = pressure;
         bestReset = reset;
+        bestTie = tie;
       }
     });
     return best;
@@ -4039,8 +4050,41 @@ export class AccountManager {
    * known here", never "resets at the epoch".
    */
   _rankingReset(account, model) {
-    if (!this.expiryRouting.enabled) return this._governingWeeklyReset(account, model);
-    return this._governingWindow(account, model).resetAt ?? null;
+    if (!this.expiryRouting.enabled) return this._effectiveExpiry(account, this._governingWeeklyReset(account, model));
+    return this._effectiveExpiry(account, this._governingWindow(account, model).resetAt ?? null);
+  }
+
+  /**
+   * The seat's effective expiry: the earlier of `reset` (its governing weekly
+   * reset) and its cancellation date (accounts[].cancelAt), null when neither is
+   * known. Quota unspent at the cancellation is lost as at a reset, so ranking
+   * reads this. A seat with no date gets `reset` back unchanged, which keeps a
+   * fleet with no dates on exactly today's order. Not used by the availability
+   * gate, the rollover or the reset readers: a cancellation is not a reset.
+   * @param {Record<string, any>} account @param {number|null|undefined} reset
+   * @returns {number|null}
+   */
+  _effectiveExpiry(account, reset) {
+    const known = typeof reset === 'number' && reset ? reset : null;
+    const cancel = account?.cancelAt;
+    if (typeof cancel !== 'number' || !Number.isFinite(cancel)) return reset ?? null;
+    return known == null ? cancel : Math.min(known, cancel);
+  }
+
+  /**
+   * The last tiebreak of both pickers, after an exact tie on pressure and reset
+   * (two seats sharing one effective expiry): a seat with a cancellation date
+   * goes before one without, and between dated seats the one with more of its
+   * governing weekly window left goes first. 0 for a seat with no date, so a
+   * fleet with no dates keeps today's tie order.
+   * @param {Record<string, any>} account @param {string|null} model
+   */
+  _cancelTieKey(account, model) {
+    if (typeof account?.cancelAt !== 'number') return 0;
+    const { window, utilization: used } = this._governingWindow(account, model);
+    const spendable = typeof used === 'number' && Number.isFinite(used)
+      ? spendableFraction(used, this._spendLimit(account, window, used) ?? 1) : 0;
+    return -(1 + spendable);
   }
 
   /**
@@ -4052,6 +4096,9 @@ export class AccountManager {
    */
   _refreshKey(account, now) {
     if (!this.expiryRouting?.enabled || this.expiryRouting.refresh !== 'nearest') return 0;
+    // A seat with a cancellation date still ahead burns first:
+    // there is no later to save it for, so it sorts ahead of every running window.
+    if (typeof account.cancelAt === 'number' && account.cancelAt > now) return 0;
     const reset = account.quota?.unified5hReset;
     return reset != null && reset > now ? reset : Infinity;
   }
@@ -4156,7 +4203,7 @@ export class AccountManager {
           // name it `utilization-not-finite`; coercing to null would report it
           // as a window nobody has reported yet, which wants a different action.
           utilization: typeof used === 'number' ? used : (used == null ? null : NaN),
-          resetAt: typeof reset === 'number' && reset ? reset : null,
+          resetAt: this._effectiveExpiry(a, typeof reset === 'number' && reset ? reset : null),
           limit: this._spendLimit(a, window, used),
           rank: this.expiryRouting?.rank,
         };
@@ -5259,6 +5306,7 @@ export class AccountManager {
     let bestRefresh = Infinity;
     let bestPressure = Infinity;
     let bestReset = Infinity;
+    let bestTie = Infinity;
 
     const candidates = this._bandedCandidates(exclude, model, advisorModel);
     // One clock for every candidate, as in _pickLeastLoaded.
@@ -5274,15 +5322,18 @@ export class AccountManager {
       // refreshes soonest while preserving accounts that reset later for
       // Opus/Sonnet. Unknown reset sorts first so we probe and fill it in.
       const weeklyReset = this._rankedReset(account, model);
+      const tie = this._cancelTieKey(account, model);
       const sameRefresh = priority === bestPriority && refresh === bestRefresh;
       if (priority < bestPriority
           || (priority === bestPriority && refresh < bestRefresh)
           || (sameRefresh && pressure < bestPressure)
-          || (sameRefresh && pressure === bestPressure && weeklyReset < bestReset)) {
+          || (sameRefresh && pressure === bestPressure && weeklyReset < bestReset)
+          || (sameRefresh && pressure === bestPressure && weeklyReset === bestReset && tie < bestTie)) {
         bestPriority = priority;
         bestRefresh = refresh;
         bestPressure = pressure;
         bestReset = weeklyReset;
+        bestTie = tie;
         best = account;
       }
     });
@@ -7135,6 +7186,7 @@ export class AccountManager {
         disabled: a.disabled || false,
         maxUsage: a.maxUsage ?? null,
         maxSpend: a.maxSpend ?? null,
+        cancelAt: a.cancelAt != null ? new Date(a.cancelAt).toISOString() : null,
         // Raw per-account override (issue #409), same shapes as the fleet-wide
         // field, so a remote reader (the attach-mode TUI, a status --json
         // consumer) can resolve it with the shared resolveSwitchThreshold

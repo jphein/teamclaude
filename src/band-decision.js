@@ -114,7 +114,7 @@ export function pressureOf(account, now) {
  * holding.
  * @param {number} utilization
  * @param {number} limit */
-function spendableFraction(utilization, limit) {
+export function spendableFraction(utilization, limit) {
   const cap = Math.min(1, Math.max(0, limit));
   return Math.max(0, cap - Math.min(1, Math.max(0, utilization)));
 }

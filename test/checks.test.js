@@ -367,6 +367,18 @@ test('pool-quota: every seat the check reads serving is unavailable to the proxy
   assert.doesNotMatch(P3, /not a wall while a seat serves/, all);
 });
 
+// #242 r2 N1: "a seat notice is not a wall while a seat serves" never rides on a fail line, whatever the fail
+test('pool-quota: a fail line never carries the "not a wall while a seat serves" tail', () => {
+  const p4 = at(seat('f@x.org', 0.6, 0.2), 'fiveHour', NOW + PQH);
+  let r = pq(quota(0.9, 0.5, [p4], { live_seats: 0 }), {}, { ...OLD_RULE, accounts: [{ name: 'f@x.org', unavailable: 'quota', switchThreshold: 0.5 }] });
+  assert.match(r.line, /^CHECK pool-quota fail · serving 0 of 1 seats, first back .*\(no seat serves: a wall\)/, `P4: ${r.line}`);
+  assert.doesNotMatch(r.line, /not a wall while a seat serves/, `P4: ${r.line}`);
+  assert.match(r.line, / · next run in 15 min · owner teamclaude lane$/, `P4: ${r.line}`);
+  r = pq('not json');
+  assert.match(r.line, /^CHECK pool-quota fail · quota endpoint answered without aggregate numbers/, r.line);
+  assert.doesNotMatch(r.line, /not a wall while a seat serves/, r.line);
+});
+
 // #242 r1 row 3: the proxy's per-seat verdicts are keyed by the seat's full name, so two seats sharing a local part
 // keep their own verdicts, whichever order the status lists them in
 test('pool-quota: two seats a@x and a@y keep their own proxy verdicts', () => {

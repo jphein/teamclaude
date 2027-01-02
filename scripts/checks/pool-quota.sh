@@ -23,9 +23,10 @@
 #   There is no weekly fail at a pool figure: the per-seat week state replaces it (a lane holds on "0 serving").
 #   The count of serving seats is the seats named serving above; the proxy's live_seats never overrides it, and a
 #   disagreement with it is said in the line and warns (an unknown-only pool can never read as serving).
-#   fail: no seat serves (a real wall: the line names when the first seat comes back), the status names every seat
-#         the check reads serving as one the proxy does not serve (a wall too: the "not a wall" tail is dropped), the
-#         endpoint does not answer, or it answers without the aggregate numbers
+#   fail: no seat serves (a real wall: the line names when the first seat comes back), the proxy serves no seat at
+#         all (a wall too: the status names every seat the check reads serving as one it does not serve, lists no
+#         active seat it serves, and live_seats, when reported, is 0), the endpoint does not answer, or it answers
+#         without the aggregate numbers. A fail line never carries "a seat notice is not a wall while a seat serves".
 #   warn: one seat serves, the servable 5h headroom is under 15 % (the raw figure when the proxy reports no servable
 #         one), the weekly-shared remaining is at or under 15 %, or a seat bucket whose reset time is more than
 #         15 minutes past still shows usage (the numbers stopped updating)
@@ -36,13 +37,14 @@ set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 NAME=pool-quota
 NEXT="a seat notice is not a wall while a seat serves · next run in 15 min · owner teamclaude lane"
+NEXT_FAIL="next run in 15 min · owner teamclaude lane"   # a fail line drops the "not a wall" clause (#242 r2 N1)
 url=${CHECK_QUOTA_URL:-http://127.0.0.1:3456/teamclaude/quota}
 if [ -n "${CHECK_QUOTA_FILE:-}" ]; then
-  body=$(cat "$CHECK_QUOTA_FILE" 2>/dev/null) || check_emit "$NAME" fail "cannot read $CHECK_QUOTA_FILE at $(check_now)" "$NEXT"
+  body=$(cat "$CHECK_QUOTA_FILE" 2>/dev/null) || check_emit "$NAME" fail "cannot read $CHECK_QUOTA_FILE at $(check_now)" "$NEXT_FAIL"
 else
   body=$(env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy -u ALL_PROXY \
     curl -q -s -f --noproxy '*' --max-time 15 "$url" 2>/dev/null) \
-    || check_emit "$NAME" fail "quota endpoint $url did not answer at $(check_now)" "$NEXT"
+    || check_emit "$NAME" fail "quota endpoint $url did not answer at $(check_now)" "$NEXT_FAIL"
 fi
 now_ms=${CHECK_NOW_MS:-$(( $(date +%s) * 1000 ))}
 # The proxy's own switch thresholds and per-seat verdicts (fleet row d313214f, second item): one status read.
@@ -78,10 +80,11 @@ sv=$( [ -n "$sbody" ] && jq -c --argjson t5 "$t5" --argjson t7 "$t7" '
       t5: ($a.switchThreshold | own("unified5h"; $t5)), t7: ($a.switchThreshold | own("unified7d"; $t7))}) end' <<<"$sbody" 2>/dev/null)
 [[ $sv == \{* ]] || sv='{}'
 # One record, \x1f-separated: five, servable, week, live, total, serving, fivefull, spent, stale, inactive, first_back_s,
-# nlocal, unknown, reset_s, disagree, nout. serving: "name (5h x%, week y% used)" items joined by ", "; fivefull and spent: "names Day HH:MM" groups,
-# soonest first, joined by ", " (seats whose resets fall in the same minute share one group). nlocal: the seats the
-# seat data calls servable, which can differ from the proxy's own live_seats. nout: those of them the status names as
-# seats the proxy does not serve.
+# nlocal, unknown, reset_s, disagree, nout, nserved. serving: "name (5h x%, week y% used)" items joined by ", ";
+# fivefull and spent: "names Day HH:MM" groups, soonest first, joined by ", " (seats whose resets fall in the same
+# minute share one group). nlocal: the seats the seat data calls servable, which can differ from the proxy's own
+# live_seats. nout: those of them the status names as seats the proxy does not serve. nserved: the active seats, in any
+# state, the status names as seats the proxy serves (unavailable null).
 r=$(jq -r -s --argjson now "$now_ms" --argjson t5 "$t5" --argjson t7 "$t7" --argjson sv "$sv" '
   # the local part only, reduced to [A-Za-z0-9._-]: a name never carries an escape into the line
   def who: (.name // "?") | tostring | (split("@")[0] // "") | gsub("[^A-Za-z0-9._-]"; "?") | if . == "" then "?" else . end;
@@ -142,28 +145,32 @@ r=$(jq -r -s --argjson now "$now_ms" --argjson t5 "$t5" --argjson t7 "$t7" --arg
                 elif $pu != null and $mine == "serving" then "the check reads \($w) serving, the proxy does not (\($pu))"
                 else empty end] | unique | join("\u001e")),
           # the seats read serving that the status names as ones the proxy does not serve
-          ([$srv[] | key as $k | select($sv | has($k) and .[$k].u != null)] | length)
+          ([$srv[] | key as $k | select($sv | has($k) and .[$k].u != null)] | length),
+          # the active seats, whatever the check reads them, that the status names as ones the proxy serves
+          ([$act[] | key as $k | select($sv | has($k) and .[$k].u == null)] | length)
         ] | map(tostring) | join("\u001f") end end' <<<"$body" 2>/dev/null) || r=BAD
-# exactly one record of sixteen fields, or nothing here can be trusted
-[ "$(printf '%s' "$r" | grep -c '')" = 1 ] && [ "$(printf '%s' "$r" | tr -cd '\037' | wc -c)" = 15 ] || r=BAD
-[ "$r" = BAD ] || [ -z "$r" ] && check_emit "$NAME" fail "quota endpoint answered without aggregate numbers at $(check_now)" "$NEXT"
+# exactly one record of seventeen fields, or nothing here can be trusted
+[ "$(printf '%s' "$r" | grep -c '')" = 1 ] && [ "$(printf '%s' "$r" | tr -cd '\037' | wc -c)" = 16 ] || r=BAD
+[ "$r" = BAD ] || [ -z "$r" ] && check_emit "$NAME" fail "quota endpoint answered without aggregate numbers at $(check_now)" "$NEXT_FAIL"
 # \x1f, not a tab: read collapses runs of a whitespace IFS, so an empty field would shift the rest
-IFS=$'\x1f' read -r five servable week live total serving fivefull spent stale inactive first_s nlocal unknown reset_s disagree nout <<<"$r"
+IFS=$'\x1f' read -r five servable week live total serving fivefull spent stale inactive first_s nlocal unknown reset_s disagree nout nserved <<<"$r"
 pct() { awk -v x="$1" 'BEGIN { printf "%d%%", x * 100 + 0.5 }'; }
 [[ $live =~ ^[0-9]+$ ]] || live=   # the proxy's live_seats, or empty when it reports none
 [[ $total =~ ^[0-9]+$ ]] || total=0
 [[ $nlocal =~ ^[0-9]+$ ]] || nlocal=0
 [[ $nout =~ ^[0-9]+$ ]] || nout=0
+[[ $nserved =~ ^[0-9]+$ ]] || nserved=0
 # The verdict follows the seats the line can NAME as serving (in window, week known and not spent). live_seats never
 # overrides it (Sen 06:24 Sun): an unknown-only pool can never read as serving. A disagreement is said, and warns.
 status=ok; why=()
 if [ "$nlocal" = 0 ]; then
   if [ -n "$unknown" ]; then status=warn; why+=("no seat known to serve: weekly use unknown")
   else status=fail; why+=("no seat serves: a wall"); fi
-elif [ "$nout" = "$nlocal" ]; then
-  # the status answered and the proxy serves none of the seats the check reads serving (#242 r1 row 2): a wall
+elif [ "$nout" = "$nlocal" ] && [ "$nserved" = 0 ] && { [ -z "$live" ] || [ "$live" = 0 ]; }; then
+  # the proxy serves no seat at all (#242 r1 row 2, r2 row 4): the status names every seat the check reads serving as
+  # one it does not serve and lists no active seat it serves, and live_seats, when reported, is 0. A seat the proxy
+  # serves that the check reads otherwise (week unknown, 5h-full) keeps it a warn, with its disagreement line.
   status=fail; why+=("the proxy serves none of the seats read serving: a wall")
-  NEXT=${NEXT#"a seat notice is not a wall while a seat serves · "}
 elif [ "$nlocal" = 1 ]; then status=warn; why+=("one seat serves"); fi
 if [ -n "$live" ] && [ "$live" != "$nlocal" ]; then
   [ "$status" = fail ] || status=warn
@@ -244,4 +251,5 @@ else fact+="; 5h $(pct "$five") left, week $(pct "$week") left"; fi
 [ -n "$inactive" ] && fact+=", not active: $inactive"
 [ -n "$touches" ] && fact+=", touches: $touches"
 fact+=", at $(date '+%H:%M %Z')"
+[ "$status" = fail ] && NEXT=$NEXT_FAIL
 check_emit "$NAME" "$status" "$fact" "$NEXT"

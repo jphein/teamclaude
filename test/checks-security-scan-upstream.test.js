@@ -353,3 +353,91 @@ f='${api}'/"$k"; [ -e "$f" ] || exit 1; jq -r "$q" "$f"`;
   r = scan(fx(), env({ CHECK_SCAN_GH_TIMEOUT: '1' }));
   assert.match(r.line, /teamclaude open PRs unreadable \(#61 files: timed out after 1 s\)/, r.line);
 });
+
+test('security-scan [stub gh]: the upstream-PR check retries each read once without the proxy and under a timeout; one that fails twice warns with the PR and the reason, never a token (Flow 5d3d7f37)', () => {
+  // 2027-01-01 06:43: "teamclaude upstream-PR check unreadable" from one transient failure; the rerun at 06:46 read it.
+  // upstream_prs() made one try per call, through the proxy, and threw its stderr away.
+  const repo = scanRepo();
+  const d = fresh(); const api = join(d, 'api'); const plan = join(d, 'plan'); const count = join(d, 'count');
+  mkdirSync(api); mkdirSync(plan); mkdirSync(count);
+  const key = (url) => url.replace(/[/?&=]/g, '_');
+  const put = (url, v) => writeFileSync(join(api, key(url)), JSON.stringify(v));
+  const LIST = 'repos/jphein/teamclaude/pulls?state=open&per_page=100';
+  const META = 'repos/jphein/teamclaude/pulls/61';
+  const COMMITS = 'repos/jphein/teamclaude/pulls/61/commits?per_page=100';
+  put(LIST, [{ number: 61 }]);
+  put(META, { commits: 1 });
+  put(COMMITS, [{ sha: repo.sha }]);   // upstream/master's own commit: the PR brings upstream in
+  const fail = (url, times, how, out = '') => writeFileSync(join(plan, key(url)), `${times}\n${how}\n${out}\n`);
+  const calls = (url) => { try { return Number(readFileSync(join(count, key(url)), 'utf8').trim()); } catch { return 0; } };
+  const reset = () => { for (const x of [plan, count]) { rmSync(x, { recursive: true, force: true }); mkdirSync(x); } };
+  const gh = `url=; q=; while [ $# -gt 0 ]; do case $1 in repos/*) url=$1 ;; --jq) shift; q=$1 ;; esac; shift; done
+k=$(printf '%s' "$url" | tr '/?&=' '____')
+if [ -n "$HTTPS_PROXY$https_proxy$HTTP_PROXY$http_proxy$ALL_PROXY" ]; then echo "error connecting to proxy" >&2; exit 1; fi
+n=$(cat '${count}'/"$k" 2>/dev/null || echo 0); echo $((n + 1)) > '${count}'/"$k"
+p='${plan}'/"$k"
+if [ -e "$p" ] && [ "$n" -lt "$(sed -n 1p "$p")" ]; then
+  how=$(sed -n 2p "$p"); [ "$how" = SLEEP ] && { sleep 5; exit 0; }
+  sed -n 3p "$p"; printf '%s\\n' "$how" 'a second line that is not the reason' >&2; exit 1
+fi
+f='${api}'/"$k"; [ -e "$f" ] || exit 1; jq -r "$q" "$f"`;
+  const fx = () => scanFixtures({ 'upstream-prs.txt': null });
+  const env = (more = {}) => ({ repo, env: { PATH: stubs(d, { gh }), ...more } });
+  const ERR = 'HTTP 502: Bad Gateway (https://api.github.com/repos/jphein/teamclaude/pulls/61/commits)';
+  const SEES = /teamclaude PR #61 brings upstream commits/;
+
+  // control: every call answers, and the check sees the upstream commit
+  let r = scan(fx(), env());
+  assert.match(r.line, SEES, r.line);
+  assert.doesNotMatch(r.line, /upstream-PR check unreadable/, r.line);
+
+  // each of the three calls failing once: retried, read, no warn (a failed call's stray output is never kept)
+  for (const [url, out] of [[LIST, '999'], [META, ''], [COMMITS, '0000000000000000000000000000000000000000']]) {
+    reset(); fail(url, 1, ERR, out);
+    r = scan(fx(), env());
+    const why = `${url}: ${r.line}`;
+    assert.doesNotMatch(r.line, /upstream-PR check unreadable/, why);
+    assert.match(r.line, SEES, why);
+    assert.doesNotMatch(r.line, /#999/, why);
+    assert.equal(calls(url), 2, `${url}: called once more after the failure`);
+  }
+
+  // failing twice: still blind, and the warn and its row name the call and the first error line, its URL removed
+  reset(); fail(COMMITS, 2, ERR);
+  r = scan(fx(), env());
+  assert.match(r.line, /^CHECK security-scan warn · .*teamclaude upstream-PR check unreadable \(#61 commits: HTTP 502: Bad Gateway\)/, r.line);
+  assert.doesNotMatch(r.line, /api\.github\.com|a second line/, r.line);
+  assert.ok(r.rows.some((x) => /could not see: teamclaude upstream-PR check unreadable \(#61 commits: HTTP 502: Bad Gateway\)/.test(x)), r.rows.join('\n'));
+  assert.equal(calls(COMMITS), 2, 'tried twice, not more');
+  reset(); fail(META, 2, 'gh: Not Found (HTTP 404)');
+  r = scan(fx(), env());
+  assert.match(r.line, /teamclaude upstream-PR check unreadable \(#61: gh: Not Found \(HTTP 404\)\)/, r.line);
+  reset(); fail(LIST, 2, 'gh: Server Error (HTTP 500)', '999');
+  r = scan(fx(), env());
+  assert.match(r.line, /teamclaude upstream-PR check unreadable \(list: gh: Server Error \(HTTP 500\)\)/, r.line);
+  assert.doesNotMatch(r.line, /#999/, r.line);
+
+  // never a token or a header value in the line or a row, whatever the error line carries (a made-up value)
+  // (built at run time, so no token-shaped literal sits in the source for a secret scanner)
+  const FAKE = ['ghp', 'abcdefghijklmnopqrstuvwxyz0123456789'].join('_');
+  const FAKE2 = ['github', 'pat', '11ABCDEFG0123456789', 'abcdefXYZ'].join('_');
+  reset(); fail(COMMITS, 2, `HTTP 401: Bad credentials; Authorization: token ${FAKE} ${FAKE2}`);
+  r = scan(fx(), env());
+  assert.match(r.line, /teamclaude upstream-PR check unreadable \(#61 commits: HTTP 401: Bad credentials/, r.line);
+  assert.doesNotMatch([r.line, ...r.rows].join('\n'), /ghp_|github_pat_|abcdefghijklmnop/, r.line);
+
+  // the proxy is never used for these reads
+  reset();
+  r = scan(fx(), env({ HTTPS_PROXY: 'http://127.0.0.1:9', https_proxy: 'http://127.0.0.1:9' }));
+  assert.doesNotMatch(r.line, /upstream-PR check unreadable/, r.line);
+  assert.match(r.line, SEES, r.line);
+
+  // a hung call is cut at the timeout and retried; hung twice, the reason says so
+  reset(); fail(COMMITS, 1, 'SLEEP');
+  r = scan(fx(), env({ CHECK_SCAN_GH_TIMEOUT: '1' }));
+  assert.doesNotMatch(r.line, /upstream-PR check unreadable/, r.line);
+  assert.equal(calls(COMMITS), 2);
+  reset(); fail(COMMITS, 2, 'SLEEP');
+  r = scan(fx(), env({ CHECK_SCAN_GH_TIMEOUT: '1' }));
+  assert.match(r.line, /teamclaude upstream-PR check unreadable \(#61 commits: timed out after 1 s\)/, r.line);
+});

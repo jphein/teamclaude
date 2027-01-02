@@ -924,3 +924,27 @@ test('r4 #2: a removal that renumbers the seat whose inspected 429 is in flight 
     });
   });
 });
+
+// ── W4c (upstream e6a4fdf), fork: a usage-credits hold is no usage window ───
+//
+// The all-exhausted 429 states a usage limit only when a usage window holds the
+// pool. A family hold (credits required) is not one: when it outlasts a spent
+// 5-hour window it is the reason, and the refusal names no window. When the
+// window outlasts the hold, the window is the reason again.
+test('a usage-credits family hold outlasting a spent 5-hour window names no usage window; a shorter one leaves the window', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  quietSync(() => {
+    const am = new AccountManager([account('a')], 0.98);
+    Object.assign(am.accounts[0].quota, { unified5h: 1, unified5hReset: Date.now() + 2 * 3600_000 });
+    am.markFamilyRefused(0, FABLE, { reason: 'not-in-plan' });
+    const held = retryWait(am, am.accounts, FABLE);
+    assert.equal(held.resetAt, am.familyHold(am.accounts[0], FABLE)?.until, 'the account frees when the 24 h hold lifts');
+    assert.equal(held.window, null, 'and that is not a usage limit');
+
+    const am2 = new AccountManager([account('b')], 0.98);
+    const session = Date.now() + 3 * 3600_000;
+    Object.assign(am2.accounts[0].quota, { unified5h: 1, unified5hReset: session });
+    am2.markFamilyRefused(0, FABLE, { reason: 'allowance-spent' });
+    assert.deepEqual(retryWait(am2, am2.accounts, FABLE), { seconds: 3 * 3600, resetAt: session, window: 'five_hour' });
+  });
+});

@@ -343,6 +343,28 @@ test('pool-quota: every seat the check reads serving is unavailable to the proxy
     { name: 's1@x.org', unavailable: 'throttled' }, { name: 'b@x.org', unavailable: null }] });
   assert.match(r.line, /^CHECK pool-quota warn · serving 2 of 2 seats: .* · a seat notice is not a wall while a seat serves · /, r.line);
   assert.doesNotMatch(r.line, /serves none/, r.line);
+  // #242 r2 row 4: the wall needs the proxy to serve no seat at all. A seat the proxy serves that the check does not
+  // read serving (its week unknown: P1; 5h-full by the check's rule: P2) keeps it a warn, with its disagreement line.
+  // P3, the control: P1 with u1 unavailable too and live_seats 0: the proxy serves none, so it is a wall. All three
+  // lines are read first, and every assertion prints all three.
+  const s1b = seat('s1@x.org', 0.1, 0.2);
+  const u1 = seat('u1@x.org', 0.1, null);
+  const f = seat('f@x.org', 0.975, 0.2);
+  const P1 = pq(quota(0.9, 0.5, [s1b, u1], { live_seats: 1 }), {}, { ...OLD_RULE, accounts: [
+    { name: 's1@x.org', unavailable: 'throttled' }, { name: 'u1@x.org', unavailable: null }] }).line;
+  const P2 = pq(quota(0.9, 0.5, [s1b, f], { live_seats: 1 }), {}, { ...OLD_RULE, accounts: [
+    { name: 's1@x.org', unavailable: 'throttled' }, { name: 'f@x.org', unavailable: null }] }).line;
+  const P3 = pq(quota(0.9, 0.5, [s1b, u1], { live_seats: 0 }), {}, { ...OLD_RULE, accounts: [
+    { name: 's1@x.org', unavailable: 'throttled' }, { name: 'u1@x.org', unavailable: 'quota' }] }).line;
+  const all = `P1: ${P1}\nP2: ${P2}\nP3: ${P3}`;
+  assert.match(P1, /^CHECK pool-quota warn · serving 1 of 2 seats: s1 \(5h 10%, week 20% used\); weekly use unknown \(never counted serving or spent\): u1; /, all);
+  assert.match(P1, /the check reads s1 serving, the proxy does not \(throttled\)/, all);
+  assert.match(P1, /proxy serves u1, the check reads it weekly use unknown/, all);
+  assert.match(P2, /^CHECK pool-quota warn · serving 1 of 2 seats: s1 \(5h 10%, week 20% used\); 5h-full, back: f /, all);
+  assert.match(P2, /proxy serves f, the check reads it 5h-full/, all);
+  for (const l of [P1, P2]) assert.doesNotMatch(l, /serves none/, all);
+  assert.match(P3, /^CHECK pool-quota fail · serving 1 of 2 seats: s1 .*\(the proxy serves none of the seats read serving: a wall; /, all);
+  assert.doesNotMatch(P3, /not a wall while a seat serves/, all);
 });
 
 // #242 r1 row 3: the proxy's per-seat verdicts are keyed by the seat's full name, so two seats sharing a local part

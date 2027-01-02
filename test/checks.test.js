@@ -329,6 +329,22 @@ test('pool-quota: one seat at week 90 % with its own 85 % week and the proxy ser
   assert.match(r.line, new RegExp(`^CHECK pool-quota fail · serving 0 of 1 seats, first back ${hm(NOW + 5 * PQH)}; week-spent, back: s1 ${hm(NOW + 5 * PQH)}; .*\\(no seat serves: a wall`), r.line);
 });
 
+// #242 r1 row 2: the status answered and names every seat the check reads serving as one the proxy does not serve:
+// the proxy serves none, so it is a wall (fail), and the line drops "a seat notice is not a wall while a seat serves".
+test('pool-quota: every seat the check reads serving is unavailable to the proxy: a fail, without the "not a wall" tail', () => {
+  const s1 = seat('s1@x.org', 0.1, 0.9);
+  let r = pq(quota(0.9, 0.1, [s1], { live_seats: 0 }), {}, { ...LIVE_1228, accounts: [{ name: 's1@x.org', unavailable: 'throttled' }] });
+  assert.match(r.line, /^CHECK pool-quota fail · serving 1 of 1 seats: s1 \(5h 10%, week 90% used\); .*\(the proxy serves none of the seats read serving: a wall; /, r.line);
+  assert.match(r.line, /the check reads s1 serving, the proxy does not \(throttled\)/, r.line);
+  assert.doesNotMatch(r.line, /one seat serves|not a wall while a seat serves/, r.line);
+  assert.match(r.line, / · next run in 15 min · owner teamclaude lane$/, r.line);
+  // the control: one of the two seats read serving is served by the proxy, so it stays a warn with its tail
+  r = pq(quota(0.9, 0.5, [s1, seat('b@x.org', 0.1, 0.2)], { live_seats: 1 }), {}, { ...LIVE_1228, accounts: [
+    { name: 's1@x.org', unavailable: 'throttled' }, { name: 'b@x.org', unavailable: null }] });
+  assert.match(r.line, /^CHECK pool-quota warn · serving 2 of 2 seats: .* · a seat notice is not a wall while a seat serves · /, r.line);
+  assert.doesNotMatch(r.line, /serves none/, r.line);
+});
+
 test('pool-quota: a fixture run never asks the live proxy for its status', () => {
   const pool = quota(0.8, 0.6, [seat('a', 0.1, 0.2), seat('b', 0.1, 0.2)]);
   const r = pq(pool, { CHECK_STATUS_URL: 'http://127.0.0.1:1/teamclaude/status' }, null);

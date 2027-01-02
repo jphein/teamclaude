@@ -14,6 +14,7 @@ function repo(t, { testsPass }) {
   const d = tmpDirSync(t, 'gate-tap-');
   mkdirSync(join(d, 'scripts'));
   copyFileSync(GATE, join(d, 'scripts/gate.sh'));
+  copyFileSync(new URL('../scripts/run-tests.mjs', import.meta.url), join(d, 'scripts/run-tests.mjs'));   // the gate asks it for the test timeout
   writeFileSync(join(d, 'scripts/typecheck-strict.mjs'), '');
   // a TAP stream whose detail lines (the file-level not-ok's stderr) the gate's own summary never prints
   writeFileSync(join(d, 't.js'), `console.log('TAP version 13');

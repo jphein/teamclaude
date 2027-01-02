@@ -2,13 +2,15 @@
 """compose-diff BASE HEAD: is a compose change free of dependency changes?
 
 Prints "nodep" when the two files parse as one YAML mapping each and every difference sits under an
-allowlisted key of a service present in both; otherwise "dep <reason>". Fails closed: an unreadable or
-non-UTF-8 file, a parse error, a duplicate key, an anchor or alias, a non-string mapping key, a tag outside
-str/int/float/bool/null/seq/map (no !!set, !!binary, !!timestamp, !!omap, !!pairs, merge or custom), more than
-one document, a top-level change outside services (x-*, networks, volumes, configs ...), an added or removed
-service, or any change to a non-allowlisted service key (image, build, environment, command ...) is dep.
-Values are compared with their types (1, 1.0 and true differ). Used by security-scan.sh (Sen 2026-12-01,
-round 2 ruling on PR 118: parse and compare structures, never classify lines).
+allowlisted key, or the environment values, of a service present in both; otherwise "dep <reason>". Fails
+closed: an unreadable or non-UTF-8 file, a parse error, a duplicate key, an anchor or alias, a non-string
+mapping key, a tag outside str/int/float/bool/null/seq/map (no !!set, !!binary, !!timestamp, !!omap, !!pairs,
+merge or custom), more than one document, a top-level change outside services (x-*, networks, volumes,
+configs ...), an added or removed service, or any change to a non-allowlisted service key (image, build,
+volumes, env_file, command ...) is dep. An environment change is nodep only while both sides are plain values:
+a mapping of string names to scalars (or null), or a list of strings (Flow 18a563f1: an environment-only change
+is not a dependency). Values are compared with their types (1, 1.0 and true differ). Used by security-scan.sh
+(Sen 2026-12-01, round 2 ruling on PR 118: parse and compare structures, never classify lines).
 """
 import sys
 
@@ -96,6 +98,18 @@ def load(path):
 MISSING = ('missing',)
 
 
+def plain_env(v):
+    """An environment block of values only: absent, a mapping of string names to scalars or null, or a list of
+    strings."""
+    if v is MISSING:
+        return True
+    if isinstance(v, dict):
+        return all(isinstance(k, str) and (x is None or isinstance(x, (str, int, float, bool))) for k, x in v.items())
+    if isinstance(v, list):
+        return all(isinstance(x, str) for x in v)
+    return False
+
+
 def compare(base, head):
     for k in set(base) | set(head):
         if k == 'services':
@@ -117,6 +131,10 @@ def compare(base, head):
             continue
         for k in set(b) | set(h):
             if k in ALLOW:
+                continue
+            if k == 'environment' and canon(b.get(k, MISSING)) != canon(h.get(k, MISSING)):
+                if not (plain_env(b.get(k, MISSING)) and plain_env(h.get(k, MISSING))):
+                    raise Dep(f'service {name!s:.40} key environment is not plain values')
                 continue
             if canon(b.get(k, MISSING)) != canon(h.get(k, MISSING)):
                 raise Dep(f'service {name!s:.40} key {k!s:.40} changed')

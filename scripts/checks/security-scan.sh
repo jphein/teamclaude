@@ -26,7 +26,8 @@
 #             or bring upstream commits in, every list paginated; a PR the API cannot list in full counts as one.
 #             A compose.yaml change is exempt only when its base and head parse (PyYAML, strict: no duplicate
 #             key, anchor, alias or second document) and every difference sits under ports expose healthcheck
-#             labels networks depends_on restart or logging of a service in both (compose-diff.py). A missing,
+#             labels networks depends_on restart or logging, or the plain environment values, of a service in
+#             both (compose-diff.py; image, volumes and env_file still count). A missing,
 #             empty or malformed patch, a CR or control character, a read, decode or parse failure, or an API
 #             error counts (Sen 2026-12-01, round 2 ruling on PR 118: compare structures, never classify lines).
 #             warn until it merges; a list that cannot be read: warn.

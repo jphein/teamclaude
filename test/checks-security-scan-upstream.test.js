@@ -187,7 +187,7 @@ test('compose-diff: each change is judged for its own reason; only allowlisted s
   assert.equal(diff(sub('x-n: 1', 'x-n: true')), 'dep top-level x-n changed', '1 and true differ');
   assert.equal(diff(sub('x-n: 1', 'x-n: 1.0')), 'dep top-level x-n changed', '1 and 1.0 differ');
   assert.equal(diff(sub('    restart: always\n', '    restart: always\n    build: {dockerfile_inline: "FROM alpine"}\n')), 'dep service edge key build changed');
-  assert.equal(diff(sub('    restart: always\n', '    restart: always\n    environment: {A: "1"}\n')), 'dep service edge key environment changed');
+  assert.equal(diff(sub('    restart: always\n', '    restart: always\n    environment: {A: "1"}\n')), 'nodep', 'an environment block of plain values added (Flow 18a563f1)');
   assert.match(diff(sub('    restart: always\n', '    restart: always\n    restart: "no"\n')), /^dep parse error: ConstructorError/, 'a duplicate key');
   assert.equal(diff(`${B}  other: {image: x}\n`.replace('x-n: 1\n  other', 'x-n: 1\nservices2:\n  other')), 'dep top-level services2 changed');
   assert.equal(diff(sub('x-n: 1', '  more:\n    image: x\nx-n: 1')), 'dep a service added or removed');
@@ -230,6 +230,12 @@ test('compose-diff: a change to nothing but the environment values of a service 
   assert.equal(diff(sub('      NO_REDOC: "True"\n', '      NO_REDOC: "True"\n      # a timing knob only\n      A_DRAIN_TIMEOUT_SECONDS: "30"\n')), 'nodep', 'an environment entry added');
   assert.equal(diff(sub('NO_DOCS: "True"', 'NO_DOCS: "False"')), 'nodep', 'an environment value changed');
   assert.equal(diff(sub('      NO_DOCS: "True"\n', '')), 'nodep', 'an environment entry removed');
+  const L = B.replace('      LITELLM_MODE: "PRODUCTION"\n      NO_DOCS: "True"\n      NO_REDOC: "True"\n', '      - LITELLM_MODE=PRODUCTION\n');
+  assert.equal(diff(L.replace('=PRODUCTION', '=DEV'), L), 'nodep', 'the list form');
+  assert.equal(diff(sub('NO_DOCS: "True"', 'NO_DOCS: {nested: x}')), 'dep service litellm key environment is not plain values', 'a mapping for a value');
+  assert.equal(diff(B, sub('NO_DOCS: "True"', 'NO_DOCS: [x]')), 'dep service litellm key environment is not plain values', 'in the base too');
+  assert.equal(diff(L.replace('- LITELLM_MODE=PRODUCTION', '- {A: b}'), L), 'dep service litellm key environment is not plain values', 'a list of non-strings');
+  assert.equal(diff(sub('    environment:\n      LITELLM_MODE: "PRODUCTION"\n      NO_DOCS: "True"\n      NO_REDOC: "True"\n', '    environment: x\n')), 'dep service litellm key environment is not plain values', 'a string for the block');
 });
 
 test('compose-diff: an image, tag, digest or volume change beside that environment still reads dep', () => {
@@ -247,12 +253,13 @@ test('compose-diff: an image, tag, digest or volume change beside that environme
   assert.equal(diff(sub('litellm-non_root@', 'litellm@')), 'dep service litellm key image changed', 'another image, same digest');
   assert.equal(diff(`${B}  sidecar:\n    image: busybox:1\n`), 'dep a service added or removed', 'a new image in a new service');
   assert.equal(diff(sub(':ro"]', ':rw"]')), 'dep service litellm key volumes changed', 'a volume made writable');
+  assert.equal(diff(sub('@sha256:aa', '@sha256:bb').replace('"PRODUCTION"', '"DEV"')), 'dep service litellm key image changed', 'an environment change does not carry an image change');
   assert.equal(diff(sub(':ro"]', ':ro", "/var/run/docker.sock:/var/run/docker.sock"]')), 'dep service litellm key volumes changed', 'a volume added');
   assert.equal(diff(`${B}volumes:\n  data: {}\n`), 'dep top-level volumes changed', 'a top-level volume added');
   assert.equal(diff(sub('    volumes:', '    env_file: [x.env]\n    volumes:')), 'dep service litellm key env_file changed', 'env_file is not environment');
 });
 
-test('security-scan [stub gh]: compose is exempt only when base and head parse and differ only under allowlisted service keys; flow-style tricks, anchors, x-*, build, env, duplicates, bad patches and read errors count', () => {
+test('security-scan [stub gh]: compose is exempt only when base and head parse and differ only under allowlisted service keys or environment values; flow-style tricks, anchors, x-*, build, duplicates, bad patches and read errors count', () => {
   const d = fresh(); const api = join(d, 'api'); mkdirSync(api);
   const put = (url, v) => writeFileSync(join(api, url.replace(/[/?&=]/g, '_')), JSON.stringify(v));
   const P = '@@ -1 +1 @@\n-a\n+b'; // the patch only has to pass the patch gates; the files decide
@@ -261,6 +268,8 @@ test('security-scan [stub gh]: compose is exempt only when base and head parse a
   const cases = { // number -> [patch, head file] (base is BASE); head null = contents unreadable
     // exempt: ports and restart changed, labels and a comment added, quoted keys; nginx.conf is not a gated file
     42: [P, sub('    ports: ["127.0.0.1:8080:80"]\n    restart: always\n', '    "ports" : ["127.0.0.1:8081:80"]  # ssh -L only\n    \'restart\': unless-stopped\n    labels: {admin: "ssh"}\n')],
+    // exempt since Flow 18a563f1: an environment value changed
+    76: [P, sub('"True"', '"False"')],
     // counts:
     70: [P, sub('    ports: ["127.0.0.1:8080:80"]\n', '    ports: ["8080:80"], image: nginx:2\n')], // flow-style line: not YAML
     71: [P, sub('  edge:\n    image: nginx@sha256:aa\n    ports: ["127.0.0.1:8080:80"]\n    restart: always\n', '  edge: {ports: ["8080:80"], image: "nginx:2", restart: always}\n')],
@@ -268,7 +277,6 @@ test('security-scan [stub gh]: compose is exempt only when base and head parse a
     73: [P, sub('x-note: one\n', 'x-note: &ref nginx@sha256:aa\n')], // an anchor, even with nothing else changed
     74: [P, sub('x-note: one', 'x-note: two')],
     75: [P, sub('    restart: always\n', '    restart: always\n    build:\n      dockerfile_inline: |\n        # syntax=evil/frontend:1\n        FROM alpine\n')],
-    76: [P, sub('"True"', '"False"')],
     77: [P, sub('    restart: always\n', '    restart: always\n    image: nginx@sha256:bb\n')], // duplicate key
     78: [P, `${BASE.replace('x-note: one\n', '')}`.replace('networks:', '  extra:\n    image: x:1\nx-note: one\nnetworks:')],
     79: [P, sub('    image: nginx@sha256:aa', '    "image" : nginx@sha256:bb')],
@@ -296,9 +304,9 @@ f='${api}'/$(printf '%s' "$url" | tr '/?&=' '____'); [ -e "$f" ] || exit 1; jq -
   const fx = () => scanFixtures({ 'prs-forge-gateway.txt': null, 'prs-teamclaude.txt': null, 'upstream-prs.txt': '' });
   const state = fresh();
   let r = scan(fx(), { state, env: { PATH: stubs(d, { gh }) } });
-  const want = Object.keys(cases).filter((n) => n !== '42').map((n) => `#${n}`).join(' ');
+  const want = Object.keys(cases).filter((n) => n !== '42' && n !== '76').map((n) => `#${n}`).join(' ');
   assert.match(r.line, new RegExp(`forge-gateway dependency PRs open: ${want}; `), r.line);
-  assert.doesNotMatch(r.line, /#42/, r.line);
+  assert.doesNotMatch(r.line, /#42|#76/, r.line);
   assert.doesNotMatch(r.line, /teamclaude dependency PRs|open PRs unreadable/, r.line);
   assert.ok(!readdirSync(state).some((x) => x.includes('.compose.')), 'the base/head copies are removed');
   // the ports+nginx PR alone: no dependency PR at all

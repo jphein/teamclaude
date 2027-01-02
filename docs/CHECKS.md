@@ -394,7 +394,7 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 - an npm advisory at or above `CHECK_SCAN_AUDIT_WARN` (default `moderate`) and below the fail threshold. The line counts every severity and names both thresholds: `npm audit 0 critical 0 high 0 moderate 0 low (fail at high+, warn at moderate+)`;
 - an upstream commit that is new since the baseline. The first baseline is written at the end of a run, and only if every probe saw and every row was filed (123 commits on 2026-11-24). All the commits new on one run share ONE row, which lists their SHAs (12 hex, oldest first) and never a commit's own text. When they don't all fit in one Flow line (300 characters), the row names as many as fit and the state file `security-scan.upstream-<first sha>.txt`, which lists every full SHA. The commits join the baseline only after that row is filed;
 - an open PR that:
-  - changes `package*.json`, `deploy/compose.yaml`, `go.mod` or `go.sum`;
+  - changes `package*.json`, `deploy/compose.yaml`, `go.mod` or `go.sum`. A compose change is exempt when both files parse and every difference sits under a service's ports, expose, healthcheck, labels, networks, depends_on, restart or logging, or its plain environment values, for a service in both (`compose-diff.py`). A new image, tag or digest, a volume, env_file or a new service still counts (Flow 18a563f1: an environment-only change such as an added timing variable is not a dependency);
   - has more files or commits than the API lists;
   - or brings upstream commits in;
 - a VM file newer than the running node, meaning what runs is not what is on disk;

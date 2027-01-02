@@ -24,10 +24,21 @@ const seat = (name, fiveUtil, weekUtil, extra = {}) => ({
 });
 const at = (s, bucket, ms) => { s.buckets[bucket].resetAt = ms; return s; };
 const quota = (five, week, accounts, extra = {}) => ({ aggregate: { fiveHour: { remaining: five }, weeklyShared: { remaining: week } }, accounts, ...extra });
-function pq(body, extraEnv = {}) {
-  const f = join(fresh(), 'q.json');
+// The proxy's own switch thresholds come from /teamclaude/status (fleet row d313214f's second item, 12-28). The
+// default fixture is the rule the check hardcoded before: 5 hours switch at 97 %, the week at 98 % (the default).
+const OLD_RULE = { switchThreshold: 0.98, switchThresholds: { default: 0.98, unified5h: 0.97 }, accounts: [] };
+/** @param {any} body @param {Record<string, string>} [extraEnv] @param {any} [status] the /teamclaude/status body (null: none given) */
+function pq(body, extraEnv = {}, status = OLD_RULE) {
+  const dir = fresh();
+  const f = join(dir, 'q.json');
   writeFileSync(f, typeof body === 'string' ? body : JSON.stringify(body));
-  return run('pool-quota.sh', { CHECK_QUOTA_FILE: f, CHECK_NOW_MS: String(NOW), TZ: 'UTC', ...extraEnv });
+  /** @type {Record<string, string>} */
+  const env = { CHECK_QUOTA_FILE: f, CHECK_NOW_MS: String(NOW), TZ: 'UTC' };
+  if (status !== null) {
+    env.CHECK_STATUS_FILE = join(dir, 'status.json');
+    writeFileSync(env.CHECK_STATUS_FILE, typeof status === 'string' ? status : JSON.stringify(status));
+  }
+  return run('pool-quota.sh', { ...env, ...extraEnv });
 }
 
 test('pool-quota: two seats serving is ok; each serving seat shows its 5h and week; no email in the line', () => {
@@ -213,6 +224,178 @@ test('pool-quota: seat names cannot carry control characters into the line', () 
   assert.doesNotMatch(r.stdout, /[\x00-\x09\x0b-\x1f\x7f]/);
   assert.equal(r.stdout.trim().split('\n').length, 1);
   assert.match(r.line, /serving 2 of 3 seats: \?\?2J\?\?Hspoof \(5h 10%, week 10% used\), ok .*, not active: re\?x=bad\?, /);
+});
+
+// Fleet row d313214f, second item (12-28 04:36): measured 04:31, the check said "serving 0 of 8 seats" (a wall) while
+// the proxy's live_seats said 1 (one seat at 5h 98 %, week 60 %): the check's 0.97 / 0.98 literals were not the live
+// proxy's switchThresholds {"default":0.93,"unified7d":1,"unified5h":1}. A seat serves when each governing bucket is
+// under the proxy's own threshold for it (the bucket's key, then default); unreadable thresholds fall back to the old
+// literals, said and warned; a seat the proxy and the check count differently is named.
+const LIVE_1228 = { switchThreshold: 0.93, switchThresholds: { default: 0.93, unified7d: 1, unified5h: 1 } };
+
+test('pool-quota: the proxy switches 5 hours at 100 %: a seat at 5h 98 %, week 60 % serves (serving 1, as the proxy says)', () => {
+  const pool = quota(0.4, 0.3, [seat('s1', 0.98, 0.6), at(seat('claude2', 0.2, 1), 'weeklyShared', NOW + 3 * PQH)], { live_seats: 1 });
+  const r = pq(pool, {}, { ...LIVE_1228, accounts: [{ name: 's1', unavailable: null }, { name: 'claude2', unavailable: 'quota' }] });
+  assert.match(r.line, new RegExp(`^CHECK pool-quota warn · serving 1 of 2 seats: s1 \\(5h 98%, week 60% used\\); week-spent, back: claude2 ${hm(NOW + 3 * PQH)}; .*\\(one seat serves\\)`), r.line);
+  assert.doesNotMatch(r.line, /proxy reports|reads it|unreadable/, r.line);
+});
+
+test('pool-quota: a week-spent seat\'s return reads the proxy\'s 5h threshold, not a copy of the old 97 %', () => {
+  // the week resets first (wk), its 5 hours later (f5): the return waits for f5 only when the 5 hours are full by the
+  // proxy's own unified5h, so a fixed 0.97 is wrong both ways: at 100 % a 98 % 5h does not delay the return, at 93 %
+  // a 95 % 5h does
+  const wk = NOW + 2 * PQH, f5 = NOW + 6 * PQH;
+  const spent = (five) => at(at(seat('sp', five, 1), 'weeklyShared', wk), 'fiveHour', f5);
+  let r = pq(quota(0.4, 0.3, [seat('a', 0.1, 0.2), spent(0.98)]), {}, { ...LIVE_1228, accounts: [] });
+  assert.match(r.line, new RegExp(`week-spent, back: sp ${hm(wk)}; `), `5h switch at 100 %: a 98 % 5h does not hold the return: ${r.line}`);
+  r = pq(quota(0.4, 0.3, [seat('a', 0.1, 0.2), spent(0.95)]), {}, { switchThreshold: 0.93, switchThresholds: { default: 0.93 }, accounts: [] });
+  assert.match(r.line, new RegExp(`week-spent, back: sp ${hm(f5)}; `), `5h switch at 93 %: a 95 % 5h holds the return to its reset: ${r.line}`);
+});
+
+test('pool-quota: the proxy switches 5 hours at 97 %: the same seat is 5h-full (serving 0, a wall)', () => {
+  const pool = quota(0.4, 0.3, [at(seat('s1', 0.98, 0.6), 'fiveHour', NOW + PQH)]);
+  const r = pq(pool, {}, { switchThreshold: 0.93, switchThresholds: { default: 0.93, unified7d: 1, unified5h: 0.97 }, accounts: [] });
+  assert.match(r.line, new RegExp(`^CHECK pool-quota fail · serving 0 of 1 seats, first back ${hm(NOW + PQH)}; 5h-full, back: s1 ${hm(NOW + PQH)}; `), r.line);
+});
+
+test('pool-quota: a bucket the table does not list takes its default; a bare number (no table) is every bucket\'s', () => {
+  const pool = quota(0.4, 0.3, [seat('a', 0.92, 0.1), at(seat('b', 0.94, 0.1), 'fiveHour', NOW + PQH), at(seat('c', 0.1, 0.95), 'weeklyShared', NOW + 5 * PQH)]);
+  let r = pq(pool, {}, { switchThreshold: 0.93, switchThresholds: { default: 0.93 }, accounts: [] });
+  assert.match(r.line, new RegExp(`serving 1 of 3 seats: a \\(5h 92%, week 10% used\\); 5h-full, back: b ${hm(NOW + PQH)}; week-spent, back: c ${hm(NOW + 5 * PQH)}; `), r.line);
+  r = pq(pool, {}, { switchThresholds: { default: 0.93 }, accounts: [] });
+  assert.match(r.line, new RegExp(`serving 1 of 3 seats: a .*; 5h-full, back: b ${hm(NOW + PQH)}; week-spent, back: c ${hm(NOW + 5 * PQH)}; `), `the table's default alone: ${r.line}`);
+  assert.doesNotMatch(r.line, /unreadable/, r.line);
+  r = pq(pool, {}, { switchThreshold: 0.93, switchThresholds: null, accounts: [] });
+  assert.match(r.line, new RegExp(`serving 1 of 3 seats: a .*; 5h-full, back: b ${hm(NOW + PQH)}; week-spent, back: c ${hm(NOW + 5 * PQH)}; `), r.line);
+});
+
+test('pool-quota: thresholds that cannot be read: said, the old 97 % / 98 % rule, and it warns', () => {
+  const pool = quota(0.8, 0.6, [seat('a', 0.1, 0.2), seat('b', 0.1, 0.2), seat('edge', 0.97, 0.2)]);
+  for (const [status, why] of [[null, 'no status file given'], ['not json', 'no switch thresholds in it'],
+    [{ accounts: [] }, 'no switch thresholds in it'], [{ switchThresholds: { unified5h: 'x' } }, 'no switch thresholds in it'],
+    [{ switchThreshold: 7 }, 'no switch thresholds in it']]) {
+    const r = pq(pool, {}, status);
+    assert.match(r.line, /^CHECK pool-quota warn · serving 2 of 3 seats: a .*, b [^;]*; 5h-full, back: edge /, `${JSON.stringify(status)}: ${r.line}`);
+    assert.match(r.line, new RegExp(`\\(switch thresholds unreadable \\(${why}\\): the old 5h 97% / week 98% rule\\)`), `${JSON.stringify(status)}: ${r.line}`);
+  }
+  const r = pq(pool, { CHECK_STATUS_FILE: '/nonexistent/status.json' });
+  assert.match(r.line, /switch thresholds unreadable \(the status endpoint did not answer\): the old 5h 97% \/ week 98% rule/, r.line);
+});
+
+test('pool-quota: a seat the proxy and the check count differently is named, both ways, and warns', () => {
+  const pool = quota(0.8, 0.6, [seat('a', 0.1, 0.2), at(seat('s1', 0.98, 0.6), 'fiveHour', NOW + PQH), seat('c', 0.1, 0.2)], { live_seats: 2 });
+  const r = pq(pool, {}, { ...OLD_RULE, accounts: [{ name: 'a@x.org', unavailable: null }, { name: 's1', unavailable: null }, { name: 'c', unavailable: 'throttled' }] });
+  assert.match(r.line, /^CHECK pool-quota warn · serving 2 of 3 seats: a .*, c .*\(proxy serves s1, the check reads it 5h-full; the check reads c serving, the proxy does not \(throttled\)\)/, r.line);
+  assert.doesNotMatch(r.line, /proxy serves a\b/, 'a seat both count serving is not named');
+});
+
+// #242 r1 row 1: the proxy gates each seat on its own threshold when it has one (#409, resolveSwitchThreshold): the
+// seat's bare number, else its table entry for the bucket, else its table default, else the fleet value. The status
+// sends each seat's override as accounts[].switchThreshold; the check resolves it per seat, by the seat's full name.
+test('pool-quota: a seat override lower than the fleet value makes that seat 5h-full or week-spent', () => {
+  const lo = at(seat('lo@x.org', 0.1, 0.9), 'weeklyShared', NOW + 5 * PQH);
+  const f = at(seat('f@x.org', 0.6, 0.2), 'fiveHour', NOW + 2 * PQH);
+  const pool = quota(0.8, 0.6, [seat('b@x.org', 0.1, 0.2), lo, f]);
+  const r = pq(pool, {}, { ...OLD_RULE, accounts: [
+    { name: 'lo@x.org', unavailable: 'quota', switchThreshold: { unified7d: 0.85 } },
+    { name: 'f@x.org', unavailable: 'quota', switchThreshold: 0.5 },
+    { name: 'b@x.org', unavailable: null, switchThreshold: null }] });
+  assert.match(r.line, new RegExp(`^CHECK pool-quota warn · serving 1 of 3 seats: b \\(5h 10%, week 20% used\\); 5h-full, back: f ${hm(NOW + 2 * PQH)}; week-spent, back: lo ${hm(NOW + 5 * PQH)}; .*\\(one seat serves\\)`), r.line);
+  assert.doesNotMatch(r.line, /the proxy does not|reads it/, r.line);
+});
+
+test('pool-quota: a seat override higher than the fleet value keeps that seat serving, and moves its return', () => {
+  const FLEET_93 = { switchThreshold: 0.93, switchThresholds: { default: 0.93 } };
+  // hi: 5h 95 %, week 96 %, over the fleet's 93 % on both, under its own table (5h 100 %, default 99 %)
+  const hi = seat('hi@x.org', 0.95, 0.96);
+  // sp: week spent by every rule; its 5 hours (95 %) are full by the fleet's 93 % but not by its own 100 %, so it is back
+  // at the week's reset, not at the later 5h one
+  const wk = NOW + 2 * PQH, f5 = NOW + 6 * PQH;
+  const sp = at(at(seat('sp@x.org', 0.95, 1), 'weeklyShared', wk), 'fiveHour', f5);
+  const pool = quota(0.8, 0.6, [seat('b@x.org', 0.1, 0.2), hi, sp]);
+  const r = pq(pool, {}, { ...FLEET_93, accounts: [
+    { name: 'hi@x.org', unavailable: null, switchThreshold: { unified5h: 1, default: 0.99 } },
+    { name: 'sp@x.org', unavailable: 'quota', switchThreshold: { unified5h: 1 } },
+    { name: 'b@x.org', unavailable: null }] });
+  assert.match(r.line, new RegExp(`^CHECK pool-quota ok · serving 2 of 3 seats: b \\(5h 10%, week 20% used\\), hi \\(5h 95%, week 96% used\\); week-spent, back: sp ${hm(wk)}; `), r.line);
+  assert.doesNotMatch(r.line, /proxy serves|the proxy does not/, r.line);
+});
+
+test('pool-quota: one seat at week 90 % with its own 85 % week and the proxy serving none is a wall, not one serving seat', () => {
+  const s1 = at(seat('s1@x.org', 0.1, 0.9), 'weeklyShared', NOW + 5 * PQH);
+  const r = pq(quota(0.9, 0.1, [s1], { live_seats: 0 }), {}, { ...LIVE_1228, accounts: [
+    { name: 's1@x.org', unavailable: 'quota', switchThreshold: { unified7d: 0.85 } }] });
+  assert.doesNotMatch(r.line, /serving 1 of 1/, r.line);
+  assert.match(r.line, new RegExp(`^CHECK pool-quota fail · serving 0 of 1 seats, first back ${hm(NOW + 5 * PQH)}; week-spent, back: s1 ${hm(NOW + 5 * PQH)}; .*\\(no seat serves: a wall`), r.line);
+});
+
+// #242 r1 row 2: the status answered and names every seat the check reads serving as one the proxy does not serve:
+// the proxy serves none, so it is a wall (fail), and the line drops "a seat notice is not a wall while a seat serves".
+test('pool-quota: every seat the check reads serving is unavailable to the proxy: a fail, without the "not a wall" tail', () => {
+  const s1 = seat('s1@x.org', 0.1, 0.9);
+  let r = pq(quota(0.9, 0.1, [s1], { live_seats: 0 }), {}, { ...LIVE_1228, accounts: [{ name: 's1@x.org', unavailable: 'throttled' }] });
+  assert.match(r.line, /^CHECK pool-quota fail · serving 1 of 1 seats: s1 \(5h 10%, week 90% used\); .*\(the proxy serves none of the seats read serving: a wall; /, r.line);
+  assert.match(r.line, /the check reads s1 serving, the proxy does not \(throttled\)/, r.line);
+  assert.doesNotMatch(r.line, /one seat serves|not a wall while a seat serves/, r.line);
+  assert.match(r.line, / · next run in 15 min · owner teamclaude lane$/, r.line);
+  // the control: one of the two seats read serving is served by the proxy, so it stays a warn with its tail
+  r = pq(quota(0.9, 0.5, [s1, seat('b@x.org', 0.1, 0.2)], { live_seats: 1 }), {}, { ...LIVE_1228, accounts: [
+    { name: 's1@x.org', unavailable: 'throttled' }, { name: 'b@x.org', unavailable: null }] });
+  assert.match(r.line, /^CHECK pool-quota warn · serving 2 of 2 seats: .* · a seat notice is not a wall while a seat serves · /, r.line);
+  assert.doesNotMatch(r.line, /serves none/, r.line);
+  // #242 r2 row 4: the wall needs the proxy to serve no seat at all. A seat the proxy serves that the check does not
+  // read serving (its week unknown: P1; 5h-full by the check's rule: P2) keeps it a warn, with its disagreement line.
+  // P3, the control: P1 with u1 unavailable too and live_seats 0: the proxy serves none, so it is a wall. All three
+  // lines are read first, and every assertion prints all three.
+  const s1b = seat('s1@x.org', 0.1, 0.2);
+  const u1 = seat('u1@x.org', 0.1, null);
+  const f = seat('f@x.org', 0.975, 0.2);
+  const P1 = pq(quota(0.9, 0.5, [s1b, u1], { live_seats: 1 }), {}, { ...OLD_RULE, accounts: [
+    { name: 's1@x.org', unavailable: 'throttled' }, { name: 'u1@x.org', unavailable: null }] }).line;
+  const P2 = pq(quota(0.9, 0.5, [s1b, f], { live_seats: 1 }), {}, { ...OLD_RULE, accounts: [
+    { name: 's1@x.org', unavailable: 'throttled' }, { name: 'f@x.org', unavailable: null }] }).line;
+  const P3 = pq(quota(0.9, 0.5, [s1b, u1], { live_seats: 0 }), {}, { ...OLD_RULE, accounts: [
+    { name: 's1@x.org', unavailable: 'throttled' }, { name: 'u1@x.org', unavailable: 'quota' }] }).line;
+  const all = `P1: ${P1}\nP2: ${P2}\nP3: ${P3}`;
+  assert.match(P1, /^CHECK pool-quota warn · serving 1 of 2 seats: s1 \(5h 10%, week 20% used\); weekly use unknown \(never counted serving or spent\): u1; /, all);
+  assert.match(P1, /the check reads s1 serving, the proxy does not \(throttled\)/, all);
+  assert.match(P1, /proxy serves u1, the check reads it weekly use unknown/, all);
+  assert.match(P2, /^CHECK pool-quota warn · serving 1 of 2 seats: s1 \(5h 10%, week 20% used\); 5h-full, back: f /, all);
+  assert.match(P2, /proxy serves f, the check reads it 5h-full/, all);
+  for (const l of [P1, P2]) assert.doesNotMatch(l, /serves none/, all);
+  assert.match(P3, /^CHECK pool-quota fail · serving 1 of 2 seats: s1 .*\(the proxy serves none of the seats read serving: a wall; /, all);
+  assert.doesNotMatch(P3, /not a wall while a seat serves/, all);
+});
+
+// #242 r2 N1: "a seat notice is not a wall while a seat serves" never rides on a fail line, whatever the fail
+test('pool-quota: a fail line never carries the "not a wall while a seat serves" tail', () => {
+  const p4 = at(seat('f@x.org', 0.6, 0.2), 'fiveHour', NOW + PQH);
+  let r = pq(quota(0.9, 0.5, [p4], { live_seats: 0 }), {}, { ...OLD_RULE, accounts: [{ name: 'f@x.org', unavailable: 'quota', switchThreshold: 0.5 }] });
+  assert.match(r.line, /^CHECK pool-quota fail · serving 0 of 1 seats, first back .*\(no seat serves: a wall\)/, `P4: ${r.line}`);
+  assert.doesNotMatch(r.line, /not a wall while a seat serves/, `P4: ${r.line}`);
+  assert.match(r.line, / · next run in 15 min · owner teamclaude lane$/, `P4: ${r.line}`);
+  r = pq('not json');
+  assert.match(r.line, /^CHECK pool-quota fail · quota endpoint answered without aggregate numbers/, r.line);
+  assert.doesNotMatch(r.line, /not a wall while a seat serves/, r.line);
+});
+
+// #242 r1 row 3: the proxy's per-seat verdicts are keyed by the seat's full name, so two seats sharing a local part
+// keep their own verdicts, whichever order the status lists them in
+test('pool-quota: two seats a@x and a@y keep their own proxy verdicts', () => {
+  const pool = quota(0.8, 0.6, [seat('a@x.org', 0.1, 0.2), seat('a@y.org', 0.1, 0.2)]);
+  for (const accounts of [
+    [{ name: 'a@y.org', unavailable: 'throttled' }, { name: 'a@x.org', unavailable: null }],
+    [{ name: 'a@x.org', unavailable: null }, { name: 'a@y.org', unavailable: 'throttled' }]]) {
+    const r = pq(pool, {}, { ...OLD_RULE, accounts });
+    assert.match(r.line, /^CHECK pool-quota warn · serving 2 of 2 seats: a .*, a .*\(the check reads a serving, the proxy does not \(throttled\)\)/, `${JSON.stringify(accounts)}: ${r.line}`);
+    assert.doesNotMatch(r.line, /serves none/, r.line);
+  }
+});
+
+test('pool-quota: a fixture run never asks the live proxy for its status', () => {
+  const pool = quota(0.8, 0.6, [seat('a', 0.1, 0.2), seat('b', 0.1, 0.2)]);
+  const r = pq(pool, { CHECK_STATUS_URL: 'http://127.0.0.1:1/teamclaude/status' }, null);
+  assert.match(r.line, /switch thresholds unreadable \(no status file given\)/, r.line);
 });
 
 test('pool-quota: disabled seats are ignored; a seat not active is named and does not count as serving', () => {

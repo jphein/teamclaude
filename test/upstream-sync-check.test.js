@@ -123,6 +123,12 @@ test('a pin outside docs/UPSTREAM-SYNC-<date>.md, or only in the working tree, d
   refused(f.check(), /not under a pinned/);
 });
 
+test('a committed record is read as committed, whatever the working tree says', (t) => {
+  const f = fork(t); f.merge(f.u2); f.commit(DOC, pin(f.u2, f.u2));
+  writeFileSync(join(f.dir, DOC), pin(f.u2, f.u1, f.u2));
+  refused(f.check(), /not named in/);
+});
+
 test('a second, unpinned upstream line beside a pinned one is refused', (t) => {
   const f = fork(t); f.git('checkout', '-q', '-b', 'up-side', f.u1); const side = f.commit('side.js', 's');
   f.git('checkout', '-q', 'sync'); f.merge(f.u2); f.merge('up-side'); f.commit(DOC, pin(f.u2, f.u1, f.u2, side));

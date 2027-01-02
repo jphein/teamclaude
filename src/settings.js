@@ -24,6 +24,7 @@ import { normalizeStagger } from './warm-stagger.js';
 import { parseProxyUrl } from './upstream-proxy.js';
 import { resolveLogSource, resolveRestartMethod } from './service-control.js';
 import { SHARED_KEY_ENTRY, fallbackAllowed } from './family-policy.js';
+import { overflowUrlOk } from './api-overflow.js';
 
 /** Sent in place of a secret, and accepted back on a save as "unchanged". */
 export const MASK = '••••••••';
@@ -159,6 +160,22 @@ export const FIELDS = [
     help: 'Tokens added to the local count for the chat template\'s framing when deciding whether a request fits the local window.' },
   { key: 'failover.timeoutSeconds', group: 'Failover', label: 'Local timeout (s)', type: 'int', apply: 'hot', def: 600, min: 10,
     help: 'Longest a failover request may take before it is abandoned and answered with a 429.' },
+
+  // ── API overflow (api-overflow.js; none of these is SSO-editable: they spend money or name a file) ──
+  { key: 'overflow.apiClients', group: 'API overflow', label: 'Overflow to the gateway for', type: 'clients', apply: 'hot', def: [], danger: true,
+    help: 'Client-key names (or "(shared key)") the forge gateway may serve on its teamclaude-overflow virtual key when no seat can serve their model; empty means none. Seats always come first, and Claude Code never overflows.' },
+  { key: 'overflow.url', group: 'API overflow', label: 'Overflow gateway URL', type: 'text', apply: 'hot', def: null, danger: true,
+    help: 'Where overflow requests go; unset is the forge gateway (http://10.0.6.11:4000). Only that URL or a loopback URL is accepted, never the Anthropic API, Bedrock or Foundry.',
+    check: (v) => (overflowUrlOk(v) ? null : 'must be the forge gateway (http://10.0.6.11:4000) or a loopback URL (never the Anthropic API, Bedrock or Foundry)') },
+  { key: 'overflow.gatewayKeyFile', group: 'API overflow', label: 'Gateway key file', type: 'text', apply: 'hot', def: null, danger: true,
+    help: 'Absolute path of a 0600 file holding the forge gateway\'s teamclaude-overflow virtual key, outside any Syncthing folder; unset reads TEAMCLAUDE_OVERFLOW_GATEWAY_KEY. The key itself never goes in the config. No Console key: the old overflow.apiKeyFile keeps the route off.',
+    check: (v) => (v.startsWith('/') ? null : 'must be an absolute path') },
+  { key: 'overflow.minWaitSeconds', group: 'API overflow', label: 'Seat wait before overflow (s)', type: 'number', apply: 'hot', def: 60, min: 0,
+    help: 'A request overflows only when no seat is back within this many seconds: a short throttle is waited out, not paid for.' },
+  { key: 'overflow.maxConcurrent', group: 'API overflow', label: 'Overflow requests at once', type: 'int', apply: 'hot', def: 4, min: 1,
+    help: 'Overflow requests sent to the API at once; the rest get the usual answer, which says the route is busy.' },
+  { key: 'overflow.timeoutSeconds', group: 'API overflow', label: 'Overflow timeout (s)', type: 'number', apply: 'hot', def: 600, min: 1,
+    help: 'Longest an overflow request may take.' },
 
   // ── Fable / Mythos (family-policy.js) ───────────────────────────────────
   ...familyFields('fable', 'Fable'),

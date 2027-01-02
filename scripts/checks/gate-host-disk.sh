@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# CHECK gate-host-disk: root free space on the gate hosts (docs/CHECKS.md; Flow e6539510). Hourly at :41.
+# CHECK gate-host-disk: root free space on the gate hosts (docs/CHECKS.md; Flow e6539510). Every 4 min, at :01, :05 ... :57
+# (Flow 5b1015ba: an hourly reading saw serialhub at 20.6 G and nothing more until it was at 7 G). A run reads one df per
+# host; the consumers below are read only on a host at warn or worse.
 #   fail: a host has under 10 G free on /, or no host could be read at all
 #   warn: a host has under 25 G free, or a host did not answer (UNREAD: never counted as ok)
 # A host that warns or fails is named with its top three consumers, read on that host by gate-host-disk-probe.sh:
@@ -15,15 +17,22 @@
 # unterminated or duplicated line, a NUL, or a state path that is a symlink gives no rate, never a guessed one. The
 # clause names the rate and the time left: ", falling 12.0G/h (10G floor in about 1h30m)"; a host that warns by its
 # runway is named with its consumers like any other (the probe is told the level it warns at this run).
+# The consumer read (du, docker) is the expensive part, so a host's consumers are read at most once every
+# CHECK_DISK_CONSUMERS_MIN minutes (60; #251 C1). The df runs every time. A read sooner happens only when the host's level
+# worsens into a worse band (runway -> under 25G -> under 10G). In between, the line repeats the last read's top three
+# and says when it was taken: "(consumers at 10:42)". The reads are kept in <state>/gate-host-disk.consumers, one
+# tab-separated `<host> <epoch> <band 1|2|3> <flags -|d|r|i> [<KiB> <label>]{0,3}` line per host, under the same lock,
+# read as strictly as the readings. A missing, corrupt, duplicated or future entry, or no lock, means a read now: it
+# fails toward seeing.
 # Inputs (tests): CHECK_HOSTS (default "serialhub gpu0 gpu1"), CHECK_DISK_FAIL_G (10), CHECK_DISK_WARN_G (25),
 # CHECK_DISK_DIRS (default below), CHECK_DISK_SSH (a command taking the host and the remote command, as ssh does),
-# CHECK_DISK_RUNWAY_H (3, 1 to 99), CHECK_DISK_NOW (the clock: epoch seconds, or @FILE to read the seconds from FILE at
+# CHECK_DISK_RUNWAY_H (3, 1 to 99), CHECK_DISK_CONSUMERS_MIN (60, 1 to 1440), CHECK_DISK_NOW (the clock: epoch seconds, or @FILE to read the seconds from FILE at
 # every reading, so a test can move it while hosts are read; default date +%s, read again for each host).
 set -uo pipefail
 here=$(dirname "$0")
 . "$here/lib.sh"
 NAME=gate-host-disk
-NEXT="next run in 1 h · owner teamclaude lane"
+NEXT="next run in 4 min · owner teamclaude lane"
 # a host's answer holds at most 64 consumer lines, and each label's sum stays below 10^15 KiB (xreview #216 r1)
 USES_MAX=64 SUM_MAX=1000000000000000
 ANSWER_MAX=65536   # bytes of a host's answer read at most (row d200a7a2); a full answer is far under 8 KiB
@@ -33,6 +42,9 @@ FAIL_G=${CHECK_DISK_FAIL_G:-10} WARN_G=${CHECK_DISK_WARN_G:-25}
 fail_kb=$((FAIL_G * 1048576)) warn_kb=$((WARN_G * 1048576))
 RUNWAY_H=${CHECK_DISK_RUNWAY_H:-3}
 [[ "$RUNWAY_H" =~ ^[1-9][0-9]?$ ]] || check_emit "$NAME" fail "bad runway (CHECK_DISK_RUNWAY_H not 1 to 99 hours), at $(check_now)" "$NEXT"
+CONS_MIN=${CHECK_DISK_CONSUMERS_MIN:-60}
+{ [[ "$CONS_MIN" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$CONS_MIN" -le 1440 ]; } \
+  || check_emit "$NAME" fail "bad consumer interval (CHECK_DISK_CONSUMERS_MIN not 1 to 1440 minutes), at $(check_now)" "$NEXT"
 RATE_MIN_S=600 RATE_MAX_S=10800   # a reading 10 min to 3 h old gives a rate: closer is noise, older is another day
 
 # the whole value (every line), each entry a plain host name: never an ssh option
@@ -96,6 +108,40 @@ if [ "$have_state" = 1 ] && [ -f "$free_file" ] && [ ! -L "$free_file" ]; then
     for ph in "${!occ[@]}"; do [ "${occ[$ph]}" = 1 ] || unset "prev_t[$ph]" "prev_f[$ph]"; done
   fi
 fi
+# The last consumer read per host (#251 C1), read like the readings: a regular file under the same lock, whole or not at
+# all (16 KiB), terminated lines only, a host named once. Every field is checked, and so is every label: it must be one
+# the probe prints (the two docker labels, a configured dir), so a line taken from the state names nothing else.
+cons_file=$state_dir/$NAME.consumers
+declare -A c_t c_band c_flags c_items c_line cocc new_c
+cons_parse() { # one line -> c_* for its host, or 1
+  local IFS=$'\t' f i its=""
+  read -r -a f <<<"$1" || [ ${#f[@]} -gt 0 ] || return 1
+  [ ${#f[@]} -ge 4 ] && [ ${#f[@]} -le 10 ] && [ $(( ${#f[@]} % 2 )) = 0 ] || return 1
+  [[ "${f[1]}" =~ ^[1-9][0-9]{0,11}$ && "${f[2]}" =~ ^[123]$ && "${f[3]}" =~ ^(-|d?r?i?)$ && -n "${f[3]}" ]] || return 1
+  for ((i = 4; i < ${#f[@]}; i += 2)); do
+    [[ "${f[i]}" =~ ^[0-9]{1,15}$ ]] || return 1
+    case ${f[i+1]} in "docker images"|"docker build cache") ;; *) [ -n "${isdir[${f[i+1]}]-}" ] || return 1 ;; esac
+    its+="$((10#${f[i]}))"$'\t'"${f[i+1]}"$'\n'
+  done
+  c_t[${f[0]}]=${f[1]} c_band[${f[0]}]=${f[2]} c_flags[${f[0]}]=${f[3]} c_items[${f[0]}]=$its c_line[${f[0]}]=$1
+}
+for d in "${dirs[@]}"; do isdir[$d]=1; done
+if [ "$have_state" = 1 ] && [ -f "$cons_file" ] && [ ! -L "$cons_file" ]; then
+  raw=$(head -c 16385 -- "$cons_file" 2>/dev/null | tr '\000' '\001'; printf x); raw=${raw%x}
+  if [ -n "$raw" ] && [ "$(printf '%s' "$raw" | wc -c)" -le 16384 ]; then
+    mapfile -t S < <(printf '%s' "$raw")
+    last=$(( ${#S[@]} - 1 )) term=0
+    [[ "$raw" == *$'\n' ]] && term=1
+    for i in "${!S[@]}"; do
+      l=${S[i]} ph=${S[i]%%$'\t'*}
+      [ -n "$ph" ] && [ -n "${inlist[$ph]-}" ] || continue
+      cocc[$ph]=$(( ${cocc[$ph]:-0} + 1 ))
+      { [ "$i" -lt "$last" ] || [ "$term" = 1 ]; } || continue      # an unterminated last line is never read
+      cons_parse "$l" || continue
+    done
+    for ph in "${!cocc[@]}"; do [ "${cocc[$ph]}" = 1 ] || unset "c_t[$ph]" "c_band[$ph]" "c_flags[$ph]" "c_items[$ph]" "c_line[$ph]"; done
+  fi
+fi
 # falling HOST FREE_KB: the clause when the host fell since a reading in the window and would reach the fail floor
 # within RUNWAY_H hours at that rate; nothing otherwise (a host already under the floor fails without it)
 falling() { # host free_kb time
@@ -123,7 +169,6 @@ thr_for() { # host time
     t = int((fl * dt + r * f0) / (dt + r)) + 1; if (t > 999999999999999) t = 999999999999999
     if (t < w) t = w; printf "%.0f", t }'
 }
-for d in "${dirs[@]}"; do isdir[$d]=1; done
 # the remote command, each argument quoted for the remote shell (ssh joins its arguments into one command line)
 # The probe has its own deadline on the host (240 s, KILL 10 s later), inside the local bound on ssh (300 s, KILL 10 s
 # later), so a hung remote read ends on the host as well as here.
@@ -147,7 +192,15 @@ for h in "${hosts[@]}"; do
   th=$(clock) || check_emit "$NAME" fail "bad clock (no epoch seconds to rate a fall by), at $(check_now)" "$NEXT"
   thr=$(thr_for "$h" "$th")
   [[ "$thr" =~ ^[0-9]{1,15}$ ]] || thr=$warn_kb
-  out=$(probe "$h" "$thr" 2>/dev/null | head -c $((ANSWER_MAX + 1)) | tr '\000' '\001'; r=$?; printf x; exit "$r"); prc=$?
+  # #251 C1: a read is due with no valid entry, one stamped in the future, or one CONS_MIN or more old; otherwise the
+  # probe reads consumers only when the host is under the next worse band than its last read's (lvl, capped at thr)
+  lvl=$thr cached=""
+  if [ -n "${c_t[$h]-}" ] && [ "${c_t[$h]}" -le "$th" ] && [ $((th - c_t[$h])) -lt $((CONS_MIN * 60)) ]; then
+    case ${c_band[$h]} in 3) lvl=0 ;; 2) lvl=$fail_kb ;; *) lvl=$warn_kb ;; esac
+    [ "$lvl" -le "$thr" ] || lvl=$thr
+    cached=1
+  fi
+  out=$(probe "$h" "$lvl" 2>/dev/null | head -c $((ANSWER_MAX + 1)) | tr '\000' '\001'; r=$?; printf x; exit "$r"); prc=$?
   out=${out%x}
   if [ "$(printf '%s' "$out" | wc -c)" -gt "$ANSWER_MAX" ]; then unread+=("$h UNREAD (answer over 64 KiB)"); continue; fi
   # xreview #212 r1: the transport first. A timeout (124, or 137 after the KILL), ssh's own failure (255) or any other
@@ -167,7 +220,7 @@ for h in "${hosts[@]}"; do
   n=${#L[@]} items=() note="" odd=0 noio="" dirnote=""   # per host: an unread host's notes stay with it (r8)
   sum=() uses=0
   [ "$n" -ge 2 ] && [ "${L[n-1]}" = end ] && [[ "$out" == *$'\n'end$'\n' ]] || odd=1   # end, terminated, last
-  [ "$free" -lt "$thr" ] || [ "$n" = 2 ] || odd=1
+  [ "$free" -lt "$lvl" ] || [ "$n" = 2 ] || odd=1
   m=$((n >= 2 ? n - 2 : 0))
   for l in "${L[@]:1:m}"; do
     if [[ "$l" =~ ^use\ ([0-9]{1,15})\ ([A-Za-z0-9\ ._/~:@+-]{1,120})$ ]]; then
@@ -193,28 +246,56 @@ for h in "${hosts[@]}"; do
   now_f[$h]=$free now_t[$h]=$th fall=$(falling "$h" "$free" "$th")
   for label in "${!sum[@]}"; do items+=("${sum[$label]}"$'\t'"$label"); done
   if [ "$free" -ge "$warn_kb" ] && [ -z "$fall" ]; then fine+=("$h $(gib "$free") free"); continue; fi
+  band=1; [ "$free" -lt "$warn_kb" ] && band=2; [ "$free" -lt "$fail_kb" ] && band=3
+  age=""
+  if [ "$free" -lt "$lvl" ]; then   # read this run: kept as the host's last read
+    flags=""; [ -n "$note" ] && flags+=d; [ -n "$dirnote" ] && flags+=r; [ -n "$noio" ] && flags+=i
+    new_c[$h]="$h"$'\t'"$th"$'\t'"$band"$'\t'"${flags:--}"
+  elif [ -n "$cached" ]; then       # not due: the last read, its notes and its time
+    items=(); while IFS= read -r l; do [ -n "$l" ] && items+=("$l"); done <<<"${c_items[$h]}"
+    note="" dirnote="" noio=""
+    [[ "${c_flags[$h]}" == *d* ]] && note=" (docker unreadable)"
+    [[ "${c_flags[$h]}" == *r* ]] && dirnote=" (dir unreadable)"
+    [[ "${c_flags[$h]}" == *i* ]] && noio=" (no idle I/O priority)"
+    age=" (consumers at $(date -d "@${c_t[$h]}" +%H:%M))"
+  fi
   note="$note$dirnote$noio"
   top=""
   if [ ${#items[@]} -gt 0 ]; then
-    while IFS=$'\t' read -r kb label; do top+="${top:+, }$label $(gib "$kb")"; done \
-      < <(printf '%s\n' "${items[@]}" | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2 | head -n 3)   # equal sizes by label, C byte order
+    while IFS=$'\t' read -r kb label; do
+      top+="${top:+, }$label $(gib "$kb")"
+      [ -z "${new_c[$h]-}" ] || new_c[$h]+=$'\t'"$kb"$'\t'"$label"
+    done < <(printf '%s\n' "${items[@]}" | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2 | head -n 3)   # equal sizes by label, C byte order
   fi
   [ -n "$top" ] || top="no consumer read"
+  top+=$age
   if [ "$free" -lt "$fail_kb" ]; then failed+=("$h $(gib "$free") free, under ${FAIL_G}G: $top$note")
   elif [ "$free" -lt "$warn_kb" ]; then warned+=("$h $(gib "$free") free, under ${WARN_G}G: $top$note$fall")
   else warned+=("$h $(gib "$free") free: $top$note$fall"); fi
 done
 
 # keep this run's readings (an unread host keeps its last one) for the next run's rate: a new file renamed into place,
-# never written through a symlink; a failed write only costs the next run its rate
+# never written through a symlink; a failed write only costs the next run its rate. A stored reading under RATE_MIN_S
+# old is kept, not replaced (Flow 5b1015ba): runs 4 min apart would otherwise always leave a reading too young to rate
+# from, and the runway would never speak. It is replaced by the first reading 10 min or more after it.
 if [ "$have_state" = 1 ] && [ ! -L "$free_file" ] && tmpf=$(mktemp "$state_dir/$NAME.free.XXXXXX" 2>/dev/null); then
   declare -A put=()
   for h in "${hosts[@]}"; do
     [ -z "${put[$h]-}" ] || continue; put[$h]=1
-    if [ -n "${now_f[$h]-}" ] && ! { [ -n "${prev_t[$h]-}" ] && [ "${prev_t[$h]}" -gt "${now_t[$h]}" ]; }; then
+    if [ -n "${now_f[$h]-}" ] && ! { [ -n "${prev_t[$h]-}" ] && [ "$((now_t[$h] - prev_t[$h]))" -lt "$RATE_MIN_S" ]; }; then
       printf '%s %s %s\n' "$h" "${now_t[$h]}" "${now_f[$h]}"
     elif [ -n "${prev_t[$h]-}" ]; then printf '%s %s %s\n' "$h" "${prev_t[$h]}" "${prev_f[$h]}"; fi
   done > "$tmpf" && mv -f -T -- "$tmpf" "$free_file" || rm -f -- "$tmpf"   # -T: never into a dir a link names (r1 #4)
+fi
+
+# keep each host's last consumer read (#251 C1): this run's, else the one it had; a failed write costs a read next run
+if [ "$have_state" = 1 ] && [ ! -L "$cons_file" ] && tmpc=$(mktemp "$state_dir/$NAME.consumers.XXXXXX" 2>/dev/null); then
+  declare -A putc=()
+  for h in "${hosts[@]}"; do
+    [ -z "${putc[$h]-}" ] || continue; putc[$h]=1
+    if [ -n "${new_c[$h]-}" ]; then printf '%s\n' "${new_c[$h]}"
+    elif [ -n "${c_line[$h]-}" ]; then printf '%s\n' "${c_line[$h]}"; fi
+  done > "$tmpc" && mv -f -T -- "$tmpc" "$cons_file" || rm -f -- "$tmpc"
 fi
 
 if [ ${#failed[@]} -gt 0 ] || [ ${#unread[@]} = ${#hosts[@]} ]; then status=fail

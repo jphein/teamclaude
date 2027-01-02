@@ -665,6 +665,8 @@ async function serverCommand() {
     config.mythos = diskConfig.mythos;
     // Failover is read per request too (failoverPolicy in server.js).
     config.failover = diskConfig.failover;
+    // And the API overflow (overflowPolicy in server.js; its key file is read per use).
+    config.overflow = diskConfig.overflow;
     // And the advisor mode: read off the manager on every selection, so the
     // setter is the whole application. Absent on disk means 'strict' again.
     config.advisorEligibility = diskConfig.advisorEligibility;

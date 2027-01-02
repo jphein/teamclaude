@@ -21,7 +21,7 @@ How a run exits: always 0, whatever it found. A check reports, it never gates; `
 
 | Name | Timer | Cadence | Measures | Owner | The miss behind it |
 |---|---|---|---|---|---|
-| `pool-quota` | `teamclaude-check-pool-quota.timer` | every 15 min (:00/:15/:30/:45) | `GET 127.0.0.1:3456/teamclaude/quota`: which seats can serve now and when each barred seat comes back (5h-full or week-spent). It also shows seats whose weekly use is not reported (unknown: never counted serving or spent), the servable five-hour and the weekly-shared remaining, the weekly reset, seats not active, stale buckets, and each seat's keep-warm touch after its reset (late or missing over 60 s warns). Every time carries the host's zone, except the touches list, which keeps #108's form. The count is the seats it can name as serving; the proxy's `live_seats` never overrides it, and a disagreement is said and warns. It fails when no seat serves, including the 2026-11-19 shape where every week is spent and the raw 5h figure reads high. A pool whose only candidates have an unknown week warns; it never reads as serving. | teamclaude lane | Lanes found out about an empty pool by hitting it. The quota numbers can also go stale without anyone noticing. |
+| `pool-quota` | `teamclaude-check-pool-quota.timer` | every 15 min (:00/:15/:30/:45) | `GET 127.0.0.1:3456/teamclaude/quota`: which seats can serve now and when each barred seat comes back (5h-full or week-spent). It also shows seats whose weekly use is not reported (unknown: never counted serving or spent), the servable five-hour and the weekly-shared remaining, the weekly reset, seats not active, stale buckets, and each seat's keep-warm touch after its reset (late or missing over 60 s warns). Every time carries the host's zone, except the touches list, which keeps #108's form. A seat serves under the proxy's own switch thresholds, read from `GET /teamclaude/status`: the seat's own override first, then the fleet value (the old 97 % / 98 % only when the fleet values cannot be read, said and warned). The count is the seats it can name as serving; the proxy's `live_seats` never overrides it, and a disagreement is said, with the seats counted differently named, and warns. It fails when no seat serves, including the 2026-11-19 shape where every week is spent and the raw 5h figure reads high, and when the proxy serves no seat at all (every seat it reads serving named unavailable, no active seat the status names served, and `live_seats`, when reported, 0). A pool whose only candidates have an unknown week warns; it never reads as serving. | teamclaude lane | Lanes found out about an empty pool by hitting it. The quota numbers can also go stale without anyone noticing. |
 | `proxy-wrapper` | `teamclaude-check-proxy-wrapper.timer` | every 5 min (:02/:07/…/:57; was 15 min until the 2026-11-15 outage) | On familiar, wakizashi and katana: whether `:3456` answers `/teamclaude/quota`, and whether `claude` fails closed | teamclaude lane | Before #66, the wrapper silently ran claude on the host's own login whenever `:3456` was down. That billed a seat outside the pool (Sen, 2026-11-14 06:4x). |
 | `forge-keys` | `teamclaude-check-forge-keys.timer` | daily 07:20 | The forge gateway's (LiteLLM, ubox0) virtual keys: spend outside a key's allowlist, keys unused for 30 days, spend by unknown keys, and refused calls by inactive keys | teamclaude lane; gateway owned by palace-nemotron | The 2026-11-14 Ember key rotation. A key fragment leaked, and the only way to tell whether anyone tried the old key was a manual SQL read. |
 | `fable-use` | `teamclaude-check-fable-use.timer` | daily 07:40 | `GET 127.0.0.1:3456/teamclaude/quota`: each seat's Fable cap (`buckets.weeklyFable`) read with its shared week (`buckets.weeklyShared`), and which seats can serve Fable | teamclaude lane | On 2026-11-16 every seat's Fable week stood at 0 % used, and the check was written to warn when a seat's Fable allowance was about to expire unused (Sen, 2026-11-16 08:0x). That premise was false (JP, 2026-12-06 17:3x): Fable is a cap inside the shared weekly pool, not an allowance of its own. The usage ledger showed 79 of 94 intervals where Fable use rose also raised the shared week, and the proxy treats Anthropic's `7d_oi` bucket as model-scoped. The check now reads the cap (Flow 6213125e). |
@@ -34,7 +34,7 @@ How a run exits: always 0, whatever it found. A check reports, it never gates; `
 | `usage-ledger` | `teamclaude-check-usage-ledger.timer` | every 15 min (:02/:17/:32/:47) | The usage ledger itself: an answered sample in the last 15 minutes, and the gateway spend read in the last 2 hours | teamclaude lane | The sampler cannot vouch for itself: a stopped sampler writes nothing (Sen 2026-12-02: "fail when a sample is missed for 15 min"). |
 | `master-red` | `teamclaude-check-master-red.timer` | hourly at :35 | The default branch's newest commit and its check runs (GitHub), and the open Flow rows (`flow list --open --json`): green, red (which workflow and run, since when, which row owns it) or unmeasured | teamclaude lane | The date bomb of #99 kept master red with nobody's row on it (Sen 2026-11-24 06:4x): a red master is a Flow row within the hour (`test/README.md`). |
 | `request-pull` | `teamclaude-check-request-pull.timer` | every 5 min (:04/:09/…) | Copies the proxy's request ledger (one JSONL file per UTC day on the VM, `~/.config/teamclaude-requests/requests-<day>.jsonl`, written at each request's completion) to `~/Projects/plan.realm.watch/data/usage-ledger/requests/`: rsync mirrors the VM into a private staging directory, and a copy is replaced only, by an atomic rename, with a file that starts with exactly its bytes. Fail when the transfer fails or rsync is older than 3.4.0, warn when a VM file differs from its copy other than by growing (the copy is kept) or there is no day file | teamclaude lane | Sen 2026-12-10 (#120 r1 #7, row 6addc194): the 5-minute samples lose what happens between them and across a restart; the per-request log is the durable record, and the plan reads it on familiar. |
-| `gate-host-disk` | `teamclaude-check-gate-host-disk.timer` | hourly at :41 | Root (`/`) free space on the gate hosts (serialhub, gpu0, gpu1) over ssh: under 10 G fails, under 25 G warns, and a host falling fast enough to reach the 10 G floor within 3 h warns at any level (its rate and the time left named). A host that warns or fails is named with its top three consumers. A host that does not answer is UNREAD (a warn, never ok); no host read at all is a fail | teamclaude lane | Sen 2026-12-22 (row e6539510): gpu1 reached 96 % used, 4.9 G free, before anyone looked. The consumers were containerd images (about 27 G of another lane's gate images), the build cache (8.3 G) and model files (21.9 G) |
+| `gate-host-disk` | `teamclaude-check-gate-host-disk.timer` | every 4 min (:01, :05 ... :57) | Root (`/`) free space on the gate hosts (serialhub, gpu0, gpu1) over ssh: under 10 G fails, under 25 G warns, and a host falling fast enough to reach the 10 G floor within 3 h warns at any level (its rate and the time left named). A host that warns or fails is named with its top three consumers. A host that does not answer is UNREAD (a warn, never ok); no host read at all is a fail | teamclaude lane | Sen 2026-12-22 (row e6539510): gpu1 reached 96 % used, 4.9 G free, before anyone looked. The consumers were containerd images (about 27 G of another lane's gate images), the build cache (8.3 G) and model files (21.9 G). Every 4 min since Flow 5b1015ba (2026-12-30): one reading an hour saw serialhub at 20.6 G free at 05:41 and nothing until it was at 7 G at 06:14 |
 | `local-model-share` | `teamclaude-check-local-model-share.timer` | weekly, Mon 05:20 (after forge-models) | Over the last 7 days' calls on mechanical aliases: per key alias, local and paid calls and tokens and the local share, then the fleet total; red when any was served by a paid provider (anthropic, foundry, vertex_ai) without a failed-local record on the call, naming key→alias, or by a provider it does not know. No caller sends that record yet, so until one is listed in the script the check warns, saying so, and never fails on a missing record. It also warns, and says so, when no local model served any call, or when there was no such call to measure. nebius and bedrock run on credits: neither local nor paid. | teamclaude lane; gateway owned by palace-nemotron | JP #5489, 2026-12-20: "always utilize our local GPU models when we can". The gateway's rules check that a mechanical chain starts on a local model, but nothing measured which model then served the calls. |
 
 ### forge-models
@@ -101,21 +101,28 @@ before treating a "usage limit" notice as a wall: a notice names one seat, and t
 (Sen 2026-11-19: the lead's session drew six per-seat notices in 18 h while this line read "5h 45-99% left". That was
 the five-hour capacity of seats whose week was already spent, so it could serve nothing.)
 
+- **The thresholds are the proxy's own** (fleet row d313214f, 2026-12-28): read from `GET /teamclaude/status` on every run and resolved the way the proxy resolves them: `switchThresholds.<bucket>`, then `switchThresholds.default`, then the bare `switchThreshold`. The five hours use the `unified5h` threshold, the week the `unified7d` one. Before this the check hardcoded 97 % and 98 %: on 2026-12-28 04:31 it read `serving 0 of 8 seats` (a wall) while the proxy, switching 5 hours at 100 %, served one seat at 5h 98 %, week 60 %. When the thresholds cannot be read (the status does not answer, or holds no number in (0, 1] for a bucket) the line says `switch thresholds unreadable (<why>): the old 5h 97% / week 98% rule`, those literals decide, and the line warns.
+- **A seat's own threshold comes first** (#409; #242 r1): the proxy gates each seat on `thresholdFor(bucket, account)`, and the status sends each seat's override as `accounts[].switchThreshold`. The check resolves it per seat the way `resolveSwitchThreshold` does: the seat's bare number, else its table entry for the bucket (`unified5h`, `unified7d`), else its table `default`, else the fleet value above. An entry outside (0, 1] is dropped, as the proxy's sanitizer drops it. The seat's states, its return time and the comparison with the proxy below all use it. A seat the status does not list takes the fleet value.
 - **Seat states** (seats not disabled and `active`):
-  - **serving**: week known and under 98 % used, five hours under 97 % (the proxy's servable rule and its 5h switch). Shown with both numbers.
+  - **serving**: week known and under its switch threshold, five hours under theirs (the proxy's own rule). Shown with both numbers.
   - **5h-full**: the week has room but the five hours do not. Shown with the 5h reset.
-  - **week-spent**: the week is 98 % or more used. Shown with the time it serves again: the weekly reset, or the five-hour reset when that is later and the five hours are full too (`?` when either blocking reset is unknown).
+  - **week-spent**: the week is at or over its switch threshold. Shown with the time it serves again: the weekly reset, or the five-hour reset when that is later and the five hours are full too (`?` when either blocking reset is unknown).
   - **unknown**: the weekly use is not reported (missing or not a number). Named, and never counted serving or spent: missing quota is not evidence of exhaustion, and a retained reset never becomes a "back at" time.
 - **The count:** the seats the line names as serving. The proxy's `live_seats` never overrides it. When the two disagree, the line says `proxy reports N live, the seats read M serving`, and the line warns.
+- **A seat counted differently is named** (the status's per-seat `unavailable`, null when the proxy would route to it): `proxy serves <seat>, the check reads it <5h-full | week-spent | weekly use unknown | not active>`, or `the check reads <seat> serving, the proxy does not (<its reason>)`. Either warns. Seats are matched by their full name, so two seats sharing a local part keep their own verdicts. A seat the status does not list is not compared.
 - **Times:** every time carries the host's zone (`Thu 20:59 PST`). Seats whose resets fall in the same minute share one entry. A missing or insane time prints `?` and sorts last. The exception is the touches list, whose times keep #108's form (`HH:MM` today, `Sat 14:00` on another day).
 - **Names:** the local part of the address, reduced to `[A-Za-z0-9._-]`; an empty one prints `?`.
 - **fail:**
   - no seat serves and no seat's week is unknown: a real wall. The line names the first seat back. The 2026-11-19 shape, every week spent and every 5h window empty, fails with or without `live_seats`;
+  - the proxy serves no seat at all: the status names every seat the check reads serving as one it does not serve (`unavailable` set), it names no active seat as one it serves (`unavailable` null), and `live_seats`, when reported, is 0. It is a wall too: the line says `the proxy serves none of the seats read serving: a wall` and names each seat counted differently. A seat the proxy serves that the check reads otherwise (week unknown, or 5h-full by a stale bucket) keeps the line a warn, with its disagreement named;
   - the endpoint does not answer, or it answers with anything other than exactly one JSON document holding the aggregate numbers.
+
+  A fail line never carries `a seat notice is not a wall while a seat serves`; it ends `next run in 15 min · owner teamclaude lane`.
 - **warn:**
   - exactly one seat serves;
   - no seat is known to serve but some seat's week is unknown;
-  - the proxy's `live_seats` disagrees with the named count;
+  - the proxy's `live_seats` disagrees with the named count, or a seat is counted differently (named);
+  - the switch thresholds cannot be read (the old literals decided);
   - the servable five-hour headroom (`aggregate.fiveHour.servableRemaining`; the raw figure when the proxy reports none) is under 0.15;
   - weekly-shared remaining is at or under 0.15;
   - a seat bucket's `resetAt` is more than 15 minutes in the past and it still shows usage. The numbers have stopped updating; that is the stale data JP named;
@@ -201,8 +208,26 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
 
 ### gate-host-disk
 
+- **Cadence** (Flow 5b1015ba). The timer runs it every 4 min, at :01, :05 ... :57, with `AccuracySec=15s` and no
+  random delay, so two runs are at most 4 min 15 s apart (test: CADENCE). It was hourly at :41 until serialhub fell
+  from 20.6 G free (05:41) to 7 G (06:14) on 2026-12-30 between two readings. The cheap part, one `df` per host, runs
+  every time; the consumer read (docker, `du`) runs only on a host at warn or worse, and at most once an hour per host
+  (below). A run that is still going when the timer
+  fires again is not started twice (a oneshot service). The summary calls the result stale after 20 min: one run
+  reading three hung hosts takes about 16 min. The 2-min `plan-gate-hosts` reading was looked at and not used: its
+  disk figure is heavy-run's `df` of the filesystem its queue command runs in (the home dir, not `/` by contract) in
+  0.1 G steps, in another project's data file; the check's own ssh already reads `/` with one `df`, so the faster
+  cadence adds no ssh connection of a new kind.
 - **What it reads.** On each host, `df -Pk /`: the Available column, the space a non-root build can use.
-- **When it reads consumers.** Only on a host under the warn line, so a healthy hour costs one `df` per host. Each
+- **When it reads consumers.** Only on a host under the warn line, so a healthy run costs one `df` per host, and at
+  most once every `CHECK_DISK_CONSUMERS_MIN` minutes (60) per host (#251 C1: at the 4-min cadence the read ran 15
+  times an hour on exactly the hosts that are tight, 66 to 103 s a run). A host is read again sooner only when its
+  level worsens into a worse band: runway, then under 25 G, then under 10 G. In between, the line repeats the last
+  read's top three and its notes, and says when it was taken: `~/.cache 9.0G (consumers at 10:42)`. The reads are
+  kept in `<state>/gate-host-disk.consumers`, one tab-separated line per host (host, epoch, band 1-3, note flags, up
+  to three KiB/label pairs), under the readings' lock and read as strictly as they are. Each label must be one the
+  probe prints. A missing, corrupt, duplicated or future entry, or a run without the lock, reads now (test:
+  CONSUMERS). Each
   consumer read is bounded (`timeout` with a KILL 5 s later) and runs at nice 15 and idle I/O priority (`ionice
   -c3`); a host without ionice says "(no idle I/O priority)". For docker that priority is the client's: the work
   the running daemon does for it runs at the daemon's own priority. They are:
@@ -239,7 +264,9 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
   read after the lock is had and again for each host just before its probe (df is the probe's first read), so each
   reading carries its own time and a slow host never lends its delay to the next one's rate; a stored reading
   stamped later than the new one is kept, never replaced by an
-  older one. The next run takes a rate only from a reading 10 min to
+  older one, and so is a stored reading under 10 min old (Flow 5b1015ba): at a run every 4 min, replacing it every
+  run would always leave a reading too young to rate from. The first reading 10 min or more after it replaces it,
+  so the rate is always taken over 10 to about 14 min. The next run takes a rate only from a reading 10 min to
   3 h old that was higher than now. If the host would reach the fail floor within `CHECK_DISK_RUNWAY_H` hours
   (default 3, 1 to 99, its end included) at that rate, it warns, even above 25 G, with
   `, falling 12.0G/h (10G floor in about 1h30m)` after its consumers; a fall under 0.05 G/h reads `<0.1G/h`, never
@@ -271,7 +298,7 @@ the five-hour capacity of seats whose week was already spent, so it could serve 
   negative Available (root's writes into the reserved blocks) is read as 0 free, so that host fails. The capture must be exactly those two lines, each terminated, with no NUL anywhere. Anything else exits 3
   with nothing printed. A dir entry in `CHECK_DISK_DIRS` is at most 100 characters. It runs on the host under its own
   deadline (`timeout -k 10 240`), inside the local 300 s bound on ssh (KILL 10 s later).
-- **Example (live, 2026-12-22 16:42, run by hand from the repo):** `CHECK gate-host-disk warn · gpu0 19.0G free, under 25G: ~/.cache 14.6G, ~/.claude/projects 10.4G; gpu1 14.5G free, under 25G: /var/lib/llama-dev/models 21.8G, ~/.claude/projects 10.4G, ~/.cache 8.9G; serialhub 56.3G free, at 16:42 · next run in 1 h · owner teamclaude lane`. gpu1's largest docker entries that hour were an image repository at 7.9G and the build cache at 7.5G, below its top three.
+- **Example (live, 2026-12-22 16:42, run by hand from the repo):** `CHECK gate-host-disk warn · gpu0 19.0G free, under 25G: ~/.cache 14.6G, ~/.claude/projects 10.4G; gpu1 14.5G free, under 25G: /var/lib/llama-dev/models 21.8G, ~/.claude/projects 10.4G, ~/.cache 8.9G; serialhub 56.3G free, at 16:42 · next run in 1 h · owner teamclaude lane` (then hourly; now `next run in 4 min`). gpu1's largest docker entries that hour were an image repository at 7.9G and the build cache at 7.5G, below its top three.
 
 ### request-pull
 

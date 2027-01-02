@@ -4,10 +4,11 @@
 // (CHECK_DISK_SSH) that runs the real probe script locally with a per-host PATH of fake df, docker and du.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync, readdirSync, symlinkSync, readlinkSync } from 'node:fs';
+import { writeFileSync, mkdirSync, chmodSync, existsSync, readFileSync, readdirSync, symlinkSync, readlinkSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fresh, run, LINE } from '../test-helpers/checks-harness.js';
+import { tmpDirSync } from '../test-helpers/tmp.js';
 
 const G = 1024 * 1024; // KiB per GiB
 const SIZE = 120 * G;
@@ -20,8 +21,14 @@ function exe(f, body) { writeFileSync(f, `#!/bin/bash\n${body}\n`); chmodSync(f,
  * (build cache Size string), du: { dir: KiB, or a shell body that answers in du's place ($2 is the dir) } }.
  */
 const sha = (n) => `sha256:${String(n).repeat(64).slice(0, 64)}`;
+// Flow bc9dd414: a fleet's fixtures live in their own short private dir (0700, removed at exit), whatever TMPDIR is.
+// The rows put absolute dirs under a fixture home into CHECK_DISK_DIRS, which the check caps at 100 chars, so under a
+// long TMPDIR (a gate's run dir) they read "bad dir entry" and failed.
+const SHORT = tmpDirSync('/tmp/tcd-');
+let fixtures = 0;
+const fixture = () => { const d = join(SHORT, `f${fixtures++}`); mkdirSync(d, { recursive: true }); return d; };
 function fleet(spec) {
-  const d = fresh();
+  const d = fixture();
   for (const [h, s] of Object.entries(spec)) {
     const bin = join(d, 'bin', h); const home = join(d, 'home', h);
     mkdirSync(bin, { recursive: true }); mkdirSync(home, { recursive: true });
@@ -959,4 +966,214 @@ test('RUNWAY: each reading is stamped when its host is read: a slow host before 
   const g = fleet({ a: { free: 40 * G } });
   assert.match(check(g, { CHECK_STATE_DIR: fresh(), CHECK_DISK_NOW: `@${clk}` }).line, /^CHECK gate-host-disk fail · bad clock/);
   assert.deepEqual(sshCalls(g), [], 'ssh ran');
+});
+
+// Flow bc9dd414: the fixtures do not depend on TMPDIR's length: the deepest absolute dir a row configures stays far
+// under the check's 100-char cap, and the fixtures' dir is private
+test('DISK: fixture dirs are short and private whatever TMPDIR is', () => {
+  const f = fleet({ gpu1: { free: 30 * G } });
+  const deepest = join(f.d, 'home', 'gpu1', 'absent', 'models');
+  assert.ok(deepest.length <= 60, `a fixture dir of ${deepest.length} chars (TMPDIR ${process.env.TMPDIR ?? 'unset'}): ${deepest}`);
+  assert.equal(statSync(join(f.d, '..')).mode & 0o777, 0o700, 'the fixtures dir is not private');
+});
+
+// Flow 5b1015ba (Sen 2026-12-30 06:18): serialhub had 20.6 G free at the hourly 05:41 reading and 7 G at 06:14, and
+// the CHECK said nothing until the next hour. The reading is cheap (one df per host; consumers are read only at warn
+// or worse), so it runs every few minutes: the timer's worst gap between two runs is at most 5 min.
+const timerText = () => readFileSync(join(import.meta.dirname, '..', 'scripts', 'checks', 'systemd', 'teamclaude-check-gate-host-disk.timer'), 'utf8');
+// the longest time between two runs the timer allows, in seconds: the largest gap between the minutes OnCalendar
+// names (a `*:M` or `*:M/S` hour pattern; anything else is refused), plus AccuracySec (systemd's default is 1 min)
+// and RandomizedDelaySec (either may delay a run, never bring it forward)
+const sec = (v) => { const m = /^(\d+)(s|min|m)?$/.exec(v.trim()); assert.ok(m, `a time span this test reads: ${v}`); return Number(m[1]) * (m[2] === 'min' || m[2] === 'm' ? 60 : 1); };
+function worstGap(text) {
+  const keys = [...text.matchAll(/^(\w+)=(.*)$/gm)].map((m) => [m[1], m[2]]);
+  const get = (k) => keys.filter(([n]) => n === k).map(([, v]) => v);
+  assert.deepEqual(get('OnUnitActiveSec'), [], 'one schedule: OnCalendar');
+  const cal = get('OnCalendar');
+  assert.equal(cal.length, 1, 'exactly one OnCalendar');
+  const m = /^\*:(\d{1,2})(?:\/(\d{1,2}))?$/.exec(cal[0]);
+  assert.ok(m, `an hour pattern this test reads: ${cal[0]}`);
+  const start = Number(m[1]); const step = m[2] === undefined ? 60 : Number(m[2]);
+  const mins = []; for (let x = start; x < 60; x += step) mins.push(x);
+  let gap = 0; for (let i = 0; i < mins.length; i++) gap = Math.max(gap, ((mins[(i + 1) % mins.length] - mins[i] + 59) % 60) + 1);
+  const acc = get('AccuracySec'); const rnd = get('RandomizedDelaySec');
+  return gap * 60 + (acc.length ? sec(acc[0]) : 60) + (rnd.length ? sec(rnd[0]) : 0);
+}
+test('CADENCE: the timer runs the CHECK at least every 5 min: a 20 G to 7 G fall is read within 5 min, not at the next hour', () => {
+  // the instrument first: an hourly timer (master before this row) is read as a 61 min gap, a 4 min one as 4 min 15 s
+  assert.equal(worstGap('[Timer]\nOnCalendar=*:41\nPersistent=true\nRandomizedDelaySec=60\n'), 62 * 60);
+  assert.equal(worstGap('[Timer]\nOnCalendar=*:1/4\nAccuracySec=15s\n'), 4 * 60 + 15);
+  assert.equal(worstGap('[Timer]\nOnCalendar=*:0/7\nAccuracySec=1s\n'), 7 * 60 + 1);   // :56 to :00 is the short gap, 7 min the long
+  const w = worstGap(timerText());
+  assert.ok(w <= 300, `the timer allows ${w} s between runs (at most 300)`);
+  assert.match(timerText(), /^Persistent=true$/m);
+});
+test('CADENCE: the line names the cadence the timer runs at, and the service ends before two runs could pile up', () => {
+  const f = fleet({ gpu0: { free: 56 * G } });
+  const line = check(f).line;
+  assert.match(line, / · next run in 4 min · owner teamclaude lane$/, line);
+  assert.match(timerText(), /^OnCalendar=\*:1\/4$/m);
+  const svc = readFileSync(join(import.meta.dirname, '..', 'scripts', 'checks', 'systemd', 'teamclaude-check-gate-host-disk.service'), 'utf8');
+  assert.match(svc, /^TimeoutStartSec=1000$/m, 'three hosts at 300 s each still fit (a run still going is never started twice)');  const doc = readFileSync(join(import.meta.dirname, '..', 'docs', 'CHECKS.md'), 'utf8');
+  const row = doc.split('\n').find((l) => l.startsWith('| `gate-host-disk` |'));
+  assert.ok(row, 'the CHECKS.md table row');
+  assert.match(row, /\| every 4 min \(:01, :05 \.\.\. :57\) \|/, row);
+  assert.doesNotMatch(row, /hourly/);
+});
+test('CADENCE: readings 4 min apart still give the runway: the reading it rates from is kept until it is 10 min old', () => {
+  // 40 G, then 37 G 4 min later (no rate yet: under 10 min), then 34 G 8 min after the first and 31 G at 12 min.
+  // Each run replacing the stored reading (master) would leave only a 4-minute-old one, and never rate a fall.
+  const state = fresh(); const free = join(state, 'gate-host-disk.free');
+  seed(state, T0, { gpu0: { free: 40 * G } });
+  const at = (t, g) => check(fleet({ gpu0: { free: g * G } }), { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(t), CHECK_DISK_DIRS: '~/.cache' }).line;
+  assert.match(at(T0 + 240, 37), /^CHECK gate-host-disk ok · gpu0 37\.0G free, at /);
+  assert.equal(readFileSync(free, 'utf8'), `gpu0 ${T0} ${40 * G}\n`, 'the 4-minute reading replaced the one a rate needs');
+  assert.match(at(T0 + 480, 34), /^CHECK gate-host-disk ok · gpu0 34\.0G free, at /);
+  assert.equal(readFileSync(free, 'utf8'), `gpu0 ${T0} ${40 * G}\n`);
+  // 9 G in 720 s is 45 G/h: the 10 G floor in about 28 min
+  const c = at(T0 + 720, 31);
+  assert.match(c, /^CHECK gate-host-disk warn · gpu0 31\.0G free: no consumer read, falling 45\.0G\/h \(10G floor in about 28 min\), at /, c);
+  // a reading 10 min old or more is replaced, so the next rate is taken from this one, never from an hour ago
+  assert.equal(readFileSync(free, 'utf8'), `gpu0 ${T0 + 720} ${31 * G}\n`);
+});
+test('CADENCE: a run every 4 min reads consumers only at warn or worse; the 06:14 fall to 7 G is a fail on the next run', () => {
+  const state = fresh();
+  seed(state, T0, { serialhub: { free: 30 * G } });
+  const img = [{ id: 1, repo: 'r', size: '1GB' }];
+  const at = (t, g) => { const f = fleet({ serialhub: { free: g * G, docker: img, du: { '~/.cache': 2 * G } } });
+    return { f, line: check(f, { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(t), CHECK_DISK_DIRS: '~/.cache' }).line }; };
+  // above the warn line, falling slowly: one df per host per run, nothing else
+  for (const [i, g] of [[1, 29.9], [2, 29.8]]) {
+    const r = at(T0 + 240 * i, g);
+    assert.match(r.line, /^CHECK gate-host-disk ok · /, r.line);
+    assert.equal(ranDu(r.f, 'serialhub'), false, `run ${i}: du ran above the warn line`);
+    assert.deepEqual(dockerCalls(r.f, 'serialhub'), [], `run ${i}: docker ran above the warn line`);
+  }
+  const w = at(T0 + 720, 20.6);
+  assert.match(w.line, /^CHECK gate-host-disk warn · serialhub 20\.6G free, under 25G: ~\/\.cache 2\.0G, docker images 0\.9G/, w.line);
+  assert.ok(ranDu(w.f, 'serialhub') && dockerCalls(w.f, 'serialhub').length >= 2, 'a warn reads the consumers');
+  const x = at(T0 + 960, 7);
+  assert.match(x.line, /^CHECK gate-host-disk fail · serialhub 7\.0G free, under 10G: ~\/\.cache 2\.0G, docker images 0\.9G/, x.line);
+  assert.ok(ranDu(x.f, 'serialhub'), 'a fail reads the consumers');
+});
+
+// #251 C1 (the 4-min cadence ran the consumer read 15 times an hour on the tight hosts): the df every run, the consumers
+// at most once an hour per host, sooner only when the level worsens into a worse band; between reads the line repeats
+// the last read and says when it was taken. A missing or corrupt entry reads (fails toward seeing).
+const CONS = (state) => join(state, 'gate-host-disk.consumers');
+const cadence = (state) => (t, g, extra = {}) => {
+  const f = fleet({ gpu0: { free: g * G, docker: [{ id: 1, repo: 'r', size: '1GB' }], du: { '~/.cache': 3 * G } } });
+  const line = check(f, { CHECK_STATE_DIR: state, CHECK_DISK_NOW: String(t), CHECK_DISK_DIRS: '~/.cache', ...extra }).line;
+  return { line, read: ranDu(f, 'gpu0') || dockerCalls(f, 'gpu0').length > 0 };
+};
+test('CONSUMERS: a host held at warn reads its consumers once inside the hour; the runs between repeat the read with its time', () => {
+  const state = fresh(); const at = cadence(state);
+  const a = at(T0, 18);
+  assert.ok(a.read, 'the first warn reads the consumers');
+  assert.match(a.line, /^CHECK gate-host-disk warn · gpu0 18\.0G free, under 25G: ~\/\.cache 3\.0G, docker images 0\.9G, at /, a.line);
+  // by run 3 the readings span 12 min, so the line may carry the runway clause (falling ...) after the repeated read
+  for (const [i, g] of [[1, 17.8], [2, 17.6], [3, 17.4]]) {
+    const r = at(T0 + 240 * i, g);
+    assert.equal(r.read, false, `run ${i}: du or docker ran again inside the hour at the same level`);
+    assert.match(r.line, new RegExp(`^CHECK gate-host-disk warn · gpu0 ${g.toFixed(1).replace('.', '\\.')}G free, under 25G: ~/\\.cache 3\\.0G, docker images 0\\.9G \\(consumers at \\d\\d:\\d\\d\\)(, falling [^,]+)?, at `), r.line);
+  }
+  // the control: no state kept (a state dir per run) reads every run, as before
+  assert.ok(cadence(fresh())(T0 + 240, 17.8).read, 'a run with no entry did not read');
+});
+test('CONSUMERS: a worse band reads at once (runway -> under 25 G -> under 10 G); a better or equal one does not', () => {
+  const state = fresh(); const at = cadence(state);
+  assert.ok(at(T0, 18).read);
+  const f = at(T0 + 240, 9);
+  assert.ok(f.read, 'warn -> fail did not read the consumers');
+  assert.match(f.line, /^CHECK gate-host-disk fail · gpu0 9\.0G free, under 10G: ~\/\.cache 3\.0G, docker images 0\.9G, at /, f.line);
+  const g = at(T0 + 480, 8.5);
+  assert.equal(g.read, false, 'fail -> fail read again inside the hour');
+  assert.match(g.line, /under 10G: ~\/\.cache 3\.0G, docker images 0\.9G \(consumers at \d\d:\d\d\), at /, g.line);
+  const b = at(T0 + 720, 15);
+  assert.equal(b.read, false, 'fail -> warn (better) read again inside the hour');
+  assert.match(b.line, /^CHECK gate-host-disk warn · gpu0 15\.0G free, under 25G: ~\/\.cache 3\.0G, docker images 0\.9G \(consumers at /, b.line);
+  // runway (band 1) -> under 25 G (band 2): 40 G, then 28 G an hour later warns by its runway and reads; 24 G 4 min on reads
+  const s2 = fresh(); const at2 = cadence(s2);
+  assert.equal(at2(T0, 40).read, false);
+  const r = at2(T0 + 3600, 28);
+  assert.ok(r.read && /falling/.test(r.line), r.line);
+  const w = at2(T0 + 3840, 24);
+  assert.ok(w.read, 'runway -> under 25 G did not read the consumers');
+  assert.doesNotMatch(w.line, /consumers at/, w.line);
+});
+test('CONSUMERS: a read an hour or more after the last one reads again; 1 s short of it does not', () => {
+  const s1 = fresh(); const a = cadence(s1);
+  assert.ok(a(T0, 18).read);
+  assert.equal(a(T0 + 3599, 18).read, false, 'read again before the hour');
+  const s2 = fresh(); const b = cadence(s2);
+  assert.ok(b(T0, 18).read);
+  const r = b(T0 + 3600, 18);
+  assert.ok(r.read, 'no read after the hour');
+  assert.doesNotMatch(r.line, /consumers at/, r.line);
+  // CHECK_DISK_CONSUMERS_MIN sets the interval; a bad value fails the run before any ssh
+  const s3 = fresh(); const c = cadence(s3);
+  assert.ok(c(T0, 18, { CHECK_DISK_CONSUMERS_MIN: '10' }).read);
+  assert.ok(c(T0 + 600, 18, { CHECK_DISK_CONSUMERS_MIN: '10' }).read, 'the 10-minute interval did not read at 10 min');
+  for (const bad of ['0', '1441', 'x', '-5']) {
+    assert.match(c(T0 + 900, 18, { CHECK_DISK_CONSUMERS_MIN: bad }).line, /^CHECK gate-host-disk fail · bad consumer interval/, bad);
+  }
+});
+test('CONSUMERS: a missing, corrupt, duplicated, future or foreign entry reads (fails toward seeing); a valid one does not', () => {
+  const valid = `gpu0\t${T0}\t2\t-\t${3 * G}\t~/.cache\n`;
+  const run1 = (content, opts = {}) => {
+    const state = fresh();
+    if (opts.link) { writeFileSync(join(state, 'real'), content); symlinkSync(join(state, 'real'), CONS(state)); }
+    else if (content !== null) writeFileSync(CONS(state), content);
+    return cadence(state)(T0 + 240, 18);
+  };
+  const v = run1(valid);
+  assert.equal(v.read, false, 'the control: a valid entry 4 min old was read again');
+  assert.match(v.line, /under 25G: ~\/\.cache 3\.0G \(consumers at \d\d:\d\d\), at /, v.line);
+  const cases = {
+    missing: [null],
+    'empty file': [''],
+    'stamp not a number': [`gpu0\tx\t2\t-\t${3 * G}\t~/.cache\n`],
+    'stamp blank': [`gpu0\t\t2\t-\t${3 * G}\t~/.cache\n`],
+    'stamp in the future': [`gpu0\t${T0 + 9999}\t2\t-\t${3 * G}\t~/.cache\n`],
+    'bad band': [`gpu0\t${T0}\t7\t-\t${3 * G}\t~/.cache\n`],
+    'bad flags': [`gpu0\t${T0}\t2\tzz\t${3 * G}\t~/.cache\n`],
+    'odd pairs': [`gpu0\t${T0}\t2\t-\t${3 * G}\n`],
+    'a label not configured': [`gpu0\t${T0}\t2\t-\t${3 * G}\tregistry.example/team/app\n`],
+    unterminated: [valid.slice(0, -1)],
+    duplicated: [valid + valid],
+    'a NUL': [`gpu0\t${T0}\0\t2\t-\t${3 * G}\t~/.cache\n`],
+    'over 16 KiB': [valid + `#${'x'.repeat(17000)}\n`],
+    symlink: [valid, { link: true }],
+  };
+  for (const [name, [content, opts]] of Object.entries(cases)) {
+    const r = run1(content, opts);
+    assert.ok(r.read, `${name}: the entry was trusted and no read ran`);
+    assert.doesNotMatch(r.line, /consumers at/, `${name}: ${r.line}`);
+  }
+});
+test('CONSUMERS: a band outside 1-3 is no entry, also on a host warned by its runway alone', () => {
+  // A host above 25 G but falling toward the floor is read under its runway threshold. An entry from inside the hour
+  // holds a read back only by its band: band 1 (runway) waits for the next worse band. A band the check never writes
+  // must count as no entry, and read, not stand in for band 1. (The warn-level case above reads either way.)
+  const run = (band) => {
+    const state = fresh(); const at = cadence(state);
+    assert.equal(at(T0, 40).read, false, 'the first reading, 40 G, is above every line');
+    writeFileSync(CONS(state), `gpu0\t${T0 + 3360}\t${band}\t-\t${3 * G}\t~/.cache\n`);
+    const r = at(T0 + 3600, 28);
+    assert.match(r.line, /falling/, `band ${band}: the host is not warned by its runway: ${r.line}`);
+    return r;
+  };
+  assert.equal(run('1').read, false, 'the control: a valid band-1 entry 4 min old was read again');
+  for (const band of ['0', '4', '7', '9']) {
+    const r = run(band);
+    assert.ok(r.read, `band ${band}: the entry was trusted and no read ran`);
+    assert.doesNotMatch(r.line, /consumers at/, `band ${band}: ${r.line}`);
+  }
+});
+test('CONSUMERS: a repeated read keeps the notes of the read it repeats', () => {
+  const state = fresh();
+  writeFileSync(CONS(state), `gpu0\t${T0}\t2\tdri\t${3 * G}\t~/.cache\t${G}\tdocker images\n`);
+  const r = cadence(state)(T0 + 240, 18);
+  assert.equal(r.read, false, r.line);
+  assert.match(r.line, /under 25G: ~\/\.cache 3\.0G, docker images 1\.0G \(consumers at \d\d:\d\d\) \(docker unreadable\) \(dir unreadable\) \(no idle I\/O priority\), at /, r.line);
 });

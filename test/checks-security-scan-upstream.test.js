@@ -216,6 +216,22 @@ test('compose-diff: each change is judged for its own reason; only allowlisted s
   assert.equal(gone.stdout.trim(), 'dep unreadable: FileNotFoundError');
 });
 
+test('compose-diff: a change to nothing but the environment values of a service in both files is nodep (forge-gateway#114 shape)', () => {
+  const d = fresh();
+  const B = 'services:\n  litellm:\n    image: ghcr.io/berriai/litellm-non_root@sha256:aa\n    environment:\n      LITELLM_MODE: "PRODUCTION"\n      NO_DOCS: "True"\n      NO_REDOC: "True"\n    # a directory mount\n    volumes: ["${FORGE_HOME}/rendered:/app/forge:ro"]\n';
+  const diff = (head, base = B) => {
+    writeFileSync(join(d, 'b'), base); writeFileSync(join(d, 'h'), head);
+    const r = spawnSync('python3', ['-I', join(CHECKS, 'compose-diff.py'), join(d, 'b'), join(d, 'h')], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const sub = (a, b) => { assert.ok(B.includes(a), a); return B.replace(a, b); };
+  // #114: one commented environment entry added to a service present in both files, nothing else changed
+  assert.equal(diff(sub('      NO_REDOC: "True"\n', '      NO_REDOC: "True"\n      # a timing knob only\n      A_DRAIN_TIMEOUT_SECONDS: "30"\n')), 'nodep', 'an environment entry added');
+  assert.equal(diff(sub('NO_DOCS: "True"', 'NO_DOCS: "False"')), 'nodep', 'an environment value changed');
+  assert.equal(diff(sub('      NO_DOCS: "True"\n', '')), 'nodep', 'an environment entry removed');
+});
+
 test('security-scan [stub gh]: compose is exempt only when base and head parse and differ only under allowlisted service keys; flow-style tricks, anchors, x-*, build, env, duplicates, bad patches and read errors count', () => {
   const d = fresh(); const api = join(d, 'api'); mkdirSync(api);
   const put = (url, v) => writeFileSync(join(api, url.replace(/[/?&=]/g, '_')), JSON.stringify(v));

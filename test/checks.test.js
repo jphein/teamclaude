@@ -8,6 +8,7 @@ import { mkdtempSync, writeFileSync, readFileSync, chmodSync, mkdirSync, rmSync,
 import { createServer } from 'node:http';
 import { join, dirname } from 'node:path';
 import { C, fresh, BASE_ENV, run, LINE } from '../test-helpers/checks-harness.js';
+import { awaitExit } from '../test-helpers/await-exit.js';
 import { SELF, pw, OK, withServer, home, sha, probe, NEW_WRAPPER } from '../test-helpers/checks-probe.js';
 // ---------- pool-quota
 const NOW = 1_794_680_000_000; // a fixed instant; the line's clock times are read in TZ=UTC
@@ -944,11 +945,12 @@ test('lib: overlapping check_emit runs each publish a whole line and keep every 
   const d = fresh();
   // past the rotation point (2500), so every run below rotates while the others append
   writeFileSync(join(d, 'demo.log'), Array.from({ length: 2600 }, (_, i) => `old ${i}`).join('\n') + '\n');
-  const runs = Array.from({ length: 20 }, (_, i) => new Promise((resolve) => {
-    const c = spawn('bash', ['-c', `. '${join(C, 'lib.sh')}'; check_emit demo ok "fact ${'x'.repeat(i * 50)} n${i}" next`],
-      { env: { ...BASE_ENV, CHECK_STATE_DIR: d }, stdio: 'ignore' });
-    c.on('exit', resolve);
-  }));
+  // each child is awaited with a cap: a stuck one fails this test naming its pid and state (awaitExit), never holds
+  // the file to the runner's cap (the gate: five runs timed out here at the file cap)
+  const runs = Array.from({ length: 20 }, (_, i) => awaitExit(
+    spawn('bash', ['-c', `. '${join(C, 'lib.sh')}'; check_emit demo ok "fact ${'x'.repeat(i * 50)} n${i}" next`],
+      { env: { ...BASE_ENV, CHECK_STATE_DIR: d }, stdio: 'ignore' }),
+    { ms: 90_000, label: `check_emit run ${i}` }));
   await Promise.all(runs);
   const line = readFileSync(join(d, 'demo.line'), 'utf8');
   assert.match(line, /^CHECK demo ok · fact x* n\d+ · next\n$/, `the published line is not one whole line: ${JSON.stringify(line.slice(0, 120))}`);

@@ -783,11 +783,11 @@ test('forge-keys: a clean gateway is ok and reports refused calls by inactive ke
 });
 
 test('forge-keys: spend outside an allowlist, an idle key or an unknown spender warns, naming aliases', () => {
-  let r = fk(`KEYS|3\nOUT|ha-ember-2|donkey|2\n${END}`);
+  let r = fk(`KEYS|3\nOUT|ha-ember-2|donkey|2|1798400000\n${END}`);
   assert.match(r.line, /^CHECK forge-keys warn · 3 active keys, spend outside allowlist: ha-ember-2→donkey ×2, /);
   r = fk(`KEYS|1\nIDLE|\n${END}`);
   assert.match(r.line, /^CHECK forge-keys warn · .*unused 30 days \(prune candidates\): \(no alias\)/);
-  r = fk(`KEYS|1\nOUT||ember|1\n${END}`);
+  r = fk(`KEYS|1\nOUT||ember|1|1798400000\n${END}`);
   assert.match(r.line, /^CHECK forge-keys warn · .*spend outside allowlist: \(no alias\)→ember ×1/);
   r = fk(`KEYS|3\nIDLE|mail-sort\nIDLE|star-route\n${END}`);
   assert.match(r.line, /unused 30 days \(prune candidates\): mail-sort star-route/);
@@ -861,6 +861,7 @@ test('forge-keys: an unreadable or cut-off database answer fails, never reads as
   for (const bad of ['UNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nEND\n', 'KEYS|1\nEND\n', 'KEYS|1\nUNKNOWN|garbled|1\nREFUSED|0|0\nPROBE|0\nEND\n',
     'KEYS|1\nUNKNOWN|0|0\nUNKNOWN|5|1\nREFUSED|0|0\nPROBE|0\nEND\n', 'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nWHAT|x\nEND\n',
     'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nOUT|a|b|many\nEND\n',
+    'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nOUT|a|b|2\nEND\n',   // an OUT row without its newest call: an older query (Flow bb66d6c8)
     'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nEND\nEND\n', 'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nEND\nOUT|a|b|1\n',
     'KEYS|1\nUNKNOWN|9223372036854775808|1\nREFUSED|0|0\nPROBE|0\nEND\n', 'KEYS|1\nUNKNOWN|0|0\nREFUSED|0|0\nPROBE|0\nFALLBACK|a|b|c|x\nEND\n']) {
     r = fk(bad);
@@ -1458,4 +1459,33 @@ test('proxy-creds r10: the probe alone refuses a key-bearing systemctl stand-in 
   assert.ok(!p.stdout.includes(FAKE_KEY), 'the probe printed the key');
   assert.ok(!readFileSync(log, 'utf8').includes('CMD systemctl-stand-in'), 'the key-bearing stand-in was run');
   assert.deepEqual(keyLines(log), [], 'a child of the probe saw the key');
+});
+
+test('forge-keys (Flow bb66d6c8): foundry spend whose newest call is before Azure was turned off is info, not outside the allowlist', () => {
+  // 01-01: the warn listed forge-probe→foundry/* ×36, all 12-02..12-26 history: Azure has been off since the decision at
+  // 2026-12-26 09:27 PST (epoch 1798306020) and the gateway has had no forge-probe call since. An OUT row carries its
+  // group's newest call (epoch seconds) as a fifth field.
+  const OFF = 1798306020;
+  let r = fk(`KEYS|5\nOUT|forge-probe|foundry/gpt-6.1-sol|30|1798000000\nOUT|forge-probe|foundry/o9|6|${OFF - 1}\n${END}`);
+  assert.match(r.line, /^CHECK forge-keys ok · 5 active keys, none outside its allowlist, /, r.line);
+  assert.match(r.line, /, foundry spend before Azure was turned off \(2026-12-26 09:27 PST\), not counted: forge-probe→foundry\/gpt-6\.1-sol ×30, forge-probe→foundry\/o9 ×6, /, r.line);
+  // a foundry call at or after the moment still warns, with the pre-cutoff group still shown apart
+  r = fk(`KEYS|5\nOUT|forge-probe|foundry/gpt-6.1-sol|30|1798000000\nOUT|forge-probe|foundry/o9|2|${OFF}\n${END}`);
+  assert.match(r.line, /^CHECK forge-keys warn · 5 active keys, spend outside allowlist: forge-probe→foundry\/o9 ×2, /, r.line);
+  assert.doesNotMatch(r.line.split('foundry spend before')[0], /gpt-6\.1-sol/, r.line);
+  assert.match(r.line, /foundry spend before Azure was turned off \(2026-12-26 09:27 PST\), not counted: forge-probe→foundry\/gpt-6\.1-sol ×30/, r.line);
+  // every other OUT row is exactly as before, however old: only a model named foundry/... is excused
+  for (const m of ['claude-opus-5-6', 'local/foundry/x', 'foundryx/y', 'Foundry/z', '']) {
+    r = fk(`KEYS|5\nOUT|hermes|${m}|3|1798000000\n${END}`);
+    assert.match(r.line, /^CHECK forge-keys warn · 5 active keys, spend outside allowlist: hermes→/, `${m}: ${r.line}`);
+    assert.doesNotMatch(r.line, /foundry spend before/, `${m}: ${r.line}`);
+  }
+  r = fk(`KEYS|5\nOUT|headless|claude-sonnet-5-6|4|1798400000\nOUT|forge-probe|foundry/o9|6|1798000000\n${END}`);
+  assert.match(r.line, /^CHECK forge-keys warn · 5 active keys, spend outside allowlist: headless→claude-sonnet-5-6 ×4, .*not counted: forge-probe→foundry\/o9 ×6/, r.line);
+  assert.equal(r.status, 0);
+});
+
+test('forge-keys (Flow bb66d6c8): an OUT row names its group newest call, read in SQL as whole epoch seconds', () => {
+  const q = fkSql().split("SELECT 'FALLBACK'")[0];
+  assert.match(q, /regexp_replace\(s\.model_group, '\[\^A-Za-z0-9\._:\/-\]', '\?', 'g'\), count\(\*\),\s+extract\(epoch FROM max\(s\."startTime"\)\)::bigint/, q);
 });

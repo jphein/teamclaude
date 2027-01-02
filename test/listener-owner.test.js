@@ -5,13 +5,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { spawn, execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { writeFile, readFile, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isLocalAddress, judgeListeners, listenerUids } from '../src/loopback-peer.js';
 import { tmpDir } from '../test-helpers/tmp.js';
+import { foreignRunner } from '../test-helpers/foreign-uid.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 const HEAD = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode';
@@ -114,24 +115,18 @@ test('F23: a row that names the address but is cut short, or whose uid is not a 
   assert.deepEqual(listenerUids('127.0.0.1', 3456, tables(['   0: 0100007F:0D81 00000000:0000 0A'], [])), []);
 });
 
-/** Run `script` under node as another local account; resolves with its stdout, or null when it failed. */
-function runAs(user, script, timeout = 15_000) {
-  return new Promise(resolve => {
-    execFile('sudo', ['-n', '-u', user, process.execPath, '-e', script], { timeout }, (err, stdout) => resolve(err ? null : stdout.trim()));
-  });
-}
-async function canRunAsNobody() {
-  if (!existsSync('/proc/net/tcp') || process.getuid?.() === 65534) return false;
-  return (await runAs('nobody', 'process.stdout.write(String(process.getuid()))')) === '65534';
+/** A runner for nobody (test-helpers/foreign-uid.js), or { via: null, reason }. The judge reads /proc/net/tcp. */
+async function nobodyRunner() {
+  if (!existsSync('/proc/net/tcp')) return { via: null, reason: 'no /proc/net/tcp here' };
+  return foreignRunner('nobody');
 }
 
 /**
  * A listener held by `nobody` on 127.0.0.1 that writes each request's key and authorization to its stdout, one line
  * each. Resolves once it listens; stop() ends it and answers what it saw.
  */
-async function nobodyListener() {
-  const script = `const s=require('http').createServer((q,r)=>{process.stdout.write('SEEN '+(q.headers['x-api-key']||'-')+' '+(q.headers.authorization||'-')+'\\n');q.resume();r.writeHead(200,{'content-type':'application/json'});r.end('{"accounts":[],"ok":true}')});s.listen(0,'127.0.0.1',()=>process.stdout.write('PORT '+s.address().port+'\\n'));setTimeout(()=>process.exit(0),40000)`;
-  const child = spawn('sudo', ['-n', '-u', 'nobody', process.execPath, '-e', script], { stdio: ['ignore', 'pipe', 'ignore'] });
+async function nobodyListener(nobody) {
+  const child = nobody.spawn('listen');
   let out = '';
   child.stdout.setEncoding('utf8');
   const port = await new Promise((resolve, reject) => {
@@ -140,7 +135,7 @@ async function nobodyListener() {
   });
   return {
     port,
-    // sudo forwards SIGTERM to the node child it runs
+    // sudo forwards SIGTERM to what it runs, and both routes end in node itself
     stop: () => new Promise(resolve => { child.on('exit', () => resolve(out.split('\n').filter(l => l.startsWith('SEEN ')))); child.kill('SIGTERM'); }),
   };
 }
@@ -174,8 +169,9 @@ async function writeTestConfig(port, extra = {}) {
 }
 
 test('F23: another local account listening on the proxy port gets no key and no login from any client command', { timeout: 90_000 }, async (t) => {
-  if (!await canRunAsNobody()) { t.skip('cannot run a process as another user here (sudo -n -u nobody)'); return; }
-  const squatter = await nobodyListener();
+  const nobody = await nobodyRunner();
+  if (!nobody.via) { t.skip(nobody.reason); return; }
+  const squatter = await nobodyListener(nobody);
   const { dir, configPath } = await writeTestConfig(squatter.port);
   // A claude that records what it was handed: it must never be started.
   const out = join(dir, 'claude-ran.txt');

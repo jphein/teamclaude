@@ -6,7 +6,6 @@ import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { execFile } from 'node:child_process';
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
@@ -16,6 +15,7 @@ import { allowLoopbackForward } from '../src/forward-target.js';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { loopbackSocket } from './helpers/loopback-socket.js';
 import { tmpDirSync } from '../test-helpers/tmp.js';
+import { foreignRunner, BODY } from '../test-helpers/foreign-uid.js';
 
 test('F15: addresses as /proc/net/tcp writes them decode to the form a socket reports', () => {
   assert.equal(decodeProcAddress('0100007F', 'LE'), addressKey('127.0.0.1'));
@@ -285,29 +285,16 @@ test('F15: on this machine the kernel names this process as the other end, on ea
 
 const listen = (s) => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 
-const BODY = '{"model":"claude-opus-5","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}';
-
-/** Run `script` under node as another local account; resolves with its stdout, or null when it failed. */
-function runAs(user, script) {
-  return new Promise(resolve => {
-    execFile('sudo', ['-n', '-u', user, process.execPath, '-e', script], { timeout: 15_000 }, (err, stdout) => resolve(err ? null : stdout.trim()));
-  });
+/** A runner for another local account (test-helpers/foreign-uid.js), or { via: null, reason }. The verdict reads
+ *  /proc/net/tcp, so there is none without it. */
+async function other(user) {
+  if (!existsSync('/proc/net/tcp')) return { via: null, reason: 'no /proc/net/tcp here' };
+  return foreignRunner(user);
 }
-
-/** Whether this machine lets the test run node as `user` (passwordless sudo), and that user really is `uid`. */
-async function canRunAs(user, uid) {
-  if (!existsSync('/proc/net/tcp') || process.getuid?.() === uid) return false;
-  return (await runAs(user, 'process.stdout.write(String(process.getuid()))')) === String(uid);
-}
-
-/** A key-less POST /v1/messages from another local account (nobody); its status, or null. */
-function asNobody(port) {
-  return runAs('nobody', `const r=require('http').request({host:'127.0.0.1',port:${port},path:'/v1/messages',method:'POST',headers:{'content-type':'application/json'}},s=>{console.log(s.statusCode);s.resume()});r.on('error',e=>{console.log('ERR',e.code)});r.end(${JSON.stringify(BODY)})`);
-}
-const canRunAsNobody = () => canRunAs('nobody', 65534);
 
 test('F15: another local account gets 401 from loopback with no key; this user is still served; no credential spent for them', { timeout: 40_000 }, async (t) => {
-  if (!await canRunAsNobody()) { t.skip('cannot run a process as another user here (sudo -n -u nobody)'); return; }
+  const nobody = await other('nobody');
+  if (!nobody.via) { t.skip(nobody.reason); return; }
   const seen = [];
   const upstream = http.createServer(async (req, res) => {
     for await (const c of req) void c;
@@ -320,7 +307,7 @@ test('F15: another local account gets 401 from loopback with no key; this user i
   const proxy = createProxyServer(am, { proxy: { apiKey: 'the-operator-key', host: '127.0.0.1' }, upstream: `http://127.0.0.1:${up}` });
   const port = await listen(proxy);
   try {
-    assert.equal(await asNobody(port), '401', 'nobody, key-less from 127.0.0.1');
+    assert.equal(await nobody.run('post', port), '401', 'nobody, key-less from 127.0.0.1');
     assert.deepEqual(seen, [], 'the pooled credential never left for them');
     const ours = await new Promise((resolve, reject) => {
       const r = http.request({ host: '127.0.0.1', port, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json' } }, (res) => { res.resume(); resolve(res.statusCode); });
@@ -356,15 +343,15 @@ async function pooledProxy() {
 }
 
 test('F15 r1: another account that sends its request and exits before the proxy reads it is not taken for root', { timeout: 40_000 }, async (t) => {
-  if (!await canRunAsNobody()) { t.skip('cannot run a process as another user here (sudo -n -u nobody)'); return; }
+  const nobody = await other('nobody');
+  if (!nobody.via) { t.skip(nobody.reason); return; }
   const p = await pooledProxy();
   // Hold every new connection unread until the client process is gone: its end is then orphaned (inode 0, listed
   // under uid 0) when the gate looks it up.
   const held = [];
   p.proxy.prependListener('connection', (s) => { s.pause(); held.push(s); });
   try {
-    const request = `POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:${p.port}\r\nContent-Type: application/json\r\nContent-Length: ${BODY.length}\r\n\r\n${BODY}`;
-    const out = await runAs('nobody', `const s=require('net').connect(${p.port},'127.0.0.1',()=>{s.write(${JSON.stringify(request)},()=>{console.log('sent');process.exit(0)})})`);
+    const out = await nobody.run('send-exit', p.port);
     assert.equal(out, 'sent');
     assert.equal(held.length, 1);
     held[0].resume();
@@ -374,10 +361,11 @@ test('F15 r1: another account that sends its request and exits before the proxy 
 });
 
 test('F15 r1: root, key-less from loopback, is still served', { timeout: 40_000 }, async (t) => {
-  if (!await canRunAs('root', 0)) { t.skip('cannot run a process as root here (sudo -n -u root)'); return; }
+  const root = await other('root');
+  if (!root.via) { t.skip(root.reason); return; }
   const p = await pooledProxy();
   try {
-    const status = await runAs('root', `const r=require('http').request({host:'127.0.0.1',port:${p.port},path:'/v1/messages',method:'POST',headers:{'content-type':'application/json'}},s=>{console.log(s.statusCode);s.resume()});r.on('error',e=>{console.log('ERR',e.code)});r.end(${JSON.stringify(BODY)})`);
+    const status = await root.run('post', p.port);
     assert.equal(status, '200');
     assert.deepEqual(p.seen, ['sk-POOLED-SECRET']);
   } finally { p.close(); }

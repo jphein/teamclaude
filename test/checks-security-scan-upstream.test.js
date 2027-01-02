@@ -232,6 +232,26 @@ test('compose-diff: a change to nothing but the environment values of a service 
   assert.equal(diff(sub('      NO_DOCS: "True"\n', '')), 'nodep', 'an environment entry removed');
 });
 
+test('compose-diff: an image, tag, digest or volume change beside that environment still reads dep', () => {
+  const d = fresh();
+  const B = 'services:\n  litellm:\n    image: ghcr.io/berriai/litellm-non_root@sha256:aa\n    environment:\n      LITELLM_MODE: "PRODUCTION"\n    volumes: ["${FORGE_HOME}/rendered:/app/forge:ro"]\n';
+  const diff = (head, base = B) => {
+    writeFileSync(join(d, 'b'), base); writeFileSync(join(d, 'h'), head);
+    const r = spawnSync('python3', ['-I', join(CHECKS, 'compose-diff.py'), join(d, 'b'), join(d, 'h')], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const sub = (a, b) => { assert.ok(B.includes(a), a); return B.replace(a, b); };
+  assert.equal(diff(sub('@sha256:aa', '@sha256:bb')), 'dep service litellm key image changed', 'a new digest');
+  assert.equal(diff(sub('@sha256:aa', ':v1.2.3')), 'dep service litellm key image changed', 'a tag for the digest');
+  assert.equal(diff(sub('litellm-non_root@', 'litellm@')), 'dep service litellm key image changed', 'another image, same digest');
+  assert.equal(diff(`${B}  sidecar:\n    image: busybox:1\n`), 'dep a service added or removed', 'a new image in a new service');
+  assert.equal(diff(sub(':ro"]', ':rw"]')), 'dep service litellm key volumes changed', 'a volume made writable');
+  assert.equal(diff(sub(':ro"]', ':ro", "/var/run/docker.sock:/var/run/docker.sock"]')), 'dep service litellm key volumes changed', 'a volume added');
+  assert.equal(diff(`${B}volumes:\n  data: {}\n`), 'dep top-level volumes changed', 'a top-level volume added');
+  assert.equal(diff(sub('    volumes:', '    env_file: [x.env]\n    volumes:')), 'dep service litellm key env_file changed', 'env_file is not environment');
+});
+
 test('security-scan [stub gh]: compose is exempt only when base and head parse and differ only under allowlisted service keys; flow-style tricks, anchors, x-*, build, env, duplicates, bad patches and read errors count', () => {
   const d = fresh(); const api = join(d, 'api'); mkdirSync(api);
   const put = (url, v) => writeFileSync(join(api, url.replace(/[/?&=]/g, '_')), JSON.stringify(v));

@@ -202,7 +202,7 @@ Default rotation is purely quota-driven, so many parallel conversations all pile
 "distributeSessions": true
 ```
 
-When on, TeamClaude routes each **new** conversation to the least-loaded eligible account (fewest active conversations, then fewest in-flight) and **pins** it there for the model family's weekly quota bucket, so it keeps hitting the same account for that family and preserves its prompt cache — while other conversations spread across accounts instead of funnelling onto one. Account **priority still wins** (a higher-priority account is never skipped to balance load), and a conversation whose account becomes exhausted re-routes automatically. Off by default; single-session use is unaffected either way.
+When on, TeamClaude routes each **new** conversation to the least-loaded eligible account (fewest active conversations, then fewest in-flight) and **pins** it there for the model family's weekly quota bucket, so it keeps hitting the same account for that family and preserves its prompt cache — while other conversations spread across accounts instead of funnelling onto one. Account **priority still wins** (a higher-priority account is never skipped to balance load), and a conversation whose account becomes exhausted re-routes automatically. Off by default; single-session use is unaffected either way. [Even-placement order](#even-placement-order) lists every key placement compares, in order.
 
 **What is pinned is a conversation, and one client session may hold many.** Claude Code sends the same session id for its own turns and for every subagent it launches, so a fan-out arrives as N concurrent requests wearing one tag; pinning on that tag alone held all N on one account, queueing behind its concurrency ceiling while equal-priority siblings sat idle — [#109](https://github.com/KarpelesLab/teamclaude/issues/109) again, re-entered through the tag rather than through rotation. Nothing was gained for it, because a subagent given a context of its own shares no prompt cache with its siblings or with its parent. So a request is filed under its session id narrowed by a digest of the conversation's opening — the identity of the cached prefix — and the agents of one session are placed like any other conversations. Both edges of that key are safe by construction: a conversation cannot be separated from its own cache, because a first message that changed is a cached prefix that changed with it; and two conversations that open identically simply share an account, each keeping its own cache.
 
@@ -401,3 +401,16 @@ Rotation is transparent to your Claude Code session, but it's worth knowing how 
 In practice this rarely bites, because TeamClaude prefers to keep you on one account (see [Choosing an account](#choosing-an-account)) — a single account tends to serve a whole session and switches are infrequent.
 
 > [Keep-warm](quota.md#keep-warm) is unrelated to this — it starts an idle account's **5h session timer**, not its prompt cache. An account in another organization still takes a one-turn cache miss after a rotation, regardless.
+
+## Even-placement order
+
+Placement compares the eligible accounts on these keys, in this order, and the first key on which two accounts differ decides between them:
+
+1. **Priority**: the lowest `priority` number.
+2. **Nearly spent**: with [expiry-pressure routing](#expiry-pressure-routing) on, an account whose window is unknown and whose reported utilization puts its pressure's lower bound below the top pressure band waits behind one that does not.
+3. **Refresh window**: with `expiryRouting.refresh` set to `nearest`, the account whose 5-hour window resets soonest; one with no open window comes last. Off, every account ties here.
+4. **Recent requests**, in [`load` mode](#load-distribution) only: the fewest requests served in the last ten minutes.
+5. **Active conversations**: the fewest.
+6. **In flight**: the fewest requests in flight.
+7. **Expiry pressure**: the highest, with expiry-pressure routing on.
+8. **Weekly reset**: the soonest reset of the governing weekly window (`_rankedReset`), an unknown one first.

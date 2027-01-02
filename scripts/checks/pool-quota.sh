@@ -12,8 +12,10 @@
 #   The thresholds come from GET /teamclaude/status, resolved the way the proxy resolves them (resolveFleetThreshold
 #   in src/model.js): switchThresholds[<bucket>], then switchThresholds.default, then the bare switchThreshold. When
 #   they cannot be read (no answer, no usable number in (0, 1]) the line says so and warns, and the old literals decide:
-#   5 hours at 97 %, the week at 98 %. A seat the proxy and the check count differently (the status's per-seat
-#   `unavailable`, null when the proxy would route to it) is named, and warns.
+#   5 hours at 97 %, the week at 98 %. A seat with its own threshold in the status (accounts[].switchThreshold, #409)
+#   is judged by it, resolved as the proxy does (resolveSwitchThreshold): its bare number, else its table entry for the
+#   bucket, else its table default, else the fleet value. A seat the proxy and the check count differently (the
+#   status's per-seat `unavailable`, null when the proxy would route to it) is named, and warns.
 #   The per-seat back-at times, "week resets" and the line's "at" time carry their zone (the host's local time, e.g.
 #   "Thu 20:59 PST"); the touch times keep #108's form (HH:MM today, "Sat 14:00" another day) by the lead's rule.
 #   The touches (#108/#109): every seat's last reset and its keep-warm touch, from the stagger's follower; a touch more
@@ -21,8 +23,9 @@
 #   There is no weekly fail at a pool figure: the per-seat week state replaces it (a lane holds on "0 serving").
 #   The count of serving seats is the seats named serving above; the proxy's live_seats never overrides it, and a
 #   disagreement with it is said in the line and warns (an unknown-only pool can never read as serving).
-#   fail: no seat serves (a real wall: the line names when the first seat comes back), the endpoint does not answer,
-#         or it answers without the aggregate numbers
+#   fail: no seat serves (a real wall: the line names when the first seat comes back), the status names every seat
+#         the check reads serving as one the proxy does not serve (a wall too: the "not a wall" tail is dropped), the
+#         endpoint does not answer, or it answers without the aggregate numbers
 #   warn: one seat serves, the servable 5h headroom is under 15 % (the raw figure when the proxy reports no servable
 #         one), the weekly-shared remaining is at or under 15 %, or a seat bucket whose reset time is more than
 #         15 minutes past still shows usage (the numbers stopped updating)
@@ -61,28 +64,39 @@ th=BAD
   if type != "object" then "BAD" else [thr("unified5h"), thr("unified7d")] | if any(. == null) then "BAD" else map(tostring) | join(" ") end end' <<<"$sbody" 2>/dev/null) || th=BAD
 if [[ $th =~ ^[0-9.eE+-]+\ [0-9.eE+-]+$ ]]; then read -r t5 t7 <<<"$th"
 else t5=0.97 t7=0.98; [ -n "$sfail" ] || sfail="no switch thresholds in it"; fi
-# who -> the proxy's reason a seat cannot serve, null when it can; {} when the status gave none
-pv=$( [ -n "$sbody" ] && jq -c '
-  def who: (.name // "?") | tostring | (split("@")[0] // "") | gsub("[^A-Za-z0-9._-]"; "?") | if . == "" then "?" else . end;
+# full name -> {u: the proxy's reason the seat cannot serve (null when it can), t5 and t7: the seat's own switch
+# thresholds, resolved as the proxy resolves them (resolveSwitchThreshold, #409): its bare number, else its table entry
+# for the bucket, else its table default (an entry outside (0, 1] is dropped, as the proxy's sanitizer drops it), else
+# the fleet value}; {} when the status gave none. Keyed by the full name: two seats sharing a local part keep their own.
+sv=$( [ -n "$sbody" ] && jq -c --argjson t5 "$t5" --argjson t7 "$t7" '
+  def ok: if type == "number" and . > 0 and . <= 1 then . else null end;
+  def own($b; $fleet): (if type == "number" then ok elif type == "object" then ((.[$b] | ok) // (.default | ok)) else null end) // $fleet;
   if type != "object" then {} else
   reduce ((.accounts // [])[]? | select(type == "object")) as $a ({};
-    .[$a | who] = ($a.unavailable | if . == null then null else tostring | gsub("[^A-Za-z0-9 ._:-]"; "?") | .[0:40] end)) end' <<<"$sbody" 2>/dev/null)
-[[ $pv == \{* ]] || pv='{}'
+    .[($a.name // "?") | tostring] = {
+      u: ($a.unavailable | if . == null then null else tostring | gsub("[^A-Za-z0-9 ._:-]"; "?") | .[0:40] end),
+      t5: ($a.switchThreshold | own("unified5h"; $t5)), t7: ($a.switchThreshold | own("unified7d"; $t7))}) end' <<<"$sbody" 2>/dev/null)
+[[ $sv == \{* ]] || sv='{}'
 # One record, \x1f-separated: five, servable, week, live, total, serving, fivefull, spent, stale, inactive, first_back_s,
-# nlocal. serving: "name (5h x%, week y% used)" items joined by ", "; fivefull and spent: "names Day HH:MM" groups,
+# nlocal, unknown, reset_s, disagree, nout. serving: "name (5h x%, week y% used)" items joined by ", "; fivefull and spent: "names Day HH:MM" groups,
 # soonest first, joined by ", " (seats whose resets fall in the same minute share one group). nlocal: the seats the
-# seat data calls servable, which can differ from the proxy's own live_seats.
-r=$(jq -r -s --argjson now "$now_ms" --argjson t5 "$t5" --argjson t7 "$t7" --argjson pv "$pv" '
+# seat data calls servable, which can differ from the proxy's own live_seats. nout: those of them the status names as
+# seats the proxy does not serve.
+r=$(jq -r -s --argjson now "$now_ms" --argjson t5 "$t5" --argjson t7 "$t7" --argjson sv "$sv" '
   # the local part only, reduced to [A-Za-z0-9._-]: a name never carries an escape into the line
   def who: (.name // "?") | tostring | (split("@")[0] // "") | gsub("[^A-Za-z0-9._-]"; "?") | if . == "" then "?" else . end;
   def u($b): (.buckets[$b].utilization // null) | if type == "number" then . else null end;
+  # the full name of the seat (the key of $sv) and its own switch thresholds, the fleet values when the status has none
+  def key: (.name // "?") | tostring;
+  def T5: ($sv[key].t5 // $t5);
+  def T7: ($sv[key].t7 // $t7);
   def at($b): (.buckets[$b].resetAt // null) | if type == "number" and . > 0 and . < 1e14 then (. / 1000 | floor) else null end;
   def p: if . == null then "?" else (. * 100 + 0.5 | floor | tostring) + "%" end;
   def hm: if . == null then "?" else strflocaltime("%a %H:%M %Z") end;
   # a week-spent seat serves again only when every blocking bucket has reset: its week, and its 5 hours too when those
   # are full; an unknown blocking reset makes the return unknown
   def wkback: at("weeklyShared") as $w
-    | if (u("fiveHour") // 0) >= $t5 then at("fiveHour") as $f | (if $w == null or $f == null then null else ([$w, $f] | max) end)
+    | if (u("fiveHour") // 0) >= T5 then at("fiveHour") as $f | (if $w == null or $f == null then null else ([$w, $f] | max) end)
       else $w end;
   # [{t, who}] -> "a b Thu 20:59, c Fri 12:00": by time, a group per minute, unknown times last
   def backs: map({k: (if .t == null then 1e12 else (.t / 60 | floor) end), t, who}) | sort_by(.k, .who) | group_by(.k)
@@ -94,9 +108,9 @@ r=$(jq -r -s --argjson now "$now_ms" --argjson t5 "$t5" --argjson t7 "$t7" --arg
     else
       [.accounts[]? | select(.disabled != true)] as $seats
       | [$seats[] | select(.status == "active")] as $act
-      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") < $t7 and (u("fiveHour") // 0) < $t5)] as $srv
-      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") < $t7 and (u("fiveHour") // 0) >= $t5)] as $f5
-      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") >= $t7)] as $wk
+      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") < T7 and (u("fiveHour") // 0) < T5)] as $srv
+      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") < T7 and (u("fiveHour") // 0) >= T5)] as $f5
+      | [$act[] | select(u("weeklyShared") != null and u("weeklyShared") >= T7)] as $wk
       | [$act[] | select(u("weeklyShared") == null)] as $unk
       | ([$f5[] | at("fiveHour")] + [$wk[] | wkback] | map(select(. != null)) | min) as $first
       | [ $a.fiveHour.remaining,
@@ -118,30 +132,38 @@ r=$(jq -r -s --argjson now "$now_ms" --argjson t5 "$t5" --argjson t7 "$t7" --arg
           (if ($a.weeklyShared.nextResetAt | type) == "number" and $a.weeklyShared.nextResetAt > 0
              then ($a.weeklyShared.nextResetAt / 1000 | floor) else "" end),
           # a seat the proxy and the check count differently, by the per-seat verdict of the status, \u001e between them
-          ([$seats[] | who as $w | select($pv | has($w))
+          ([$seats[] | who as $w | key as $k | select($sv | has($k))
               | (if u("weeklyShared") == null then "weekly use unknown"
                  elif .status != "active" then "not active"
-                 elif u("weeklyShared") >= $t7 then "week-spent"
-                 elif (u("fiveHour") // 0) >= $t5 then "5h-full" else "serving" end) as $mine
-              | if $pv[$w] == null and $mine != "serving" then "proxy serves \($w), the check reads it \($mine)"
-                elif $pv[$w] != null and $mine == "serving" then "the check reads \($w) serving, the proxy does not (\($pv[$w]))"
-                else empty end] | unique | join("\u001e"))
+                 elif u("weeklyShared") >= T7 then "week-spent"
+                 elif (u("fiveHour") // 0) >= T5 then "5h-full" else "serving" end) as $mine
+              | $sv[$k].u as $pu
+              | if $pu == null and $mine != "serving" then "proxy serves \($w), the check reads it \($mine)"
+                elif $pu != null and $mine == "serving" then "the check reads \($w) serving, the proxy does not (\($pu))"
+                else empty end] | unique | join("\u001e")),
+          # the seats read serving that the status names as ones the proxy does not serve
+          ([$srv[] | key as $k | select($sv | has($k) and .[$k].u != null)] | length)
         ] | map(tostring) | join("\u001f") end end' <<<"$body" 2>/dev/null) || r=BAD
-# exactly one record of fifteen fields, or nothing here can be trusted
-[ "$(printf '%s' "$r" | grep -c '')" = 1 ] && [ "$(printf '%s' "$r" | tr -cd '\037' | wc -c)" = 14 ] || r=BAD
+# exactly one record of sixteen fields, or nothing here can be trusted
+[ "$(printf '%s' "$r" | grep -c '')" = 1 ] && [ "$(printf '%s' "$r" | tr -cd '\037' | wc -c)" = 15 ] || r=BAD
 [ "$r" = BAD ] || [ -z "$r" ] && check_emit "$NAME" fail "quota endpoint answered without aggregate numbers at $(check_now)" "$NEXT"
 # \x1f, not a tab: read collapses runs of a whitespace IFS, so an empty field would shift the rest
-IFS=$'\x1f' read -r five servable week live total serving fivefull spent stale inactive first_s nlocal unknown reset_s disagree <<<"$r"
+IFS=$'\x1f' read -r five servable week live total serving fivefull spent stale inactive first_s nlocal unknown reset_s disagree nout <<<"$r"
 pct() { awk -v x="$1" 'BEGIN { printf "%d%%", x * 100 + 0.5 }'; }
 [[ $live =~ ^[0-9]+$ ]] || live=   # the proxy's live_seats, or empty when it reports none
 [[ $total =~ ^[0-9]+$ ]] || total=0
 [[ $nlocal =~ ^[0-9]+$ ]] || nlocal=0
+[[ $nout =~ ^[0-9]+$ ]] || nout=0
 # The verdict follows the seats the line can NAME as serving (in window, week known and not spent). live_seats never
 # overrides it (Sen 06:24 Sun): an unknown-only pool can never read as serving. A disagreement is said, and warns.
 status=ok; why=()
 if [ "$nlocal" = 0 ]; then
   if [ -n "$unknown" ]; then status=warn; why+=("no seat known to serve: weekly use unknown")
   else status=fail; why+=("no seat serves: a wall"); fi
+elif [ "$nout" = "$nlocal" ]; then
+  # the status answered and the proxy serves none of the seats the check reads serving (#242 r1 row 2): a wall
+  status=fail; why+=("the proxy serves none of the seats read serving: a wall")
+  NEXT=${NEXT#"a seat notice is not a wall while a seat serves · "}
 elif [ "$nlocal" = 1 ]; then status=warn; why+=("one seat serves"); fi
 if [ -n "$live" ] && [ "$live" != "$nlocal" ]; then
   [ "$status" = fail ] || status=warn

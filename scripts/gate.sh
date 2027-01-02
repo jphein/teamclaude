@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The pre-merge gate: every check the CI node-24 job runs, locally and in the
 # same order (tests, lint, typecheck, the strict-mode ratchet), so a PR is not
-# found red only after it is pushed. A green `npm test` alone missed the
-# ratchet on PR #56 (2026-11-04).
+# found red only after it is pushed. One check comes before them and runs only
+# here, because CI's checkout is shallow: scripts/upstream-sync-check.mjs.
+# A green `npm test` alone missed the ratchet on PR #56 (2026-11-04).
 #
 # usage: scripts/gate.sh [base]   base defaults to origin/master (fetched first)
 #
@@ -38,6 +39,11 @@ step() {
   fi
   summary+=("$name ok")
 }
+
+# First, because it is quick and a refusal makes the rest moot: no upstream commit comes in unpinned or unread
+# (CLAUDE.md "Rules"; Flow 17c0f9a5). No log exists yet, so a refusal leaves none behind.
+log=
+step "upstream sync" node scripts/upstream-sync-check.mjs "$(git rev-parse "$base^{commit}")" HEAD
 
 # The whole `npm test` TAP (Flow a4a2a704): kept when the gate does not pass, so a file-level not-ok (a test file
 # that exits non-zero with no failing subtest, which the summary below cannot explain) can be read afterwards; the

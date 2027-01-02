@@ -42,6 +42,8 @@ const GRANT_ID = /^[a-z0-9_-]{1,40}$/;
 export const SUCCESS_HOLD_MS = 60 * 60 * 1000;
 // After a verdict we never read: the grant may be spent, so nothing else is.
 export const UNKNOWN_HOLD_MS = 30 * 60 * 1000;
+// The longest fleet hold the redeemer arms (restore bounds a saved hold by it, upstream b3d7e93).
+export const LONGEST_RESET_HOLD_MS = Math.max(SUCCESS_HOLD_MS, UNKNOWN_HOLD_MS);
 // After upstream said "nothing to do here" for this account.
 export const DECLINED_COOLDOWN_MS = 30 * 60 * 1000;
 // The verdicts the endpoint is known to give. Anything else (no `result`, a new word) over a 2xx is no

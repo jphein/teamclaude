@@ -345,6 +345,19 @@ test('pool-quota: every seat the check reads serving is unavailable to the proxy
   assert.doesNotMatch(r.line, /serves none/, r.line);
 });
 
+// #242 r1 row 3: the proxy's per-seat verdicts are keyed by the seat's full name, so two seats sharing a local part
+// keep their own verdicts, whichever order the status lists them in
+test('pool-quota: two seats a@x and a@y keep their own proxy verdicts', () => {
+  const pool = quota(0.8, 0.6, [seat('a@x.org', 0.1, 0.2), seat('a@y.org', 0.1, 0.2)]);
+  for (const accounts of [
+    [{ name: 'a@y.org', unavailable: 'throttled' }, { name: 'a@x.org', unavailable: null }],
+    [{ name: 'a@x.org', unavailable: null }, { name: 'a@y.org', unavailable: 'throttled' }]]) {
+    const r = pq(pool, {}, { ...OLD_RULE, accounts });
+    assert.match(r.line, /^CHECK pool-quota warn · serving 2 of 2 seats: a .*, a .*\(the check reads a serving, the proxy does not \(throttled\)\)/, `${JSON.stringify(accounts)}: ${r.line}`);
+    assert.doesNotMatch(r.line, /serves none/, r.line);
+  }
+});
+
 test('pool-quota: a fixture run never asks the live proxy for its status', () => {
   const pool = quota(0.8, 0.6, [seat('a', 0.1, 0.2), seat('b', 0.1, 0.2)]);
   const r = pq(pool, { CHECK_STATUS_URL: 'http://127.0.0.1:1/teamclaude/status' }, null);
